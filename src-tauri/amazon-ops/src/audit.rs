@@ -56,6 +56,17 @@ pub(crate) fn created(
     append(tx, actor, "create", (entity, id, version), None)
 }
 
+/// 新建时连同说明（如放行理由和放行内容）写入日志。
+pub(crate) fn created_with<T: Serialize>(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    (entity, id, version): (&str, &str, i64),
+    detail: &T,
+) -> Result<(), String> {
+    let detail = serde_json::to_string(detail).map_err(json_error)?;
+    append(tx, actor, "create", (entity, id, version), Some(detail))
+}
+
 /// 覆盖写入前后的内容都进日志，旧值不会丢。
 pub(crate) fn updated<T: Serialize>(
     tx: &Transaction<'_>,

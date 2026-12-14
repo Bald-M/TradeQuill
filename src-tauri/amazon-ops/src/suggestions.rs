@@ -1,9 +1,10 @@
 //! 待处理建议：Agent 或平台提出，只能由人决定。回看结果由 #72 写入。
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::tasks::P2_REVIEW_KIND;
 use crate::{audit, db_error, expect_current, json_error, new_id, now, required, write, Actor};
 
 /// 依据至少包含一条证据或计算记录。
@@ -120,11 +121,20 @@ pub fn create(
     actor: &Actor,
     input: NewSuggestion,
 ) -> Result<Suggestion, String> {
+    write(conn, |tx| insert(tx, actor, input))
+}
+
+/// 在调用方的事务里新建一条待处理建议。
+pub(crate) fn insert(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewSuggestion,
+) -> Result<Suggestion, String> {
     if input.basis.evidence.is_empty() && input.basis.calculations.is_empty() {
         return Err("建议必须引用证据或计算记录。".into());
     }
     let id = new_id();
-    write(conn, |tx| {
+    {
         for (table, ids) in [
             ("ops_evidence", &input.basis.evidence),
             ("ops_calculations", &input.basis.calculations),
@@ -161,12 +171,26 @@ pub fn create(
         .map_err(db_error)?;
         audit::created(tx, actor, "ops_suggestions", &id, 1)?;
         get(tx, &id)
-    })
+    }
 }
 
 /// 采纳、修改后采纳或驳回，必须由人写明理由；已决定的不能再改。
 pub fn decide(
     conn: &mut Connection,
+    actor: &Actor,
+    input: DecisionInput,
+) -> Result<Suggestion, String> {
+    write(conn, |tx| {
+        if get(tx, &input.id)?.kind == P2_REVIEW_KIND {
+            return Err("P2 风险请在选品简化表里判定。".into());
+        }
+        decide_in(tx, actor, input)
+    })
+}
+
+/// 在调用方的事务里处理一条建议。
+pub(crate) fn decide_in(
+    tx: &Transaction<'_>,
     actor: &Actor,
     input: DecisionInput,
 ) -> Result<Suggestion, String> {
@@ -177,29 +201,27 @@ pub fn decide(
         Decision::Modify { params } => ("modified", Some(params.to_string())),
         Decision::Reject => ("rejected", None),
     };
-    write(conn, |tx| {
-        let before = get(tx, &input.id)?;
-        let changed = tx
-            .execute(
-                "UPDATE ops_suggestions SET status = ?3, final_params = ?4, decided_by = ?5,
-                    decided_at = ?6, reason = ?7, version = version + 1, updated_by = ?5,
-                    updated_at = ?6
-                 WHERE id = ?1 AND version = ?2 AND status = 'pending' AND deleted = 0",
-                params![
-                    input.id,
-                    input.version,
-                    status,
-                    final_params,
-                    actor.to_string(),
-                    now(),
-                    reason
-                ],
-            )
-            .map_err(db_error)?;
-        expect_current(changed)?;
-        let after = get(tx, &input.id)?;
-        let entity = ("ops_suggestions", after.id.as_str(), after.version);
-        audit::updated(tx, actor, entity, &before, &after)?;
-        Ok(after)
-    })
+    let before = get(tx, &input.id)?;
+    let changed = tx
+        .execute(
+            "UPDATE ops_suggestions SET status = ?3, final_params = ?4, decided_by = ?5,
+                decided_at = ?6, reason = ?7, version = version + 1, updated_by = ?5,
+                updated_at = ?6
+             WHERE id = ?1 AND version = ?2 AND status = 'pending' AND deleted = 0",
+            params![
+                input.id,
+                input.version,
+                status,
+                final_params,
+                actor.to_string(),
+                now(),
+                reason
+            ],
+        )
+        .map_err(db_error)?;
+    expect_current(changed)?;
+    let after = get(tx, &input.id)?;
+    let entity = ("ops_suggestions", after.id.as_str(), after.version);
+    audit::updated(tx, actor, entity, &before, &after)?;
+    Ok(after)
 }

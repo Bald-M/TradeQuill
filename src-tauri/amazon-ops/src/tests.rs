@@ -17,6 +17,7 @@ fn db() -> Connection {
         .unwrap();
     migrate(&tx).unwrap();
     migrate_board(&tx).unwrap();
+    migrate_shortlist(&tx).unwrap();
     tx.commit().unwrap();
     conn
 }
@@ -172,7 +173,7 @@ fn write_everything(conn: &mut Connection) {
         kind: "price".into(),
         params: json!({ "price": "9.50" }),
         basis: Basis {
-            evidence: vec![evidence_id],
+            evidence: vec![evidence_id.clone()],
             calculations: vec![calculation_id],
         },
     };
@@ -186,7 +187,48 @@ fn write_everything(conn: &mut Connection) {
         reason: "先小步".into(),
     };
     suggestions::decide(conn, &human(), decision).unwrap();
+    shortlist::load_default_rules(conn, &human(), date("2026-01-01")).unwrap();
+    shortlist::set_check(conn, &agent(), &candidate_id, "essential", true, "刚需").unwrap();
+    shortlist::set_check(conn, &agent(), &candidate_id, "essential", false, "改判").unwrap();
+    let risk = shortlist::NewRisk {
+        candidate_id: candidate_id.clone(),
+        code: "liquid_paste_powder".into(),
+        evidence_id: evidence_id.clone(),
+        note: None,
+    };
+    shortlist::flag_risk(conn, &agent(), risk, date("2026-06-01")).unwrap();
+    let p0 = shortlist::NewRisk {
+        candidate_id: candidate_id.clone(),
+        code: "baby".into(),
+        evidence_id: evidence_id.clone(),
+        note: None,
+    };
+    shortlist::flag_risk(conn, &agent(), p0, date("2026-06-01")).unwrap();
+    let release = shortlist::OverrideInput {
+        candidate_id: candidate_id.clone(),
+        rule: "risk".into(),
+        reason: "负责人确认可做".into(),
+    };
+    shortlist::override_rule(conn, &human(), release, date("2026-06-01")).unwrap();
+    let p2: String = conn
+        .query_row(
+            "SELECT id FROM ops_candidate_risks WHERE code = 'liquid_paste_powder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let judged = shortlist::P2DecisionInput {
+        risk_id: p2,
+        version: 1,
+        decision: shortlist::P2Decision::NeedMoreInfo,
+        reason: "补 MSDS".into(),
+    };
+    shortlist::decide_p2(conn, &human(), judged, date("2026-06-01")).unwrap();
     tasks::finish_run(conn, &agent(), &run.id, 2, None).unwrap();
+}
+
+fn date(text: &str) -> chrono::NaiveDate {
+    text.parse().unwrap()
 }
 
 #[test]
@@ -194,7 +236,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 10);
+    assert_eq!(tables.len(), 13);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -718,7 +760,7 @@ fn board_counts_candidates_and_pending_p2_reviews() {
     let id = task(&mut conn);
     candidate(&mut conn, &id);
     let evidence_id = evidence(&mut conn, &id);
-    for kind in [tasks::P2_REVIEW_KIND, tasks::P2_REVIEW_KIND, "price"] {
+    for kind in [tasks::P2_REVIEW_KIND, "price"] {
         let input = NewSuggestion {
             task_id: Some(id.clone()),
             kind: kind.into(),
@@ -730,14 +772,6 @@ fn board_counts_candidates_and_pending_p2_reviews() {
         };
         suggestions::create(&mut conn, &agent(), input).unwrap();
     }
-    let first = suggestions::list(&conn).unwrap().remove(0);
-    let decision = DecisionInput {
-        id: first.id,
-        version: first.version,
-        decision: Decision::Reject,
-        reason: "已核实".into(),
-    };
-    suggestions::decide(&mut conn, &human(), decision).unwrap();
     let cost = NewTask {
         module: Module::Cost,
         title: "费率".into(),
@@ -850,5 +884,330 @@ fn ops_tables_reference_only_ops_tables() {
             .collect::<Result<_, _>>()
             .unwrap();
         assert!(targets.iter().all(|name| name.starts_with("ops_")));
+    }
+}
+
+mod shortlist_view {
+    use super::*;
+    use crate::shortlist::{
+        metric as m, NewRisk, OverrideInput, P2Decision, P2DecisionInput, RevokeInput,
+    };
+
+    fn setup(conn: &mut Connection) -> (String, String, String) {
+        let task_id = task(conn);
+        let evidence_id = evidence(conn, &task_id);
+        let candidate_id = candidate(conn, &task_id);
+        (task_id, candidate_id, evidence_id)
+    }
+
+    fn set(conn: &mut Connection, candidate_id: &str, evidence_id: &str, values: &[(&str, &str)]) {
+        for (name, value) in values {
+            let input = MetricInput {
+                candidate_id: candidate_id.into(),
+                name: (*name).into(),
+                value: value.parse().unwrap(),
+                unit: "".into(),
+                provenance: Provenance::Evidence(evidence_id.into()),
+            };
+            candidates::set_metric(conn, &agent(), input).unwrap();
+        }
+    }
+
+    /// 小市场，品牌口径 63%，CPC $11 > $7.99，自营 1 个。
+    fn small_market(conn: &mut Connection, candidate_id: &str, evidence_id: &str) {
+        set(
+            conn,
+            candidate_id,
+            evidence_id,
+            &[
+                (m::TOP100_MONTHLY_UNITS, "61000"),
+                (m::RANK5_MONTHLY_UNITS, "3900"),
+                (m::LISTING_TOP3, "52"),
+                (m::LISTING_TOP100, "100"),
+                (m::BRAND_TOP3, "63"),
+                (m::BRAND_TOP100, "100"),
+                (m::SELLER_TOP3, "45"),
+                (m::SELLER_TOP100, "100"),
+                (m::PRICE, "7.99"),
+                (m::CORE_KEYWORD_CPC, "1.10"),
+                (m::AMAZON_RETAIL_TOP5, "1"),
+                (m::AMAZON_BASICS_IN_HEAD, "0"),
+                (m::VC_IN_HEAD, "0"),
+            ],
+        );
+    }
+
+    const AS_OF: &str = "2026-06-01";
+
+    fn view(conn: &Connection, task_id: &str) -> shortlist::ShortlistView {
+        shortlist::view(conn, task_id, date(AS_OF)).unwrap()
+    }
+
+    #[test]
+    fn rules_need_params_and_only_humans_load_defaults() {
+        let mut conn = db();
+        let (task_id, candidate_id, evidence_id) = setup(&mut conn);
+        small_market(&mut conn, &candidate_id, &evidence_id);
+        let before = view(&conn, &task_id);
+        assert!(before.can_load_defaults);
+        assert!(!before.rules_unavailable.is_empty());
+        assert_eq!(before.rows[0].rules.market.status, "unavailable");
+        assert_eq!(before.rows[0].conclusion.status, "pending");
+
+        assert!(shortlist::load_default_rules(&mut conn, &agent(), date("2026-01-01")).is_err());
+        let loaded =
+            shortlist::load_default_rules(&mut conn, &human(), date("2026-01-01")).unwrap();
+        assert_eq!(
+            loaded as i64,
+            count(&conn, "SELECT count(*) FROM ops_params")
+        );
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM ops_params WHERE status = 'active' AND confirmed_by = 'human:local'"),
+            loaded as i64
+        );
+        // 已有的键不重复写入。
+        assert_eq!(
+            shortlist::load_default_rules(&mut conn, &human(), date("2026-01-01")).unwrap(),
+            0
+        );
+        let after = view(&conn, &task_id);
+        assert!(after.rules_unavailable.is_empty());
+        assert!(!after.can_load_defaults);
+    }
+
+    #[test]
+    fn gates_are_calculated_with_param_versions() {
+        let mut conn = db();
+        let (task_id, candidate_id, evidence_id) = setup(&mut conn);
+        shortlist::load_default_rules(&mut conn, &human(), date("2026-01-01")).unwrap();
+        small_market(&mut conn, &candidate_id, &evidence_id);
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.market.status, "pass");
+        assert_eq!(row.rules.market.details["tier"], "small");
+        assert_eq!(row.rules.market.details["targetUnits"], "4095");
+        assert_eq!(row.rules.concentration.status, "exclude");
+        assert_eq!(row.rules.concentration.details["brand"]["ratio"], "0.63");
+        assert_eq!(row.rules.cpc.status, "exclude");
+        assert_eq!(row.rules.cpc.details["cpcMultiple"], "11");
+        assert_eq!(row.rules.amazon_retail.status, "review");
+        assert_eq!(row.rules.finance.status, "notApplicable");
+        assert_eq!(row.conclusion.status, "exclude");
+        assert!(row
+            .conclusion
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("垄断系数")));
+        let line = &row.rules.concentration.lines[0];
+        assert!(line
+            .params
+            .iter()
+            .all(|p| p.version == 1 && p.table == "screen_rule"));
+        assert_eq!(
+            row.metrics[m::PRICE].evidence_id.as_deref(),
+            Some(evidence_id.as_str())
+        );
+    }
+
+    #[test]
+    fn missing_metrics_and_micro_finance_stay_pending() {
+        let mut conn = db();
+        let (task_id, candidate_id, evidence_id) = setup(&mut conn);
+        shortlist::load_default_rules(&mut conn, &human(), date("2026-01-01")).unwrap();
+        set(
+            &mut conn,
+            &candidate_id,
+            &evidence_id,
+            &[
+                (m::TOP100_MONTHLY_UNITS, "24000"),
+                (m::RANK5_MONTHLY_UNITS, "2900"),
+            ],
+        );
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.market.details["tier"], "micro");
+        assert_eq!(row.rules.finance.status, "pending");
+        assert_eq!(row.rules.cpc.status, "missing");
+        assert_eq!(row.rules.cpc.missing, [m::PRICE, m::CORE_KEYWORD_CPC]);
+        assert_eq!(row.conclusion.status, "pending");
+    }
+
+    fn release(
+        conn: &mut Connection,
+        actor: &Actor,
+        candidate_id: &str,
+        rule: &str,
+        reason: &str,
+    ) -> Result<shortlist::Override, String> {
+        let input = OverrideInput {
+            candidate_id: candidate_id.into(),
+            rule: rule.into(),
+            reason: reason.into(),
+        };
+        shortlist::override_rule(conn, actor, input, date(AS_OF))
+    }
+
+    #[test]
+    fn human_override_needs_reason_and_can_be_revoked() {
+        let mut conn = db();
+        let (task_id, candidate_id, evidence_id) = setup(&mut conn);
+        shortlist::load_default_rules(&mut conn, &human(), date("2026-01-01")).unwrap();
+        small_market(&mut conn, &candidate_id, &evidence_id);
+        let c = candidate_id.as_str();
+        assert!(release(&mut conn, &agent(), c, "cpc", "理由").is_err());
+        assert!(release(&mut conn, &human(), c, "cpc", "  ").is_err());
+        assert!(release(&mut conn, &human(), c, "unknown", "理由").is_err());
+        assert!(
+            release(&mut conn, &human(), c, "market", "理由").is_err(),
+            "only red gates can be released"
+        );
+        for rule in ["concentration", "cpc", "amazonRetail"] {
+            release(&mut conn, &human(), c, rule, "差异化明显").unwrap();
+        }
+        assert!(release(&mut conn, &human(), c, "cpc", "再来").is_err());
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.cpc.status, "exclude", "rule result is kept");
+        let cpc = row.rules.cpc.override_.as_ref().unwrap();
+        assert_eq!((cpc.reason.as_str(), cpc.stale), ("差异化明显", false));
+        assert_eq!(row.conclusion.status, "pass");
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM ops_audit_log WHERE entity = 'ops_rule_overrides'
+                 AND entity_id = ?1",
+                [&cpc.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["reason"], "差异化明显");
+        assert_eq!(detail["released"]["cpcMultiple"], "11");
+
+        // 数据变了，放行失效，结论回到排除。
+        set(
+            &mut conn,
+            &candidate_id,
+            &evidence_id,
+            &[(m::CORE_KEYWORD_CPC, "1.50")],
+        );
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert!(row.rules.cpc.override_.as_ref().unwrap().stale);
+        assert_eq!(row.conclusion.status, "exclude");
+
+        let stale = row.rules.cpc.override_.unwrap();
+        let revoke = |version| RevokeInput {
+            id: stale.id.clone(),
+            version,
+        };
+        assert!(shortlist::revoke_override(&mut conn, &human(), revoke(9)).is_err());
+        shortlist::revoke_override(&mut conn, &human(), revoke(1)).unwrap();
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert!(row.rules.cpc.override_.is_none());
+        let audited = count(
+            &conn,
+            "SELECT count(*) FROM ops_audit_log WHERE entity = 'ops_rule_overrides' AND updated_by = 'human:local'",
+        );
+        assert_eq!(audited, 4, "three releases and one revoke");
+    }
+
+    #[test]
+    fn p2_risks_block_until_judged_and_risk_release_covers_only_its_risks() {
+        let mut conn = db();
+        let (task_id, candidate_id, evidence_id) = setup(&mut conn);
+        shortlist::load_default_rules(&mut conn, &human(), date("2026-01-01")).unwrap();
+        let flag = |conn: &mut Connection, code: &str| {
+            let input = NewRisk {
+                candidate_id: candidate_id.clone(),
+                code: code.into(),
+                evidence_id: evidence_id.clone(),
+                note: Some("膏体".into()),
+            };
+            shortlist::flag_risk(conn, &agent(), input, date(AS_OF))
+        };
+        assert!(flag(&mut conn, "unknown").is_err());
+        flag(&mut conn, "liquid_paste_powder").unwrap();
+        assert!(
+            flag(&mut conn, "liquid_paste_powder").is_err(),
+            "flagged once"
+        );
+        assert_eq!(tasks::board(&conn).unwrap()[0].p2_pending, 1);
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.risk.status, "pending");
+        let risk = row.risks[0].clone();
+        assert_eq!((risk.level, risk.decision), (Some("P2"), "undecided"));
+
+        // 只有 P2 时没有可放行的风险，放行不能跳过判定。
+        assert!(release(&mut conn, &human(), &candidate_id, "risk", "试试").is_err());
+
+        // 通用的建议处理不接受 P2 判定单。
+        let generic = DecisionInput {
+            id: risk.suggestion_id.clone().unwrap(),
+            version: 1,
+            decision: Decision::Accept,
+            reason: "x".into(),
+        };
+        assert!(suggestions::decide(&mut conn, &human(), generic).is_err());
+
+        let decide = |conn: &mut Connection, actor: &Actor, version, decision| {
+            let input = P2DecisionInput {
+                risk_id: risk.id.clone(),
+                version,
+                decision,
+                reason: "补齐 MSDS 后可做".into(),
+            };
+            shortlist::decide_p2(conn, actor, input, date(AS_OF))
+        };
+        assert!(decide(&mut conn, &agent(), 1, P2Decision::Exclude).is_err());
+        assert!(decide(&mut conn, &human(), 9, P2Decision::Exclude).is_err());
+        decide(&mut conn, &human(), 1, P2Decision::NeedMoreInfo).unwrap();
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.risks[0].decision, "needMoreInfo");
+        assert_eq!(row.rules.risk.status, "pending");
+        // 补资料之后可以再判定，新开一张判定单。
+        decide(&mut conn, &human(), 2, P2Decision::ContinueWithConditions).unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM ops_suggestions WHERE kind = 'selection.p2Review'"
+            ),
+            2
+        );
+        assert_eq!(tasks::board(&conn).unwrap()[0].p2_pending, 0);
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.risk.status, "pass");
+        assert_eq!(row.risks[0].decision, "continueWithConditions");
+        assert_eq!(
+            row.risks[0].decided_reason.as_deref(),
+            Some("补齐 MSDS 后可做")
+        );
+
+        // P0 默认排除；放行只覆盖放行时的风险，之后新标记的 P0 仍然排除。
+        flag(&mut conn, "baby").unwrap();
+        assert_eq!(view(&conn, &task_id).rows[0].rules.risk.status, "exclude");
+        release(&mut conn, &human(), &candidate_id, "risk", "老板确认可做").unwrap();
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.risk.status, "pass");
+        flag(&mut conn, "toys_games").unwrap();
+        let row = view(&conn, &task_id).rows.remove(0);
+        assert_eq!(row.rules.risk.status, "exclude");
+        assert_eq!(row.conclusion.status, "exclude");
+    }
+
+    #[test]
+    fn checks_are_validated_and_unchanged_writes_skip() {
+        let mut conn = db();
+        let (task_id, candidate_id, _) = setup(&mut conn);
+        assert!(
+            shortlist::set_check(&mut conn, &agent(), &candidate_id, "pretty", true, "x").is_err()
+        );
+        assert!(
+            shortlist::set_check(&mut conn, &agent(), &candidate_id, "niche", true, " ").is_err()
+        );
+        let first =
+            shortlist::set_check(&mut conn, &agent(), &candidate_id, "niche", true, "日销 80")
+                .unwrap();
+        let same =
+            shortlist::set_check(&mut conn, &agent(), &candidate_id, "niche", true, "日销 80")
+                .unwrap();
+        assert_eq!(first.version, same.version);
+        let checks = view(&conn, &task_id).rows.remove(0).checks;
+        assert_eq!((checks.len(), checks[0].passed), (1, true));
     }
 }

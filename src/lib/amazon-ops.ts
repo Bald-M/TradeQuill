@@ -124,3 +124,216 @@ export function errorText(error: unknown) {
       ? error.message
       : "操作失败，请重试。";
 }
+
+/** 选品简化表（需求-01 F2，#67）。 */
+export type RuleStatus =
+  | "pass"
+  | "review"
+  | "pending"
+  | "exclude"
+  | "missing"
+  | "error"
+  | "unavailable"
+  | "notApplicable";
+
+export type RuleKey =
+  "market" | "concentration" | "cpc" | "amazonRetail" | "risk" | "finance";
+
+export const ruleLabels: Record<RuleKey, string> = {
+  market: "市场分层",
+  concentration: "垄断系数",
+  cpc: "CPC",
+  amazonRetail: "Amazon 自营",
+  risk: "风险分级（P0/P1）",
+  finance: "微小市场财务",
+};
+
+export interface ParamRefView {
+  id: string;
+  version: number;
+  table: string;
+  key: string;
+  effectiveFrom: string;
+  effectiveTo: string | null;
+}
+
+export interface LineView {
+  item: string;
+  value: string;
+  unit: string;
+  params: ParamRefView[];
+}
+
+export interface RuleOverride {
+  id: string;
+  rule: RuleKey;
+  reason: string;
+  /** 放行时看到的门槛明细；风险门槛为放行的风险行 id。 */
+  released: unknown;
+  /** 数据或规则已变化，放行不再生效，须撤销后重新判断。 */
+  stale: boolean;
+  version: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface RuleCell {
+  status: RuleStatus;
+  // 各门槛的明细结构不同，按门槛读取。
+  details: Record<string, any> | null;
+  reasons: string[];
+  missing: string[];
+  lines: LineView[];
+  override: RuleOverride | null;
+}
+
+export interface Metric {
+  id: string;
+  name: string;
+  value: string;
+  unit: string;
+  evidenceId: string | null;
+  calculationId: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export type CheckCode =
+  | "essential"
+  | "lowPrice"
+  | "niche"
+  | "lightSmall"
+  | "singleFunction"
+  | "imagination";
+
+export const CHECKS: [CheckCode, string][] = [
+  ["essential", "刚需"],
+  ["lowPrice", "低价"],
+  ["niche", "偏冷门"],
+  ["lightSmall", "轻小"],
+  ["singleFunction", "功能单一"],
+  ["imagination", "想象空间"],
+];
+
+export interface Check {
+  id: string;
+  code: CheckCode;
+  passed: boolean;
+  reason: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export type P2Decision = "exclude" | "continueWithConditions" | "needMoreInfo";
+
+export interface RiskView {
+  id: string;
+  code: string;
+  level: "P0" | "P1" | "P2" | "P3" | null;
+  decision: "undecided" | "release" | P2Decision;
+  status: "pass" | "review" | "pending" | "exclude" | null;
+  note: string | null;
+  evidenceId: string;
+  suggestionId: string | null;
+  decidedReason: string | null;
+  version: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface ShortlistRow {
+  id: string;
+  asin: string;
+  marketplace: string;
+  title: string;
+  metrics: Record<string, Metric>;
+  checks: Check[];
+  risks: RiskView[];
+  rules: Record<RuleKey, RuleCell>;
+  conclusion: {
+    status: "pass" | "review" | "pending" | "exclude";
+    reasons: string[];
+  };
+}
+
+export interface ShortlistView {
+  taskId: string;
+  asOf: string;
+  rulesUnavailable: string[];
+  canLoadDefaults: boolean;
+  rows: ShortlistRow[];
+}
+
+export interface Evidence {
+  id: string;
+  source: string;
+  tool: string;
+  arguments: unknown;
+  fetchedAt: string;
+  device: string;
+  requestedBy: string;
+  quotaUsed: number;
+}
+
+export interface CalculationRecord {
+  id: string;
+  kind: string;
+  asOf: string;
+  paramRefs: ParamRefView[];
+  calculatedBy: string;
+  calculatedAt: string;
+}
+
+export function getShortlist(
+  taskId: string,
+  asOf: string,
+): Promise<ShortlistView> {
+  return invoke<ShortlistView>("get_ops_shortlist", { taskId, asOf });
+}
+
+export function loadDefaultRules(): Promise<number> {
+  return invoke<number>("load_ops_default_rules");
+}
+
+/** 放行一条当前标红的门槛；`asOf` 为读取简化表时的计划发货日期。 */
+export function overrideRule(
+  candidateId: string,
+  rule: RuleKey,
+  reason: string,
+  asOf: string,
+): Promise<RuleOverride> {
+  return invoke<RuleOverride>("override_ops_rule", {
+    input: { candidateId, rule, reason },
+    asOf,
+  });
+}
+
+export function revokeOverride(
+  release: Pick<RuleOverride, "id" | "version">,
+): Promise<void> {
+  return invoke("revoke_ops_override", {
+    input: { id: release.id, version: release.version },
+  });
+}
+
+export function decideP2(
+  risk: Pick<RiskView, "id" | "version">,
+  decision: P2Decision,
+  reason: string,
+  asOf: string,
+): Promise<unknown> {
+  return invoke("decide_ops_p2", {
+    input: { riskId: risk.id, version: risk.version, decision, reason },
+    asOf,
+  });
+}
+
+export function getEvidence(evidenceId: string): Promise<Evidence> {
+  return invoke<Evidence>("get_ops_evidence", { evidenceId });
+}
+
+export function getCalculation(
+  calculationId: string,
+): Promise<CalculationRecord> {
+  return invoke<CalculationRecord>("get_ops_calculation", { calculationId });
+}

@@ -20,7 +20,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -498,6 +498,11 @@ fn initialize_database(data_dir: &Path) -> Result<WorkspaceStatus, String> {
         if version == 15 {
             amazon_ops::migrate_board(&transaction)?;
             transaction.pragma_update(None, "user_version", 16)?;
+            version = 16;
+        }
+        if version == 16 {
+            amazon_ops::migrate_shortlist(&transaction)?;
+            transaction.pragma_update(None, "user_version", 17)?;
         }
         transaction.commit()?;
         Ok(WorkspaceStatus {
@@ -522,9 +527,23 @@ fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// Lets migration tests rebuild a database from before schema 16: the task board columns go.
+/// Lets migration tests rebuild a database from before schema 17: the shortlist tables go.
+#[cfg(test)]
+pub(crate) fn undo_schema_17(connection: &Connection) {
+    connection
+        .execute_batch(
+            "DROP TABLE ops_rule_overrides;
+             DROP TABLE ops_candidate_risks;
+             DROP TABLE ops_candidate_checks;",
+        )
+        .unwrap();
+}
+
+/// Lets migration tests rebuild a database from before schema 16 (and so before 17): the task
+/// board columns go.
 #[cfg(test)]
 pub(crate) fn undo_schema_16(connection: &Connection) {
+    undo_schema_17(connection);
     connection
         .execute_batch(
             "ALTER TABLE ops_tasks DROP COLUMN agent;

@@ -10,6 +10,7 @@ pub mod audit;
 pub mod candidates;
 pub mod evidence;
 pub mod params;
+pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;
 
@@ -59,6 +60,11 @@ pub fn migrate(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 16：选品任务看板的挂起与指定 Agent（#66）。在 [`migrate`] 之后执行。
 pub fn migrate_board(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("board.sql"))
+}
+
+/// schema 17：选品简化表的六项打勾、风险标记与人工放行（#67）。在 [`migrate_board`] 之后执行。
+pub fn migrate_shortlist(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("shortlist.sql"))
 }
 
 fn new_id() -> String {
