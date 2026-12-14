@@ -64,7 +64,7 @@ Codex 交互模式下第一次调用工具会请求批准；非交互的 `codex 
 
 ## 未完成与限制
 
-- 待桌面验收：Windows 上的凭据管理器、PowerShell 片段和三种客户端。macOS 上三种客户端和卖家精灵测试连接已验收（见上表和 PR #105）。
+- 验收情况见 [Issue #76 验收记录](validation/issue76.md)：macOS 上三种客户端和卖家精灵测试连接已验收；Windows 上凭据管理器、PowerShell 片段、Claude Code 与 Codex 的登记和连接已验收，仍缺 Windows 上由模型调用 `whoami`、DeepSeek Harness 和卖家精灵真实授权。
 - 只有 `whoami`，权限级别 `read-submit` 尚无可提交的工具。
 - 过渡期内，外部 Agent 仍可按 sellersprite 技能直连卖家精灵，用量和出处不经过平台，直到 #63 完成。
 - 令牌丢失只能重置，无法找回。
