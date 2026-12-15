@@ -112,7 +112,10 @@ it("opens the task board instead of a placeholder", async () => {
 it.each(
   amazonPages.filter(
     ({ id }) =>
-      id !== "ops-overview" && id !== "ops-board" && id !== "ops-agents",
+      id !== "ops-overview" &&
+      id !== "ops-board" &&
+      id !== "ops-shortlist" &&
+      id !== "ops-agents",
   ),
 )("marks $label as not implemented", async ({ label }) => {
   const user = userEvent.setup();

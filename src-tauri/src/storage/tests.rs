@@ -534,7 +534,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 10);
+        assert_eq!(count(ops), 13);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -589,6 +589,42 @@ fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
             (status("legacy"), status("known")),
             ("pending".into(), "screening".into())
         );
+    }
+}
+
+#[test]
+fn schema_sixteen_upgrade_adds_shortlist_tables_atomically_and_keeps_tasks() {
+    let root = TempData::new();
+    initialize(root.0.clone()).unwrap();
+    let connection = configured_connection(&root.0.join(DATABASE)).unwrap();
+    undo_schema_17(&connection);
+    connection
+        .execute_batch(
+            "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+             VALUES('kept','selection','x','{}','screening','human:local','t');
+             CREATE TABLE ops_rule_overrides(blocker TEXT);
+             PRAGMA user_version = 16;",
+        )
+        .unwrap();
+    assert!(initialize(root.0.clone()).is_err());
+    let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let shortlist = "SELECT count(*) FROM sqlite_master WHERE type='table'
+        AND name IN ('ops_candidate_checks','ops_candidate_risks','ops_rule_overrides')";
+    assert_eq!(
+        count(shortlist),
+        1,
+        "only the blocker survives the rollback"
+    );
+    assert_eq!(count("PRAGMA user_version"), 16);
+
+    connection
+        .execute_batch("DROP TABLE ops_rule_overrides;")
+        .unwrap();
+    for _ in 0..2 {
+        initialize(root.0.clone()).unwrap();
+        assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
+        assert_eq!(count(shortlist), 3);
+        assert_eq!(count("SELECT count(*) FROM ops_tasks WHERE id = 'kept'"), 1);
     }
 }
 

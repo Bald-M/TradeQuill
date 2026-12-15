@@ -1,9 +1,10 @@
 //! 亚马逊运营的业务 IPC（#62、#66）。界面只能读取，以及以本机操作人身份新建任务、在看板上
-//! 指派/暂停/继续/取消/重跑/处理异常、保存参数和处理建议；状态推进、证据、指标、计算记录、
+//! 指派/暂停/继续/取消/重跑/处理异常、保存参数和处理建议，以及在选品简化表上放行门槛、
+//! 判定 P2 风险、载入默认规则；状态推进、证据、指标、六项打勾、风险标记、计算记录、
 //! 用量和审计只由 Rust 端写入。
 
 use crate::{app_data_dir, storage, storage_task};
-use amazon_ops::{audit, candidates, evidence, params, suggestions, tasks, Actor};
+use amazon_ops::{audit, candidates, evidence, params, shortlist, suggestions, tasks, Actor};
 
 async fn ops_task<T: Send + 'static>(
     app: tauri::AppHandle,
@@ -126,4 +127,66 @@ pub(crate) async fn list_ops_audit(
     app: tauri::AppHandle,
 ) -> Result<Vec<audit::AuditEntry>, String> {
     ops_task(app, |conn| audit::list(conn)).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_ops_shortlist(
+    app: tauri::AppHandle,
+    task_id: String,
+    as_of: String,
+) -> Result<shortlist::ShortlistView, String> {
+    let as_of = ship_date(&as_of)?;
+    ops_task(app, move |conn| shortlist::view(conn, &task_id, as_of)).await
+}
+
+fn ship_date(value: &str) -> Result<chrono::NaiveDate, String> {
+    value
+        .parse()
+        .map_err(|_| "计划发货日期格式应为 YYYY-MM-DD。".to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn load_ops_default_rules(app: tauri::AppHandle) -> Result<usize, String> {
+    let today = chrono::Local::now().date_naive();
+    ops_task(app, move |conn| {
+        shortlist::load_default_rules(conn, &Actor::local_human(), today)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn override_ops_rule(
+    app: tauri::AppHandle,
+    input: shortlist::OverrideInput,
+    as_of: String,
+) -> Result<shortlist::Override, String> {
+    let as_of = ship_date(&as_of)?;
+    ops_task(app, move |conn| {
+        shortlist::override_rule(conn, &Actor::local_human(), input, as_of)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn revoke_ops_override(
+    app: tauri::AppHandle,
+    input: shortlist::RevokeInput,
+) -> Result<(), String> {
+    ops_task(app, move |conn| {
+        shortlist::revoke_override(conn, &Actor::local_human(), input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn decide_ops_p2(
+    app: tauri::AppHandle,
+    input: shortlist::P2DecisionInput,
+    as_of: String,
+) -> Result<suggestions::Suggestion, String> {
+    let as_of = ship_date(&as_of)?;
+    ops_task(app, move |conn| {
+        shortlist::decide_p2(conn, &Actor::local_human(), input, as_of)
+    })
+    .await
 }
