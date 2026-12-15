@@ -5,7 +5,7 @@
 
 use rust_decimal::Decimal;
 
-use super::{invalid, line, non_negative, ratio, rule_number};
+use super::{invalid, invalid_rule, line, non_negative, product, ratio, rule_number};
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
 use crate::money::{exchange_rate_key, Currency, Money};
@@ -49,7 +49,8 @@ pub struct SensitivityResult {
     pub stressed: UnitEconomics,
 }
 
-struct Shocks {
+/// 除退货率按百分点相加，其他冲击均已换算成乘数。
+struct Factors {
     price: Decimal,
     ad: Decimal,
     return_pp: Decimal,
@@ -59,15 +60,15 @@ struct Shocks {
     volume: Decimal,
 }
 
-impl Shocks {
-    const NONE: Self = Self {
-        price: Decimal::ZERO,
-        ad: Decimal::ZERO,
+impl Factors {
+    const BASE: Self = Self {
+        price: Decimal::ONE,
+        ad: Decimal::ONE,
         return_pp: Decimal::ZERO,
-        first_leg: Decimal::ZERO,
-        purchase: Decimal::ZERO,
-        fx: Decimal::ZERO,
-        volume: Decimal::ZERO,
+        first_leg: Decimal::ONE,
+        purchase: Decimal::ONE,
+        fx: Decimal::ONE,
+        volume: Decimal::ONE,
     };
 }
 
@@ -85,36 +86,55 @@ fn amount(field: &str, money: Money, currency: Currency) -> Result<Decimal, Core
 fn economics(
     input: &SensitivityInput,
     rate: Decimal,
-    shocks: &Shocks,
+    factors: &Factors,
 ) -> Result<UnitEconomics, CoreError> {
-    let one = Decimal::ONE;
-    let price = amount("price", input.price, Currency::Usd)? * (one + shocks.price);
+    let adjusted = |field: &str, money, currency, factor| {
+        product(field, amount(field, money, currency)?, factor)
+    };
+    let price = adjusted("price", input.price, Currency::Usd, factors.price)?;
     let fba = amount("fba_fee", input.fba_fee, Currency::Usd)?;
-    let ad = amount("ad_cost_per_unit", input.ad_cost_per_unit, Currency::Usd)? * (one + shocks.ad);
+    let ad = adjusted(
+        "ad_cost_per_unit",
+        input.ad_cost_per_unit,
+        Currency::Usd,
+        factors.ad,
+    )?;
     let loss = amount("loss_per_return", input.loss_per_return, Currency::Usd)?;
     let other = amount(
         "other_cost_per_unit",
         input.other_cost_per_unit,
         Currency::Usd,
     )?;
-    let purchase =
-        amount("purchase_cost", input.purchase_cost, Currency::Cny)? * (one + shocks.purchase);
-    let first_leg =
-        amount("first_leg_cost", input.first_leg_cost, Currency::Cny)? * (one + shocks.first_leg);
-    let return_rate = input.return_rate + shocks.return_pp;
-    let rate = rate * (one + shocks.fx);
-    if rate <= Decimal::ZERO {
-        return Err(invalid(
-            "exchange_rate",
-            format!("冲击后汇率必须为正，实际为 {rate}"),
-        ));
-    }
-
+    let purchase = adjusted(
+        "purchase_cost",
+        input.purchase_cost,
+        Currency::Cny,
+        factors.purchase,
+    )?;
+    let first_leg = adjusted(
+        "first_leg_cost",
+        input.first_leg_cost,
+        Currency::Cny,
+        factors.first_leg,
+    )?;
+    let return_rate = input
+        .return_rate
+        .checked_add(factors.return_pp)
+        .filter(|rate| (Decimal::ZERO..=Decimal::ONE).contains(rate))
+        .ok_or_else(|| invalid("return_rate", "冲击后退货率须在 0 到 1 之间"))?;
+    let rate = product("exchange_rate", rate, factors.fx)?;
+    let freight_and_purchase = purchase
+        .checked_add(first_leg)
+        .ok_or_else(|| invalid("purchase_cost", "采购与头程之和超出可计算范围"))?;
+    let converted = ratio("exchange_rate", freight_and_purchase, rate)?;
     let referral = price * input.referral_rate;
-    let unit_cost =
-        referral + fba + ad + return_rate * loss + other + (purchase + first_leg) / rate;
+    let unit_cost = [referral, fba, ad, return_rate * loss, other, converted]
+        .into_iter()
+        .try_fold(Decimal::ZERO, Decimal::checked_add)
+        .ok_or_else(|| invalid("unit_cost", "单件成本超出可计算范围"))?;
     let unit_profit = price - unit_cost;
-    let monthly_units = input.monthly_units * (one + shocks.volume);
+    let monthly_units = product("monthly_units", input.monthly_units, factors.volume)?;
+    let monthly_profit = product("monthly_profit", unit_profit, monthly_units)?;
     Ok(UnitEconomics {
         price: Money::new(price, Currency::Usd),
         exchange_rate: rate,
@@ -122,7 +142,7 @@ fn economics(
         unit_profit: Money::new(unit_profit, Currency::Usd),
         net_margin: ratio("price", unit_profit, price)?,
         monthly_units,
-        monthly_profit: Money::new(unit_profit * monthly_units, Currency::Usd),
+        monthly_profit: Money::new(monthly_profit, Currency::Usd),
     })
 }
 
@@ -148,73 +168,82 @@ pub fn sensitivity(
         });
     }
 
-    let mut refs = Vec::new();
-    let shocks = Shocks {
-        price: rule_number(params, "sensitivity_price_change", &mut refs)?,
-        ad: rule_number(params, "sensitivity_ad_change", &mut refs)?,
-        return_pp: rule_number(params, "sensitivity_return_rate_pp", &mut refs)?,
-        first_leg: rule_number(params, "sensitivity_first_leg_change", &mut refs)?,
-        purchase: rule_number(params, "sensitivity_purchase_change", &mut refs)?,
-        fx: rule_number(params, "sensitivity_fx_change", &mut refs)?,
-        volume: rule_number(params, "sensitivity_volume_change", &mut refs)?,
+    let factor = |key: &str, allow_zero: bool, refs: &mut Vec<_>| {
+        let change = rule_number(params, key, refs)?;
+        Decimal::ONE
+            .checked_add(change)
+            .filter(|v| *v > Decimal::ZERO || (allow_zero && v.is_zero()))
+            .ok_or_else(|| {
+                invalid_rule(
+                    key,
+                    if allow_zero {
+                        "变动后乘数须非负"
+                    } else {
+                        "变动后乘数须为正"
+                    },
+                )
+            })
     };
-    let base = economics(input, rate, &Shocks::NONE)?;
-    let stressed = economics(input, rate, &shocks)?;
+    let mut price_refs = Vec::new();
+    let mut fx_refs = vec![rate_ref.clone()];
+    let mut unit_refs = Vec::new();
+    let mut volume_refs = Vec::new();
+    let factors = Factors {
+        price: factor("sensitivity_price_change", false, &mut price_refs)?,
+        ad: factor("sensitivity_ad_change", true, &mut unit_refs)?,
+        return_pp: rule_number(params, "sensitivity_return_rate_pp", &mut unit_refs)?,
+        first_leg: factor("sensitivity_first_leg_change", true, &mut unit_refs)?,
+        purchase: factor("sensitivity_purchase_change", true, &mut unit_refs)?,
+        fx: factor("sensitivity_fx_change", false, &mut fx_refs)?,
+        volume: factor("sensitivity_volume_change", true, &mut volume_refs)?,
+    };
+    let base = economics(input, rate, &Factors::BASE)?;
+    let stressed = economics(input, rate, &factors)?;
 
-    let mut stressed_refs = refs.clone();
-    stressed_refs.push(rate_ref.clone());
+    // 销量冲击只参与月销量、月利润，不能作为单件成本或利润的来源。
+    unit_refs.extend(price_refs.iter().chain(&fx_refs).cloned());
+    let mut monthly_refs = unit_refs.clone();
+    monthly_refs.extend_from_slice(&volume_refs);
+    let base_refs = vec![rate_ref];
     let lines = vec![
+        line("基准售价", base.price.amount, "USD", vec![]),
+        line("基准汇率", base.exchange_rate, "CNY/USD", base_refs.clone()),
+        line(
+            "基准单件成本",
+            base.unit_cost.amount,
+            "USD",
+            base_refs.clone(),
+        ),
         line(
             "基准单件利润",
             base.unit_profit.amount,
             "USD",
-            vec![rate_ref.clone()],
+            base_refs.clone(),
         ),
-        line(
-            "基准月利润",
-            base.monthly_profit.amount,
-            "USD",
-            vec![rate_ref.clone()],
-        ),
-        line(
-            "压力售价",
-            stressed.price.amount,
-            "USD",
-            vec![refs[0].clone()],
-        ),
-        line(
-            "压力汇率",
-            stressed.exchange_rate,
-            "CNY/USD",
-            vec![rate_ref.clone(), refs[5].clone()],
-        ),
+        line("基准净利率", base.net_margin, "比例", base_refs.clone()),
+        line("基准月销量", base.monthly_units, "件", vec![]),
+        line("基准月利润", base.monthly_profit.amount, "USD", base_refs),
+        line("压力售价", stressed.price.amount, "USD", price_refs),
+        line("压力汇率", stressed.exchange_rate, "CNY/USD", fx_refs),
         line(
             "压力单件成本（佣金、配送、广告、退货、其他、采购与头程）",
             stressed.unit_cost.amount,
             "USD",
-            refs[..6]
-                .iter()
-                .cloned()
-                .chain([rate_ref.clone()])
-                .collect(),
-        ),
-        line(
-            "压力月销量",
-            stressed.monthly_units,
-            "件",
-            vec![refs[6].clone()],
+            unit_refs.clone(),
         ),
         line(
             "压力单件利润",
             stressed.unit_profit.amount,
             "USD",
-            stressed_refs.clone(),
+            unit_refs.clone(),
         ),
+        line("压力净利率", stressed.net_margin, "比例", unit_refs),
+        line("压力月销量", stressed.monthly_units, "件", volume_refs),
         line(
             "压力月利润",
             stressed.monthly_profit.amount,
             "USD",
-            stressed_refs,
+            monthly_refs,
         ),
     ];
     Ok(Calculation {
@@ -307,5 +336,92 @@ mod tests {
         let mut zero_price = input();
         zero_price.price = usd("0");
         assert!(sensitivity(&zero_price, &snapshot()).is_err());
+    }
+
+    #[test]
+    fn return_rate_must_stay_in_range_after_the_shock() {
+        let mut case = input();
+        case.return_rate = d("0.98");
+        assert!(sensitivity(&case, &snapshot()).is_ok());
+        case.return_rate = d("0.9801");
+        assert!(matches!(sensitivity(&case, &snapshot()),
+            Err(CoreError::InvalidInput { field, .. }) if field == "return_rate"));
+
+        let params = snapshot_with("sensitivity_return_rate_pp", ParamValue::Number(d("-0.05")));
+        case.return_rate = d("0.05");
+        assert!(sensitivity(&case, &params).is_ok());
+        case.return_rate = d("0.0499");
+        assert!(sensitivity(&case, &params).is_err());
+    }
+
+    #[test]
+    fn invalid_shocks_cannot_create_negative_units_or_costs() {
+        for key in [
+            "sensitivity_volume_change",
+            "sensitivity_ad_change",
+            "sensitivity_first_leg_change",
+            "sensitivity_purchase_change",
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d("-1.001")));
+            assert!(
+                matches!(sensitivity(&input(), &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
+            let zero = snapshot_with(key, ParamValue::Number(d("-1")));
+            assert!(sensitivity(&input(), &zero).is_ok(), "{key}");
+        }
+        for key in ["sensitivity_price_change", "sensitivity_fx_change"] {
+            let zero = snapshot_with(key, ParamValue::Number(d("-1")));
+            assert!(
+                matches!(sensitivity(&input(), &zero),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_only_affects_monthly_results_in_the_breakdown() {
+        let calc = sensitivity(&input(), &snapshot()).unwrap();
+        let find = |name: &str| {
+            calc.breakdown
+                .lines
+                .iter()
+                .find(|l| l.item == name)
+                .unwrap()
+        };
+        let uses_volume = |name| {
+            find(name)
+                .params
+                .iter()
+                .any(|p| p.key.key == "sensitivity_volume_change")
+        };
+        assert!(uses_volume("压力月利润"));
+        assert!(!uses_volume("压力单件利润"));
+        assert!(!uses_volume("压力净利率"));
+        assert_eq!(find("基准净利率").value, d("0.30"));
+        assert_eq!(find("压力净利率").value, calc.result.stressed.net_margin);
+        assert_eq!(find("压力净利率").params, find("压力单件利润").params);
+        assert_eq!(find("基准单件成本").value, d("14"));
+        assert_eq!(find("基准汇率").params[0].key, exchange_rate_key());
+    }
+
+    #[test]
+    fn out_of_range_amounts_are_errors_instead_of_panics() {
+        let mut case = input();
+        case.monthly_units = Decimal::MAX;
+        assert!(sensitivity(&case, &snapshot()).is_err());
+        let mut case = input();
+        case.fba_fee.amount = Decimal::MAX;
+        assert!(sensitivity(&case, &snapshot()).is_err());
+        let params = snapshot_with(
+            "sensitivity_purchase_change",
+            ParamValue::Number(Decimal::MAX / Decimal::TWO),
+        );
+        assert!(sensitivity(&input(), &params).is_err());
+        let mut case = input();
+        case.price.amount = Decimal::new(1, 28);
+        assert!(sensitivity(&case, &snapshot()).is_err());
     }
 }

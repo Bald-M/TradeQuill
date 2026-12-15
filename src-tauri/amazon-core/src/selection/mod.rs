@@ -4,24 +4,30 @@
 //! 手册原口径（6.7）不作默认值。每个规则函数返回 [`Calculation`]，
 //! 明细里列出用到的参数版本。规则只给出结论，留/砍等决定仍由人做。
 
+#[cfg(test)]
+mod cases;
 mod competition;
 mod finance;
 mod market;
 mod risk;
 mod score;
 mod sensitivity;
+mod sku;
 
 pub use competition::{
     amazon_retail, concentration, cpc, AmazonRetailInput, AmazonRetailResult, ConcentrationBand,
     ConcentrationInput, ConcentrationResult, CpcInput, CpcResult, Share, ShareResult,
 };
-pub use finance::{micro_finance, FinanceInput, FinanceResult, MarginInput, MarginResult};
+pub use finance::{
+    micro_finance, micro_investment, FinanceInput, FinanceResult, MarginInput, MarginResult,
+};
 pub use market::{market_tier, MarketInput, MarketResult, MarketTier, Scenarios};
 pub use risk::{risk_screen, RiskDecision, RiskFlag, RiskItemResult, RiskLevel, RiskResult};
 pub use score::{
     conclude, score, Conclusion, DimensionResult, DimensionScore, Gate, ScoreBand, ScoreResult,
 };
 pub use sensitivity::{sensitivity, SensitivityInput, SensitivityResult, UnitEconomics};
+pub use sku::{sku_screen, LaunchSku, SkuResult};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -79,11 +85,33 @@ pub(crate) fn invalid(field: &str, reason: impl Into<String>) -> CoreError {
     }
 }
 
+fn invalid_rule(key: &str, reason: impl Into<String>) -> CoreError {
+    CoreError::InvalidParamValue {
+        key: rule_key(key),
+        reason: reason.into(),
+    }
+}
+
+fn count_limit(params: &ParamSnapshot, key: &str) -> Result<(Decimal, ParamRef), CoreError> {
+    let (n, reference) = params.number(&rule_key(key))?;
+    if n < Decimal::ZERO || !n.fract().is_zero() {
+        return Err(invalid_rule(key, "数量须为非负整数"));
+    }
+    Ok((n, reference))
+}
+
 pub(crate) fn non_negative(field: &str, value: Decimal) -> Result<(), CoreError> {
     if value < Decimal::ZERO {
         return Err(invalid(field, format!("不能为负数，实际为 {value}")));
     }
     Ok(())
+}
+
+/// 指标和参数都可能由外部录入，算术溢出时交给调用方纠正输入。
+fn product(field: &str, value: Decimal, factor: Decimal) -> Result<Decimal, CoreError> {
+    value
+        .checked_mul(factor)
+        .ok_or_else(|| invalid(field, "乘积超出可计算范围"))
 }
 
 /// 分子 ÷ 分母，分母必须为正。
@@ -98,17 +126,29 @@ pub(crate) fn ratio(
             format!("分母必须为正，实际为 {denominator}"),
         ));
     }
-    Ok(numerator / denominator)
+    numerator
+        .checked_div(denominator)
+        .ok_or_else(|| invalid(field, "比值超出可计算范围"))
 }
 
 fn d(text: &str) -> Decimal {
     text.parse().expect("默认值是合法小数")
 }
 
+// 6.6 固定六个维度，满分与最低分可随参数版本调整。
+const SCORE_DIMENSIONS: [(&str, u32, u32); 6] = [
+    ("market_top5", 20, 12),
+    ("demand_keywords", 15, 10),
+    ("competition_entry", 15, 10),
+    ("product_differentiation", 20, 12),
+    ("economics_cash", 20, 12),
+    ("execution_compliance", 10, 7),
+];
+
 /// 选品约束 V1.1 的默认参数（需求-01 第 6 节）。
 ///
 /// 每条参数 id 为 `screen_rule.<键>`、版本 1、已生效、长期有效；负责人之后按生效期修改。
-/// 比例用小数（0.60 = 60%），金额阈值为美元。
+/// 比例用小数（0.60 = 60%），金额阈值的币种由键名标明。
 pub fn default_screen_rules(effective_from: NaiveDate, source: ParamSource) -> Vec<ParamRecord> {
     let numbers = [
         // 6.1 市场分层与进入目标
@@ -128,6 +168,9 @@ pub fn default_screen_rules(effective_from: NaiveDate, source: ParamSource) -> V
         ("amazon_retail_exclude_min", "2"),
         ("vc_head_review_min", "2"),
         // 6.3 微小市场财务门槛
+        ("micro_investment_typical_min_cny", "12000"),
+        ("micro_investment_standard_cny", "15000"),
+        ("micro_investment_review_above_cny", "18000"),
         ("micro_gross_margin_min", "0.50"),
         ("micro_net_margin_min", "0.30"),
         ("micro_payback_days_max", "60"),
@@ -139,6 +182,9 @@ pub fn default_screen_rules(effective_from: NaiveDate, source: ParamSource) -> V
         ("sensitivity_purchase_change", "0.10"),
         ("sensitivity_fx_change", "-0.03"),
         ("sensitivity_volume_change", "-0.30"),
+        // 6.5 首发确认线与公司可售子 SKU 总量上限
+        ("launch_sku_review_above", "3"),
+        ("company_sellable_sku_max", "4"),
         // 6.6 综合评分档位
         ("score_strong_min", "85"),
         ("score_conditional_min", "75"),
@@ -163,14 +209,10 @@ pub fn default_screen_rules(effective_from: NaiveDate, source: ParamSource) -> V
         ),
         (
             "score_dimensions",
-            json!([
-                { "code": "market_top5", "max": 20, "min": 12 },
-                { "code": "demand_keywords", "max": 15, "min": 10 },
-                { "code": "competition_entry", "max": 15, "min": 10 },
-                { "code": "product_differentiation", "max": 20, "min": 12 },
-                { "code": "economics_cash", "max": 20, "min": 12 },
-                { "code": "execution_compliance", "max": 10, "min": 7 }
-            ]),
+            serde_json::Value::from(
+                SCORE_DIMENSIONS
+                    .map(|(code, max, min)| json!({ "code": code, "max": max, "min": min })),
+            ),
         ),
     ];
     let values = numbers

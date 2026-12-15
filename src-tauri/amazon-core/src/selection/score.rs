@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 
-use super::{invalid, line, rule_key, rule_number, RuleStatus};
+use super::{invalid, invalid_rule, line, rule_key, rule_number, RuleStatus, SCORE_DIMENSIONS};
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
 use crate::params::ParamSnapshot;
@@ -73,53 +73,54 @@ fn json_decimal(value: &serde_json::Value, field: &str) -> Result<Decimal, CoreE
         Some(serde_json::Value::Number(n)) => n.to_string(),
         Some(serde_json::Value::String(s)) => s.clone(),
         _ => {
-            return Err(CoreError::InvalidParamValue {
-                key: rule_key("score_dimensions"),
-                reason: format!("每个维度需要数值字段 {field}"),
-            })
+            return Err(invalid_rule(
+                "score_dimensions",
+                format!("每个维度需要数值字段 {field}"),
+            ))
         }
     };
-    text.parse().map_err(|_| CoreError::InvalidParamValue {
-        key: rule_key("score_dimensions"),
-        reason: format!("{field} 不是合法小数：{text}"),
-    })
+    text.parse()
+        .map_err(|_| invalid_rule("score_dimensions", format!("{field} 不是合法小数：{text}")))
 }
 
 pub fn score(
     scores: &[DimensionScore],
     params: &ParamSnapshot,
 ) -> Result<Calculation<ScoreResult>, CoreError> {
-    let key = rule_key("score_dimensions");
-    let (config, reference) = params.json(&key)?;
+    let (config, reference) = params.json(&rule_key("score_dimensions"))?;
     let config = config
         .as_array()
-        .ok_or_else(|| CoreError::InvalidParamValue {
-            key: key.clone(),
-            reason: "需要维度数组".into(),
-        })?;
+        .ok_or_else(|| invalid_rule("score_dimensions", "需要维度数组"))?;
+    if config.len() != SCORE_DIMENSIONS.len() {
+        return Err(invalid_rule("score_dimensions", "必须配置全部六个评分维度"));
+    }
 
     let mut lines = Vec::new();
     let mut dimensions = Vec::new();
     for entry in config {
-        let code = entry.get("code").and_then(|c| c.as_str()).ok_or_else(|| {
-            CoreError::InvalidParamValue {
-                key: key.clone(),
-                reason: "每个维度需要字符串字段 code".into(),
-            }
-        })?;
+        let code = entry
+            .get("code")
+            .and_then(|c| c.as_str())
+            .ok_or_else(|| invalid_rule("score_dimensions", "每个维度需要字符串字段 code"))?;
+        if !SCORE_DIMENSIONS.iter().any(|(name, ..)| *name == code) {
+            return Err(invalid_rule(
+                "score_dimensions",
+                format!("未知评分维度 {code}"),
+            ));
+        }
         if dimensions.iter().any(|d: &DimensionResult| d.code == code) {
-            return Err(CoreError::InvalidParamValue {
-                key: key.clone(),
-                reason: format!("维度 {code} 重复配置"),
-            });
+            return Err(invalid_rule(
+                "score_dimensions",
+                format!("维度 {code} 重复配置"),
+            ));
         }
         let max = json_decimal(entry, "max")?;
         let min = json_decimal(entry, "min")?;
-        if min < Decimal::ZERO || min > max {
-            return Err(CoreError::InvalidParamValue {
-                key: key.clone(),
-                reason: format!("维度 {code} 的最低分 {min} 须在 0–{max} 之间"),
-            });
+        if max <= Decimal::ZERO || max > Decimal::ONE_HUNDRED || min < Decimal::ZERO || min > max {
+            return Err(invalid_rule(
+                "score_dimensions",
+                format!("维度 {code} 满分须在 (0, 100] 内，最低分须在 0 到满分之间"),
+            ));
         }
         let mut matching = scores.iter().filter(|s| s.code == code);
         let given = matching
@@ -148,6 +149,12 @@ pub fn score(
             meets_min: given.score >= min,
         });
     }
+    if dimensions.iter().map(|d| d.max).sum::<Decimal>() != Decimal::ONE_HUNDRED {
+        return Err(invalid_rule(
+            "score_dimensions",
+            "六个维度的满分之和必须为 100",
+        ));
+    }
     if let Some(extra) = scores
         .iter()
         .find(|s| !dimensions.iter().any(|d| d.code == s.code))
@@ -159,10 +166,22 @@ pub fn score(
     }
 
     let total: Decimal = dimensions.iter().map(|d| d.score).sum();
-    let mut band_refs = Vec::new();
+    let mut band_refs = vec![reference];
     let strong_min = rule_number(params, "score_strong_min", &mut band_refs)?;
     let conditional_min = rule_number(params, "score_conditional_min", &mut band_refs)?;
     let evidence_min = rule_number(params, "score_evidence_min", &mut band_refs)?;
+    if evidence_min < Decimal::ZERO || evidence_min >= conditional_min {
+        return Err(invalid_rule(
+            "score_evidence_min",
+            format!("补证线 {evidence_min} 须非负且低于有条件通过线 {conditional_min}"),
+        ));
+    }
+    if strong_min <= conditional_min || strong_min > Decimal::ONE_HUNDRED {
+        return Err(invalid_rule(
+            "score_strong_min",
+            format!("强推荐线 {strong_min} 须高于有条件通过线 {conditional_min} 且不超过 100"),
+        ));
+    }
     let all_meet_min = dimensions.iter().all(|d| d.meets_min);
     let band = if total >= strong_min {
         ScoreBand::Strong
@@ -195,16 +214,18 @@ pub fn score(
 pub struct Conclusion {
     /// 任一硬门槛失败即为淘汰，不被评分抵消
     pub band: ScoreBand,
-    /// 结论为排除的门禁
+    /// 结论为排除的门禁，含总分落入淘汰档的 G8
     pub failed_gates: Vec<Gate>,
-    /// 待人判断或待处理的门禁；评分算出 G8 未通过时也列入 G8
+    /// 待人判断或待处理的门禁，含未到淘汰档但未通过的 G8
     pub open_gates: Vec<Gate>,
 }
 
 pub fn conclude(gates: &[(Gate, RuleStatus)], score: &ScoreResult) -> Conclusion {
     let mut failed_gates = Vec::new();
     let mut open_gates = Vec::new();
-    if !score.g8_pass {
+    if score.band == ScoreBand::Eliminated {
+        failed_gates.push(Gate::G8);
+    } else if !score.g8_pass {
         // G8 未通过不能进测品，但 60–74 分按规格是补证或降级，不算淘汰。
         open_gates.push(Gate::G8);
     }
@@ -235,7 +256,8 @@ pub fn conclude(gates: &[(Gate, RuleStatus)], score: &ScoreResult) -> Conclusion
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selection::tests::{d, snapshot};
+    use crate::params::ParamValue;
+    use crate::selection::tests::{d, snapshot, snapshot_with};
 
     const CODES: [&str; 6] = [
         "market_top5",
@@ -327,6 +349,90 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_substituted_dimension_cannot_bypass_g8() {
+        let key = rule_key("score_dimensions");
+        let mut config = snapshot().json(&key).unwrap().0.clone();
+        let mut given = scores(["20", "15", "15", "20", "20", "10"]);
+        // 即使输入和配置一起漏掉执行与合规，另外五项合计 90 分也不能通过。
+        let last = config.as_array_mut().unwrap().pop().unwrap();
+        let mut omitted = given.pop().unwrap();
+        let params = snapshot_with(&key.key, ParamValue::Json(config.clone()));
+        assert!(
+            matches!(score(&given, &params), Err(CoreError::InvalidParamValue { key: k, .. }) if k == key)
+        );
+
+        config.as_array_mut().unwrap().push(last);
+        config[5]["code"] = "other".into();
+        omitted.code = "other".into();
+        given.push(omitted);
+        let params = snapshot_with(&key.key, ParamValue::Json(config));
+        assert!(
+            matches!(score(&given, &params), Err(CoreError::InvalidParamValue { key: k, .. }) if k == key)
+        );
+    }
+
+    #[test]
+    fn weights_must_total_one_hundred_but_can_be_redistributed() {
+        let key = rule_key("score_dimensions");
+        let mut config = snapshot().json(&key).unwrap().0.clone();
+        let given = scores(["21", "14", "15", "20", "20", "10"]);
+        config[0]["max"] = 21.into();
+        let params = snapshot_with(&key.key, ParamValue::Json(config.clone()));
+        assert!(
+            matches!(score(&given, &params), Err(CoreError::InvalidParamValue { key: k, .. }) if k == key)
+        );
+
+        config[1]["max"] = 14.into();
+        let params = snapshot_with(&key.key, ParamValue::Json(config));
+        let calc = score(&given, &params).unwrap();
+        assert_eq!(calc.result.total, d("100"));
+        assert!(calc.result.g8_pass);
+        let total = calc
+            .breakdown
+            .lines
+            .iter()
+            .find(|l| l.item == "综合评分")
+            .unwrap();
+        assert!(total
+            .params
+            .contains(&params.get(&key).unwrap().reference()));
+    }
+
+    #[test]
+    fn invalid_band_order_cannot_promote_a_failing_score() {
+        let given = scores(["12", "10", "10", "12", "12", "7"]);
+        for (key, value) in [
+            ("score_strong_min", "60"),
+            ("score_conditional_min", "59"),
+            ("score_evidence_min", "75"),
+            ("score_strong_min", "101"),
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d(value)));
+            assert!(
+                matches!(
+                    score(&given, &params),
+                    Err(CoreError::InvalidParamValue { .. })
+                ),
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn eliminated_score_fails_g8_instead_of_requesting_more_evidence() {
+        let low = run(["12", "10", "10", "12", "12", "3.9"]);
+        let result = conclude(&[(Gate::G8, RuleStatus::Review)], &low);
+        assert_eq!(result.band, ScoreBand::Eliminated);
+        assert_eq!(result.failed_gates, [Gate::G8]);
+        assert!(result.open_gates.is_empty());
+        let borderline = run(["12", "10", "10", "12", "12", "4"]);
+        let result = conclude(&[], &borderline);
+        assert_eq!(result.band, ScoreBand::NeedsEvidence);
+        assert!(result.failed_gates.is_empty());
+        assert_eq!(result.open_gates, [Gate::G8]);
+    }
+
+    #[test]
     fn rejects_missing_duplicate_unknown_or_out_of_range() {
         let snapshot = snapshot();
         let mut missing = scores(["20", "15", "15", "20", "20", "10"]);
@@ -341,18 +447,14 @@ mod tests {
             score: d("1"),
         });
         assert!(score(&unknown, &snapshot).is_err());
-        let duplicated = crate::selection::tests::snapshot_with(
-            "score_dimensions",
-            crate::params::ParamValue::Json(serde_json::json!([
-                { "code": "market_top5", "max": 20, "min": 12 },
-                { "code": "market_top5", "max": 20, "min": 12 },
-                { "code": "demand_keywords", "max": 15, "min": 10 },
-                { "code": "competition_entry", "max": 15, "min": 10 },
-                { "code": "product_differentiation", "max": 20, "min": 12 },
-                { "code": "economics_cash", "max": 20, "min": 12 },
-                { "code": "execution_compliance", "max": 10, "min": 7 }
-            ])),
-        );
+        // 保持六项和 100 分不变，只重复一个维度以验证去重校验。
+        let mut config = snapshot
+            .json(&rule_key("score_dimensions"))
+            .unwrap()
+            .0
+            .clone();
+        config[2]["code"] = "demand_keywords".into();
+        let duplicated = snapshot_with("score_dimensions", ParamValue::Json(config));
         assert!(matches!(
             score(&scores(["20", "15", "15", "20", "20", "10"]), &duplicated),
             Err(CoreError::InvalidParamValue { .. })
