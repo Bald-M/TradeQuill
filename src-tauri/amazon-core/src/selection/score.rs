@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 
-use super::{invalid, invalid_rule, line, rule_key, rule_number, RuleStatus, SCORE_DIMENSIONS};
+use super::{invalid, invalid_rule, line, rule_key, rule_limit, RuleStatus, SCORE_DIMENSIONS};
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
 use crate::params::ParamSnapshot;
@@ -166,22 +166,17 @@ pub fn score(
     }
 
     let total: Decimal = dimensions.iter().map(|d| d.score).sum();
-    let mut band_refs = vec![reference];
-    let strong_min = rule_number(params, "score_strong_min", &mut band_refs)?;
-    let conditional_min = rule_number(params, "score_conditional_min", &mut band_refs)?;
-    let evidence_min = rule_number(params, "score_evidence_min", &mut band_refs)?;
-    if evidence_min < Decimal::ZERO || evidence_min >= conditional_min {
+    let limit = |key| rule_limit(params, key, Some(Decimal::ONE_HUNDRED));
+    let (strong_min, strong_ref) = limit("score_strong_min")?;
+    let (conditional_min, conditional_ref) = limit("score_conditional_min")?;
+    let (evidence_min, evidence_ref) = limit("score_evidence_min")?;
+    if evidence_min >= conditional_min || conditional_min >= strong_min {
         return Err(invalid_rule(
-            "score_evidence_min",
-            format!("补证线 {evidence_min} 须非负且低于有条件通过线 {conditional_min}"),
+            "score_conditional_min",
+            format!("档位须满足补证线 {evidence_min} < 有条件通过线 {conditional_min} < 强推荐线 {strong_min}"),
         ));
     }
-    if strong_min <= conditional_min || strong_min > Decimal::ONE_HUNDRED {
-        return Err(invalid_rule(
-            "score_strong_min",
-            format!("强推荐线 {strong_min} 须高于有条件通过线 {conditional_min} 且不超过 100"),
-        ));
-    }
+    let band_refs = vec![reference, strong_ref, conditional_ref, evidence_ref];
     let all_meet_min = dimensions.iter().all(|d| d.meets_min);
     let band = if total >= strong_min {
         ScoreBand::Strong
@@ -335,17 +330,34 @@ mod tests {
 
     #[test]
     fn dimension_minimum_boundaries() {
-        // 总分 ≥ 85，但一项刚好低于最低分：档位仍按总分，G8 不通过。
-        let below = run(["11.9", "15", "15", "20", "20", "10"]);
-        assert_eq!(below.total, d("91.9"));
-        assert!(!below.dimensions[0].meets_min);
-        assert!(!below.g8_pass);
-        assert_eq!(below.band, ScoreBand::Strong);
-        let at_min = run(["12", "15", "15", "20", "20", "10"]);
-        assert!(at_min.g8_pass);
-        assert_eq!(at_min.band, ScoreBand::Strong);
-        let exec = run(["20", "15", "15", "20", "20", "6.9"]);
-        assert!(!exec.g8_pass);
+        // 每次只改变一项，其余取满分。即使总分仍在强推荐档也必须满足每项最低分。
+        let boundaries = [
+            ("12", "11.9"),
+            ("10", "9.9"),
+            ("10", "9.9"),
+            ("12", "11.9"),
+            ("12", "11.9"),
+            ("7", "6.9"),
+        ];
+        for (index, (minimum, just_below)) in boundaries.into_iter().enumerate() {
+            for (value, passes) in [(minimum, true), (just_below, false)] {
+                let mut values = ["20", "15", "15", "20", "20", "10"];
+                values[index] = value;
+                let rating = run(values);
+                let code = CODES[index];
+                let dimension = rating.dimensions.iter().find(|d| d.code == code).unwrap();
+                assert_eq!(dimension.meets_min, passes, "{code}={value}");
+                assert_eq!(rating.g8_pass, passes, "{code}={value}");
+                assert_eq!(rating.band, ScoreBand::Strong);
+                let result = conclude(&[], &rating);
+                assert_eq!(
+                    result.open_gates.contains(&Gate::G8),
+                    !passes,
+                    "{code}={value}"
+                );
+                assert!(result.failed_gates.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -405,7 +417,6 @@ mod tests {
             ("score_strong_min", "60"),
             ("score_conditional_min", "59"),
             ("score_evidence_min", "75"),
-            ("score_strong_min", "101"),
         ] {
             let params = snapshot_with(key, ParamValue::Number(d(value)));
             assert!(
@@ -414,6 +425,18 @@ mod tests {
                     Err(CoreError::InvalidParamValue { .. })
                 ),
                 "{key}={value}"
+            );
+        }
+        for key in [
+            "score_strong_min",
+            "score_conditional_min",
+            "score_evidence_min",
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d("101")));
+            assert!(
+                matches!(score(&given, &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
             );
         }
     }

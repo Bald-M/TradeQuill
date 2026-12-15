@@ -7,7 +7,8 @@
 use rust_decimal::Decimal;
 
 use super::{
-    invalid, invalid_rule, line, non_negative, ratio, rule_key, rule_number, MarketTier, RuleStatus,
+    invalid, invalid_rule, line, non_negative, ratio, rule_limit, rule_number, MarketTier,
+    RuleStatus,
 };
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
@@ -113,18 +114,14 @@ pub fn micro_finance(
     let break_even = evaluate("02 口径", &input.break_even)?;
 
     non_negative("payback_days", input.payback_days)?;
-    let mut payback_refs = Vec::new();
-    let payback_max = rule_number(params, "micro_payback_days_max", &mut payback_refs)?;
-    if payback_max < Decimal::ZERO {
-        return Err(invalid_rule(
-            "micro_payback_days_max",
-            "回款天数上限不能为负",
-        ));
-    }
+    let (payback_max, payback_ref) = rule_limit(params, "micro_payback_days_max", None)?;
     let payback_ok = input.payback_days <= payback_max;
-    breakdown
-        .lines
-        .push(line("回款周期", input.payback_days, "天", payback_refs));
+    breakdown.lines.push(line(
+        "回款周期",
+        input.payback_days,
+        "天",
+        vec![payback_ref],
+    ));
 
     let mut reasons = Vec::new();
     if !payback_ok {
@@ -182,13 +179,13 @@ pub fn micro_investment(
         return Err(invalid("investment", "首批投入须以人民币计"));
     }
     non_negative("investment", investment.amount)?;
-    let (low, low_ref) = params.number(&rule_key("micro_investment_typical_min_cny"))?;
-    let (standard, standard_ref) = params.number(&rule_key("micro_investment_standard_cny"))?;
-    let (limit, limit_ref) = params.number(&rule_key("micro_investment_review_above_cny"))?;
-    if low < Decimal::ZERO || low > standard || standard > limit {
+    let (low, low_ref) = rule_limit(params, "micro_investment_typical_min_cny", None)?;
+    let (standard, standard_ref) = rule_limit(params, "micro_investment_standard_cny", None)?;
+    let (limit, limit_ref) = rule_limit(params, "micro_investment_review_above_cny", None)?;
+    if low > standard || standard > limit {
         return Err(invalid_rule(
             "micro_investment_standard_cny",
-            "首批投入须满足 0 ≤ 常规下限 ≤ 标准投入 ≤ 单独确认线",
+            format!("首批投入须满足常规下限 {low} ≤ 标准投入 {standard} ≤ 单独确认线 {limit}"),
         ));
     }
     breakdown.lines = vec![
@@ -357,6 +354,17 @@ mod tests {
         };
         assert!(check("-1", Currency::Cny, &snapshot()).is_err());
         assert!(check("15000", Currency::Usd, &snapshot()).is_err());
+        for key in [
+            "micro_investment_typical_min_cny",
+            "micro_investment_review_above_cny",
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d("-1")));
+            assert!(
+                matches!(check("15000", Currency::Cny, &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
+        }
         let params = snapshot_with(
             "micro_investment_standard_cny",
             ParamValue::Number(d("19000")),

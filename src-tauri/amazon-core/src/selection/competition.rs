@@ -3,7 +3,8 @@
 use rust_decimal::Decimal;
 
 use super::{
-    count_limit, invalid, invalid_rule, line, non_negative, product, ratio, rule_number, RuleStatus,
+    count_limit, invalid, invalid_rule, line, non_negative, product, ratio, rule_limit,
+    rule_number, RuleStatus,
 };
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
@@ -66,20 +67,17 @@ pub fn concentration(
     input: &ConcentrationInput,
     params: &ParamSnapshot,
 ) -> Result<Calculation<ConcentrationResult>, CoreError> {
-    let mut refs = Vec::new();
-    let preferred_below = rule_number(params, "concentration_preferred_below", &mut refs)?;
-    let acceptable_max = rule_number(params, "concentration_acceptable_max", &mut refs)?;
-    let review_max = rule_number(params, "concentration_review_max", &mut refs)?;
-    if !(Decimal::ZERO <= preferred_below
-        && preferred_below <= acceptable_max
-        && acceptable_max <= review_max
-        && review_max <= Decimal::ONE)
-    {
+    let limit = |key| rule_limit(params, key, Some(Decimal::ONE));
+    let (preferred_below, preferred_ref) = limit("concentration_preferred_below")?;
+    let (acceptable_max, acceptable_ref) = limit("concentration_acceptable_max")?;
+    let (review_max, review_ref) = limit("concentration_review_max")?;
+    if preferred_below > acceptable_max || acceptable_max > review_max {
         return Err(invalid_rule(
             "concentration_acceptable_max",
-            "垄断系数须满足 0 ≤ 优先线 ≤ 可接受上限 ≤ 人工判断上限 ≤ 1",
+            format!("垄断系数须满足优先线 {preferred_below} ≤ 可接受上限 {acceptable_max} ≤ 人工判断上限 {review_max}"),
         ));
     }
+    let refs = vec![preferred_ref, acceptable_ref, review_ref];
 
     let mut lines = Vec::new();
     let mut evaluate = |name: &str, share: &Share| -> Result<ShareResult, CoreError> {
@@ -182,30 +180,22 @@ pub fn cpc(input: &CpcInput, params: &ParamSnapshot) -> Result<Calculation<CpcRe
     let within_price = cpc_multiple < price;
     lines.push(line("CPC × 倍数", cpc_multiple, "USD", multiple_refs));
 
-    let mut cap_refs = Vec::new();
-    let low_price_below = rule_number(params, "cpc_low_price_below_usd", &mut cap_refs)?;
-    if low_price_below < Decimal::ZERO {
-        return Err(invalid_rule(
-            "cpc_low_price_below_usd",
-            "低价分界线不能为负",
-        ));
-    }
+    let (low_price_below, threshold_ref) = rule_limit(params, "cpc_low_price_below_usd", None)?;
     lines.push(line(
         "低价品售价分界线",
         low_price_below,
         "USD",
-        cap_refs.clone(),
+        vec![threshold_ref.clone()],
     ));
     let low_price_cap_applies = price < low_price_below;
     let within_low_price_cap = if low_price_cap_applies {
-        let low_price_max = rule_number(params, "cpc_low_price_max_usd", &mut cap_refs)?;
-        if low_price_max < Decimal::ZERO {
-            return Err(invalid_rule(
-                "cpc_low_price_max_usd",
-                "低价品 CPC 上限不能为负",
-            ));
-        }
-        lines.push(line("低价品 CPC 上限", low_price_max, "USD", cap_refs));
+        let (low_price_max, cap_ref) = rule_limit(params, "cpc_low_price_max_usd", None)?;
+        lines.push(line(
+            "低价品 CPC 上限",
+            low_price_max,
+            "USD",
+            vec![threshold_ref, cap_ref],
+        ));
         cpc <= low_price_max
     } else {
         true
@@ -261,7 +251,7 @@ pub fn amazon_retail(
     if review_min > exclude_min {
         return Err(invalid_rule(
             "amazon_retail_review_min",
-            "自营人工审查起点不能高于排除起点",
+            format!("自营人工审查起点 {review_min} 不能高于排除起点 {exclude_min}"),
         ));
     }
 
@@ -395,13 +385,23 @@ mod tests {
         for (key, value) in [
             ("concentration_preferred_below", "0.70"),
             ("concentration_acceptable_max", "0.65"),
-            ("concentration_review_max", "1.01"),
         ] {
             let params = snapshot_with(key, ParamValue::Number(d(value)));
             assert!(matches!(
                 concentration(&input, &params),
                 Err(CoreError::InvalidParamValue { .. })
             ));
+        }
+        for (key, value) in [
+            ("concentration_preferred_below", "-0.01"),
+            ("concentration_review_max", "1.01"),
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d(value)));
+            assert!(
+                matches!(concentration(&input, &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
         }
     }
 

@@ -92,9 +92,27 @@ fn invalid_rule(key: &str, reason: impl Into<String>) -> CoreError {
     }
 }
 
-fn count_limit(params: &ParamSnapshot, key: &str) -> Result<(Decimal, ParamRef), CoreError> {
+/// 先逐项校验取值，再由各规则检查顺序，避免把越界错误归到相邻的参数。
+fn rule_limit(
+    params: &ParamSnapshot,
+    key: &str,
+    max: Option<Decimal>,
+) -> Result<(Decimal, ParamRef), CoreError> {
     let (n, reference) = params.number(&rule_key(key))?;
-    if n < Decimal::ZERO || !n.fract().is_zero() {
+    if n < Decimal::ZERO {
+        return Err(invalid_rule(key, format!("不能为负数，实际为 {n}")));
+    }
+    if let Some(max) = max {
+        if n > max {
+            return Err(invalid_rule(key, format!("不能超过 {max}，实际为 {n}")));
+        }
+    }
+    Ok((n, reference))
+}
+
+fn count_limit(params: &ParamSnapshot, key: &str) -> Result<(Decimal, ParamRef), CoreError> {
+    let (n, reference) = rule_limit(params, key, None)?;
+    if !n.fract().is_zero() {
         return Err(invalid_rule(key, "数量须为非负整数"));
     }
     Ok((n, reference))
