@@ -1,6 +1,24 @@
 # Issue #76 外部 Agent 接入验收
 
-macOS 桌面与三种真实客户端（Claude Code 2.1.287、Codex 0.169.0、DeepSeek Harness 0.2.1-rc.5）、卖家精灵真实授权的验收记录在 PR #105。本文记录 Windows 实机部分。
+## 验收范围
+
+2026-12-15 在 Windows 10 x64 和 macOS arm64 上，Claude Code、Codex 和 DeepSeek Harness 都通过本机 MCP 服务调用了 `whoami`。Windows 上已登录的 Claude Code 由真实模型发起调用。下文分别列出客户端调用和桌面应用内「测试连接」的结果。
+
+为保留桌面上已启用的 Agent 和只显示一次的令牌，客户端补测使用 `c8d12c9` 的 Rust 服务和应用生成的配置片段。服务、登记、审计和配置片段的代码与 QA 1965 对应的 `7928c1e` 一致。每轮在 `127.0.0.1` 的临时端口启动独立实例，使用临时 SQLite 数据库和内存凭据存储。为各客户端登记独立的只读身份，只在对应进程中设置令牌环境变量。核对返回的名称、客户端、平台和 `read` 权限，确认该实例只有一条对应身份的 `whoami` 成功审计。
+
+## macOS
+
+[PR #105](https://github.com/Bald-M/TradeQuill/pull/105) 记录了 macOS 桌面和卖家精灵真实授权的验收。Claude Code 2.1.287 已连接，Codex 0.169.0 和 DeepSeek Harness 0.2.1-rc.5 由模型调用了 `whoami`。各客户端的登记方式见 [Agent 接入](../agent-access.md#真实客户端验收记录)。
+
+2026-12-15 客户端补测结果如下。
+
+| 客户端           | 版本       | 调用方式                                                                                     |
+| ---------------- | ---------- | -------------------------------------------------------------------------------------------- |
+| Claude Code      | 2.1.332    | 运行 CLI，本机模拟的模型响应指定调用 `mcp__tradequill__whoami`                               |
+| Codex            | 0.177.4    | 建立临时只读会话，通过 `app-server` 的 `mcpServer/tool/call` 直接调用                        |
+| DeepSeek Harness | 0.3.0-rc.2 | 用 Node.js 24.22.3 运行 `dsh headless`，本机模拟的模型响应指定调用 `mcp__tradequill__whoami` |
+
+本次补测覆盖真实客户端与 Rust 服务之间的通信，未调用云端模型，也未复测 macOS 桌面或系统钥匙串。
 
 ## Windows 实机
 
@@ -22,25 +40,42 @@ macOS 桌面与三种真实客户端（Claude Code 2.1.287、Codex 0.169.0、Dee
 - 「最近调用」列出成功调用和全部拒绝，并写明原因（缺少令牌、令牌无效、来源不允许、Agent 已停用）。外部发起的调用要在页面上操作后（如测试连接）才刷新出来。
 - 重启应用后 Agent 记录和审计都在。
 
-### 真实客户端
+### 12 月 11 日与 14 日的客户端登记
 
 | 客户端           | 版本                | 结果                                                                                                                                                                                                    |
 | ---------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code      | 2.1.341（npm 全局） | 隔离的 `CLAUDE_CONFIG_DIR` 下运行页面生成的 `claude mcp add` 原样命令，令牌只放在当前进程的 `TRADEQUILL_TOKEN_CLAUDE`；`claude mcp list` 显示 `✓ Connected`，写出的配置里请求头为变量引用、不含令牌明文 |
 | Codex            | 0.177.1（npm 全局） | 隔离的 `CODEX_HOME` 下运行页面生成的 `codex mcp add`，写出的 `config.toml` 与页面片段逐字一致；`codex mcp list` 显示 `enabled`、`Bearer token`                                                          |
-| DeepSeek Harness | —                   | 这台电脑未安装，未测                                                                                                                                                                                    |
+| DeepSeek Harness | —                   | 当时未安装，12 月 15 日已补测                                                                                                                                                                           |
 
 验收后删除了临时配置目录和进程环境变量；用户自己的 Claude Code、Codex 配置未被创建或修改。
 
-### 卖家精灵
+### 卖家精灵无效授权与清除
 
 - 粘贴占位值后输入框显示为掩码；保存后显示「已保存授权」并清空输入框，凭据管理器出现 `sellersprite.com.tradequill.desktop.sources`。
 - 测试连接提示「卖家精灵授权无效或已过期，请更新授权」，不回显输入值。
 - 「清除授权」后状态回到「未保存授权」，凭据管理器里该条目消失。
 
+### 2026-12-15 桌面应用复测
+
+在同一台 Windows 验收机上核对了运行中的 QA 1965 应用。切换到浅色主题后，窗口化页面显示本机服务运行中，地址为 `http://127.0.0.1:47823/mcp`。在端口输入框按 Tab，焦点移动到「新建 Agent」并显示焦点环。打开新建弹窗后可编辑名称，按 Esc 取消，已登记列表未新增记录。
+
+确认 `127.0.0.1:47823` 的监听进程就是 QA 1965。页面「测试连接」返回「Claude Code · Windows，只读」，耗时 39 ms。刷新后的「最近调用」新增 1 条 `whoami` 成功记录，服务端耗时 1 ms。此次调用由应用发起。
+
+用户在 QA 1965 中保存了卖家精灵真实授权。页面显示「已保存授权」，Windows 凭据管理器中有对应条目。「测试卖家精灵连接」显示「连接成功 · 32 个工具 · 877 ms」。本次只核对工具清单，未调用卖家精灵业务工具。验收后保留已保存的授权。
+
+### 2026-12-15 Windows 客户端补测
+
+| 客户端           | 版本       | 调用方式                                                                                                      | 返回的客户端、平台与权限       | 服务端耗时 |
+| ---------------- | ---------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------ | ---------- |
+| Claude Code      | 2.1.347    | 已登录的 CLI 使用临时 MCP 配置，只允许真实模型调用一次 `mcp__tradequill__whoami`                              | `claude-code / windows / read` | 1 ms       |
+| Codex            | 0.177.1    | 隔离 `CODEX_HOME`，通过 `app-server` 的 `mcpServer/tool/call` 在临时只读会话中直接调用                        | `codex / windows / read`       | 1 ms       |
+| DeepSeek Harness | 0.3.0-rc.2 | 隔离 `DSH_HOME`，用 Node.js 24.22.3 运行 `dsh headless`，本机模拟的模型响应指定调用 `mcp__tradequill__whoami` | `dsh / windows / read`         | 1 ms       |
+
+Claude Code 使用登记命令中的地址和请求头模板。Codex 使用生成的 TOML 片段。DeepSeek Harness 把生成的插件条目放入 `cordis.patch.yml` 的 `- insert:` 下。Windows 上安装此版 Harness 时需保留原生可选依赖，跳过它们会在连接 MCP 前因缺少 `node-addon-require-builtin` 或 Koffi 的 Windows 绑定而退出。
+
+三个客户端都经过真实的 Streamable HTTP 连接。只有 Claude Code 调用了在线模型。此轮未连接桌面应用的 47823 端口，未重置原有身份，也未修改用户的客户端配置。验收后已清理临时程序、依赖和配置。
+
 ## 未验证
 
-- Windows 上由模型实际调用 `whoami`：两台客户端都未登录（无 `~/.claude/.credentials.json`、`~/.codex/auth.json`），只验证到登记与连接握手。
-- Windows 上的 DeepSeek Harness。
-- Windows 上的卖家精灵真实授权与成功的测试连接（需用户本人粘贴授权）。
-- 本次 Windows 验收未覆盖浅色主题与 900 × 600 窗口（QA 包沿用深色主题、最大化窗口）。
+- Windows 上的 900 × 600 最小窗口。
