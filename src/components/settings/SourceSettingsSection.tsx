@@ -27,13 +27,13 @@ export function SourceSettingsSection() {
   const [test, setTest] = useState<TestState>({ kind: "idle" });
 
   const load = useCallback(async () => {
+    setStatus(null);
     setError("");
     try {
       const next = await getSourceStatus();
       if (next.credentialError) throw new Error(next.credentialError);
       setStatus(next);
     } catch (failure) {
-      setStatus(null);
       setError(errorText(failure));
     }
   }, []);

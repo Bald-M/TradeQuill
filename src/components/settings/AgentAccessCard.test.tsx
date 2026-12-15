@@ -219,7 +219,7 @@ it("keeps the failed source save visible and lets the user retry", async () => {
   await userEvent.click(save);
   expect(await screen.findByText("已保存授权")).toBeVisible();
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(input).toHaveValue("");
+  expect(screen.getByLabelText("卖家精灵授权")).toHaveValue("");
   vi.mocked(agents.testSourceConnection).mockResolvedValueOnce({
     toolCount: 2,
     sample: ["first", "second"],
@@ -232,14 +232,23 @@ it("keeps the failed source save visible and lets the user retry", async () => {
 });
 
 it("retries only the status read if refreshing after a clear fails", async () => {
+  let failRead!: (reason: string) => void;
   vi.mocked(agents.getSourceStatus)
     .mockResolvedValueOnce(storedSource)
-    .mockRejectedValueOnce("读取数据源失败。");
+    .mockReturnValueOnce(
+      new Promise((_, reject) => {
+        failRead = reject;
+      }),
+    );
   vi.mocked(agents.clearSourceCredential).mockResolvedValue(undefined);
   render(<AgentAccessCard />);
   await userEvent.click(
     await screen.findByRole("button", { name: "清除授权" }),
   );
+  expect(screen.getByText("卖家精灵授权已清除。")).toBeVisible();
+  expect(screen.queryByText("已保存授权")).toBeNull();
+  expect(screen.getByText(/正在读取数据源设置/)).toBeVisible();
+  await act(async () => failRead("读取数据源失败。"));
   expect(await screen.findByRole("alert")).toHaveTextContent("读取数据源失败");
   expect(screen.queryByText("已保存授权")).toBeNull();
   expect(screen.queryByRole("button", { name: "测试卖家精灵连接" })).toBeNull();
@@ -249,6 +258,23 @@ it("retries only the status read if refreshing after a clear fails", async () =>
   expect(await screen.findByText("未保存授权")).toBeVisible();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(agents.clearSourceCredential).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the stored credential and error visible until clearing succeeds", async () => {
+  vi.mocked(agents.getSourceStatus).mockResolvedValueOnce(storedSource);
+  vi.mocked(agents.clearSourceCredential)
+    .mockRejectedValueOnce("无法从系统钥匙串删除凭据，请重试。")
+    .mockResolvedValueOnce();
+  render(<AgentAccessCard />);
+  const clear = await screen.findByRole("button", { name: "清除授权" });
+  await userEvent.click(clear);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "无法从系统钥匙串删除凭据",
+  );
+  expect(screen.getByText("已保存授权")).toBeVisible();
+  await userEvent.click(clear);
+  expect(await screen.findByText("未保存授权")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("distinguishes an unreadable keychain from a missing credential", async () => {
