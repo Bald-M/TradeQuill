@@ -10,6 +10,7 @@
 
 ## 项目上下文
 
+- 开始任何工作前，先完整阅读并遵守本仓库的 `CLAUDE.md`，以及它要求阅读的 `docs/rules/` 文件。
 - 设计或修改界面时先阅读 `DESIGN.md`，遵循视觉、交互与状态规范，并区分当前实现和后续要求。
 - 开始实现前阅读 `README.md`；涉及产品范围时阅读 `docs/bootstrap.md`；需要已有验证证据时阅读 `docs/validation.md`，区分历史结果与本次验证。
 - TradeQuill 是面向 Windows/macOS 的本地优先外贸桌面应用。业务数据经 Rust IPC 访问本地 SQLite；浏览器预览不能替代桌面验收。
