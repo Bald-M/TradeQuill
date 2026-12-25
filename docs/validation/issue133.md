@@ -8,6 +8,18 @@
 - Windows 使用与插件相同的 [CreateToastNotifierWithId](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotificationmanager.createtoastnotifier) 和 [Setting](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotifier.setting)。[应用、用户、策略或清单限制](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.notificationsetting)均视为不可用。正式标识为 `com.tradequill.desktop`。[MSI](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.5/crates/tauri-bundler/src/bundle/windows/msi/main.wxs#L205) 和 [NSIS](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.5/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi#L949-L952) 通过开始菜单快捷方式设置 AppUserModelID。[Tauri 要求安装后验证](https://v2.tauri.app/plugin/notification/)。开发态、直接运行 target/debug 或 target/release 下的程序、查询失败时均保留说明。
 - 权限随启动、窗口聚焦、恢复可见和原有定时检查刷新。明确关闭时不提交新通知，已提交但未记账的仍只补记。无法确认时按原逻辑尝试提交并去重，系统静默丢弃时仍可能有记录。
 
+## macOS 本次实测
+
+2026-12-25，macOS 15.2（24C2101）Apple Silicon。实现提交 `722918e9ef4f07a3be26a5fbe680f3bc0baf6d52`。本地运行 `pnpm tauri build --debug --bundles app`，以配置覆盖生成独立标识 `com.tradequill.qa133.run1798209515` 的 TradeQuill133.app，核对 Info.plist 后从包内启动。只在临时构建副本加入页面采集脚本，进入业务管理，读取原生权限 IPC、页面状态文字与测试任务是否出现。未模拟 IPC，未访问正式数据库。
+
+| 真实启动场景                        | 原生状态 | 页面                               | 当日记录数 |
+| ----------------------------------- | -------- | ---------------------------------- | ---------- |
+| 空库                                | unknown  | 显示设置指引                       | 0          |
+| 新增一条今日 09:00 的虚构跟进后启动 | unknown  | 有待办、设置指引和“已提交今日提醒” | 1          |
+| 同日再次启动                        | unknown  | 有待办和设置指引，无新的提交提示   | 1          |
+
+本次未改变系统开关，未验证实际横幅、用户明确拒绝后恢复、跨日或临时故障的真机行为。关闭和恢复由状态映射及前端测试覆盖。真实投递和记录失败后补记的历史证据见 [PR #102](https://github.com/Bald-M/TradeQuill/pull/102)。
+
 ## 界面检查
 
 Chrome 模拟 IPC，虚构数据。1280 × 820 和 900 × 600 下检查 Tab 焦点、页面宽度与待办内容。截图仅验证页面表现。
