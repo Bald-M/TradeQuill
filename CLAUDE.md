@@ -123,6 +123,7 @@ TradeQuill 是本地优先的外贸桌面应用（Tauri 2 + React 19 + Rust + SQ
 - 接口分两类：
   - Tauri IPC 命令（前端与 Rust 之间）和本机 MCP 工具（#76，服务只监听 `127.0.0.1`，Streamable HTTP）：`api-rules.md` 只排除针对 HTTP 资源接口的条目，即资源路径与 HTTP 方法语义（第 2 节第 1–4 条）和 HTTP 状态码（第 4 节第 5 条，第 5 节第 1、5 条）；"成功与失败不得混淆"的意图改由 IPC 命令的返回结果和 MCP 工具结果的错误标记体现。其余条目照常执行。
   - 团队服务器 API（#71，`docs/amazon-ops/技术方案.md` 第 5.3 节：极空间 NAS 上 Docker 运行的 Rust + axum HTTP 服务）：适用 `api-rules.md` 全部条目。
+  - 统一响应结构和业务错误码（第 4 节第 1 条、第 5 节第 2 条）只要求新增和修改的接口执行；存量接口不在本次范围内，另开 Issue 改造。
 - 数据库：`database-rules.md` 适用于本机 SQLite 和团队服务器上的 SQLite（技术方案第 5.3 节：只由 API 进程打开 NAS 本地盘上的库文件）。与 SQLite 能力不符的条目按 SQLite 实际能力执行，SQLite 没有定点数和专门的日期时间类型，按下面两条存储。
 - 金额，一律不得用 `REAL` 或其他浮点：
   - 原有的客户、报价、订单模块用整数定点计算（`src-tauri/src/storage/commerce/money.rs`）：金额按币种小数位（JPY 0 位，其余 2 位），单价 4 位、数量 3 位、汇率 6 位；`data` JSON 里存对应位数的十进制字符串，币种在报价字段 `currency` 里。例外：`quote_records.amount_minor` 是历史字段，所有币种（含 JPY）都按百分之一存。
