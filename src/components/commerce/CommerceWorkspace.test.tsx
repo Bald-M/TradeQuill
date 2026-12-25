@@ -394,6 +394,7 @@ describe("review regressions", () => {
       await user.keyboard(year + "{Tab}".repeat(month) + "{Enter}");
       const value = year + "-" + String(month).padStart(2, "0");
       expect(trigger).toHaveTextContent(value);
+      expect(trigger).toHaveAccessibleDescription(value);
       expect(screen.getByLabelText("开始日期（含）*")).toHaveValue(
         value + "-01",
       );
@@ -409,6 +410,30 @@ describe("review regressions", () => {
       });
     },
   );
+
+  it("waits to announce invalid years until a month is attempted or four characters entered", async () => {
+    const user = userEvent.setup();
+    const trigger = renderReports();
+    await user.click(trigger);
+    const input = screen.getByLabelText("年份");
+    await user.clear(input);
+    await user.keyboard("202");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "2 月" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("0001");
+    expect(input).toHaveAccessibleDescription(/0001/);
+    expect(input).toHaveFocus();
+    await user.type(input, "4");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "2 月" }));
+    expect(trigger).toHaveAccessibleDescription("2024-02");
+    const clear = screen.getByRole("button", { name: "清空月份" });
+    expect(clear).toHaveAttribute("data-variant", "ghost");
+    await user.click(clear);
+    expect(trigger).toHaveAccessibleDescription("选择月份");
+  });
 
   it("rejects invalid years, cancels with Escape and clears without querying", async () => {
     const user = userEvent.setup();

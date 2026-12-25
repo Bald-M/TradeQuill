@@ -15,7 +15,6 @@
 ### Changed
 
 - 经营统计（#137）：快速选择月份改用应用内弹层，支持键盘选择年月和清空起止日期。
-
 - Issue 约定改为每单独立：不建 Epic、父 Issue 或 sub-issue，共同验收写进每一条，只保留 blocked-by 依赖。
 
 ### Fixed

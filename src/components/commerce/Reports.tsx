@@ -2,7 +2,7 @@ import { Dialog } from "radix-ui";
 import { CalendarDays } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { calendarDate, daysInMonth, isDateValue } from "@/lib/date-input";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { localDateValue, type BusinessSnapshot } from "@/lib/business";
@@ -32,8 +32,11 @@ function ReportMonth({
   onChange: (from: string, through: string) => void;
 }) {
   const value = isDateValue(from) ? from.slice(0, 7) : "";
+  const yearInput = useRef<HTMLInputElement>(null);
   const [year, setYear] = useState("");
+  const [attempted, setAttempted] = useState(false);
   const valid = /^\d{4}$/.test(year) && year !== "0000";
+  const showError = !valid && (year.length >= 4 || attempted);
 
   return (
     <Field label="快速选择月份">
@@ -41,17 +44,21 @@ function ReportMonth({
         <div className="flex items-center gap-1.5">
           <Dialog.Root
             onOpenChange={(open) => {
-              if (open) setYear((value || localDateValue()).slice(0, 4));
+              if (open) {
+                setAttempted(false);
+                setYear((value || localDateValue()).slice(0, 4));
+              }
             }}
           >
             <Dialog.Trigger asChild>
               <Button
                 id={id}
+                aria-describedby={id + "-value"}
                 type="button"
                 variant="outline"
                 className="h-10 min-w-0 flex-1 justify-between"
               >
-                {value || "选择月份"}
+                <span id={id + "-value"}>{value || "选择月份"}</span>
                 <CalendarDays aria-hidden="true" />
               </Button>
             </Dialog.Trigger>
@@ -68,16 +75,20 @@ function ReportMonth({
                   {(yearId) => (
                     <Input
                       id={yearId}
+                      ref={yearInput}
                       inputMode="numeric"
                       autoComplete="off"
                       value={year}
                       aria-invalid={!valid}
-                      aria-describedby={valid ? undefined : id + "-error"}
-                      onChange={(event) => setYear(event.target.value)}
+                      aria-describedby={showError ? id + "-error" : undefined}
+                      onChange={(event) => {
+                        setAttempted(false);
+                        setYear(event.target.value);
+                      }}
                     />
                   )}
                 </Field>
-                {!valid && (
+                {showError && (
                   <p
                     role="alert"
                     id={id + "-error"}
@@ -94,11 +105,17 @@ function ReportMonth({
                       <Dialog.Close key={month} asChild>
                         <Button
                           type="button"
-                          disabled={!valid}
+                          disabled={showError}
                           variant={
                             first.slice(0, 7) === value ? "default" : "outline"
                           }
-                          onClick={() =>
+                          onClick={(event) => {
+                            if (!valid) {
+                              event.preventDefault();
+                              setAttempted(true);
+                              yearInput.current?.focus();
+                              return;
+                            }
                             onChange(
                               first,
                               calendarDate(
@@ -106,8 +123,8 @@ function ReportMonth({
                                 month,
                                 daysInMonth(Number(year), month),
                               ),
-                            )
-                          }
+                            );
+                          }}
                         >
                           {month} 月
                         </Button>
@@ -125,7 +142,7 @@ function ReportMonth({
           </Dialog.Root>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             disabled={!from && !through}
             aria-label="清空月份"
             onClick={() => onChange("", "")}
