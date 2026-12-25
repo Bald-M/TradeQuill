@@ -236,6 +236,19 @@ fn inquiries_must_belong_to_the_customer_and_are_sent_only_when_asked() {
     assert!(parse(&p, &sent, &reply(&output)).is_ok());
     assert!(parse(&p, &quiet, &reply(&output)).is_err());
 
+    for content in ["March 15 delivery.", "Deliver March 15\nPlease confirm."] {
+        conn.execute("UPDATE inquiries SET content=?1 WHERE id=1", [content])
+            .unwrap();
+        let mut data = linked(Some(1), Some(1), true);
+        data.dialogue = "Buyer: 15 pcs".into();
+        let sent = prepare(path(), &data).unwrap();
+        data.include_inquiry = false;
+        let quiet = prepare(path(), &data).unwrap();
+        let dated = date_reply("3月15日交货", Some("March 15"));
+        assert!(parse(&p, &sent, &dated).is_ok(), "{content}");
+        assert!(parse(&p, &quiet, &date_reply("3月15日交货", None)).is_err());
+    }
+
     assert!(prepare(path(), &linked(Some(2), Some(1), true))
         .unwrap_err()
         .contains("不属于这个客户"));
@@ -244,6 +257,94 @@ fn inquiries_must_belong_to_the_customer_and_are_sent_only_when_asked() {
     assert!(prepare(path(), &linked(Some(1), Some(9), false)).is_err());
     assert!(prepare(path(), &linked(Some(1), None, true)).is_err());
     assert!(prepare(path(), &linked(Some(1), None, false)).is_ok());
+}
+
+fn date_reply(text: &str, quote: Option<&str>) -> String {
+    let confirmed =
+        quote.map(|quote| serde_json::json!({"kind":"delivery","text":text,"quote":quote}));
+    reply(&serde_json::json!({
+        "needs":[], "confirmed":confirmed.into_iter().collect::<Vec<_>>(),
+        "unknowns":[], "questions":[text]
+    }))
+}
+
+#[test]
+fn translates_english_dates_and_month_periods_in_their_own_quotes() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut rejected = Vec::new();
+    for (source, text) in [
+        ("15 March", "3月15日"),
+        ("15th March", "3月15日"),
+        ("the 15th of March", "3月15日"),
+        ("March 15。", "3月15日"),
+        ("end of April！", "4月底"),
+        ("March 15，ok", "3月15日"),
+        ("交期March 15前", "3月15日前"),
+        ("交期 March 15前", "3月15日前"),
+        ("March 15-20", "3月15日至20日"),
+        ("delivery in March", "3月交货"),
+        ("ship mid-March", "3月中旬发货"),
+        ("early April", "4月初"),
+        ("early-April", "4月上旬"),
+        ("by May", "5月前"),
+        ("before June", "6月前"),
+        ("until July", "7月前"),
+        ("late August", "8月下旬"),
+        ("mid Sept.", "9月中旬"),
+        ("October 2027", "2027年10月"),
+        ("May 2", "5月2日"),
+    ] {
+        let ctx = prepare(dir.path().into(), &input(source)).unwrap();
+        if let Err(error) = parse(&p, &ctx, &date_reply(text, Some(source))) {
+            rejected.push((source, error));
+        }
+    }
+    assert!(rejected.is_empty(), "{rejected:?}");
+}
+
+#[test]
+fn month_context_cannot_support_an_unstated_day_period_or_amount() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    for (source, text) in [
+        ("we may 2 weeks late", "5月2日"),
+        ("We may ship", "5月发货"),
+        ("March", "3月交货"),
+        ("in March, 15 pcs", "3月15日"),
+        ("in March", "3月五日"),
+        ("in March", "3月初五"),
+        ("early April", "4月初五"),
+        ("in March", "3月上旬"),
+        ("in March", "3个月"),
+        ("in March", "3月交货，50000 件"),
+        ("mid-March, 15 pcs", "3月15日"),
+        ("early April", "4月中旬"),
+        ("in March", "3月底"),
+        ("in March", "3月交货，3 件"),
+        ("in March", "3月交货，USD 3"),
+        ("mid-March", "3月中旬预算 3 元"),
+        ("15 March, April 20", "3月20日"),
+        ("March 15-20", "3月15日至21日"),
+    ] {
+        let ctx = prepare(dir.path().into(), &input(source)).unwrap();
+        assert!(
+            parse(&p, &ctx, &date_reply(text, None)).is_err(),
+            "{source} / {text}"
+        );
+    }
+}
+
+#[test]
+fn background_dates_support_questions_but_never_complete_another_source_or_quote() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = input("Buyer: March");
+    data.background = "15 pcs. Delivery in April".into();
+    let ctx = prepare(dir.path().into(), &data).unwrap();
+    assert!(parse(&p, &ctx, &date_reply("3月15日", None)).is_err());
+    assert!(parse(&p, &ctx, &date_reply("4月交货", None)).is_ok());
+    assert!(parse(&p, &ctx, &date_reply("4月交货", Some("March"))).is_err());
 }
 
 #[test]

@@ -227,8 +227,13 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
             .unwrap_or_default()
     );
     let known = numbers(&sent);
-    // Match translated dates against the material, then against each condition’s own quote.
-    let sent_dates = english_dates(&sent);
+    // JSON field names and escaped newlines are not part of the inquiry.
+    // Never join a month in one source to a day in another.
+    let mut sent_dates = english_dates(&context.dialogue);
+    sent_dates.extend(english_dates(&context.background));
+    if let Some(inquiry) = &context.inquiry {
+        sent_dates.extend(english_dates(&inquiry.content));
+    }
     let checked = |value: &str| -> Result<String, String> {
         let value = one_line(value);
         if value.is_empty() || value.chars().count() > MAX_TEXT {

@@ -110,40 +110,85 @@ const MONTHS: [&[&str]; 12] = [
     &["december", "dec"],
 ];
 
-/// Only the two English date forms used by conversation analysis.
-/// None denotes "end of April", not a wildcard for any day in April.
-pub(super) fn english_dates(text: &str) -> Vec<(u32, Option<u32>)> {
-    let text = ascii_digits(text).to_ascii_lowercase();
-    let words: Vec<_> = text
-        .split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| {
-                c.is_ascii_punctuation() && !matches!(c, '$' | '%' | '-' | '+')
-            })
-        })
-        .collect();
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MonthPart {
+    Day(u32),
+    Early,
+    Mid,
+    Late,
+    End,
+    Month,
+}
+
+fn day_number(word: &str) -> Option<u32> {
+    let digits = ["st", "nd", "rd", "th"]
+        .iter()
+        .find_map(|suffix| word.strip_suffix(suffix))
+        .unwrap_or(word);
+    digits.parse().ok().filter(|d| (1..=31).contains(d))
+}
+
+fn month_part(before: &str, previous: &str, word: &str, next: &str) -> Option<MonthPart> {
+    use MonthPart::*;
+    match previous {
+        "of" if before == "end" => return Some(End),
+        "early" => return Some(Early),
+        "mid" => return Some(Mid),
+        "late" => return Some(Late),
+        _ => {}
+    }
+    let context = matches!(previous, "in" | "by" | "before" | "until");
+    let year = next.len() == 4 && next.bytes().all(|b| b.is_ascii_digit());
+    // Lowercase "may" is usually a verb, even before a number.
+    if word == "may" && !context && !year {
+        return None;
+    }
+    let prior = if previous == "of" { before } else { previous };
+    day_number(prior)
+        .or_else(|| day_number(next))
+        .map(Day)
+        .or_else(|| (context || year).then_some(Month))
+}
+
+/// Keep each month paired with its day or period. Chinese characters and
+/// punctuation bound English phrases even when there are no spaces.
+pub(super) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
+    let text = ascii_digits(text);
     let mut dates = Vec::new();
-    for (i, word) in words.iter().enumerate() {
-        let Some(index) = MONTHS.iter().position(|names| names.contains(word)) else {
-            continue;
-        };
-        let month = index as u32 + 1;
-        if i >= 2 && words[i - 2..i] == ["end", "of"] {
-            dates.push((month, None));
-        } else if let Some(next) = words.get(i + 1) {
-            let digits = ["st", "nd", "rd", "th"]
+    for phrase in text.split(|c: char| {
+        !c.is_ascii_alphanumeric() && !c.is_whitespace() && !matches!(c, '-' | '.')
+    }) {
+        let words: Vec<_> = phrase
+            .split(|c: char| c.is_whitespace() || c == '-')
+            .filter(|w| !w.is_empty())
+            .map(|w| w.trim_end_matches('.'))
+            .collect();
+        for (i, word) in words.iter().enumerate() {
+            let name = word.to_ascii_lowercase();
+            let Some(index) = MONTHS
                 .iter()
-                .find_map(|suffix| next.strip_suffix(suffix))
-                .unwrap_or(next);
-            if let Ok(day @ 1..=31) = digits.parse::<u32>() {
-                dates.push((month, Some(day)));
+                .position(|names| names.contains(&name.as_str()))
+            else {
+                continue;
+            };
+            let mut prior = words[..i].iter().rev().map(|w| w.to_ascii_lowercase());
+            let previous = prior.next().unwrap_or_default();
+            let before = prior.next().unwrap_or_default();
+            let next = words
+                .get(i + 1)
+                .copied()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(part) = month_part(&before, &previous, word, &next) {
+                dates.push((index as u32 + 1, part));
             }
         }
     }
     dates
 }
 
-fn matches_date(digits: &str, rest: &str, dates: &[(u32, Option<u32>)]) -> bool {
+fn matches_date(digits: &str, rest: &str, dates: &[(u32, MonthPart)]) -> bool {
+    use MonthPart::*;
     let Some(after) = rest.trim_start().strip_prefix('月') else {
         return false;
     };
@@ -151,21 +196,35 @@ fn matches_date(digits: &str, rest: &str, dates: &[(u32, Option<u32>)]) -> bool 
         return false;
     };
     let after = after.trim_start();
-    if after.starts_with(['底', '末']) {
-        return dates.contains(&(month, None));
-    }
-    let Some((day, _)) = after.split_once(['日', '号']) else {
+    // A month-only source cannot justify a day written as 五日 or 初五.
+    let day_text = after.strip_prefix('初').unwrap_or(after).trim_start();
+    if day_text.starts_with(|c| CHINESE_DIGITS.contains(c)) {
         return false;
+    }
+    let part = if after.starts_with(['底', '末']) {
+        End
+    } else if after.starts_with('初') || after.starts_with("上旬") {
+        Early
+    } else if after.starts_with('中') {
+        Mid
+    } else if after.starts_with("下旬") {
+        Late
+    } else if after.starts_with(|c: char| c.is_ascii_digit()) {
+        let suffix = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        let day = &after[..after.len() - suffix.len()];
+        if day.len() > 2 || !suffix.trim_start().starts_with(['日', '号']) {
+            return false;
+        }
+        Day(day.parse().expect("one or two ASCII digits"))
+    } else {
+        Month
     };
-    let day = day.trim_end();
-    day.len() <= 2
-        && day.bytes().all(|b| b.is_ascii_digit())
-        && day.parse().is_ok_and(|d| dates.contains(&(month, Some(d))))
+    dates.contains(&(month, part))
 }
 
 /// Exempt only the translated month at this position. Leave the day and all
 /// other occurrences of the same digits for the ordinary number checks.
-pub(super) fn without_months(text: &str, dates: &[(u32, Option<u32>)]) -> String {
+pub(super) fn without_months(text: &str, dates: &[(u32, MonthPart)]) -> String {
     let text = ascii_digits(text);
     let mut kept = String::new();
     let mut rest = text.as_str();
@@ -243,12 +302,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn english_dates_require_a_day_or_month_end() {
+    fn english_dates_require_context() {
         assert_eq!(
             english_dates("before March 15, or Sept 3rd"),
-            [(3, Some(15)), (9, Some(3))]
+            [(3, MonthPart::Day(15)), (9, MonthPart::Day(3))]
         );
-        assert_eq!(english_dates("end of APRIL; dec."), [(4, None)]);
+        assert_eq!(english_dates("end of APRIL; dec."), [(4, MonthPart::End)]);
         // Parts of other words are not months.
         assert!(english_dates("marketing, decent, octopus, junk, we may ship").is_empty());
     }
@@ -256,7 +315,7 @@ mod tests {
     #[test]
     fn only_matching_date_months_are_dropped() {
         assert_eq!(
-            without_months("3月15日前, 共3件", &[(3, Some(15))]),
+            without_months("3月15日前, 共3件", &[(3, MonthPart::Day(15))]),
             "月15日前, 共3件"
         );
         let dates = english_dates("March 15 or end of April");
