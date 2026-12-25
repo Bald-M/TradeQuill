@@ -110,47 +110,76 @@ const MONTHS: [&[&str]; 12] = [
     &["december", "dec"],
 ];
 
-/// Month numbers whose English name appears as a whole word: "before March 15" gives 3.
-pub(super) fn english_months(text: &str) -> Vec<u32> {
-    let words: Vec<String> = text
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    (1..=12)
-        .filter(|&m| {
-            MONTHS[m as usize - 1]
-                .iter()
-                .any(|name| words.iter().any(|w| w == name))
+/// Only the two English date forms used by conversation analysis.
+/// None denotes "end of April", not a wildcard for any day in April.
+pub(super) fn english_dates(text: &str) -> Vec<(u32, Option<u32>)> {
+    let text = ascii_digits(text).to_ascii_lowercase();
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| {
+                c.is_ascii_punctuation() && !matches!(c, '$' | '%' | '-' | '+')
+            })
         })
-        .collect()
+        .collect();
+    let mut dates = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        let Some(index) = MONTHS.iter().position(|names| names.contains(word)) else {
+            continue;
+        };
+        let month = index as u32 + 1;
+        if i >= 2 && words[i - 2..i] == ["end", "of"] {
+            dates.push((month, None));
+        } else if let Some(next) = words.get(i + 1) {
+            let digits = ["st", "nd", "rd", "th"]
+                .iter()
+                .find_map(|suffix| next.strip_suffix(suffix))
+                .unwrap_or(next);
+            if let Ok(day @ 1..=31) = digits.parse::<u32>() {
+                dates.push((month, Some(day)));
+            }
+        }
+    }
+    dates
 }
 
-/// Drops the digits of "N月" when month N is in `months`, so a translated date
-/// ("3月15日" for "March 15") is not read as the number 3. Other numbers stay.
-pub(super) fn without_months(text: &str, months: &[u32]) -> String {
-    let text = ascii_digits(text);
-    let chars: Vec<char> = text.chars().collect();
-    let mut kept = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let end = (i..chars.len())
-            .find(|&k| !chars[k].is_ascii_digit())
-            .unwrap_or(chars.len());
-        if end == i {
-            kept.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let digits: String = chars[i..end].iter().collect();
-        let attached = i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '.');
-        let month = !attached
-            && chars.get(end) == Some(&'月')
-            && digits.parse().is_ok_and(|m: u32| months.contains(&m));
-        if !month {
-            kept.push_str(&digits);
-        }
-        i = end;
+fn matches_date(digits: &str, rest: &str, dates: &[(u32, Option<u32>)]) -> bool {
+    let Some(after) = rest.trim_start().strip_prefix('月') else {
+        return false;
+    };
+    let Ok(month) = digits.parse() else {
+        return false;
+    };
+    let after = after.trim_start();
+    if after.starts_with(['底', '末']) {
+        return dates.contains(&(month, None));
     }
+    let Some((day, _)) = after.split_once(['日', '号']) else {
+        return false;
+    };
+    let day = day.trim_end();
+    day.len() <= 2
+        && day.bytes().all(|b| b.is_ascii_digit())
+        && day.parse().is_ok_and(|d| dates.contains(&(month, Some(d))))
+}
+
+/// Exempt only the translated month at this position. Leave the day and all
+/// other occurrences of the same digits for the ordinary number checks.
+pub(super) fn without_months(text: &str, dates: &[(u32, Option<u32>)]) -> String {
+    let text = ascii_digits(text);
+    let mut kept = String::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, number) = rest.split_at(start);
+        kept.push_str(before);
+        rest = number.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &number[..number.len() - rest.len()];
+        let attached = before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '.');
+        if attached || digits.len() > 2 || !matches_date(digits, rest, dates) {
+            kept.push_str(digits);
+        }
+    }
+    kept.push_str(rest);
     kept
 }
 
@@ -214,19 +243,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn english_months_are_whole_words() {
-        assert_eq!(english_months("before March 15, or Sept 3rd"), [3, 9]);
-        assert_eq!(english_months("end of APRIL; dec."), [4, 12]);
+    fn english_dates_require_a_day_or_month_end() {
+        assert_eq!(
+            english_dates("before March 15, or Sept 3rd"),
+            [(3, Some(15)), (9, Some(3))]
+        );
+        assert_eq!(english_dates("end of APRIL; dec."), [(4, None)]);
         // Parts of other words are not months.
-        assert!(english_months("marketing, decent, octopus, junk").is_empty());
+        assert!(english_dates("marketing, decent, octopus, junk, we may ship").is_empty());
     }
 
     #[test]
-    fn only_named_months_are_dropped() {
-        assert_eq!(without_months("3月15日前, 共3件", &[3]), "月15日前, 共3件");
-        assert_eq!(without_months("13月", &[3]), "13月");
-        assert_eq!(without_months("A3月", &[3]), "A3月");
-        assert_eq!(without_months("3个月", &[3]), "3个月");
-        assert_eq!(without_months("4月", &[3]), "4月");
+    fn only_matching_date_months_are_dropped() {
+        assert_eq!(
+            without_months("3月15日前, 共3件", &[(3, Some(15))]),
+            "月15日前, 共3件"
+        );
+        let dates = english_dates("March 15 or end of April");
+        assert_eq!(
+            without_months("３ 月 15 日、4月末", &dates),
+            " 月 15 日、月末"
+        );
+        for text in [
+            "13月15日",
+            "A3月15日",
+            "3个月",
+            "4月15日",
+            "3月底",
+            "3.3月15日",
+        ] {
+            assert_eq!(without_months(text, &dates), text);
+        }
     }
 }

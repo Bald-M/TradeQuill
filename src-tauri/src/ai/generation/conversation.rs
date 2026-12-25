@@ -6,7 +6,7 @@
 //! was sent, and the platform itself lists product, quantity, delivery and budget as
 //! unknown when they were not confirmed. Nothing is saved.
 
-use super::checks::{chinese_quantities, english_months, numbers, without_months};
+use super::checks::{chinese_quantities, english_dates, numbers, without_months};
 use super::*;
 use rusqlite::OptionalExtension;
 use std::path::PathBuf;
@@ -227,14 +227,14 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
             .unwrap_or_default()
     );
     let known = numbers(&sent);
-    // An English month in the material may come back as "N月" in Chinese.
-    let sent_months = english_months(&sent);
+    // Match translated dates against the material, then against each condition’s own quote.
+    let sent_dates = english_dates(&sent);
     let checked = |value: &str| -> Result<String, String> {
         let value = one_line(value);
         if value.is_empty() || value.chars().count() > MAX_TEXT {
             return Err(error.to_string());
         }
-        if let Some(n) = numbers(&without_months(&value, &sent_months))
+        if let Some(n) = numbers(&without_months(&value, &sent_dates))
             .into_iter()
             .find(|n| !known.contains(n))
         {
@@ -289,7 +289,7 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
         // A condition stands on its own quote: its numbers come from there, and a
         // quantity or price needs one, so notes or other lines cannot confirm it.
         let in_quote = numbers(&quote);
-        let stated = numbers(&without_months(&text, &english_months(&quote)));
+        let stated = numbers(&without_months(&text, &english_dates(&quote)));
         let unsupported = stated
             .iter()
             .find(|&n| !in_quote.contains(n))

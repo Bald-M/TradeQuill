@@ -301,3 +301,64 @@ Buyer: Our target price is USD 4.20 per piece.";
         );
     }
 }
+
+#[test]
+fn translated_dates_require_matching_context_and_never_supply_amounts() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let dialogue = "We may order 200 pcs. Deliver by March 15 or April 20.";
+    let ctx = prepare(dir.path().into(), &input(dialogue)).unwrap();
+    let analyze = |question: &str| {
+        parse(
+            &p,
+            &ctx,
+            &reply(&serde_json::json!({
+                "needs":[],
+                "confirmed":[{"kind":"delivery","text":"3月15日前交货","quote":"March 15"}],
+                "unknowns":[], "questions":[question]
+            })),
+        )
+    };
+    assert!(analyze("3月15日交付 200 件？").is_ok());
+    assert!(analyze("4 月 20 日交付 200 件？").is_ok());
+    for question in [
+        "3月15日交付 3 件？",
+        "3月15日预算 3 元？",
+        "3月15日单价 USD 3.50？",
+        "3月15日单价 USD 3？",
+        "3月15日交付 50000 件？",
+        "3月15日预算 50000.50 元？",
+        "5月15日交付？",
+        "3月20日交付？",
+        "3月15件？",
+    ] {
+        assert!(analyze(question).is_err(), "{question}");
+    }
+}
+
+#[test]
+#[ignore = "sends the synthetic #156 dialogue to the configured model"]
+fn issue156_live_conversation() -> Result<(), String> {
+    let dir =
+        PathBuf::from(std::env::var_os("TRADEQUILL_DATA_DIR").expect("set TRADEQUILL_DATA_DIR"));
+    let expected = load_settings(&dir)?;
+    let dialogue = "Buyer: Hi, we are looking for 500ml stainless steel vacuum flasks with our logo printed.\n\
+Me: Sure, what quantity do you need?\n\
+Buyer: 3000 pcs for the first order. We need them delivered to Hamburg before March 15.\n\
+Buyer: Our target price is USD 4.20 per piece, FOB Ningbo.";
+    let preview = tauri::async_runtime::block_on(run(&AiRuntime::default(), async {
+        let context = prepare(dir.clone(), &input(dialogue))?;
+        let plan = super::super::plan(&dir, &KeyringStore, &expected)?;
+        Ok((plan, context))
+    }))?;
+    let meta = preview.generation;
+    let compact = preview.body.split_whitespace().collect::<String>();
+    println!(
+        "{} {:?} {} tokens in/out {:?}/{:?}",
+        meta.generated_at, meta.provider, meta.model, meta.input_tokens, meta.output_tokens
+    );
+    for detail in ["3月15日", "March15", "3000", "4.20"] {
+        assert!(compact.contains(detail), "missing {detail} in preview");
+    }
+    Ok(())
+}
