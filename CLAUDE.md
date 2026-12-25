@@ -116,3 +116,19 @@ TradeQuill 是本地优先的外贸桌面应用（Tauri 2 + React 19 + Rust + SQ
 - "某地卖家慎入"之类的地域标签：不作为规则，用销量集中度、价格分布、评论门槛判断。
 - 伪造或抬高发票货值来提高 FBA 赔付：严重违规。
 - 断货时用自发货高价占位、找服务商赶跟卖：属于社区做法，执行前确认不违规。
+
+## 7. 本项目补充
+
+- 涉及数据库设计或修改时，必须阅读 `docs/rules/database-rules.md` 并遵守；涉及接口（Tauri IPC 命令、MCP 工具、团队服务器 API）设计或修改时，必须阅读 `docs/rules/api-rules.md` 并遵守。两份文件按模板原样保留，在本项目的适用范围以下面几条为准。
+- 接口分两类：
+  - Tauri IPC 命令（前端与 Rust 之间）和本机 MCP 工具（#76，服务只监听 `127.0.0.1`，Streamable HTTP）：`api-rules.md` 只排除针对 HTTP 资源接口的条目，即资源路径与 HTTP 方法语义（第 2 节第 1–4 条）和 HTTP 状态码（第 4 节第 5 条，第 5 节第 1、5 条）；"成功与失败不得混淆"的意图改由 IPC 命令的返回结果和 MCP 工具结果的错误标记体现。其余条目照常执行。
+  - 团队服务器 API（#71，`docs/amazon-ops/技术方案.md` 第 5.3 节：极空间 NAS 上 Docker 运行的 Rust + axum HTTP 服务）：适用 `api-rules.md` 全部条目。
+  - 统一响应结构和业务错误码（第 4 节第 1 条、第 5 节第 2 条）只要求新增和修改的接口执行；存量接口不在本次范围内，另开 Issue 改造。
+- 数据库：`database-rules.md` 适用于本机 SQLite 和团队服务器上的 SQLite（技术方案第 5.3 节：只由 API 进程打开 NAS 本地盘上的库文件）。与 SQLite 能力不符的条目按 SQLite 实际能力执行，SQLite 没有定点数和专门的日期时间类型，按下面两条存储。
+- 金额，一律不得用 `REAL` 或其他浮点：
+  - 原有的客户、报价、订单模块用整数定点计算（`src-tauri/src/storage/commerce/money.rs`）：金额按币种小数位（JPY 0 位，其余 2 位），单价 4 位、数量 3 位、汇率 6 位；`data` JSON 里存对应位数的十进制字符串，币种在报价字段 `currency` 里。例外：`quote_records.amount_minor` 是历史字段，所有币种（含 JPY）都按百分之一存。
+  - 亚马逊运营模块按技术方案第 4.2 节用 `rust_decimal`，以十进制字符串存为 `TEXT`（如 `ops_metrics.value`、`ops_params.value`），并带币种：`ops_metrics` 的币种存在 `unit` 字段（如 `USD`）；`ops_params` 没有币种字段，币种写在参数键名后缀里（如 `_usd`、`_cny`）。
+- 时间：
+  - 带时刻的字段（`*_at`）存 UTC ISO 8601。各模块的 UTC 文本格式不一样：有的以 `Z` 结尾（如 `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`、RFC 3339 毫秒加 `Z`），有的以 `+00:00` 结尾（`to_rfc3339()`）。跨模块按文本比较或排序时间不可靠，要先解析成时间再比。
+  - 例外：`follow_up_tasks.due_at` 存用户输入的本地时间 `YYYY-MM-DDTHH:MM`，不带时区，也不换算成 UTC。
+  - 只有日期、没有时刻的字段（如 `*_on`、`local_date`、生效期 `effective_from`/`effective_to`、参数快照日期 `as_of`）存本地日期 `YYYY-MM-DD`，不做时区换算。
