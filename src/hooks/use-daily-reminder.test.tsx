@@ -26,7 +26,8 @@ vi.mock("@/lib/business", async (importOriginal) => {
   };
 });
 
-const mockedInvoke = vi.mocked(invoke);
+const mockedInvoke = vi.fn<() => Promise<void>>();
+const setting = vi.fn<() => Promise<string>>();
 const mockedPermission = vi.mocked(isPermissionGranted);
 const mockedRequestPermission = vi.mocked(requestPermission);
 const mockedSendNotification = vi.mocked(sendNotification);
@@ -46,6 +47,12 @@ const focusWindow = () =>
 describe("useDailyReminder", () => {
   beforeEach(() => {
     mockedInvoke.mockReset();
+    setting.mockReset().mockResolvedValue("enabled");
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "reminder_notification_setting") return setting();
+      if (command === "plugin:notification|notify") return mockedInvoke();
+      throw new Error(command);
+    });
     mockedPermission.mockReset();
     mockedRequestPermission.mockReset();
     mockedSendNotification.mockReset();
@@ -59,6 +66,73 @@ describe("useDailyReminder", () => {
       overdue: 0,
     });
     mockedMarkReminderSent.mockResolvedValue();
+  });
+
+  it("blocks a disabled system notification and retries after settings change", async () => {
+    setting.mockResolvedValue("disabled");
+    const { result } = renderHook(() => useDailyReminder(true));
+    await waitFor(() => expect(result.current).toContain("系统通知已关闭"));
+    expect(result.current).toContain("系统设置");
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    expect(mockedMarkReminderSent).not.toHaveBeenCalled();
+    setting.mockResolvedValue("enabled");
+    await focusWindow();
+    expect(result.current).toContain("已提交今日提醒");
+    expect(result.current).not.toContain("已关闭");
+    expect(mockedInvoke).toHaveBeenCalledOnce();
+    expect(mockedMarkReminderSent).toHaveBeenCalledOnce();
+  });
+
+  it("keeps guidance without due tasks and after submission if settings are unavailable", async () => {
+    setting.mockRejectedValue(new Error("unavailable"));
+    mockedGetDueReminder.mockResolvedValueOnce(null);
+    const { result } = renderHook(() => useDailyReminder(true));
+    await waitFor(() =>
+      expect(result.current).toContain(
+        "系统通知可能被关闭，请以应用内待办为准",
+      ),
+    );
+    expect(result.current).toContain("设置 → 系统 → 通知");
+    await focusWindow();
+    expect(mockedInvoke).toHaveBeenCalledOnce();
+    expect(result.current).toContain("已提交今日提醒");
+    expect(result.current).toContain("系统通知可能被关闭");
+    setting.mockResolvedValue("disabled");
+    await focusWindow();
+    expect(result.current).toContain("系统通知已关闭");
+    expect(mockedInvoke).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a late settings response after a workspace replacement", async () => {
+    let resolve!: (value: string) => void;
+    setting.mockReturnValueOnce(
+      new Promise<string>((done) => {
+        resolve = done;
+      }),
+    );
+    mockedGetDueReminder.mockResolvedValue(null);
+    const { result, rerender } = renderHook(
+      (version) => useDailyReminder(true, version),
+      { initialProps: 0 },
+    );
+    await waitFor(() => expect(setting).toHaveBeenCalledOnce());
+    rerender(1);
+    await waitFor(() => expect(mockedGetDueReminder).toHaveBeenCalledOnce());
+    await act(async () => resolve("disabled"));
+    expect(result.current).toBe("");
+    expect(mockedGetDueReminder).toHaveBeenCalledOnce();
+  });
+
+  it("retries only the record even if notifications have since been disabled", async () => {
+    mockedMarkReminderSent.mockRejectedValueOnce(new Error("disk full"));
+    const { result } = renderHook(() => useDailyReminder(true));
+    await waitFor(() => expect(result.current).toContain("disk full"));
+    setting.mockResolvedValue("disabled");
+    await focusWindow();
+    expect(result.current).toContain("已补记");
+    expect(result.current).toContain("系统通知已关闭");
+    expect(mockedInvoke).toHaveBeenCalledOnce();
+    expect(mockedMarkReminderSent).toHaveBeenCalledTimes(2);
   });
 
   it("does not mark a reminder sent while native delivery is pending", async () => {
@@ -93,7 +167,7 @@ describe("useDailyReminder", () => {
     const { result, unmount } = renderHook(() => useDailyReminder(true));
 
     await waitFor(() => expect(mockedMarkReminderSent).toHaveBeenCalledOnce());
-    expect(result.current).toContain("已发送今日提醒");
+    expect(result.current).toContain("已提交今日提醒");
     unmount();
   });
 
@@ -115,7 +189,7 @@ describe("useDailyReminder", () => {
       ({ version }) => useDailyReminder(true, version),
       { initialProps: { version: 0 } },
     );
-    await waitFor(() => expect(result.current).toContain("已发送今日提醒"));
+    await waitFor(() => expect(result.current).toContain("已提交今日提醒"));
     mockedGetDueReminder.mockResolvedValue(null);
     rerender({ version: 1 });
     await waitFor(() => expect(mockedGetDueReminder).toHaveBeenCalledTimes(2));
@@ -153,7 +227,7 @@ describe("useDailyReminder", () => {
 
     await waitFor(() => expect(mockedMarkReminderSent).toHaveBeenCalledOnce());
     expect(mockedInvoke).toHaveBeenCalledOnce();
-    expect(result.current).toContain("已发送今日提醒");
+    expect(result.current).toContain("已提交今日提醒");
     unmount();
   });
 
@@ -172,7 +246,7 @@ describe("useDailyReminder", () => {
 
     await waitFor(() => expect(mockedMarkReminderSent).toHaveBeenCalledOnce());
     expect(mockedInvoke).toHaveBeenCalledTimes(2);
-    expect(result.current).toContain("已发送今日提醒");
+    expect(result.current).toContain("已提交今日提醒");
     unmount();
   });
 

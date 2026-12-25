@@ -69,3 +69,11 @@ strip = true
 name = "pdf_process"
 path = "tests/pdf_process.rs"
 harness = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSBundle", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationSettings"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["UI_Notifications"] }
