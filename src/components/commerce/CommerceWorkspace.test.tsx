@@ -353,6 +353,83 @@ describe("review regressions", () => {
     expect(props.business.quotes[0]).toEqual(legacy);
   });
 
+  function renderReports() {
+    vi.mocked(getOrderReport).mockResolvedValue({
+      from: "2026-10-01",
+      through: "2026-10-04",
+      includedCount: 0,
+      incompleteCount: 0,
+      missingRateCount: 0,
+      currencies: [],
+      orders: [],
+    });
+    render(
+      <CommerceWorkspace
+        snapshot={snapshot}
+        business={business}
+        refresh={vi.fn()}
+        route={{ kind: "reports" }}
+        navigate={vi.fn()}
+      />,
+    );
+    return screen.getByRole("button", { name: "快速选择月份" });
+  }
+
+  it.each([
+    ["2024", 2, 29],
+    ["1900", 2, 28],
+    ["0096", 2, 29],
+    ["2026", 4, 30],
+    ["9999", 12, 31],
+  ] as const)(
+    "applies the exact inclusive range for %s-%i only on submit",
+    async (year, month, end) => {
+      const user = userEvent.setup();
+      const trigger = renderReports();
+      trigger.focus();
+      await user.keyboard("{Enter}");
+      const input = screen.getByLabelText("年份");
+      expect(input).toHaveFocus();
+      await user.clear(input);
+      await user.keyboard(year + "{Tab}".repeat(month) + "{Enter}");
+      const value = year + "-" + String(month).padStart(2, "0");
+      expect(trigger).toHaveTextContent(value);
+      expect(screen.getByLabelText("开始日期（含）*")).toHaveValue(
+        value + "-01",
+      );
+      expect(screen.getByLabelText("结束日期（含）*")).toHaveValue(
+        value + "-" + end,
+      );
+      expect(getOrderReport).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "应用统计范围" }));
+      expect(getOrderReport).toHaveBeenLastCalledWith({
+        from: value + "-01",
+        through: value + "-" + end,
+        customerId: null,
+      });
+    },
+  );
+
+  it("rejects invalid years, cancels with Escape and clears without querying", async () => {
+    const user = userEvent.setup();
+    const trigger = renderReports();
+    const before = trigger.textContent;
+    await user.click(trigger);
+    const input = screen.getByLabelText("年份");
+    await user.clear(input);
+    await user.keyboard("0000");
+    expect(screen.getByRole("alert")).toHaveTextContent("0001");
+    expect(screen.getByRole("button", { name: "2 月" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(trigger.textContent).toBe(before);
+    await user.click(screen.getByRole("button", { name: "清空月份" }));
+    expect(screen.getByLabelText("开始日期（含）*")).toHaveValue("");
+    expect(screen.getByLabelText("结束日期（含）*")).toHaveValue("");
+    expect(getOrderReport).toHaveBeenCalledTimes(1);
+  });
+
   it("shows report loading until IPC completes without displaying stale totals", async () => {
     let resolve!: (value: OrderReport) => void;
     vi.mocked(getOrderReport).mockReturnValue(

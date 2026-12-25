@@ -1,4 +1,7 @@
-import { SelectInput } from "./Shared";
+import { Dialog } from "radix-ui";
+import { CalendarDays } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import { calendarDate, daysInMonth, isDateValue } from "@/lib/date-input";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,7 +13,130 @@ import {
   type ReportFilter,
   type ReportTotals,
 } from "@/lib/commerce";
-import { Empty, ErrorMessage, Field, TextField, messageOf } from "./Shared";
+import {
+  Empty,
+  ErrorMessage,
+  Field,
+  SelectInput,
+  TextField,
+  messageOf,
+} from "./Shared";
+
+function ReportMonth({
+  from,
+  through,
+  onChange,
+}: {
+  from: string;
+  through: string;
+  onChange: (from: string, through: string) => void;
+}) {
+  const value = isDateValue(from) ? from.slice(0, 7) : "";
+  const [year, setYear] = useState("");
+  const valid = /^\d{4}$/.test(year) && year !== "0000";
+
+  return (
+    <Field label="快速选择月份">
+      {(id) => (
+        <div className="flex items-center gap-1.5">
+          <Dialog.Root
+            onOpenChange={(open) => {
+              if (open) setYear((value || localDateValue()).slice(0, 4));
+            }}
+          >
+            <Dialog.Trigger asChild>
+              <Button
+                id={id}
+                type="button"
+                variant="outline"
+                className="h-10 min-w-0 flex-1 justify-between"
+              >
+                {value || "选择月份"}
+                <CalendarDays aria-hidden="true" />
+              </Button>
+            </Dialog.Trigger>
+            <Dialog.Portal>
+              <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40" />
+              <Dialog.Content className="fixed top-1/2 left-1/2 z-50 max-h-[calc(100dvh-2rem)] w-80 max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 space-y-3 overflow-y-auto rounded-xl border bg-background p-4 text-foreground shadow-lg">
+                <Dialog.Title className="font-semibold">
+                  快速选择月份
+                </Dialog.Title>
+                <Dialog.Description className="text-sm text-muted-foreground">
+                  选择月份后填入当月的开始和结束日期。
+                </Dialog.Description>
+                <Field label="年份">
+                  {(yearId) => (
+                    <Input
+                      id={yearId}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      value={year}
+                      aria-invalid={!valid}
+                      aria-describedby={valid ? undefined : id + "-error"}
+                      onChange={(event) => setYear(event.target.value)}
+                    />
+                  )}
+                </Field>
+                {!valid && (
+                  <p
+                    role="alert"
+                    id={id + "-error"}
+                    className="text-sm text-destructive"
+                  >
+                    请输入 0001 至 9999 的四位年份。
+                  </p>
+                )}
+                <div className="grid grid-cols-3 gap-2">
+                  {Array.from({ length: 12 }, (_, index) => {
+                    const month = index + 1;
+                    const first = calendarDate(Number(year), month, 1);
+                    return (
+                      <Dialog.Close key={month} asChild>
+                        <Button
+                          type="button"
+                          disabled={!valid}
+                          variant={
+                            first.slice(0, 7) === value ? "default" : "outline"
+                          }
+                          onClick={() =>
+                            onChange(
+                              first,
+                              calendarDate(
+                                Number(year),
+                                month,
+                                daysInMonth(Number(year), month),
+                              ),
+                            )
+                          }
+                        >
+                          {month} 月
+                        </Button>
+                      </Dialog.Close>
+                    );
+                  })}
+                </div>
+                <Dialog.Close asChild>
+                  <Button type="button" variant="ghost">
+                    取消
+                  </Button>
+                </Dialog.Close>
+              </Dialog.Content>
+            </Dialog.Portal>
+          </Dialog.Root>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!from && !through}
+            aria-label="清空月份"
+            onClick={() => onChange("", "")}
+          >
+            清空
+          </Button>
+        </div>
+      )}
+    </Field>
+  );
+}
 
 function Totals({
   title,
@@ -149,19 +275,10 @@ export function Reports({
               />
             )}
           </Field>
-          <TextField
-            label="快速选择月份"
-            type="month"
-            value={form.from.slice(0, 7)}
-            onChange={(value) => {
-              if (!/^\d{4}-\d{2}$/.test(value)) return;
-              const [year, month] = value.split("-").map(Number);
-              setForm({
-                ...form,
-                from: `${value}-01`,
-                through: localDateValue(new Date(year, month, 0)),
-              });
-            }}
+          <ReportMonth
+            from={form.from}
+            through={form.through}
+            onChange={(from, through) => setForm({ ...form, from, through })}
           />
         </div>
         <Button type="submit">应用统计范围</Button>
