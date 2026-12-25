@@ -53,6 +53,8 @@
 - 关闭并重新打开 `.app` 后，客户、询盘、报价、样品和已完成任务均保留；设置页显示隔离数据目录和 schema 版本 2。
 - 在浅色和深色主题、1280×820 和最小窗口 900×600 下检查客户与全局业务界面，无横向溢出；键盘 Tab 焦点可见。
 
+- 本次未验证：Windows 实机运行与安装包安装。
+
 ### 后续跟进提醒验收（#35、#133）
 
 - [PR #102](https://github.com/Bald-M/TradeQuill/pull/102) 的提交 `1c1409c2cda50327ceeffdd75aba03e7116a141d` 在 macOS Apple Silicon（Darwin 24.2.0）用 `pnpm tauri build --debug --bundles app` 构建隔离包 `com.tradequill.reminder-test`。启动后收到通知并写入每日记录。SQLite 触发器阻止记录时再次收到通知，移除触发器后隐藏再恢复窗口只补记。用户确认共收到两条。拒绝、临时发送失败和跨日当时仅有单元测试。

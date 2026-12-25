@@ -86,6 +86,27 @@ function taskToggle(content: string, index = 0) {
 }
 
 describe("FollowUpWorkspace", () => {
+  it("shows quiet guidance and the submission result on separate lines", () => {
+    render(
+      <FollowUpWorkspace
+        snapshot={snapshot}
+        refresh={vi.fn()}
+        reminderMessage="已提交今日提醒"
+        reminderGuidance="系统通知可能被关闭"
+        openCustomers={vi.fn()}
+      />,
+    );
+    const status = within(screen.getByRole("status"));
+    expect(status.getByText("系统通知可能被关闭")).toHaveClass(
+      "text-xs",
+      "text-muted-foreground",
+    );
+    expect(status.getByText("已提交今日提醒").tagName).toBe("P");
+    expect(screen.getAllByText("Cross-day follow-up").length).toBeGreaterThan(
+      0,
+    );
+  });
+
   it("reclassifies tasks when an open app crosses the local date boundary", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 8, 27, 23, 59));

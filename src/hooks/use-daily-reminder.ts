@@ -15,12 +15,16 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-const settingsGuide =
-  "请在 macOS「系统设置 → 通知」或 Windows「设置 → 系统 → 通知」中查看 TradeQuill。";
+function settingsGuide() {
+  if (navigator.userAgent.includes("Windows"))
+    return "请打开 Windows「设置 → 系统 → 通知」，查看 TradeQuill。";
+  if (navigator.userAgent.includes("Macintosh"))
+    return "请打开 macOS「系统设置 → 通知」，查看 TradeQuill。";
+  return "请在系统设置中查看 TradeQuill 的通知权限。";
+}
 
 export function useDailyReminder(enabled: boolean, workspaceVersion = 0) {
   const [message, setMessage] = useState("");
-
   const [guidance, setGuidance] = useState("");
 
   useEffect(() => {
@@ -69,7 +73,7 @@ export function useDailyReminder(enabled: boolean, workspaceVersion = 0) {
             ? ""
             : (setting === "disabled"
                 ? "系统通知已关闭，请以应用内待办为准。"
-                : "系统通知可能被关闭，请以应用内待办为准。") + settingsGuide,
+                : "系统通知可能被关闭，请以应用内待办为准。") + settingsGuide(),
         );
         if (completedDate === date) return;
         if (submittedDate === date) {
@@ -77,7 +81,11 @@ export function useDailyReminder(enabled: boolean, workspaceVersion = 0) {
           if (active) setMessage("今日提醒已补记，不会重复发送。");
           return;
         }
-        if (setting === "disabled") return;
+        if (setting === "disabled") {
+          setMessage("已暂停提交，允许通知后将在下次检查时补发到期提醒。");
+          return;
+        }
+        setMessage("");
         const reminder = await getDueReminder(date, localDateTimeValue(now));
         if (!active || !reminder) return;
         let granted = await isPermissionGranted();
@@ -131,5 +139,5 @@ export function useDailyReminder(enabled: boolean, workspaceVersion = 0) {
     };
   }, [enabled, workspaceVersion]);
 
-  return [guidance, message].filter(Boolean).join(" ");
+  return { guidance, message };
 }

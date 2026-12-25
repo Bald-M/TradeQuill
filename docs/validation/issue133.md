@@ -8,6 +8,12 @@
 - Windows 使用与插件相同的 [CreateToastNotifierWithId](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotificationmanager.createtoastnotifier) 和 [Setting](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotifier.setting)。[应用、用户、策略或清单限制](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.notificationsetting)均视为不可用。正式标识为 `com.tradequill.desktop`。[MSI](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.5/crates/tauri-bundler/src/bundle/windows/msi/main.wxs#L205) 和 [NSIS](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.5/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi#L949-L952) 通过开始菜单快捷方式设置 AppUserModelID。[Tauri 要求安装后验证](https://v2.tauri.app/plugin/notification/)。开发态、直接运行 target/debug 或 target/release 下的程序、查询失败时均保留说明。
 - 权限随启动、窗口聚焦、恢复可见和原有定时检查刷新。明确关闭时不提交新通知，已提交但未记账的仍只补记。无法确认时按原逻辑尝试提交并去重，系统静默丢弃时仍可能有记录。
 
+## 桌面查询与最低系统版本
+
+`reminder_notification_setting` 是只读 Tauri IPC，不接受前端参数。返回固定字符串枚举 `enabled`（明确允许）、`disabled`（明确关闭或受限）、`unknown`（无法确认，包含系统查询异常）。IPC 调用本身失败时前端也按未知处理。只有前两种状态表示确认过系统设置。关闭时用暂停提交的说明替换先前的发送重试提示，补记不受影响。
+
+[Tauri 配置](https://v2.tauri.app/reference/config/#minimumsystemversion)默认 10.13。SDK 15.2 头文件中 UNUserNotificationCenter 和 UNNotificationSettings 从 macOS 10.14 可用。现将 `bundle.macOS.minimumSystemVersion` 设为字符串 `10.14`，与框架要求一致。用 `plutil` 检查隔离包的 LSMinimumSystemVersion 为 10.14，`otool -L` 确认链接 UserNotifications，`xcrun vtool -show-build` 显示 arm64 最低 11.0，符合 [Rust 架构要求](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html)。未验证 Intel 构建和 macOS 10.14 实机。
+
 ## macOS 本次实测
 
 2026-12-25，macOS 15.2（24C2101）Apple Silicon。实现提交 `722918e9ef4f07a3be26a5fbe680f3bc0baf6d52`。本地运行 `pnpm tauri build --debug --bundles app`，以配置覆盖生成独立标识 `com.tradequill.qa133.run1798209515` 的 TradeQuill133.app，核对 Info.plist 后从包内启动。只在临时构建副本加入页面采集脚本，进入业务管理，读取原生权限 IPC、页面状态文字与测试任务是否出现。未模拟 IPC，未访问正式数据库。
@@ -22,11 +28,11 @@
 
 ## 界面检查
 
-Chrome 模拟 IPC，虚构数据。1280 × 820 和 900 × 600 下检查 Tab 焦点、页面宽度与待办内容。截图仅验证页面表现。
+Chrome 模拟 IPC，虚构数据。权限未知且提交成功时，说明和结果分两行，说明只含本平台路径。按浏览器计算样式采样，次要文字对比度浅色 4.54:1、深色 6.87:1。1280 × 820 和 900 × 600 下检查 Tab 焦点、页面宽度与待办内容。截图仅验证页面表现。
 
-[关闭（浅色）](issue133/disabled-light.png) · [未知（深色）](issue133/unknown-dark.png) · [提交成功](issue133/enabled-dark.png) · [发送异常](issue133/error-light.png) · [空状态](issue133/empty-dark.png) · [加载中](issue133/loading-light.png)
+[关闭（浅色）](issue133/disabled-light.png) · [未知（浅色）](issue133/unknown-light.png) · [未知（深色）](issue133/unknown-dark.png) · [提交成功](issue133/enabled-dark.png) · [发送异常](issue133/error-light.png) · [空状态](issue133/empty-dark.png) · [加载中](issue133/loading-light.png)
 
-## Windows x64 安装包复测（未执行）
+## Windows x64 安装包复测（未执行，v0.1.0 发版时补测）
 
 用全新测试账户安装对应 PR 提交的 MSI 或 NSIS，记录 Actions run、文件名、SHA、系统版本和开始菜单快捷方式标识。仅使用隔离的测试库。确认勿扰关闭，从开始菜单启动，先让应用出现在通知设置中。每项使用独立的未记账测试日或全新测试环境。
 
