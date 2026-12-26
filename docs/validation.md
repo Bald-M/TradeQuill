@@ -4,7 +4,7 @@
 
 本页按阶段保留历史证据。开头的框架结果与待办对应最初框架版本；后续功能以各 Issue 节注明的候选版本和实际平台为准。完整备份恢复的最终候选及安装包结果见下方 #40 节。
 
-增量记录：[Issue #17 当前关闭证据与线索输入保护](validation/issue17.md)及 [2026-12-06 真实模型固定案例](validation/issue17-model.md)（包含竞品模型总结误判修复与复测；Brave 与 Windows 原生验收仍缺）；[Issue #24 本地取材与人工问答草稿](validation/issue24.md)；后续 [可选模型预览](validation/issue24-model.md) 单独记录回环、桌面与真实服务边界。[Issue #25 竞品对比本地人工阶段](validation/issue25.md)与[网页读取整合验收](validation/issue25-page-reading.md)分开记录（不代表真实搜索取证或模型总结的整体验收已完成）。[Issue #21 线索智搜](validation/issue21.md)（未做真实 Brave 搜索；桌面与真实模型只做了部分检查）。[Issue #22 线索评估与转为客户](validation/issue22.md)包含 macOS 合成案例的输入保护、目标筛选与损坏评估恢复；真实搜索和 Windows 桌面仍未验收。[Issue #30 切换页面时保护未保存输入](validation/issue30.md)。[Issue #65 运营界面骨架](validation/issue65.md)（macOS 与 Windows 桌面已验收）。[Issue #19 沟通分析](validation/issue19.md)（Windows 桌面与 DeepSeek 真实模型验收；英文月份日期被拒见 #156）。[Issue #66 选品任务看板](validation/issue66.md)（macOS 与 Windows 桌面已验收，含 2026-12-11 补测）。[Issue #76 外部 Agent 接入](validation/issue76.md)（Windows 和 macOS 的三种客户端均通过独立实例调用 `whoami`，Windows 上已登录的 Claude Code 完成真实模型调用。两端均用真实授权列出了卖家精灵工具）。[Issue #138 AI 对话](validation/issue138.md)（macOS 桌面与 DeepSeek、OpenAI 真实对话已验收，Claude 由用户实测通过；Windows 实机用 DeepSeek 验收）。
+增量记录：[Issue #17 当前关闭证据与线索输入保护](validation/issue17.md)及 [2026-12-06 真实模型固定案例](validation/issue17-model.md)（包含竞品模型总结误判修复与复测；Brave 与 Windows 原生验收仍缺）；[Issue #24 本地取材与人工问答草稿](validation/issue24.md)；后续 [可选模型预览](validation/issue24-model.md) 单独记录回环、桌面与真实服务边界。[Issue #25 竞品对比本地人工阶段](validation/issue25.md)与[网页读取整合验收](validation/issue25-page-reading.md)分开记录（不代表真实搜索取证或模型总结的整体验收已完成）。[Issue #21 线索智搜](validation/issue21.md)（未做真实 Brave 搜索；桌面与真实模型只做了部分检查）。[Issue #22 线索评估与转为客户](validation/issue22.md)包含 macOS 合成案例的输入保护、目标筛选与损坏评估恢复；真实搜索和 Windows 桌面仍未验收。[Issue #30 切换页面时保护未保存输入](validation/issue30.md)。[Issue #65 运营界面骨架](validation/issue65.md)（macOS 与 Windows 桌面已验收）。[Issue #19 沟通分析](validation/issue19.md)（Windows 桌面与 DeepSeek 真实模型验收；英文月份日期的修复见 [#156](validation/issue156.md)）。[Issue #66 选品任务看板](validation/issue66.md)（macOS 与 Windows 桌面已验收，含 2026-12-11 补测）。[Issue #76 外部 Agent 接入](validation/issue76.md)（Windows 和 macOS 的三种客户端均通过独立实例调用 `whoami`，Windows 上已登录的 Claude Code 完成真实模型调用。两端均用真实授权列出了卖家精灵工具）。[Issue #138 AI 对话](validation/issue138.md)（macOS 桌面与 DeepSeek、OpenAI 真实对话已验收，Claude 由用户实测通过；Windows 实机用 DeepSeek 验收）。
 
 核心层计算见 [Issue #60 选品规则合成样例](validation/issue60.md)。#57 的人工对账仍待完成。
 
@@ -58,7 +58,10 @@
 ### 后续跟进提醒验收（#35、#133）
 
 - [PR #102](https://github.com/Bald-M/TradeQuill/pull/102) 的提交 `1c1409c2cda50327ceeffdd75aba03e7116a141d` 在 macOS Apple Silicon（Darwin 24.2.0）用 `pnpm tauri build --debug --bundles app` 构建隔离包 `com.tradequill.reminder-test`。启动后收到通知并写入每日记录。SQLite 触发器阻止记录时再次收到通知，移除触发器后隐藏再恢复窗口只补记。用户确认共收到两条。拒绝、临时发送失败和跨日当时仅有单元测试。
-- #133 在 macOS 15.2 arm64 以 `02265326d7d3` 构建隔离调试包，授权状态未知时仍显示设置指引和待办，同日重启提醒记录保持一行。此次未确认横幅或切换系统开关。见[平台依据、界面截图和复测流程](validation/issue133.md)。Windows 安装包真机未测，待补安装包来源、提交号和结果。
+- #133 在 macOS 15.2 arm64 以 `02265326d7d3` 构建隔离调试包，授权状态未知时仍显示设置指引和待办，同日重启提醒记录保持一行。该轮未确认横幅或切换系统开关。
+- 发版补测在 macOS 15.2 的隔离测试应用中明确拒绝通知，界面显示设置指引和今日待办，未写入当日记录。首次发送报错后可重试，提交成功但写入失败时只补记。同日重启未再次提交。见[测试方法和截图](validation/issue133.md)。
+- Windows 使用[正式版 v0.1.0 的 MSI](https://github.com/Bald-M/TradeQuill/releases/download/v0.1.0/TradeQuill_0.1.0_x64_en-US.msi)，发布提交 `caafe15`，[打包 51971216118](https://github.com/Bald-M/TradeQuill/actions/runs/51971216118)。[交互式桌面实测](https://github.com/Bald-M/TradeQuill/actions/runs/51978594933)中，关掉应用通知后提示暂停，今日待办仍可见。恢复允许后系统收到 1 条，同日聚焦和重启均未重复。记录失败后仅补记。[同提交的调试 MSI](https://github.com/Bald-M/TradeQuill/actions/runs/51971224580)验证首次发送失败后重试成功。
+- [跨日复测](https://github.com/Bald-M/TradeQuill/actions/runs/52009353712)在同一台临时 Windows 桌面切换时区后重启。次日 06:13 无新通知，11:14 新增 1 条，之后重启未重复。系统历史共 2 条，数据库每天各 1 行。见[本地日期和计数](validation/issue133.md#跨日与-0900-门槛)。
 
 ## 产品、报价、订单与经营统计验收（Issue #10，子任务 #11–#16）
 
@@ -681,3 +684,57 @@ Windows/macOS Intel 实机流程、安装包安装、签名及公证未执行；
 - 未从 Release 安装包在 macOS 或 Windows 上实际安装并启动；在已装 0.1.0 的 Windows 上覆盖安装或需先卸载的结果未记录。
 - 安装包未签名、未公证（macOS 仅 ad-hoc 签名）。
 - #133–#137 及 Sprint 2 预览功能的验收不在本次范围。
+
+## v0.1.0 发布与安装（#186）
+
+[发布页](https://github.com/Bald-M/TradeQuill/releases/tag/v0.1.0) · [SHA256SUMS.txt](https://github.com/Bald-M/TradeQuill/releases/download/v0.1.0/SHA256SUMS.txt) · [发版 PR #195](https://github.com/Bald-M/TradeQuill/pull/195)
+
+### 发布提交与构建
+
+GitHub 发布于 2026-12-26 16:37 UTC，日期与变更记录一致。标签 [`v0.1.0`](https://github.com/Bald-M/TradeQuill/tree/v0.1.0) 指向 [`caafe15c09c034761a3f189e89ebaa8355a944cf`](https://github.com/Bald-M/TradeQuill/commit/caafe15c09c034761a3f189e89ebaa8355a944cf)，Git 树与 #195 的审查提交 `ec41c14` 相同。[发版 PR 的检查](https://github.com/Bald-M/TradeQuill/actions/runs/51968098855)与[合入后的主分支检查](https://github.com/Bald-M/TradeQuill/actions/runs/51971161000)均在 macOS 和 Windows 通过。用 `pnpm desktop:build:all --ref v0.1.0` 启动 [Desktop packages 51971216118](https://github.com/Bald-M/TradeQuill/actions/runs/51971216118)，三个构建任务均成功。
+
+公开发布后重新下载以下四份安装包和校验文件。五个文件的字节数和 SHA-256 均与标签构建的本地副本、GitHub 返回的摘要一致。`shasum -a 256 -c SHA256SUMS.txt` 四项通过。
+
+| 目标                | Release 文件                     | SHA-256                                                            |
+| ------------------- | -------------------------------- | ------------------------------------------------------------------ |
+| Windows x64 · MSI   | `TradeQuill_0.1.0_x64_en-US.msi` | `38c25dadd6c7efe1fb5fcfaf809799002f47974c005736e0ad7490737104e19e` |
+| Windows x64 · NSIS  | `TradeQuill_0.1.0_x64-setup.exe` | `0638c74f7eb84e3d3b7210a6ad96b0a01fe67f548533852e2e7726e8694b8683` |
+| macOS Apple Silicon | `TradeQuill_0.1.0_aarch64.dmg`   | `9788e411a8297f2efdf3c72afd47c6ba6ba7917bedc11ba639884a0e963f88b4` |
+| macOS Intel         | `TradeQuill_0.1.0_x64.dmg`       | `e51b76726453a60b4f855d908bfdd772aea8318e810e609402bb6866752cbcf2` |
+
+### 发布前检查
+
+- 经营统计月份（#137）由 [#191](https://github.com/Bald-M/TradeQuill/pull/191) 合入 `cd0315e`。[PR 检查](https://github.com/Bald-M/TradeQuill/actions/runs/51963148958)与[合入后检查](https://github.com/Bald-M/TradeQuill/actions/runs/51966131435)均在双平台通过。macOS 900 × 600 验证浅深色、键盘选择 2024 年 2 月、Escape、清空及重试。
+- 沟通分析日期（#156）由 [#192](https://github.com/Bald-M/TradeQuill/pull/192) 合入 `7ed901a`。[PR 检查](https://github.com/Bald-M/TradeQuill/actions/runs/51964057152)与[合入后检查](https://github.com/Bald-M/TradeQuill/actions/runs/51966437722)均在双平台通过。英文日期及数量、金额的来源核验见[专项记录](validation/issue156.md)。真实模型结果来自此前的复测，发版时未再次请求模型。
+- 系统通知（#133）由 [#194](https://github.com/Bald-M/TradeQuill/pull/194) 合入 `0a6494e`。[PR 检查](https://github.com/Bald-M/TradeQuill/actions/runs/51963220526)与[合入后检查](https://github.com/Bald-M/TradeQuill/actions/runs/51966852542)均在双平台通过。[通知验收](validation/issue133.md)区分正式安装包、隔离故障测试和历史结果。
+- 提交 `ec41c14` 在 macOS 15.2 arm64 通过 12 处版本一致性检查、格式与类型检查、生产构建、356 项前端测试、Rust 格式与 Clippy、392 项 Rust 测试、PDF 子进程测试和 `pnpm tauri build --no-bundle`。系统钥匙串和真实模型两项默认忽略，Vite 提示已有大分块。
+
+### macOS 安装与升级
+
+2026-12-27（UTC+9），macOS 15.2（24C2101）Apple Silicon。用 `hdiutil verify` 验证两份公开 DMG，分别只读挂载，将应用复制到独立测试目录，卸载镜像后从包内启动。原生进程使用临时用户目录，不接触日常业务库。
+
+- 两个包的应用标识都是 `com.tradequill.desktop`，版本和构建号都是 `0.1.0`。两者都链接 UserNotifications，临时签名验证通过。可执行文件的最低系统版本分别为 arm64 11.0 和 x86_64 10.14。
+- Apple Silicon 原生启动和 [Intel 包经 Rosetta 启动](assets/validation/issue186/macos-intel-rosetta.png)均显示 1280 × 820 欢迎页。核对运行中进程架构分别为 `arm64` 和 `x86_64`。各自的空库均为 schema 16，关闭后在隔离库中写入一条合成客户，重启仍各有一条，`quick_check` 返回 `ok`。
+- 另从 [v0.0.1](https://github.com/Bald-M/TradeQuill/releases/tag/v0.0.1) 的 Apple Silicon DMG 启动，写入一条合成客户并保留库副本，替换为 v0.1.0 应用后启动两次。数据库从 15 迁移到 16，[工作台](assets/validation/issue186/macos-arm64-upgrade.png)显示 1 位客户，升级前副本仍为 15，两个库完整性检查均通过。
+
+### Windows x64 安装与升级
+
+2026-12-26（UTC），使用 GitHub 托管的 Windows Server 2025 Datacenter 交互式桌面（10.0.26100 x64，WebView2 158.0.4370.61）。每个场景均为独立的临时虚拟机，先核对公开安装包与校验文件，再静默安装。MSI 用 `/qn /norestart`，NSIS 用 `/S`。从开始菜单启动后，通过 Windows UI Automation 操作实际应用窗口，窗口内容区为 900 × 600。
+
+- [正式包测试 51978594933](https://github.com/Bald-M/TradeQuill/actions/runs/51978594933)包括 MSI 和 NSIS 全新安装、旧开发版覆盖、通知和经营统计。全新安装均显示 v0.1.0 工作台，创建 schema 16 空库。两个快捷方式的 AppUserModelID 都是 `com.tradequill.desktop`。
+- 旧开发版的原安装包已过期。用[当时的提交 `d86490d`](https://github.com/Bald-M/TradeQuill/commit/d86490dc883ed587fd4735b45f673f8fd570ef41)通过[构建 51962218506](https://github.com/Bald-M/TradeQuill/actions/runs/51962218506)重建两种 0.1.0 开发包。另用[上一正式版升级测试 51978428355](https://github.com/Bald-M/TradeQuill/actions/runs/51978428355)核对两种 v0.0.1 公开包的升级。
+- 分别安装旧包、启动、退出，在隔离库写入一条合成客户，再直接安装同格式的新包。四次安装均返回 0，无需先卸载。每次安装后只有一项 TradeQuill 注册记录。两次启动均保留客户，`quick_check` 返回 `ok`。未混用两种安装格式。
+
+| 原安装               | MSI → MSI                                                        | NSIS → NSIS | 数据库版本 |
+| -------------------- | ---------------------------------------------------------------- | ----------- | ---------- |
+| 0.1.0 开发版（重建） | [覆盖并启动](assets/validation/issue186/windows-msi-upgrade.png) | 覆盖并启动  | 13 → 16    |
+| v0.0.1 正式版        | 升级并启动                                                       | 升级并启动  | 15 → 16    |
+
+由于旧开发版与新版同号，还核对了开始菜单指向的主程序。两种格式安装的程序均为 x86_64（PE Machine `0x8664`），SHA-256 均与原程序不同，分别与对应正式安装包中提取的程序一致。升级前请创建并校验完整备份，旧版应用不能打开 schema 16 的库。
+
+经营统计（#137）在 NSIS 安装后的桌面验收。用键盘打开[浅色弹层](assets/validation/issue186/windows-nsis-month-light.png)，Escape 关闭后焦点回到触发器。切换深色，输入 2024，Tab 选择 2 月，Enter 确认。应用后的[实际范围](assets/validation/issue186/windows-nsis-february.png)为 2024-02-01 至 2024-02-29。重开弹层可见[选中月份](assets/validation/issue186/windows-nsis-month-dark.png)。[清空](assets/validation/issue186/windows-nsis-clear.png)后起止日期为空，清空按钮禁用，已应用的范围保留。
+
+### 验证边界
+
+- Windows 的安装、启动和通知验证使用上述交互式虚拟机，未经实体 Windows 10/11 设备验证。未在 Intel Mac 或 macOS 10.14 实机运行。macOS 测试在弹出磁盘映像后直接运行包内程序，未覆盖浏览器下载后的 Gatekeeper 首次放行。Windows 未签名，macOS 仅临时签名、未公证。未做自动更新或商店分发。
+- 真实 Brave 搜索全流程、服务故障和离线、Windows 问答及竞品分析界面仍待专项验收（#128、#129、#130）。Windows 知识库与 PDF（#134）、客户与报价订单及统一控件（#135）、低空间与中断恢复（#136）不属于本次验收范围。
