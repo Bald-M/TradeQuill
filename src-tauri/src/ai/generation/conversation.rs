@@ -6,7 +6,7 @@
 //! was sent, and the platform itself lists product, quantity, delivery and budget as
 //! unknown when they were not confirmed. Nothing is saved.
 
-use super::checks::{chinese_quantities, english_months, numbers, without_months};
+use super::checks::{chinese_quantities, english_dates, numbers, without_months};
 use super::*;
 use rusqlite::OptionalExtension;
 use std::path::PathBuf;
@@ -215,26 +215,44 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
         Some(context.dialogue.as_str()),
         context.inquiry.as_ref().map(|i| i.content.as_str()),
     ];
-    let quotable: Vec<String> = quotable.into_iter().flatten().map(one_line).collect();
-    let sent = format!(
-        "{}\n{}\n{}",
-        context.dialogue,
-        context.background,
-        context
-            .inquiry
-            .as_ref()
-            .map(|i| serde_json::to_string(i).unwrap_or_default())
-            .unwrap_or_default()
-    );
+    // Match whitespace as before, but read dates at the original line boundaries.
+    // Both forms have the same byte offsets because each newline replaces one space.
+    let quotable: Vec<_> = quotable
+        .into_iter()
+        .flatten()
+        .map(|source| {
+            let lines = source
+                .lines()
+                .map(one_line)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (lines.replace('\n', " "), lines)
+        })
+        .collect();
+    // Use the original fields. A JSON-escaped newline before "15 March"
+    // would otherwise turn the day into the model number "N15".
+    let mut material = vec![context.dialogue.as_str(), context.background.as_str()];
+    let mut sent_dates = english_dates(&context.dialogue);
+    sent_dates.extend(english_dates(&context.background));
+    if let Some(inquiry) = &context.inquiry {
+        material.extend([
+            inquiry.received_on.as_str(),
+            inquiry.source.as_str(),
+            inquiry.country.as_str(),
+            inquiry.content.as_str(),
+        ]);
+        material.extend(inquiry.products.iter().map(String::as_str));
+        sent_dates.extend(english_dates(&inquiry.content));
+    }
+    let sent = material.join("\n");
     let known = numbers(&sent);
-    // An English month in the material may come back as "N月" in Chinese.
-    let sent_months = english_months(&sent);
     let checked = |value: &str| -> Result<String, String> {
         let value = one_line(value);
         if value.is_empty() || value.chars().count() > MAX_TEXT {
             return Err(error.to_string());
         }
-        if let Some(n) = numbers(&without_months(&value, &sent_months))
+        if let Some(n) = numbers(&without_months(&value, &sent_dates))
             .into_iter()
             .find(|n| !known.contains(n))
         {
@@ -252,19 +270,24 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
         }
         Ok(value)
     };
-    let quoted = |quote: &str| -> Result<String, String> {
+    let quoted = |quote: &str| -> Result<&str, String> {
         let quote = one_line(quote);
-        if quote.chars().count() > MAX_QUOTE
-            || !quotable
-                .iter()
-                .any(|source| is_whole_excerpt(source, &quote))
-        {
-            return Err(format!(
-                "模型引用的「{}」不是对话原文，已拒绝整个结果；对话未更改。",
-                quote.chars().take(60).collect::<String>()
-            ));
+        if quote.chars().count() <= MAX_QUOTE {
+            // Prefer a contiguous single-line match over an earlier occurrence
+            // spanning two messages with unrelated numbers.
+            for flatten in [false, true] {
+                for (flat, lines) in &quotable {
+                    let source = if flatten { flat } else { lines };
+                    if let Some(start) = whole_excerpt_start(source, &quote) {
+                        return Ok(&lines[start..start + quote.len()]);
+                    }
+                }
+            }
         }
-        Ok(quote)
+        Err(format!(
+            "模型引用的「{}」不是对话原文，已拒绝整个结果；对话未更改。",
+            quote.chars().take(60).collect::<String>()
+        ))
     };
     let mut lines = vec![
         "对话分析（模型辅助，待人工核对；只依据这段文字，不能据此确定客户的真实意图）".to_string(),
@@ -275,7 +298,7 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
         lines.push(format!(
             "- {}【原文：「{}」】",
             checked(&need.text)?,
-            quoted(&need.quote)?
+            one_line(quoted(&need.quote)?)
         ));
     }
     if output.needs.is_empty() {
@@ -285,11 +308,12 @@ fn parse(plan: &TestPlan, context: &ConversationContext, raw: &str) -> Result<Pr
     lines.push("已确认条件：".into());
     for item in &output.confirmed {
         let text = checked(&item.text)?;
-        let quote = quoted(&item.quote)?;
+        let original = quoted(&item.quote)?;
+        let quote = one_line(original);
         // A condition stands on its own quote: its numbers come from there, and a
         // quantity or price needs one, so notes or other lines cannot confirm it.
         let in_quote = numbers(&quote);
-        let stated = numbers(&without_months(&text, &english_months(&quote)));
+        let stated = numbers(&without_months(&text, &english_dates(original)));
         let unsupported = stated
             .iter()
             .find(|&n| !in_quote.contains(n))
