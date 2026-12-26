@@ -3,6 +3,22 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class Qa186Window {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rc);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rc);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    public static string TestSize(IntPtr h) {
+        Rect c,w;
+        uint dpi=GetDpiForWindow(h);
+        if (!GetClientRect(h,out c) || !GetWindowRect(h,out w)) throw new Exception("Missing window bounds");
+        int width = 900 * (int)dpi / 96;
+        int height = 600 * (int)dpi / 96;
+        if (!MoveWindow(h,20,18,width+w.Right-w.Left-c.Right,height+w.Bottom-w.Top-c.Bottom,true)) throw new Exception("Unable to move window");
+        if (!GetClientRect(h,out c) || c.Right!=width || c.Bottom!=height) throw new Exception("Unexpected client size");
+        return String.Format("{0}x{1} @ {2} dpi",c.Right,c.Bottom,dpi);
+    }
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();

@@ -57,6 +57,7 @@ function Start-Desktop {
     } while ((!$script:appProcess -or !$script:appProcess.MainWindowHandle) -and [datetime]::UtcNow -lt $end)
     if (!$script:appProcess -or !$script:appProcess.MainWindowHandle) { throw 'No installed window' }
     [void]$script:appProcess.Handle
+    Record 'client-area' ([Qa186Window]::TestSize($script:appProcess.MainWindowHandle))
     Record 'launch' @{title=$script:appProcess.MainWindowTitle; session=$script:appProcess.SessionId}
     Start-Sleep -Seconds 4
     $views = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($script:appProcess.Id)" | Where-Object { $_.Name -eq 'msedgewebview2.exe' })
@@ -111,6 +112,7 @@ try {
         Set-AppNotifications 1
     } else {
         Check-Storage 'new'
+        if ($env:SCENE -in @('clean-nsis','reports')) { . ./reports.ps1 }
         if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient')) { . ./reminders.ps1 }
     }
 } finally {

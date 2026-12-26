@@ -10,6 +10,8 @@ on:
         options:
           - preflight
           - candidate
+          - transient
+          - reports
           - release
           - reminders
           - upgrade
@@ -23,10 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
+        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     env:
+      QA_RELEASE_COMMIT: '123daac1162bd4560498305a060dd6b4d0fc97ea'
       SCENE: ${{ matrix.test }}
       RELEASE_TAG: ${{ inputs.request_id == 'preflight' && 'v0.0.1' || 'v0.1.0' }}
     steps:
@@ -36,6 +39,39 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Check out pinned app source for isolated first-error test
+        if: matrix.test == 'transient'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.QA_RELEASE_COMMIT }}
+          path: candidate-code
+      - uses: pnpm/action-setup@v4
+        if: matrix.test == 'transient'
+        with:
+          package_json_file: candidate-code/package.json
+      - uses: actions/setup-node@v4
+        if: matrix.test == 'transient'
+        with:
+          node-version: 22
+      - name: Build a debug MSI with exactly one injected command rejection
+        if: matrix.test == 'transient'
+        shell: pwsh
+        working-directory: candidate-code
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { throw 'Frozen dependency install failed' }
+          cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Locked fetch failed' }
+          python ../qa186/fault.py
+          if ($LASTEXITCODE) { throw 'Test-only command setup failed' }
+          pnpm tauri build --debug --target x86_64-pc-windows-msvc --bundles msi
+          if ($LASTEXITCODE) { throw 'Isolated debug MSI failed' }
+          New-Item -ItemType Directory -Path ../qa186/release -Force | Out-Null
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/debug/bundle/msi/*.msi ../qa186/release
       - name: Download and verify pre-release trial MSI
         if: startsWith(matrix.test, 'candidate')
         shell: pwsh
@@ -47,7 +83,7 @@ jobs:
           gh run download 51964160326 -R $env:GITHUB_REPOSITORY -n TradeQuill-Windows-x64 -D qa186/release
           if ($LASTEXITCODE) { throw 'Trial build download failed' }
       - name: Verify released assets
-        if: "!startsWith(matrix.test, 'candidate')"
+        if: "!startsWith(matrix.test, 'candidate') && matrix.test != 'transient'"
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,7 +106,7 @@ jobs:
             if ($LASTEXITCODE) { throw 'Legacy download failed' }
           }
       - name: Compile Windows toast test probe
-        if: matrix.test == 'preflight' || matrix.test == 'reminders' || startsWith(matrix.test, 'candidate') || matrix.test == 'record'
+        if: matrix.test == 'preflight' || matrix.test == 'reminders' || startsWith(matrix.test, 'candidate') || matrix.test == 'record' || matrix.test == 'transient'
         run: cargo build --manifest-path qa186/toast/Cargo.toml --locked
       - name: Check native UI Automation driver
         shell: pwsh
