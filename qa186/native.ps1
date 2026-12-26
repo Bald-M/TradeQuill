@@ -105,6 +105,7 @@ function Check-Ui([string]$name) {
         if ($name -in @('home','legacy')) {
             foreach ($label in @('工作台','业务管理','客户管理','本地模式')) { if (!$text.Contains($label)) {throw "Missing $label"} }
             if ($text.Contains('需要桌面环境')) {throw 'Not a desktop'}
+            if ($env:QA_PHASE -notin @('transient','preflight','candidate') -and $text -notmatch '(?<![0-9])0\.1\.0(?![0-9])') {throw 'Unexpected desktop version'}
         } else {
             foreach ($label in @('跟进日历','今日待办','QA186-TODAY')) { if (!$text.Contains($label)) {throw "Missing $label"} }
             if ($expected.ContainsKey($name) -and !$text.Contains($expected[$name])) { throw "Bad reminder state: $name" }

@@ -99,7 +99,7 @@ function Check-Storage([string]$name) {
     if ($LASTEXITCODE) { throw "Storage scene failed: $name" }
     Record $name ($output | ConvertFrom-Json)
 }
-Record 'host' @{os=$os.Caption;version=$os.Version;arch=$env:RUNNER_ARCH;interactive=[Environment]::UserInteractive; scene=$env:SCENE}
+Record 'host' @{os=$os.Caption;version=$os.Version;arch=$env:RUNNER_ARCH;interactive=[Environment]::UserInteractive; scene=$env:SCENE;phase=$env:QA_PHASE}
 $originalQuiet = $null
 try {
     if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient','overnight')) {

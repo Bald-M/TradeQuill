@@ -16,6 +16,8 @@ on:
           - release
           - reminders
           - upgrade
+          - trial
+          - trial-reports
 permissions:
   contents: read
   actions: read
@@ -26,11 +28,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'overnight' && '["overnight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
+        test: ${{ fromJSON(inputs.request_id == 'trial' && '["clean-nsis","upgrade-msi","upgrade-nsis"]' || inputs.request_id == 'trial-reports' && '["clean-nsis"]' || inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'overnight' && '["overnight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
       QA_RELEASE_COMMIT: '123daac1162bd4560498305a060dd6b4d0fc97ea'
+      QA_PHASE: ${{ inputs.request_id }}
       SCENE: ${{ matrix.test }}
       RELEASE_TAG: ${{ inputs.request_id == 'preflight' && 'v0.0.1' || 'v0.1.0' }}
     steps:
@@ -83,8 +86,18 @@ jobs:
           if ($run.head_sha -ne '123daac1162bd4560498305a060dd6b4d0fc97ea' -or $run.conclusion -ne 'success' -or $run.path -ne '.github/workflows/package.yml') { throw 'Trial build provenance mismatch' }
           gh run download 51964160326 -R $env:GITHUB_REPOSITORY -n TradeQuill-Windows-x64 -D qa186/release
           if ($LASTEXITCODE) { throw 'Trial build download failed' }
+      - name: Get pinned version-bump trial packages
+        if: startsWith(inputs.request_id, 'trial')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/51968320627" | ConvertFrom-Json
+          if ($run.head_sha -ne 'ec41c14b564865d6649f5bd2991e794b8031755e' -or $run.conclusion -ne 'success' -or $run.path -ne '.github/workflows/package.yml') { throw 'Upgrade trial provenance mismatch' }
+          gh run download 51968320627 -R $env:GITHUB_REPOSITORY -n TradeQuill-Windows-x64 -D qa186/release
+          if ($LASTEXITCODE) { throw 'Upgrade trial download failed' }
       - name: Verify released assets
-        if: "!startsWith(matrix.test, 'candidate') && matrix.test != 'transient'"
+        if: "!startsWith(matrix.test, 'candidate') && matrix.test != 'transient' && !startsWith(inputs.request_id, 'trial')"
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -100,6 +113,12 @@ jobs:
           $published = @(Get-Content qa186/release/SHA256SUMS.txt | Where-Object { $_ -match ('^' + $sha + '\s+\*?' + [regex]::Escape($file[0].Name) + '$') })
           if ($published.Count -ne 1) { throw 'SHA256SUMS mismatch' }
           "Verified $tag $($file[0].Name) $sha"
+      - name: Get pinned previous development installers
+        if: startsWith(matrix.test, 'upgrade-')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           if ($env:SCENE -like 'upgrade-*') {
             $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/51962218506" | ConvertFrom-Json
             if ($run.head_sha -ne 'd86490dc883ed587fd4735b45f673f8fd570ef41' -or $run.conclusion -ne 'success' -or $run.path -ne '.github/workflows/package.yml') { throw 'Legacy provenance mismatch' }
