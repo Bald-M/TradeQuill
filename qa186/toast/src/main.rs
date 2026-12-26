@@ -9,22 +9,32 @@ fn main() -> windows::core::Result<()> {
         Ok("github-hosted")
     );
     let id = HSTRING::from("com.tradequill.desktop");
-    let auth = match Manager::CreateToastNotifierWithId(&id)?.Setting()? {
-        Setting::Enabled => "Enabled",
-        Setting::DisabledForApplication => "DisabledForApplication",
-        Setting::DisabledForUser => "DisabledForUser",
-        Setting::DisabledByGroupPolicy => "DisabledByGroupPolicy",
-        Setting::DisabledByManifest => "DisabledByManifest",
-        _ => "Unknown",
+    let auth = match Manager::CreateToastNotifierWithId(&id).and_then(|n| n.Setting()) {
+        Ok(Setting::Enabled) => "Enabled",
+        Ok(Setting::DisabledForApplication) => "DisabledForApplication",
+        Ok(Setting::DisabledForUser) => "DisabledForUser",
+        Ok(Setting::DisabledByGroupPolicy) => "DisabledByGroupPolicy",
+        Ok(Setting::DisabledByManifest) => "DisabledByManifest",
+        Ok(_) => "Unknown",
+        Err(err) => {
+            eprintln!("Setting error {err:?}");
+            "SettingError"
+        }
     };
-    let history = Manager::History()?.GetHistoryWithId(&id)?;
+    let history = Manager::History().and_then(|h| h.GetHistoryWithId(&id));
     let mut messages = Vec::new();
-    for i in 0..history.Size()? {
-        messages.push(history.GetAt(i)?.Content()?.InnerText()?.to_string());
-    }
+    let history_state = match history {
+        Ok(h) => {
+            for i in 0..h.Size()? {
+                messages.push(h.GetAt(i)?.Content()?.InnerText()?.to_string());
+            }
+            String::from("returned")
+        }
+        Err(err) => format!("0x{:08X}", err.code().0),
+    };
     println!(
         "{}",
-        serde_json::json!({"authorization":auth, "count":messages.len(), "history":messages})
+        serde_json::json!({"read":history_state,"authorization":auth, "count":messages.len(), "history":messages})
     );
     Ok(())
 }

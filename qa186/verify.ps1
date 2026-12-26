@@ -56,18 +56,14 @@ function Start-Desktop {
     $script:installedHash = (Get-FileHash -LiteralPath $exe).Hash
     Record 'shortcut' @{id=$linkId; count=$links.Count; binary=$script:installedHash; version=(Get-Item $exe).VersionInfo.ProductVersion}
     if ($linkId -ne $aid) { throw 'Wrong notification identity' }
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $exe
-    $start.WorkingDirectory = (Split-Path $exe)
-    $start.UseShellExecute = $false
-    $script:appProcess = [Diagnostics.Process]::Start($start)
+    Start-Process -FilePath $link.FullName
     $end = [datetime]::UtcNow.AddSeconds(45)
     do {
         Start-Sleep -Milliseconds 500
-        $script:appProcess.Refresh()
+        $script:appProcess = Get-Process -Name tradequill -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Select-Object -First 1
     } while ((!$script:appProcess -or !$script:appProcess.MainWindowHandle) -and [datetime]::UtcNow -lt $end)
     if (!$script:appProcess -or !$script:appProcess.MainWindowHandle) { throw 'No installed window' }
+    [void]$script:appProcess.Handle
     Record 'launch' @{title=$script:appProcess.MainWindowTitle; session=$script:appProcess.SessionId}
     Start-Sleep -Seconds 4
     $views = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($script:appProcess.Id)" | Where-Object { $_.Name -eq 'msedgewebview2.exe' })
@@ -106,6 +102,7 @@ try {
         Check-Storage 'upgrade'
         if ($legacyHash -eq $script:installedHash) { throw 'Installer retained legacy binary' }
     } elseif ($env:SCENE -eq 'preflight') {
+        Record 'start-apps' @(Get-StartApps | Where-Object { $_.Name -eq 'TradeQuill' } | Select-Object Name,AppID)
         [void](Inspect-Notifications 'baseline')
         Close-Desktop
         Check-Storage 'seed'
