@@ -33,11 +33,13 @@ export function FollowUpWorkspace({
   snapshot,
   refresh,
   reminderMessage,
+  reminderGuidance,
   openCustomers,
 }: {
   snapshot: BusinessSnapshot;
   refresh: () => Promise<void>;
   reminderMessage: string;
+  reminderGuidance?: string;
   openCustomers: () => void;
 }) {
   const guard = useGuardedNavigation();
@@ -145,12 +147,17 @@ export function FollowUpWorkspace({
 
   return (
     <div className="space-y-4">
-      {reminderMessage && (
+      {(reminderGuidance || reminderMessage) && (
         <div
           role="status"
           className="rounded-lg border bg-muted/50 p-4 text-sm leading-6"
         >
-          {reminderMessage}
+          {reminderGuidance && (
+            <p className="text-xs leading-5 text-muted-foreground">
+              {reminderGuidance}
+            </p>
+          )}
+          {reminderMessage && <p>{reminderMessage}</p>}
         </div>
       )}
       {completion.errors.length > 0 && (

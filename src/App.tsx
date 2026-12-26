@@ -184,7 +184,7 @@ function Workspace() {
   const amazonPage = amazonPages.find((item) => item.id === page);
   const workspaceBusy =
     backupBusy || reconnecting || importState.kind === "busy";
-  const reminderMessage = useDailyReminder(
+  const reminder = useDailyReminder(
     storage.kind === "ready" && !workspaceBusy,
     attempt,
   );
@@ -748,7 +748,8 @@ function Workspace() {
                 <FollowUpWorkspace
                   snapshot={business.data}
                   refresh={refreshBusiness}
-                  reminderMessage={reminderMessage}
+                  reminderMessage={reminder.message}
+                  reminderGuidance={reminder.guidance}
                   openCustomers={() => setPage("customers")}
                 />
               ) : (
