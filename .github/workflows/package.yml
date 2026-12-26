@@ -113,6 +113,10 @@ jobs:
           $sha = (Get-FileHash $file[0].FullName -Algorithm SHA256).Hash.ToLower()
           $published = @(Get-Content qa186/release/SHA256SUMS.txt | Where-Object { $_ -match ('^' + $sha + '\s+\*?' + [regex]::Escape($file[0].Name) + '$') })
           if ($published.Count -ne 1) { throw 'SHA256SUMS mismatch' }
+          if ($tag -eq 'v0.1.0') {
+            $expected = if ($ext -eq 'exe') { '0638c74f7eb84e3d3b7210a6ad96b0a01fe67f548533852e2e7726e8694b8683' } else { '38c25dadd6c7efe1fb5fcfaf809799002f47974c005736e0ad7490737104e19e' }
+            if ($sha -ne $expected) { throw 'Published installer differs from the tag build' }
+          }
           "Verified $tag $($file[0].Name) $sha"
       - name: Verify previous public installer and published digest
         if: inputs.request_id == 'stable'

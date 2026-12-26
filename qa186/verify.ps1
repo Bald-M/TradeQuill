@@ -54,6 +54,15 @@ function Start-Desktop {
     $exe = (New-Object -ComObject WScript.Shell).CreateShortcut($link.FullName).TargetPath
     $script:installedPath = $exe
     $script:installedHash = (Get-FileHash -LiteralPath $exe).Hash
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
+    try {
+        $reader.BaseStream.Position = 0x3c
+        $header = $reader.ReadUInt32()
+        $reader.BaseStream.Position = $header
+        if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid executable signature' }
+        if ($reader.ReadUInt16() -ne 0x8664) { throw 'Expected an x86_64 application' }
+    } finally { $reader.Dispose() }
+    Record 'executable' @{arch='x86_64'; machine='0x8664'; signature=(Get-AuthenticodeSignature -FilePath $exe).Status.ToString()}
     Record 'shortcut' @{id=$linkId; count=$links.Count; binary=$script:installedHash; version=(Get-Item $exe).VersionInfo.ProductVersion}
     if ($linkId -ne $aid) { throw 'Wrong notification identity' }
     Start-Process -FilePath $link.FullName
