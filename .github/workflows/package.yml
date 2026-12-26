@@ -9,6 +9,7 @@ on:
         required: true
         options:
           - preflight
+          - candidate
           - release
           - reminders
           - upgrade
@@ -22,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'reminders' && '["reminders"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
+        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -35,7 +36,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Download and verify pre-release trial MSI
+        if: startsWith(matrix.test, 'candidate')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/51964160326" | ConvertFrom-Json
+          if ($run.head_sha -ne '123daac1162bd4560498305a060dd6b4d0fc97ea' -or $run.conclusion -ne 'success' -or $run.path -ne '.github/workflows/package.yml') { throw 'Trial build provenance mismatch' }
+          gh run download 51964160326 -R $env:GITHUB_REPOSITORY -n TradeQuill-Windows-x64 -D qa186/release
+          if ($LASTEXITCODE) { throw 'Trial build download failed' }
       - name: Verify released assets
+        if: "!startsWith(matrix.test, 'candidate')"
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,7 +70,7 @@ jobs:
             if ($LASTEXITCODE) { throw 'Legacy download failed' }
           }
       - name: Compile read-only Windows toast history query
-        if: matrix.test == 'preflight' || matrix.test == 'reminders' || matrix.test == 'candidate'
+        if: matrix.test == 'preflight' || matrix.test == 'reminders' || startsWith(matrix.test, 'candidate') || matrix.test == 'record'
         run: cargo build --manifest-path qa186/toast/Cargo.toml --locked
       - name: Check native UI Automation driver
         shell: pwsh

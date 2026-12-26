@@ -23,14 +23,7 @@ function Inspect-Notifications([string]$scene) {
     Record $scene $script:observed
     return $script:observed.count
 }
-function Set-AppNotifications([int]$enabled) {
-    if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/codex/186-windows-qa') { throw 'Only on a disposable Windows profile' }
-    $path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\$aid"
-    if (!(Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
-    New-ItemProperty -Path $path -Name Enabled -PropertyType DWord -Value $enabled -Force | Out-Null
-    Start-Sleep -Seconds 2
-    [void](Inspect-Notifications "notification-setting-$enabled")
-}
+. ./settings.ps1
 function Install-Desktop([string]$source) {
     $files = @(Get-ChildItem $source -Recurse -File | Where-Object { $_.Extension -eq $ext })
     if ($files.Count -ne 1) { throw 'Unexpected installer list' }
@@ -114,6 +107,6 @@ try {
         Set-AppNotifications 1
     } else {
         Check-Storage 'new'
-        if ($env:SCENE -eq 'reminders') { . ./reminders.ps1 }
+        if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient')) { . ./reminders.ps1 }
     }
 } finally { Close-Desktop }
