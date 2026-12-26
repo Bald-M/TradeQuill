@@ -1,7 +1,8 @@
 ﻿function Assert-Toasts([string]$label, [int]$count, [string]$auth='Enabled') {
     Start-Sleep -Seconds 2
     $found = Inspect-Notifications $label
-    if ($script:observed.authorization -ne $auth) { throw "Unexpected notification setting for $label" }
+    if ($script:observed.read -ne 'returned') { throw 'Windows notification history was unavailable' }
+    if ($auth -and $script:observed.authorization -ne $auth) { throw "Unexpected notification setting for $label" }
     if ($found -ne $count) { throw "Expected $count toasts for $label, got $found" }
     if ($count -gt 0) {
         foreach ($item in $script:observed.history) {
@@ -10,7 +11,7 @@
     }
 }
 if ((Get-Date).Hour -lt 9) { throw 'Use a local time after 09:00' }
-Assert-Toasts 'fresh' 0
+Assert-Toasts 'fresh' 0 ''
 Close-Desktop
 Check-Storage 'seed'
 if ($env:SCENE -eq 'record' -or $env:SCENE -eq 'candidate-record') {
@@ -27,11 +28,19 @@ if ($env:SCENE -eq 'record' -or $env:SCENE -eq 'candidate-record') {
     Start-Desktop
     Check-Ui 'transient'
     Check-Storage 'unsent'
-    Assert-Toasts 'first-command-rejected' 0
+    Assert-Toasts 'first-command-rejected' 0 ''
     Check-Ui 'submitted'
     Check-Storage 'sent'
     Assert-Toasts 'recovered-from-rejection' 1
 } else {
+    Start-Desktop
+    Check-Ui 'registered'
+    Check-Storage 'sent'
+    Assert-Toasts 'initial-registration' 1
+    Close-Desktop
+    & .\toast\target\debug\qa186-toast.exe clear-qa-registration
+    if ($LASTEXITCODE) { throw 'Unable to reset test-only registration toast' }
+    Check-Storage 'clear'
     Set-AppNotifications 0
     Start-Desktop
     Check-Ui 'disabled'

@@ -9,6 +9,13 @@ fn main() -> windows::core::Result<()> {
         Ok("github-hosted")
     );
     let id = HSTRING::from("com.tradequill.desktop");
+    if std::env::args().nth(1).as_deref() == Some("clear-qa-registration") {
+        assert_eq!(
+            std::env::var("GITHUB_REF").as_deref(),
+            Ok("refs/heads/codex/186-windows-qa")
+        );
+        Manager::History()?.ClearWithId(&id)?;
+    }
     let auth = match Manager::CreateToastNotifierWithId(&id).and_then(|n| n.Setting()) {
         Ok(Setting::Enabled) => "Enabled",
         Ok(Setting::DisabledForApplication) => "DisabledForApplication",

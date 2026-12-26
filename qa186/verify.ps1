@@ -77,7 +77,11 @@ function Check-Storage([string]$name) {
     Record $name ($output | ConvertFrom-Json)
 }
 Record 'host' @{os=$os.Caption;version=$os.Version;arch=$env:RUNNER_ARCH;interactive=[Environment]::UserInteractive; scene=$env:SCENE}
+$originalQuiet = $null
 try {
+    if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient','overnight')) {
+        $originalQuiet = Set-QuietMode 0
+    }
     if ($env:SCENE -like 'upgrade-*') {
         if ((Install-Desktop 'legacy') -notin @(0,3010)) { throw 'Legacy install failed' }
         Start-Desktop
@@ -109,4 +113,7 @@ try {
         Check-Storage 'new'
         if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient')) { . ./reminders.ps1 }
     }
-} finally { Close-Desktop }
+} finally {
+    Close-Desktop
+    if ($null -ne $originalQuiet) { [void](Set-QuietMode $originalQuiet) }
+}
