@@ -52,7 +52,7 @@ function Start-Desktop {
     $script:installedHash = (Get-FileHash -LiteralPath $exe).Hash
     Record 'shortcut' @{id=$linkId; count=$links.Count; binary=$script:installedHash; version=(Get-Item $exe).VersionInfo.ProductVersion}
     if ($linkId -ne $aid) { throw 'Wrong notification identity' }
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=39186'
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $exe
     $start.WorkingDirectory = (Split-Path $exe)
@@ -67,7 +67,7 @@ function Start-Desktop {
     Record 'launch' @{title=$script:appProcess.MainWindowTitle; session=$script:appProcess.SessionId}
     Start-Sleep -Seconds 4
     $views = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($script:appProcess.Id)" | Where-Object { $_.Name -eq 'msedgewebview2.exe' })
-    Record 'WebView2' @{count=$views.Count; diagnostics=(@($views | Where-Object {$_.CommandLine -like '*--remote-debugging-port=39186*'}).Count -gt 0)}
+    Record 'WebView2' @{count=$views.Count; version=(Get-Item $views[0].ExecutablePath).VersionInfo.ProductVersion}
     if (!$views.Count) { throw 'Missing WebView2' }
 }
 function Close-Desktop {
@@ -77,11 +77,7 @@ function Close-Desktop {
         Record 'exit' $script:appProcess.ExitCode
     }
 }
-function Check-Ui([string]$name) {
-    $output = node ui.mjs $name
-    if ($LASTEXITCODE) { throw "UI scene failed: $name" }
-    Record $name @($output)
-}
+. ./native.ps1
 function Check-Storage([string]$name) {
     $output = python store.py $name
     if ($LASTEXITCODE) { throw "Storage scene failed: $name" }
@@ -110,9 +106,9 @@ try {
         Close-Desktop
         Check-Storage 'seed'
         Start-Desktop
-        Check-Ui 'preflight'
         Check-Storage 'observe'
         [void](Inspect-Notifications 'submitted')
+        Check-Ui 'preflight'
     } else {
         Check-Storage 'new'
         if ($env:SCENE -eq 'reminders') { . ./reminders.ps1 }
