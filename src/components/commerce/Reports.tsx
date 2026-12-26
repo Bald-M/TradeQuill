@@ -1,5 +1,5 @@
 import { Dialog } from "radix-ui";
-import { CalendarDays } from "lucide-react";
+import { CalendarDays, Check } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { calendarDate, daysInMonth, isDateValue } from "@/lib/date-input";
 import { useEffect, useRef, useState } from "react";
@@ -101,14 +101,14 @@ function ReportMonth({
                   {Array.from({ length: 12 }, (_, index) => {
                     const month = index + 1;
                     const first = calendarDate(Number(year), month, 1);
+                    const selected = valid && first.slice(0, 7) === value;
                     return (
                       <Dialog.Close key={month} asChild>
                         <Button
                           type="button"
                           disabled={showError}
-                          variant={
-                            first.slice(0, 7) === value ? "default" : "outline"
-                          }
+                          variant={selected ? "default" : "outline"}
+                          aria-pressed={selected}
                           onClick={(event) => {
                             if (!valid) {
                               event.preventDefault();
@@ -126,6 +126,7 @@ function ReportMonth({
                             );
                           }}
                         >
+                          {selected && <Check aria-hidden="true" />}
                           {month} 月
                         </Button>
                       </Dialog.Close>

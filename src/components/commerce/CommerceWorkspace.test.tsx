@@ -429,6 +429,14 @@ describe("review regressions", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "2 月" }));
     expect(trigger).toHaveAccessibleDescription("2024-02");
+    await user.click(trigger);
+    expect(screen.getByRole("button", { pressed: true })).toHaveAccessibleName(
+      "2 月",
+    );
+    await user.clear(screen.getByLabelText("年份"));
+    await user.keyboard("2025");
+    expect(screen.queryByRole("button", { pressed: true })).toBeNull();
+    await user.keyboard("{Escape}");
     const clear = screen.getByRole("button", { name: "清空月份" });
     expect(clear).toHaveAttribute("data-variant", "ghost");
     await user.click(clear);
