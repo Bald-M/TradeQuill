@@ -7,18 +7,35 @@ pub(crate) enum Setting {
     Unknown,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SettingError {
+    code: &'static str,
+    message: &'static str,
+}
+
+// An unreadable system setting is an IPC error. A readable but undecided
+// authorization is a successful query whose value is Unknown.
+fn setting_response(setting: Option<Setting>) -> Result<Setting, SettingError> {
+    setting.ok_or(SettingError {
+        code: "NOTIFICATION_SETTING_UNAVAILABLE",
+        message: "暂时无法读取系统通知设置。",
+    })
+}
+
 #[tauri::command]
-pub(crate) async fn reminder_notification_setting(app: tauri::AppHandle) -> Setting {
+pub(crate) async fn reminder_notification_setting(
+    app: tauri::AppHandle,
+) -> Result<Setting, SettingError> {
     // In development the plugin may post as Terminal or PowerShell.
     if tauri::is_dev() {
-        return Setting::Unknown;
+        return Ok(Setting::Unknown);
     }
     let identifier = app.config().identifier.clone();
-    tauri::async_runtime::spawn_blocking(move || read_setting(&identifier))
+    let setting = tauri::async_runtime::spawn_blocking(move || read_setting(&identifier))
         .await
         .ok()
-        .flatten()
-        .unwrap_or(Setting::Unknown)
+        .flatten();
+    setting_response(setting)
 }
 
 #[cfg(target_os = "macos")]
@@ -39,7 +56,7 @@ fn read_setting(identifier: &str) -> Option<Setting> {
 
     // Calling currentNotificationCenter outside an application bundle can raise.
     if NSBundle::mainBundle().bundleIdentifier()?.to_string() != identifier {
-        return None;
+        return Some(Setting::Unknown);
     }
     let (tx, rx) = mpsc::channel();
     let callback = block2::RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
@@ -72,7 +89,7 @@ fn read_setting(identifier: &str) -> Option<Setting> {
     let exe = tauri::utils::platform::current_exe().ok()?;
     let dir = exe.parent()?;
     if dir.ends_with(r"target\debug") || dir.ends_with(r"target\release") {
-        return None;
+        return Some(Setting::Unknown);
     }
     let notifier =
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier)).ok()?;
@@ -81,7 +98,21 @@ fn read_setting(identifier: &str) -> Option<Setting> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn read_setting(_: &str) -> Option<Setting> {
-    None
+    Some(Setting::Unknown)
+}
+
+#[test]
+fn unavailable_settings_reject_ipc_without_disclosing_native_errors() {
+    let error = setting_response(None).unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        serde_json::json!({
+            "code": "NOTIFICATION_SETTING_UNAVAILABLE",
+            "message": "暂时无法读取系统通知设置。"
+        })
+    );
+    let unknown = setting_response(Some(Setting::Unknown)).unwrap();
+    assert_eq!(serde_json::to_value(unknown).unwrap(), "unknown");
 }
 
 #[cfg(all(test, target_os = "macos"))]

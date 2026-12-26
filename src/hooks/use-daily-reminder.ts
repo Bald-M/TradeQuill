@@ -82,7 +82,9 @@ export function useDailyReminder(enabled: boolean, workspaceVersion = 0) {
           return;
         }
         if (setting === "disabled") {
-          setMessage("已暂停提交，允许通知后将在下次检查时补发到期提醒。");
+          setMessage(
+            "已暂停提交。允许通知后，应用会检查是否有未发送的到期提醒。",
+          );
           return;
         }
         setMessage("");

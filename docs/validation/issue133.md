@@ -10,7 +10,7 @@
 
 ## 桌面查询与最低系统版本
 
-`reminder_notification_setting` 是只读 Tauri IPC，不接受前端参数。返回固定字符串枚举 `enabled`（明确允许）、`disabled`（明确关闭或受限）、`unknown`（无法确认，包含系统查询异常）。IPC 调用本身失败时前端也按未知处理。只有前两种状态表示确认过系统设置。关闭时用暂停提交的说明替换先前的发送重试提示，补记不受影响。
+`reminder_notification_setting` 是只读 Tauri IPC，不接受前端参数。命令通过 `Result` 区分成功和失败。成功时返回字符串枚举 `enabled`（明确允许）、`disabled`（明确关闭或受限）或 `unknown`（权限未决定、临时授权、开发态或应用身份不匹配）。系统查询异常、超时或后台任务失败时，命令以 `{"code":"NOTIFICATION_SETTING_UNAVAILABLE","message":"暂时无法读取系统通知设置。"}` 拒绝调用，不暴露底层错误。前端将查询失败与未知状态都显示为待核对的系统设置指引。关闭时暂停新提交，允许后检查是否有未发送的到期提醒，补记不受影响。
 
 [Tauri 配置](https://v2.tauri.app/reference/config/#minimumsystemversion)默认 10.13。SDK 15.2 头文件中 UNUserNotificationCenter 和 UNNotificationSettings 从 macOS 10.14 可用。现将 `bundle.macOS.minimumSystemVersion` 设为字符串 `10.14`，与框架要求一致。用 `plutil` 检查隔离包的 LSMinimumSystemVersion 为 10.14，`otool -L` 确认链接 UserNotifications，`xcrun vtool -show-build` 显示 arm64 最低 11.0，符合 [Rust 架构要求](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html)。未验证 Intel 构建和 macOS 10.14 实机。
 

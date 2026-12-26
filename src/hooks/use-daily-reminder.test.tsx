@@ -111,6 +111,8 @@ describe("useDailyReminder", () => {
       expect(result.current.guidance).toContain("系统通知已关闭"),
     );
     expect(result.current.guidance).toContain("系统设置");
+    expect(result.current.message).toContain("检查是否有未发送的到期提醒");
+    expect(mockedGetDueReminder).not.toHaveBeenCalled();
     expect(mockedInvoke).not.toHaveBeenCalled();
     expect(mockedMarkReminderSent).not.toHaveBeenCalled();
     setting.mockResolvedValue("enabled");
@@ -123,7 +125,10 @@ describe("useDailyReminder", () => {
 
   it("keeps guidance without due tasks and after submission if settings are unavailable", async () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Windows NT");
-    setting.mockRejectedValue(new Error("unavailable"));
+    setting.mockRejectedValue({
+      code: "NOTIFICATION_SETTING_UNAVAILABLE",
+      message: "暂时无法读取系统通知设置。",
+    });
     mockedGetDueReminder.mockResolvedValueOnce(null);
     const { result } = renderHook(() => useDailyReminder(true));
     await waitFor(() =>
