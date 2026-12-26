@@ -9,6 +9,19 @@ public static class Qa186Window {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rc);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    public static Rect ClientArea(IntPtr h) {
+        Rect c;
+        Point offset = new Point();
+        if (!GetClientRect(h,out c) || !ClientToScreen(h,ref offset)) throw new Exception("Cannot find client rectangle");
+        c.Left += offset.X;
+        c.Right += offset.X;
+        c.Top += offset.Y;
+        c.Bottom += offset.Y;
+        return c;
+    }
     public static string TestSize(IntPtr h) {
         Rect c,w;
         uint dpi=GetDpiForWindow(h);
@@ -31,8 +44,7 @@ function Get-UiTree {
     $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
 }
 function Capture-Ui([string]$name) {
-    $window = [Windows.Automation.AutomationElement]::FromHandle($script:appProcess.MainWindowHandle)
-    $b = $window.Current.BoundingRectangle
+    $b = [Qa186Window]::ClientArea($script:appProcess.MainWindowHandle)
     $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
     $x = [Math]::Max([int]$b.Left,0)
     $y = [Math]::Max([int]$b.Top,0)

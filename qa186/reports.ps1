@@ -46,6 +46,16 @@ Use-Keys '{ENTER}'
 Click-UiButton '应用统计范围'
 $range = Report-Controls 'month-result'
 if (!$range.Contains('2024-02-01') -or !$range.Contains('2024-02-29')) { throw 'Unexpected leap February range' }
+if (!(Find-Button '清空月份').Current.IsEnabled) { throw 'Expected the clear button to be enabled' }
+Open-Month
+$selectedYear = [Windows.Automation.AutomationElement]::FocusedElement.GetCurrentPropertyValue([Windows.Automation.ValuePattern]::ValueProperty)
+if ($selectedYear -ne '2024') { throw 'Selected year did not persist' }
+[void](Report-Controls 'month-selected')
+Use-Keys '{ESC}'
 Click-UiButton '清空月份'
 $empty = Report-Controls 'month-clear'
-if (@(Get-UiTree | Where-Object { $_.Current.Name -eq '清空月份' }).Count -gt 0) { throw 'Month did not clear' }
+$clear = Find-Button '清空月份'
+$emptyTrigger = Find-Button '快速选择月份'
+Record 'clear-state' @{enabled=$clear.Current.IsEnabled; description=$emptyTrigger.Current.HelpText}
+if ($clear.Current.IsEnabled) { throw 'Both dates must be empty after clearing the month' }
+if ($emptyTrigger.Current.HelpText -and $emptyTrigger.Current.HelpText -ne '选择月份') { throw 'Unexpected month description after clearing' }

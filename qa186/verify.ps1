@@ -28,12 +28,13 @@ function Install-Desktop([string]$source) {
     $files = @(Get-ChildItem $source -Recurse -File | Where-Object { $_.Extension -eq $ext })
     if ($files.Count -ne 1) { throw 'Unexpected installer list' }
     $file = $files[0]
+    $signature = (Get-AuthenticodeSignature -FilePath $file.FullName).Status.ToString()
     if ($ext -eq '.msi') {
         $result = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', ('"' + $file.FullName + '"'), '/qn','/norestart') -Wait -PassThru
     } else {
         $result = Start-Process -FilePath $file.FullName -ArgumentList '/S' -Wait -PassThru
     }
-    Record "$source-install" @{file=$file.Name; sha256=(Get-FileHash $file.FullName).Hash; exit=$result.ExitCode}
+    Record "$source-install" @{file=$file.Name; sha256=(Get-FileHash $file.FullName).Hash; exit=$result.ExitCode; signature=$signature}
     return $result.ExitCode
 }
 function Start-Desktop {

@@ -35,7 +35,7 @@ if ($env:SCENE -eq 'record' -or $env:SCENE -eq 'candidate-record') {
     Check-Storage 'observe'
     [void](Inspect-Notifications 'uncontrolled')
     Close-Desktop
-    $seen = @(Get-Content $log)
+    $seen = @([IO.File]::ReadAllLines($log))
     Record 'commands-before-controlled-run' $seen
     if ($seen.Count -lt 2 -or $seen[0] -ne 'received' -or $seen[1] -ne 'rejected') { throw 'Initial command did not reject' }
     Move-Item $log (Join-Path $script:control 'previous-commands.txt')
@@ -46,7 +46,7 @@ if ($env:SCENE -eq 'record' -or $env:SCENE -eq 'candidate-record') {
     Start-Desktop
     Check-Ui 'transient'
     if ((@(Get-Content $log) -join ',') -ne 'received,rejected') { throw 'Unexpected initial failure sequence' }
-    Record 'commands-after-error' @(Get-Content $log)
+    Record 'commands-after-error' @([IO.File]::ReadAllLines($log))
     Check-Storage 'unsent'
     Assert-Toasts 'first-command-rejected' 0 ''
     Check-Ui 'submitted'
@@ -81,6 +81,6 @@ Check-Storage 'sent'
 Assert-Toasts 'same-day-restart' 1
 
 if ($env:SCENE -eq 'transient') {
-    Record 'commands-after-restart' @(Get-Content $log)
+    Record 'commands-after-restart' @([IO.File]::ReadAllLines($log))
     if ((@(Get-Content $log) -join ',') -ne 'received,rejected,submitted') { throw 'Unexpected failure retry count' }
 }
