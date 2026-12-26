@@ -70,6 +70,21 @@ function Check-Ui([string]$name) {
     [void](Get-UiTree)
     Start-Sleep -Milliseconds 1400
     try {
+        $loaded = $false
+        $start = [datetime]::UtcNow
+        for ($attempt = 0; $attempt -lt 55; $attempt++) {
+            $tree = @(Get-UiTree)
+            $nav = @($tree | Where-Object {$_.Current.Name -in @('跳过','业务管理','工作台')})
+            if ($nav.Count -gt 0) { $loaded = $true; break }
+            if ($script:appProcess.HasExited) { throw 'App exited while loading' }
+            if ($attempt -in @(4,14,29,50)) {
+                Record 'loading' @{step=$name; nodes=$tree.Count; db=(Test-Path (Join-Path $env:APPDATA 'com.tradequill.desktop/tradequill.sqlite3'));elapsed=([datetime]::UtcNow-$start).TotalSeconds}
+                if ($attempt -eq 14) { Focus-Desktop }
+            }
+            Start-Sleep -Seconds 1
+        }
+        if (!$loaded) { throw 'Desktop did not become ready within a minute' }
+        Start-Sleep -Milliseconds 800
         Click-UiButton '跳过' $false
         if ($name -notin @('home','legacy')) {
             Click-UiButton '业务管理'
