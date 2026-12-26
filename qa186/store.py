@@ -30,5 +30,8 @@ with sqlite3.connect(db, timeout=5) as c:
     if action in ("new","upgrade"): assert version == 16
     if action == "unsent": assert not sent
     if action == "sent": assert sent == [today.isoformat()]
+    if action == "early":
+        assert dt.datetime.now().hour < 9 and sent == [(today-dt.timedelta(days=1)).isoformat()]
+        assert c.execute("select count(*) from follow_up_tasks where completed=0 and due_at<?", (today.isoformat()+"T00:00",)).fetchone()[0]==2
     if action == "next": assert sent == [(today-dt.timedelta(days=1)).isoformat(), today.isoformat()]
     assert c.execute("PRAGMA quick_check").fetchone()[0] == "ok"

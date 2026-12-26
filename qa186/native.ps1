@@ -125,7 +125,7 @@ function Check-Ui([string]$name) {
             if ($expected.ContainsKey($name) -and !$text.Contains($expected[$name])) { throw "Bad reminder state: $name" }
             if ($name -eq 'disabled' -and (!$text.Contains('Windows') -or !$text.Contains('已暂停提交'))) { throw 'Missing Windows guidance' }
             if ($name -eq 'transient' -and !$text.Contains('QA186 simulated transient notification failure')) { throw 'Unexpected source of failure' }
-            if ($name -eq 'restart' -and $text.Contains('已提交今日提醒')) { throw 'Sent twice' }
+            if ($name -in @('restart','before-nine') -and $text.Contains('已提交今日提醒')) { throw 'Sent twice' }
         }
     } finally { Capture-Ui $name }
 }
