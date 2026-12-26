@@ -35,11 +35,26 @@ assert source.count(anchor) == 1
 assert "pub(crate) async fn notify<R: Runtime>" in source[:source.index(anchor)]
 injected = """    #[cfg(debug_assertions)]
     {
-        static FIRST: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(true);
+        use std::io::Write;
+        use std::time::Duration;
+        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("QA186-notify-test");
+        let mut log = std::fs::OpenOptions::new().append(true).create(true).open(root.join("commands.txt"))?;
         if FIRST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            writeln!(log, "received")?;
+            if root.join("barrier").exists() {
+                let signal = root.join("reject-now");
+                tauri::async_runtime::spawn_blocking(move || {
+                    for _ in 0..900 {
+                        if signal.exists() { break; }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }).await.expect("test probe");
+            }
+            writeln!(log, "rejected")?;
             return Err(std::io::Error::other("QA186 simulated transient notification failure").into());
         }
+        writeln!(log, "submitted")?;
     }
 """
 command.write_text(source.replace(anchor,injected+anchor),encoding="utf-8")

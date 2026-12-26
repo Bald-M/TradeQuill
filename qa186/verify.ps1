@@ -46,6 +46,7 @@ function Start-Desktop {
     $item = $shell.Namespace($link.DirectoryName).ParseName($link.Name)
     $linkId = $item.ExtendedProperty('System.AppUserModel.ID')
     $exe = (New-Object -ComObject WScript.Shell).CreateShortcut($link.FullName).TargetPath
+    $script:installedPath = $exe
     $script:installedHash = (Get-FileHash -LiteralPath $exe).Hash
     Record 'shortcut' @{id=$linkId; count=$links.Count; binary=$script:installedHash; version=(Get-Item $exe).VersionInfo.ProductVersion}
     if ($linkId -ne $aid) { throw 'Wrong notification identity' }
@@ -72,6 +73,27 @@ function Close-Desktop {
     }
 }
 . ./native.ps1
+function Retry-CleanSetup {
+    if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:SCENE -notlike 'upgrade-*') { throw 'Disposable upgrade VM required' }
+    if ($script:appProcess -and !$script:appProcess.HasExited) { throw 'Close app first' }
+    if (!(Test-Path $script:legacyPath) -or (Get-FileHash -LiteralPath $script:legacyPath).Hash -ne $legacyHash) { throw 'Unexpected legacy binary' }
+    if ($ext -eq '.msi') {
+        $package = @(Get-ChildItem legacy -File -Filter '*.msi' -Recurse)
+        if ($package.Count -ne 1) { throw 'Missing previous installer' }
+        $result = Start-Process -FilePath msiexec.exe -ArgumentList @('/x', ('"' + $package[0].FullName + '"'), '/qn','/norestart') -Wait -PassThru
+    } else {
+        $uninstall = Join-Path (Split-Path $script:legacyPath) 'uninstall.exe'
+        $result = Start-Process -FilePath $uninstall -ArgumentList '/S' -Wait -PassThru
+    }
+    Record 'fallback-remove-previous-app' @{exit=$result.ExitCode}
+    if ($result.ExitCode -notin @(0,3010)) { throw 'Previous installer removal failed' }
+    Check-Storage 'retained'
+    if ((Install-Desktop 'release') -notin @(0,3010)) { throw 'Reinstallation failed' }
+    Start-Desktop
+    Check-Ui 'home'
+    if ($legacyHash -eq $script:installedHash) { throw 'Reinstall retained legacy binary' }
+    Record 'fallback-reinstalled' @{binary=$script:installedHash}
+}
 function Check-Storage([string]$name) {
     $output = python store.py $name
     if ($LASTEXITCODE) { throw "Storage scene failed: $name" }
@@ -88,17 +110,27 @@ try {
         Start-Desktop
         Check-Ui 'legacy'
         $legacyHash = $script:installedHash
+        $script:legacyPath = $script:installedPath
         Close-Desktop
         Check-Storage 'legacy-seed'
     }
     $exitCode = Install-Desktop 'release'
-    if ($exitCode -notin @(0,3010)) { throw "Setup returned $exitCode" }
-    Start-Desktop
-    Check-Ui 'home'
+    if ($exitCode -in @(0,3010)) {
+        Start-Desktop
+        Check-Ui 'home'
+    } elseif ($env:SCENE -notlike 'upgrade-*') { throw "Setup returned $exitCode" }
     if ($env:SCENE -like 'upgrade-*') {
-        Record 'same-version-replacement' @{binaryChanged=($legacyHash -ne $script:installedHash)}
+        $replaced = ($exitCode -in @(0,3010) -and $legacyHash -ne $script:installedHash)
+        Record 'same-version-replacement' @{binaryChanged=$replaced;installerExit=$exitCode;previous=$legacyHash;after=$script:installedHash}
+        if (!$replaced) {
+            Close-Desktop
+            Retry-CleanSetup
+        }
         Check-Storage 'upgrade'
-        if ($legacyHash -eq $script:installedHash) { throw 'Installer retained legacy binary' }
+        Close-Desktop
+        Start-Desktop
+        Check-Ui 'home'
+        Check-Storage 'upgrade'
     } elseif ($env:SCENE -eq 'preflight') {
         Record 'start-apps' @(Get-StartApps | Where-Object { $_.Name -eq 'TradeQuill' } | Select-Object Name,AppID)
         [void](Inspect-Notifications 'baseline')
@@ -113,7 +145,7 @@ try {
     } else {
         Check-Storage 'new'
         if ($env:SCENE -in @('clean-nsis','reports')) { . ./reports.ps1 }
-        if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient')) { . ./reminders.ps1 }
+        if ($env:SCENE -in @('reminders','record','candidate','candidate-record','transient','overnight')) { . ./reminders.ps1 }
     }
 } finally {
     Close-Desktop

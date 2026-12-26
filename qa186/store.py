@@ -21,10 +21,12 @@ with sqlite3.connect(db, timeout=5) as c:
         c.execute("DROP TRIGGER qa186_fail")
     if action == "clear":
         c.execute("delete from reminder_deliveries")
-    if action == "upgrade":
+    if action in ("upgrade","retained"):
         assert c.execute("select count(*) from customers where name='QA186'").fetchone()[0] == 1
     sent = [row[0] for row in c.execute("select local_date from reminder_deliveries order by local_date")]
-    print(json.dumps(dict(schema=version,action=action,day=today.isoformat(),deliveries=sent)))
+    markers = c.execute("SELECT count(*) FROM customers WHERE name='QA186'").fetchone()[0]
+    print(json.dumps(dict(schema=version,action=action,day=today.isoformat(),deliveries=sent,synthetic_customers=markers)))
+    if action=="legacy-seed": assert version==13 and markers==1
     if action in ("new","upgrade"): assert version == 16
     if action == "unsent": assert not sent
     if action == "sent": assert sent == [today.isoformat()]

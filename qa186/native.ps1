@@ -88,6 +88,13 @@ function Check-Ui([string]$name) {
         Click-UiButton '跳过' $false
         if ($name -notin @('home','legacy')) {
             Click-UiButton '业务管理'
+            if ($name -eq 'transient') {
+                $cmdfile = Join-Path $script:control 'commands.txt'
+                for ($turn = 0; $turn -lt 35 -and !(Test-Path $cmdfile); $turn++) { Start-Sleep -Milliseconds 300 }
+                if ((@(Get-Content $cmdfile) -join ',') -ne 'received') { throw 'Missing first notification command' }
+                [void](New-Item -ItemType File (Join-Path $script:control 'reject-now'))
+                Start-Sleep -Seconds 2
+            }
             if ($name -in @('retry','recovered','focus','submitted')) { Focus-Desktop }
         }
         $names = @(Get-UiTree | ForEach-Object {$_.Current.Name} | Where-Object {$_})
@@ -102,6 +109,7 @@ function Check-Ui([string]$name) {
             foreach ($label in @('跟进日历','今日待办','QA186-TODAY')) { if (!$text.Contains($label)) {throw "Missing $label"} }
             if ($expected.ContainsKey($name) -and !$text.Contains($expected[$name])) { throw "Bad reminder state: $name" }
             if ($name -eq 'disabled' -and (!$text.Contains('Windows') -or !$text.Contains('已暂停提交'))) { throw 'Missing Windows guidance' }
+            if ($name -eq 'transient' -and !$text.Contains('QA186 simulated transient notification failure')) { throw 'Unexpected source of failure' }
             if ($name -eq 'restart' -and $text.Contains('已提交今日提醒')) { throw 'Sent twice' }
         }
     } finally { Capture-Ui $name }

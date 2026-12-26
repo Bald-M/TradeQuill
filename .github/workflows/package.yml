@@ -11,6 +11,7 @@ on:
           - preflight
           - candidate
           - transient
+          - overnight
           - reports
           - release
           - reminders
@@ -25,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
+        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'overnight' && '["overnight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -106,7 +107,7 @@ jobs:
             if ($LASTEXITCODE) { throw 'Legacy download failed' }
           }
       - name: Compile Windows toast test probe
-        if: matrix.test == 'preflight' || matrix.test == 'reminders' || startsWith(matrix.test, 'candidate') || matrix.test == 'record' || matrix.test == 'transient'
+        if: matrix.test == 'preflight' || matrix.test == 'reminders' || startsWith(matrix.test, 'candidate') || matrix.test == 'record' || matrix.test == 'transient' || matrix.test == 'overnight'
         run: cargo build --manifest-path qa186/toast/Cargo.toml --locked
       - name: Check native UI Automation driver
         shell: pwsh
