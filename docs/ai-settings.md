@@ -1,6 +1,6 @@
 # AI 服务设置
 
-对应 Issue #18（Epic #17）。本文记录 AI 模型服务配置的现行行为、数据流和限制。第一版不含 AI；本功能属于后续版本，目前提供模型及独立公开搜索的配置、凭据和连接测试，以及知识问答、竞品差异总结、线索核实要点和智搜条件整理的可选模型预览；模型不生成搜索语句。本地取材和人工编辑不调用模型；生成须单独确认发送所选片段，见 [取材与草稿规则](knowledge-answers.md)。
+对应 Issue #18（Epic #17）。本文记录 AI 模型服务配置的现行行为、数据流和限制。v0.1.0 提供模型及独立公开搜索的配置、凭据和连接测试，以及知识问答、竞品差异总结、线索核实要点和智搜条件整理的可选模型预览；模型不生成搜索语句。本地取材和人工编辑不调用模型；生成须单独确认发送所选片段，见 [取材与草稿规则](knowledge-answers.md)。
 
 ## 范围
 
@@ -79,9 +79,9 @@
 - 用量：显示服务返回的输入/输出 token，未返回时显示「未知」，不估算。
 - 存储：会话与消息保存在本机 SQLite（schema 15 的 `chat_sessions`、`chat_messages`），随完整备份及手动交接的数据库文件一起复制，不自动同步、不单独导出。删除会话同时删除其全部消息，删除前需确认。
 
-## 未完成与限制
+## 验收记录与限制
 
-- 公开搜索已用于线索智搜与线索池（见 [线索智搜](lead-search.md)），智搜条件可选由模型从一句话描述中整理（macOS 开发版已用真实模型试用，系统效果尚未验收）；知识问答已接入可选模型预览，已完成部分真实模型固定案例，系统效果尚待完整验收；竞品对比已接入可选差异总结预览（见 [竞品对比](competitor-analysis.md#模型差异总结可选)）；线索评估已接入可选的模型核实要点（见 [线索评估](lead-evaluation.md#模型核实要点可选)，模型不打分）；竞品搜索取证已接入（只发送用户确认的语句，见 [竞品对比](competitor-analysis.md#公开搜索取证)）；网页正文读取已用于竞品对比，macOS 公开示例页面已实测，真实竞品材料及 Windows 系统验收未完成，见[网页读取验收](validation/issue25-page-reading.md)。#18、#17 保持开放。
-- 未使用真实 Brave Search API Key 实测；当前服务端自动测试使用隔离回环响应，不能替代真实搜索服务验收。
-- 2026-12-06 已在 macOS arm64 原生验收包，用用户配置的 OpenAI / `gpt-6.1-sol` 实测模型列表、连接、知识问答、线索辅助及竞品总结固定案例；范围、用量、取消、否定句误判修复和关闭 AI 后的本地功能见[真实模型验收](validation/issue17-model.md)。DeepSeek、Anthropic 真实服务，以及更完整的服务故障与系统效果验收仍未完成；回环自动测试不替代这些实测。
-- Windows 凭据管理器的读写只能在 Windows 环境实测确认。
+- 2026-12-06 在 macOS arm64 上使用 OpenAI 的 `gpt-6.1-sol`，覆盖模型列表、连接、知识问答、线索辅助和竞品总结固定案例。范围、用量、取消、否定句误判修复与关闭 AI 后的本地功能见[真实模型验收](validation/issue17-model.md)。
+- 后续记录包括 [Windows 上的 DeepSeek 沟通分析](validation/issue19.md)、[英文日期复测](validation/issue156.md)以及 [AI 对话](validation/issue138.md)。AI 对话在 macOS 使用 DeepSeek 和 OpenAI，在 Windows 使用 DeepSeek。Claude 对话由用户在自己的环境中确认。各记录只覆盖列出的模型和场景。
+- [线索智搜](lead-search.md)可由模型辅助整理条件，[线索评估](lead-evaluation.md#模型核实要点可选)可用模型列出待核实事项，匹配度由平台计算。[竞品对比](competitor-analysis.md#模型差异总结可选)可生成带引用的差异建议。[网页读取验收](validation/issue25-page-reading.md)覆盖 macOS 公开示例页面，真实竞品材料仍需进一步验证。
+- #17、#18 已关闭。后续分别跟踪[真实 Brave 搜索到转客户的桌面流程](https://github.com/Bald-M/TradeQuill/issues/128)、[服务故障与离线行为](https://github.com/Bald-M/TradeQuill/issues/129)和 [Windows 知识问答与竞品分析界面](https://github.com/Bald-M/TradeQuill/issues/130)。公开搜索的回环测试只覆盖协议和本地处理，仍需真实服务验收。
