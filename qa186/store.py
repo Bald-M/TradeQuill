@@ -26,7 +26,7 @@ with sqlite3.connect(db, timeout=5) as c:
     sent = [row[0] for row in c.execute("select local_date from reminder_deliveries order by local_date")]
     markers = c.execute("SELECT count(*) FROM customers WHERE name='QA186'").fetchone()[0]
     print(json.dumps(dict(schema=version,action=action,day=today.isoformat(),deliveries=sent,synthetic_customers=markers)))
-    if action=="legacy-seed": assert version==13 and markers==1
+    if action=="legacy-seed": assert version == (15 if os.environ["QA_PHASE"]=="stable" else 13) and markers==1
     if action in ("new","upgrade"): assert version == 16
     if action == "unsent": assert not sent
     if action == "sent": assert sent == [today.isoformat()]

@@ -35,6 +35,11 @@ function Install-Desktop([string]$source) {
         $result = Start-Process -FilePath $file.FullName -ArgumentList '/S' -Wait -PassThru
     }
     Record "$source-install" @{file=$file.Name; sha256=(Get-FileHash $file.FullName).Hash; exit=$result.ExitCode; signature=$signature}
+    if ($env:SCENE -like 'upgrade-*') {
+        $roots = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
+        $entries = @(Get-ItemProperty -Path $roots -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'TradeQuill*' })
+        Record "$source-application-list" @{count=$entries.Count;versions=@($entries | ForEach-Object { [string]$_.DisplayVersion })}
+    }
     return $result.ExitCode
 }
 function Start-Desktop {
@@ -122,7 +127,8 @@ try {
     } elseif ($env:SCENE -notlike 'upgrade-*') { throw "Setup returned $exitCode" }
     if ($env:SCENE -like 'upgrade-*') {
         $replaced = ($exitCode -in @(0,3010) -and $legacyHash -ne $script:installedHash)
-        Record 'same-version-replacement' @{binaryChanged=$replaced;installerExit=$exitCode;previous=$legacyHash;after=$script:installedHash}
+        $upgradeEvent = if ($env:QA_PHASE -eq 'stable') { 'stable-release-upgrade' } else { 'same-version-replacement' }
+        Record $upgradeEvent @{binaryChanged=$replaced;installerExit=$exitCode;previous=$legacyHash;after=$script:installedHash}
         if (!$replaced) {
             Close-Desktop
             Retry-CleanSetup

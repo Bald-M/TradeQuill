@@ -16,6 +16,7 @@ on:
           - release
           - reminders
           - upgrade
+          - stable
           - trial
           - trial-reports
 permissions:
@@ -28,11 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(inputs.request_id == 'trial' && '["clean-nsis","upgrade-msi","upgrade-nsis"]' || inputs.request_id == 'trial-reports' && '["clean-nsis"]' || inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'overnight' && '["overnight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
+        test: ${{ fromJSON(inputs.request_id == 'trial' && '["clean-nsis","upgrade-msi","upgrade-nsis"]' || inputs.request_id == 'trial-reports' && '["clean-nsis"]' || inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'overnight' && '["overnight"]' || inputs.request_id == 'transient' && '["transient"]' || inputs.request_id == 'reports' && '["reports"]' || inputs.request_id == 'candidate' && '["candidate","candidate-record"]' || inputs.request_id == 'reminders' && '["reminders","record"]' || (inputs.request_id == 'upgrade' || inputs.request_id == 'stable') && '["upgrade-msi","upgrade-nsis"]' || '["reminders","record","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      QA_RELEASE_COMMIT: '123daac1162bd4560498305a060dd6b4d0fc97ea'
+      QA_RELEASE_COMMIT: 'caafe15c09c034761a3f189e89ebaa8355a944cf'
       QA_PHASE: ${{ inputs.request_id }}
       SCENE: ${{ matrix.test }}
       RELEASE_TAG: ${{ inputs.request_id == 'preflight' && 'v0.0.1' || 'v0.1.0' }}
@@ -113,8 +114,23 @@ jobs:
           $published = @(Get-Content qa186/release/SHA256SUMS.txt | Where-Object { $_ -match ('^' + $sha + '\s+\*?' + [regex]::Escape($file[0].Name) + '$') })
           if ($published.Count -ne 1) { throw 'SHA256SUMS mismatch' }
           "Verified $tag $($file[0].Name) $sha"
+      - name: Verify previous public installer and published digest
+        if: inputs.request_id == 'stable'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ext = if ($env:SCENE -like '*nsis') { 'exe' } else { 'msi' }
+          $expected = if ($ext -eq 'exe') { 'fb3bce1b50f5f7f3cb65213260c0fda5e010420485d6ee7b7be8ce6004219ff5' } else { 'd4ef6cef743cb2b2ac829da3df7a772b53e37a61665fe4218dac2e14fa2ee8e0' }
+          gh release download v0.0.1 -R $env:GITHUB_REPOSITORY -p "*.$ext" -p SHA256SUMS.txt -D qa186/legacy
+          if ($LASTEXITCODE) { throw 'Previous public installer missing' }
+          $file = @(Get-ChildItem qa186/legacy -Filter "*.$ext")
+          if ($file.Count -ne 1 -or (Get-FileHash $file[0].FullName).Hash -ne $expected) { throw 'Previous installer hash mismatch' }
+          $published = @(Get-Content qa186/legacy/SHA256SUMS.txt | Where-Object { $_ -match ('^' + $expected + '\s+\*?' + [regex]::Escape($file[0].Name) + '$') })
+          if ($published.Count -ne 1) { throw 'Previous SHA256SUMS mismatch' }
       - name: Get pinned previous development installers
-        if: startsWith(matrix.test, 'upgrade-')
+        if: startsWith(matrix.test, 'upgrade-') && inputs.request_id != 'stable'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
