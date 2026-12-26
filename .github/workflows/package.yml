@@ -1,67 +1,82 @@
-name: Desktop packages
-
-run-name: Desktop packages · ${{ inputs.request_id || github.ref_name }}
-
+name: Isolated Windows installer verification
+run-name: QA186 · ${{ inputs.request_id }}
 on:
   workflow_dispatch:
     inputs:
       request_id:
-        description: Unique identifier used by the download command
-        required: false
-        type: string
-
+        description: Installer test
+        type: choice
+        required: true
+        options:
+          - preflight
+          - release
+          - reminders
+          - upgrade
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  package:
-    name: ${{ matrix.artifact }}
+  desktop:
+    if: github.ref == 'refs/heads/codex/186-windows-qa'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: TradeQuill-macOS-arm64
-            bundle_paths: |
-              src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: TradeQuill-macOS-x64
-            bundle_paths: |
-              src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: TradeQuill-Windows-x64
-            bundle_paths: |
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-
-    runs-on: ${{ matrix.os }}
-
+        test: ${{ fromJSON(inputs.request_id == 'preflight' && '["preflight"]' || inputs.request_id == 'reminders' && '["reminders"]' || inputs.request_id == 'upgrade' && '["upgrade-msi","upgrade-nsis"]' || '["reminders","upgrade-msi","upgrade-nsis","clean-nsis"]') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      SCENE: ${{ matrix.test }}
+      RELEASE_TAG: ${{ inputs.request_id == 'preflight' && 'v0.0.1' || 'v0.1.0' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
         with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ./src-tauri -> target
-          shared-key: ${{ matrix.target }}
-      - run: pnpm install --frozen-lockfile
-      - name: Build desktop package
+          python-version: '3.13'
+      - name: Verify released assets
+        shell: pwsh
         env:
-          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
-        run: pnpm desktop:build --target ${{ matrix.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $ext = if ($env:SCENE -like '*nsis') { 'exe' } else { 'msi' }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY -p "*.$ext" -p SHA256SUMS.txt -D qa186/release
+          if ($LASTEXITCODE) { throw 'Release download failed' }
+          $file = @(Get-ChildItem qa186/release -Filter "*.$ext")
+          if ($file.Count -ne 1) { throw 'Missing or ambiguous installer' }
+          $sha = (Get-FileHash $file[0].FullName -Algorithm SHA256).Hash.ToLower()
+          $published = @(Get-Content qa186/release/SHA256SUMS.txt | Where-Object { $_ -match ('^' + $sha + '\s+\*?' + [regex]::Escape($file[0].Name) + '$') })
+          if ($published.Count -ne 1) { throw 'SHA256SUMS mismatch' }
+          "Verified $tag $($file[0].Name) $sha"
+          if ($env:SCENE -like 'upgrade-*') {
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/51962218506" | ConvertFrom-Json
+            if ($run.head_sha -ne 'd86490dc883ed587fd4735b45f673f8fd570ef41' -or $run.conclusion -ne 'success' -or $run.path -ne '.github/workflows/package.yml') { throw 'Legacy provenance mismatch' }
+            gh run download 51962218506 -R $env:GITHUB_REPOSITORY -n TradeQuill-Windows-x64 -D qa186/legacy
+            if ($LASTEXITCODE) { throw 'Legacy download failed' }
+          }
+      - name: Prepare isolated WebView2 test driver
+        shell: pwsh
+        run: |
+          npm install --prefix qa186 --no-package-lock --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+          if ($LASTEXITCODE) { throw 'Driver install failed' }
+          foreach ($script in Get-ChildItem qa186 -Filter '*.ps1') {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
+      - name: Run installed desktop with synthetic records
+        shell: powershell
+        run: ./qa186/verify.ps1
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.bundle_paths }}
-          if-no-files-found: error
+          name: qa186-${{ matrix.test }}-${{ github.run_id }}
+          path: qa186/evidence/
           retention-days: 14
-          compression-level: 0
+          if-no-files-found: warn
