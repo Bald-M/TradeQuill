@@ -130,21 +130,36 @@ fn day_number(word: &str) -> Option<u32> {
 
 fn month_part(before: &str, previous: &str, word: &str, next: &str) -> Option<MonthPart> {
     use MonthPart::*;
+    // A dash joins "mid-March" or "15-Mar". In "March 15 - April 20",
+    // the second month already has a day of its own.
+    let previous = if previous == "-"
+        && (matches!(before, "early" | "mid" | "late")
+            || (day_number(before).is_some() && day_number(next).is_none()))
+    {
+        before
+    } else {
+        previous
+    };
     match previous {
         "of" if before == "end" => return Some(End),
+        "of" => {
+            if let Some(day) = day_number(before) {
+                return Some(Day(day));
+            }
+        }
         "early" => return Some(Early),
         "mid" => return Some(Mid),
         "late" => return Some(Late),
         _ => {}
     }
-    let context = matches!(previous, "in" | "by" | "before" | "until");
+    let context = matches!(previous, "in" | "by" | "before" | "until" | "from" | "for")
+        || matches!(next, "delivery" | "shipment");
     let year = next.len() == 4 && next.bytes().all(|b| b.is_ascii_digit());
     // Lowercase "may" is usually a verb, even before a number.
     if word == "may" && !context && !year {
         return None;
     }
-    let prior = if previous == "of" { before } else { previous };
-    day_number(prior)
+    day_number(previous)
         .or_else(|| day_number(next))
         .map(Day)
         .or_else(|| (context || year).then_some(Month))
@@ -153,17 +168,15 @@ fn month_part(before: &str, previous: &str, word: &str, next: &str) -> Option<Mo
 /// Keep each month paired with its day or period. Chinese characters and
 /// punctuation bound English phrases even when there are no spaces.
 pub(super) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
-    let text = ascii_digits(text);
+    let text = ascii_digits(text).replace('-', " - ");
     let mut dates = Vec::new();
     for phrase in text.split(|c: char| {
-        !c.is_ascii_alphanumeric() && !c.is_whitespace() && !matches!(c, '-' | '.')
+        matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+            || (!c.is_ascii_alphanumeric() && !c.is_whitespace() && !matches!(c, '-' | '.'))
     }) {
-        let words: Vec<_> = phrase
-            .split(|c: char| c.is_whitespace() || c == '-')
-            .filter(|w| !w.is_empty())
-            .map(|w| w.trim_end_matches('.'))
-            .collect();
-        for (i, word) in words.iter().enumerate() {
+        let words: Vec<_> = phrase.split_whitespace().collect();
+        for (i, token) in words.iter().enumerate() {
+            let word = token.strip_suffix('.').unwrap_or(token);
             let name = word.to_ascii_lowercase();
             let Some(index) = MONTHS
                 .iter()
@@ -174,11 +187,19 @@ pub(super) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
             let mut prior = words[..i].iter().rev().map(|w| w.to_ascii_lowercase());
             let previous = prior.next().unwrap_or_default();
             let before = prior.next().unwrap_or_default();
-            let next = words
-                .get(i + 1)
-                .copied()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
+            // "Sept. 3rd" is one date. "in March. 15 pcs" ends at March.
+            // Keep the dot on the preceding token so "MOQ 20." cannot supply a day.
+            let sentence_end = token.ends_with('.') && name == MONTHS[index][0];
+            let next = if sentence_end {
+                String::new()
+            } else {
+                words
+                    .get(i + 1)
+                    .copied()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            };
             if let Some(part) = month_part(&before, &previous, word, &next) {
                 dates.push((index as u32 + 1, part));
             }
@@ -219,7 +240,28 @@ fn matches_date(digits: &str, rest: &str, dates: &[(u32, MonthPart)]) -> bool {
     } else {
         Month
     };
-    dates.contains(&(month, part))
+    (part == End && dates.contains(&(month, Late))) || dates.contains(&(month, part))
+}
+
+// Distinguish "单价 3 月结" from "3月结算". The verb after the month
+// alone does not tell us whether the preceding number is a price.
+fn amount_prefix(before: &str) -> bool {
+    let before = before.trim_end();
+    let code = before
+        .rsplit(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    let label = before[..before.len() - code.len()]
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：'));
+    before.ends_with(['$', '€', '£', '¥', '￥'])
+        || ["单价", "价格", "金额", "报价", "预算"]
+            .iter()
+            .any(|part| label.ends_with(part))
+        || [
+            "USD", "EUR", "GBP", "CNY", "RMB", "JPY", "HKD", "CAD", "AUD",
+        ]
+        .iter()
+        .any(|currency| code.eq_ignore_ascii_case(currency))
 }
 
 /// Exempt only the translated month at this position. Leave the day and all
@@ -234,7 +276,11 @@ pub(super) fn without_months(text: &str, dates: &[(u32, MonthPart)]) -> String {
         rest = number.trim_start_matches(|c: char| c.is_ascii_digit());
         let digits = &number[..number.len() - rest.len()];
         let attached = before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '.');
-        if attached || digits.len() > 2 || !matches_date(digits, rest, dates) {
+        if attached
+            || digits.len() > 2
+            || amount_prefix(before)
+            || !matches_date(digits, rest, dates)
+        {
             kept.push_str(digits);
         }
     }
