@@ -8,7 +8,7 @@ let browser;
 try {
   for (let attempt = 0; attempt < 40; attempt++) {
     try { browser = await chromium.connectOverCDP(endpoint, { timeout: 3000 }); break; }
-    catch { await delay(500); }
+    catch (error) { if (attempt === 39) console.log(error.message.slice(0,180)); await delay(500); }
   }
   assert(browser, "No isolated WebView2 session");
   let page;

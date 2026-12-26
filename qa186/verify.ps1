@@ -53,15 +53,22 @@ function Start-Desktop {
     Record 'shortcut' @{id=$linkId; count=$links.Count; binary=$script:installedHash; version=(Get-Item $exe).VersionInfo.ProductVersion}
     if ($linkId -ne $aid) { throw 'Wrong notification identity' }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=39186'
-    Start-Process -FilePath $link.FullName
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $exe
+    $start.WorkingDirectory = (Split-Path $exe)
+    $start.UseShellExecute = $false
+    $script:appProcess = [Diagnostics.Process]::Start($start)
     $end = [datetime]::UtcNow.AddSeconds(45)
     do {
         Start-Sleep -Milliseconds 500
-        $script:appProcess = Get-Process -Name tradequill -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Select-Object -First 1
+        $script:appProcess.Refresh()
     } while ((!$script:appProcess -or !$script:appProcess.MainWindowHandle) -and [datetime]::UtcNow -lt $end)
     if (!$script:appProcess -or !$script:appProcess.MainWindowHandle) { throw 'No installed window' }
     Record 'launch' @{title=$script:appProcess.MainWindowTitle; session=$script:appProcess.SessionId}
     Start-Sleep -Seconds 4
+    $views = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($script:appProcess.Id)" | Where-Object { $_.Name -eq 'msedgewebview2.exe' })
+    Record 'WebView2' @{count=$views.Count; diagnostics=(@($views | Where-Object {$_.CommandLine -like '*--remote-debugging-port=39186*'}).Count -gt 0)}
+    if (!$views.Count) { throw 'Missing WebView2' }
 }
 function Close-Desktop {
     if ($script:appProcess -and !$script:appProcess.HasExited) {
