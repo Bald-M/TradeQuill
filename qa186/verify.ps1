@@ -10,7 +10,6 @@ $env:PYTHONUTF8 = '1'
 $os = Get-CimInstance Win32_OperatingSystem
 $aid = 'com.tradequill.desktop'
 $ext = if ($env:SCENE -like '*nsis') {'.exe'} else {'.msi'}
-$manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
 $script:appProcess = $null
 function Record([string]$eventName, $value) {
     $line = @{ step=$eventName; data=$value; at=(Get-Date).ToString('o') } | ConvertTo-Json -Depth 6 -Compress
@@ -18,14 +17,19 @@ function Record([string]$eventName, $value) {
     Write-Host $line
 }
 function Inspect-Notifications([string]$scene) {
-    $auth = $manager::CreateToastNotifier($aid).Setting.ToString()
-    $all = $manager::History.GetHistory($aid)
-    $items = @()
-    foreach ($item in $all) {
-        $items += @($item.Content.GetElementsByTagName('text') | ForEach-Object {$_.InnerText}) -join ' / '
-    }
-    Record $scene @{authorization=$auth; history=$items; count=$items.Count}
-    return $items.Count
+    $output = & .\toast\target\debug\qa186-toast.exe
+    if ($LASTEXITCODE) { throw 'Unable to read app notification history' }
+    $script:observed = ($output | ConvertFrom-Json)
+    Record $scene $script:observed
+    return $script:observed.count
+}
+function Set-AppNotifications([int]$enabled) {
+    if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/codex/186-windows-qa') { throw 'Only on a disposable Windows profile' }
+    $path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\$aid"
+    if (!(Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+    New-ItemProperty -Path $path -Name Enabled -PropertyType DWord -Value $enabled -Force | Out-Null
+    Start-Sleep -Seconds 2
+    [void](Inspect-Notifications "notification-setting-$enabled")
 }
 function Install-Desktop([string]$source) {
     $files = @(Get-ChildItem $source -Recurse -File | Where-Object { $_.Extension -eq $ext })
@@ -109,6 +113,8 @@ try {
         Check-Storage 'observe'
         [void](Inspect-Notifications 'submitted')
         Check-Ui 'preflight'
+        Set-AppNotifications 0
+        Set-AppNotifications 1
     } else {
         Check-Storage 'new'
         if ($env:SCENE -eq 'reminders') { . ./reminders.ps1 }

@@ -57,6 +57,9 @@ jobs:
             gh run download 51962218506 -R $env:GITHUB_REPOSITORY -n TradeQuill-Windows-x64 -D qa186/legacy
             if ($LASTEXITCODE) { throw 'Legacy download failed' }
           }
+      - name: Compile read-only Windows toast history query
+        if: matrix.test == 'preflight' || matrix.test == 'reminders' || matrix.test == 'candidate'
+        run: cargo build --manifest-path qa186/toast/Cargo.toml --locked
       - name: Check native UI Automation driver
         shell: pwsh
         run: |

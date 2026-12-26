@@ -1,0 +1,9 @@
+[package]
+name = "qa186-toast"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+windows = { version = "=0.62.2", features = ["UI_Notifications", "Data_Xml_Dom"] }
+serde_json = "=1.0.151"
