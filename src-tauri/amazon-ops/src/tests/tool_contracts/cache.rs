@@ -62,6 +62,9 @@ fn suspect_credentials_or_tampered_responses_never_reach_agents_or_business_logs
         "x-api-key: synthetic",
         r#"{"apiKey":"synthetic"}"#,
         r#"{"Authorization":"synthetic"}"#,
+        "Authorization: Basic synthetic",
+        "Authorization = synthetic",
+        "Bearer abc",
     ] {
         let args = with(lease.clone(), json!({"note":note,"reason":"sourceError"}));
         reject(&mut db, "task_fail", args, "invalid_arguments");
@@ -104,7 +107,7 @@ fn suspect_credentials_or_tampered_responses_never_reach_agents_or_business_logs
         json!({"taskId":id,"source":"asin","value":"B0TEST0001"}),
         "evidence_missing",
     );
-    let note = "mask-holder 和 desk-organizer 的商品资料缺失";
+    let note = "Missing authorization，mask-holder 和 desk-organizer 的商品资料缺失";
     let result = invoke(
         &mut db,
         "task_fail",
@@ -121,6 +124,10 @@ fn source_headers_and_json_credentials_are_not_exposed_or_recorded_as_cache_hits
         r#"{"auth":{"access_token":"synthetic"}}"#,
         r#"{"auth":{"api\u004bey":"synthetic"}}"#,
         r#"{"error":"\u0073k-synthetic-example"}"#,
+        r#"{"error":"upstream failed\nsk-synthetic-only"}"#,
+        r#"{"errors":[{"message":"failed\tsk-synthetic-only"}]}"#,
+        r#"{"message":"failed\nBearer abc"}"#,
+        r#"{"errors":[{"authori\u007aation":"synthetic"}]}"#,
     ] {
         let mut db = db();
         let id = task(&mut db);
@@ -151,6 +158,34 @@ fn source_headers_and_json_credentials_are_not_exposed_or_recorded_as_cache_hits
             .unwrap();
         assert_eq!(hits, 0);
     }
+}
+
+#[test]
+fn ordinary_product_and_error_text_is_not_treated_as_an_authorization_header() {
+    let mut db = db();
+    let id = task(&mut db);
+    let response = json!({"title":"Wedding ring bearer pillow", "message":"Missing authorization"})
+        .to_string();
+    evidence::record(
+        &mut db,
+        &agent(),
+        NewEvidence {
+            task_id: Some(id.clone()),
+            source: "sellersprite".into(),
+            tool: "asin_detail".into(),
+            arguments: json!({"marketplace":"US","asin":"B0TEST0001"}),
+            response: response.clone(),
+            device: "test-device".into(),
+            quota_used: 0,
+        },
+    )
+    .unwrap();
+    let result = invoke(
+        &mut db,
+        "cache_lookup",
+        json!({"taskId":id,"source":"asin","value":"B0TEST0001"}),
+    );
+    assert_eq!(result["items"][0]["response"]["data"], response);
 }
 
 #[test]

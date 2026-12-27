@@ -11,7 +11,7 @@
 | 数值       | 覆盖精确十进制、并列排名、分布及分页，展示指标的证据或计算引用。以相同商品和发货日试算空运、海运的淡旺季四格。作废海运旺季报价时其余三格可用，可引用交审。全部报价作废时不会保存无结果的试算。   |
 | 任务       | 初筛、待补价、简化表完成、报告生成中、待评审。六段均有证据，成本段关联计算记录。交审前复查每个候选最新稿，拒绝缺少有效试算的成本段。没有自动留、砍、调价、下单或发货。                           |
 
-回归用例覆盖再次补价后回查旧证据和用量、标题更新审计、下一页损坏数据隔离、凭据误贴拦截和超大请求的拒绝审计。
+回归用例覆盖再次补价后回查旧证据和用量、标题更新审计、下一页损坏数据隔离、凭据误贴拦截和超大请求的拒绝审计。测试涵盖嵌套 JSON 的转义换行、制表符和 Unicode，另用普通报错和商品名验证误拦。
 
 全程未使用真实卖家精灵授权和生产数据库。#63 的联网查询、扣费、限额和真实类目验收仍待补齐。没有验收 #70 的内置对话和 #71 的团队同步。未更改数据库 schema 或添加前端 IPC。
 
@@ -50,5 +50,5 @@ macOS 上使用独立应用标识、独立钥匙串服务名、临时数据目�
 
 - `pnpm install --frozen-lockfile`、`pnpm format:check` 和 `pnpm build` 通过。Vite 提示脚本分块超过 500 kB。
 - `pnpm test` 通过 35 个文件、357 项测试。并行编译期间曾有其他工作区组件测试超过默认 5 秒，单独复测和原命令全量复测均通过，未修改超时设置。
-- `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`pnpm check:rust` 和 `cargo test --manifest-path src-tauri/Cargo.toml --locked` 通过。Rust 汇总 463 项通过，3 项默认忽略（真实 Claude Code、另一项真实模型对话和系统钥匙串）。包含迁移异常回滚、重复启动保留数据和高版本 schema 拒绝降级测试。
+- `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`pnpm check:rust` 和 `cargo test --manifest-path src-tauri/Cargo.toml --locked` 通过。Rust 汇总 464 项通过，3 项默认忽略（真实 Claude Code、另一项真实模型对话和系统钥匙串）。包含迁移异常回滚、重复启动保留数据和高版本 schema 拒绝降级测试。
 - `pnpm tauri build --no-bundle` 在 macOS arm64 上通过，生成 Release 可执行文件，未生成安装包。各平台的 CI 结果按 PR 对应提交记录。

@@ -162,38 +162,89 @@ fn text_ok(value: &str, limit: usize) -> bool {
 
 // 业务表不接收凭据字段；另外阻止把常见授权头和本机令牌误贴进自由文本。
 fn contains_credential(value: &str) -> bool {
-    // 源响应可能使用 JSON 的 Unicode 转义。只对这类输入额外检查解码后的字段和值。
+    // JSON 里的换行、制表符和 Unicode 转义可能拆开令牌或字段名。
     has_credential_marker(value)
-        || (value.contains(r"\u")
-            && serde_json::from_str::<Value>(value)
-                .is_ok_and(|decoded| has_credential_marker(&decoded.to_string())))
+        || (value.contains('\\')
+            && serde_json::from_str::<Value>(value).is_ok_and(|json| credential_in_json(&json)))
+}
+
+fn credential_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(text) => has_credential_marker(text),
+        Value::Array(items) => items.iter().any(credential_in_json),
+        Value::Object(fields) => fields.iter().any(|(key, item)| {
+            key.eq_ignore_ascii_case("authorization")
+                || key.eq_ignore_ascii_case("bearer")
+                || has_credential_marker(key)
+                || credential_in_json(item)
+        }),
+        _ => false,
+    }
 }
 
 fn has_credential_marker(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
+    let separator = |ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_');
     // 在字段或令牌边界匹配，避免把 mask-holder 等普通商品词当作模型密钥。
-    lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_'))
-        .any(|word| {
-            word.starts_with("tq_")
-                || (word.starts_with("sk-") && word.len() >= 8)
-                || matches!(
-                    word,
-                    "bearer"
-                        | "authorization"
-                        | "x-api-key"
-                        | "api-key"
-                        | "api_key"
-                        | "apikey"
-                        | "secret-key"
-                        | "secret_key"
-                        | "secretkey"
-                        | "access_token"
-                        | "accesstoken"
-                        | "refresh_token"
-                        | "refreshtoken"
-                )
-        })
+    if lower.split(separator).any(|word| {
+        word.starts_with("tq_")
+            || (word.starts_with("sk-") && word.len() >= 8)
+            || matches!(
+                word,
+                "x-api-key"
+                    | "api-key"
+                    | "api_key"
+                    | "apikey"
+                    | "secret-key"
+                    | "secret_key"
+                    | "secretkey"
+                    | "access_token"
+                    | "accesstoken"
+                    | "refresh_token"
+                    | "refreshtoken"
+            )
+    }) {
+        return true;
+    }
+    // 区分授权字段、独立的 Bearer 凭据和自然语言中的 “Missing authorization”、“ring bearer pillow”。
+    for field in ["authorization", "bearer"] {
+        for (index, _) in lower.match_indices(field) {
+            let prefix = &lower[..index];
+            if prefix.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let suffix = &lower[index + field.len()..];
+            if suffix
+                .trim_start_matches(['"', '\''])
+                .trim_start()
+                .starts_with([':', '='])
+            {
+                return true;
+            }
+            if field == "bearer" && bearer_credential(prefix, suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn bearer_credential(prefix: &str, suffix: &str) -> bool {
+    if !suffix.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let token = suffix
+        .trim_start()
+        .split([' ', '\t', '\r', '\n', '"', '\''])
+        .next()
+        .unwrap_or_default();
+    // 仅当同一行前后都是普通英文单词时放过短词。行首、授权头或带符号的令牌仍拒绝。
+    let in_phrase = prefix
+        .trim_end_matches([' ', '\t'])
+        .ends_with(|c: char| c.is_ascii_alphabetic())
+        && token.len() < 12
+        && token.bytes().all(|c| c.is_ascii_alphabetic());
+    !token.is_empty() && !in_phrase
 }
 
 fn asin(value: &str) -> Result<String> {

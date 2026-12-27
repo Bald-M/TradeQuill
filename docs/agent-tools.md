@@ -85,6 +85,6 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 - `data_query.kind` 可取 `snapshots`（候选当前快照及指标）、`metrics`、`evidence`、`usage`、`reports`、`costs`、`costLines`。后者需再传 `calculationId`，按页核对完整试算明细。同一商品更新指标或补价后，按候选查证据和用量仍能看到旧来源。历史查询不会重记用量。
 - `metrics_summary` 按 `metrics` 中的指标名查询，例如 `{"scope":{"category":"100:200:300"},"metric":"price"}`。单次汇总上限 2000 条，拒绝混合单位。计数与均值覆盖完整范围，分布和排名分页，等值并列。无数据时计数为零、均值为 `null`。每个排名项包含指标及关联的证据或计算出处。
 - `cost_estimate` 使用商品克重、三边厘米数、美元售价和人民币采购价。`shipOn` 是 `YYYY-MM-DD` 格式的计划发货日。负责人以 `US/<ASIN>` 为键在 `selection.costPlan` 中确认渠道、类目、包装、装箱、卖家和销售假设。参见[合成参数示例](../src-tauri/amazon-ops/src/tests/fixtures/agent_cost.json)，其中费率和假设仅供测试。
-- 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。缺少有效试算时，成本段提交或报告交审会返回 `calculation_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
+- 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。成本段未附试算编号，或引用的试算没有可用结果时，提交和交审都会返回 `calculation_missing`。试算不存在、归属不符或输入证据失效时返回 `evidence_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
 
 实现范围和客户端验证见 [#64 验收记录](validation/issue64.md)。
