@@ -443,24 +443,21 @@ pub fn list(conn: &Connection) -> Result<Vec<Task>, String> {
 
 /// 选品看板：全部选品任务，新建的在前。
 pub fn board(conn: &Connection) -> Result<Vec<BoardCard>, String> {
+    let reviews = crate::shortlist::p2_reviews(conn, None)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {TASK_COLUMNS},
                 (SELECT count(*) FROM ops_candidates c
-                 WHERE c.task_id = ops_tasks.id AND c.deleted = 0),
-                (SELECT count(*) FROM ops_suggestions s
-                 WHERE s.task_id = ops_tasks.id AND s.deleted = 0
-                   AND s.kind = ?1 AND s.status = 'pending')
+                 WHERE c.task_id = ops_tasks.id AND c.deleted = 0)
              FROM ops_tasks WHERE module = 'selection' AND deleted = 0 ORDER BY id DESC"
         ))
         .map_err(db_error)?;
     let rows = stmt
-        .query_map([P2_REVIEW_KIND], |r| {
-            Ok((task_row(r)?, r.get::<_, i64>(13)?, r.get::<_, i64>(14)?))
-        })
+        .query_map([], |r| Ok((task_row(r)?, r.get::<_, i64>(13)?)))
         .map_err(db_error)?;
     rows.map(|row| {
-        let (task, candidates, p2_pending) = row.map_err(db_error)?;
+        let (task, candidates) = row.map_err(db_error)?;
+        let p2_pending = reviews.get(&task.0.id).map_or(0, |review| review.pending);
         Ok(BoardCard {
             task: with_input(task)?,
             candidates,
@@ -547,6 +544,12 @@ fn change(
             expect_current(0)?;
         }
         let next = apply(&before)?;
+        if before.module == Module::Selection
+            && before.status != next.status
+            && matches!(next.status, Stage::Reporting | Stage::Reviewing)
+        {
+            crate::shortlist::require_p2_review(tx, id)?;
+        }
         if next == before {
             return Ok(before);
         }

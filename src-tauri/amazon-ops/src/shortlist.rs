@@ -22,6 +22,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::candidates::{self, Metric};
 use crate::suggestions::{self, Basis, Decision, DecisionInput, NewSuggestion};
@@ -103,6 +104,14 @@ fn check_row(r: &Row<'_>) -> rusqlite::Result<Check> {
 
 const CHECK_COLUMNS: &str = "id, code, passed, reason, version, updated_by, updated_at";
 
+fn review_reason(reason: &str, label: &str) -> Result<String, String> {
+    let reason = required(reason, label)?;
+    if reason.chars().count() > 1000 {
+        return Err(format!("{label}不能超过 1000 字。"));
+    }
+    Ok(reason)
+}
+
 /// 写入或更新一项打勾；内容不变时不写入。
 pub fn set_check(
     conn: &mut Connection,
@@ -115,7 +124,7 @@ pub fn set_check(
     if !CHECK_CODES.contains(&code) {
         return Err(format!("未知的打勾项：{code}。"));
     }
-    let reason = required(reason, "打勾理由")?;
+    let reason = review_reason(reason, "打勾理由")?;
     write(conn, |tx| {
         candidate_task(tx, candidate_id)?;
         let read = || {
@@ -175,7 +184,8 @@ pub struct NewRisk {
 
 fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
     conn.query_row(
-        "SELECT task_id FROM ops_candidates WHERE id = ?1 AND deleted = 0",
+        "SELECT c.task_id FROM ops_candidates c JOIN ops_tasks t ON t.id = c.task_id
+         WHERE c.id = ?1 AND c.deleted = 0 AND t.deleted = 0 AND t.module = 'selection'",
         [candidate_id],
         |r| r.get(0),
     )
@@ -290,6 +300,11 @@ pub struct Override {
     pub updated_at: String,
 }
 
+// 只比较放行所依据的输入和规则，避免其他列的刷新影响人工决定。
+fn review_key(basis: Value) -> String {
+    format!("{:x}", Sha256::digest(basis.to_string()))
+}
+
 fn override_row(r: &Row<'_>) -> rusqlite::Result<(String, Override, bool)> {
     let released: String = r.get(4)?;
     Ok((
@@ -312,11 +327,13 @@ const OVERRIDE_COLUMNS: &str =
     "candidate_id, id, rule, reason, released, version, updated_by, updated_at, deleted";
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OverrideInput {
     pub candidate_id: String,
     pub rule: String,
     pub reason: String,
+    pub review_key: String,
+    pub owner_confirmed: bool,
 }
 
 /// 人对一条当前标红（排除或需人工判断）的门槛手动放行，必须写理由。门槛按 `as_of` 的
@@ -331,7 +348,7 @@ pub fn override_rule(
     if !RULES.contains(&input.rule.as_str()) {
         return Err(format!("未知的门槛：{}。", input.rule));
     }
-    let reason = required(&input.reason, "放行理由")?;
+    let reason = review_reason(&input.reason, "放行理由")?;
     write(conn, |tx| {
         let task_id = candidate_task(tx, &input.candidate_id)?;
         let view = view(tx, &task_id, as_of)?;
@@ -344,10 +361,13 @@ pub fn override_rule(
             .find(|row| row.id == input.candidate_id)
             .ok_or("找不到该候选产品。")?;
         let cell = row.rules.get(&input.rule);
+        if cell.review_key != input.review_key {
+            return Err("门槛依据已变化，请刷新后重新核对。".into());
+        }
         if cell.override_.is_some() {
             return Err("该门槛已有放行记录，请刷新后查看；失效的放行须先撤销。".into());
         }
-        let released = if input.rule == "risk" {
+        let mut released = if input.rule == "risk" {
             let ids: Vec<&str> = row
                 .risks
                 .iter()
@@ -357,13 +377,18 @@ pub fn override_rule(
             if ids.is_empty() {
                 return Err("没有需要放行的 P0/P1 风险；P2 风险请逐条判定。".into());
             }
-            json!({ "risks": ids })
+            if row.risks.iter().any(|r| r.level == Some("P0")) && !input.owner_confirmed {
+                return Err("P0 风险须由负责人明确确认。".into());
+            }
+            json!({ "risks": ids, "ownerConfirmed": input.owner_confirmed })
         } else {
             if !matches!(cell.status, "exclude" | "review") {
                 return Err("该门槛当前没有标红，不需要放行。".into());
             }
             cell.details.clone()
         };
+        released["reviewKey"] = json!(cell.review_key);
+        released["asOf"] = json!(as_of.to_string());
         let id = new_id();
         tx.execute(
             "INSERT INTO ops_rule_overrides
@@ -404,7 +429,7 @@ fn read_override(tx: &Transaction<'_>, id: &str) -> Result<(String, Override, bo
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeInput {
     pub id: String,
     /// 读取时的版本。
@@ -455,7 +480,7 @@ impl From<P2Decision> for RiskDecision {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct P2DecisionInput {
     pub risk_id: String,
     /// 读取时风险标记的版本。
@@ -474,6 +499,7 @@ pub fn decide_p2(
     as_of: NaiveDate,
 ) -> Result<suggestions::Suggestion, String> {
     actor.require_human("判定 P2 风险")?;
+    let reason = review_reason(&input.reason, "判定理由")?;
     write(conn, |tx| {
         let before = read_risk(tx, &input.risk_id)?;
         if before.version != input.version {
@@ -484,7 +510,28 @@ pub fn decide_p2(
         }
         let task_id = candidate_task(tx, &before.candidate_id)?;
         let pending = match &before.suggestion_id {
-            Some(id) => Some(suggestions::get(tx, id)?).filter(|s| s.status == "pending"),
+            Some(id) => {
+                let s = suggestions::get(tx, id)?;
+                if s.task_id.as_deref() != Some(&task_id)
+                    || s.kind != P2_REVIEW_KIND
+                    || s.params["candidateId"] != before.candidate_id
+                    || s.params["code"] != before.code
+                    || !s.basis.evidence.contains(&before.evidence_id)
+                {
+                    return Err("判定单与当前风险不一致，请核对风险依据。".into());
+                }
+                if s.status == "pending" {
+                    Some(s)
+                } else if s.status == "modified"
+                    && s.final_params
+                        .as_ref()
+                        .is_some_and(|p| p["decision"] == "needMoreInfo")
+                {
+                    None
+                } else {
+                    return Err("该风险已完成判定，请刷新。".into());
+                }
+            }
             None => None,
         };
         let suggestion = match pending {
@@ -512,7 +559,7 @@ pub fn decide_p2(
                 id: suggestion.id,
                 version: suggestion.version,
                 decision: Decision::Modify { params },
-                reason: input.reason,
+                reason,
             },
         )?;
         tx.execute(
@@ -573,6 +620,80 @@ fn read_risk(tx: &Transaction<'_>, id: &str) -> Result<RiskRecord, String> {
     .optional()
     .map_err(db_error)?
     .ok_or_else(|| "找不到该风险标记。".to_string())
+}
+
+#[derive(Default)]
+pub(crate) struct P2Review {
+    pub pending: i64,
+    excluded: bool,
+}
+
+/// 看板和报告推进使用当天的风险级别。补资料仍待判定，级别调整后不沿用旧的待办数。
+/// 兼容早于简化表、未关联风险行的待判定建议。
+pub(crate) fn p2_reviews(
+    conn: &Connection,
+    task_id: Option<&str>,
+) -> Result<BTreeMap<String, P2Review>, String> {
+    let mut reviews = BTreeMap::<String, P2Review>::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.task_id, r.code, s.final_params
+         FROM ops_candidate_risks r JOIN ops_candidates c ON c.id = r.candidate_id AND c.deleted = 0
+         LEFT JOIN ops_suggestions s ON s.id = r.suggestion_id AND s.task_id = c.task_id
+             AND s.kind = ?2 AND s.deleted = 0 AND s.status = 'modified'
+         WHERE r.deleted = 0 AND (?1 IS NULL OR c.task_id = ?1)
+         UNION ALL
+         SELECT s.task_id, NULL, NULL FROM ops_suggestions s
+         WHERE s.kind = ?2 AND s.deleted = 0 AND s.status = 'pending' AND s.task_id IS NOT NULL
+           AND (?1 IS NULL OR s.task_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id = s.id)",
+        )
+        .map_err(db_error)?;
+    let mut rows = stmt
+        .query(params![task_id, P2_REVIEW_KIND])
+        .map_err(db_error)?;
+    let mut rules = None;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let id: String = row.get(0).map_err(db_error)?;
+        let code: Option<String> = row.get(1).map_err(db_error)?;
+        let mut decision: Option<String> = row.get(2).map_err(db_error)?;
+        if let Some(code) = code {
+            let params = match &rules {
+                Some(params) => params,
+                None => rules.insert(snapshot(conn, chrono::Local::now().date_naive())?),
+            };
+            // 无法分级的风险不得静默通过。
+            match level_of(params, &code) {
+                Ok(RiskLevel::P2) => {}
+                Ok(_) => continue,
+                Err(_) => decision = None,
+            }
+        }
+        let review = reviews.entry(id).or_default();
+        match p2_decision(decision.as_deref()) {
+            Some(P2Decision::ContinueWithConditions) => {}
+            Some(P2Decision::Exclude) => review.excluded = true,
+            _ => review.pending += 1,
+        }
+    }
+    Ok(reviews)
+}
+
+fn p2_decision(text: Option<&str>) -> Option<P2Decision> {
+    let value = serde_json::from_str::<Value>(text?).ok()?;
+    serde_json::from_value(value["decision"].clone()).ok()
+}
+
+pub(crate) fn require_p2_review(conn: &Connection, task_id: &str) -> Result<(), String> {
+    if let Some(review) = p2_reviews(conn, Some(task_id))?.get(task_id) {
+        if review.pending > 0 {
+            return Err("仍有 P2 风险待判定或补资料，请先在选品简化表中处理。".into());
+        }
+        if review.excluded {
+            return Err("存在已判定排除的 P2 风险，不能进入报告。".into());
+        }
+    }
+    Ok(())
 }
 
 /// 把选品约束 V1.1 的默认规则以「已生效」写入参数表，只补参数表里还没有的键。
@@ -679,6 +800,8 @@ pub struct RuleCell {
     pub reasons: Vec<String>,
     pub missing: Vec<String>,
     pub lines: Vec<LineView>,
+    pub review_key: String,
+    pub inputs: Vec<String>,
     #[serde(rename = "override")]
     pub override_: Option<Override>,
 }
@@ -691,6 +814,8 @@ impl RuleCell {
             reasons,
             missing: Vec::new(),
             lines: Vec::new(),
+            review_key: String::new(),
+            inputs: Vec::new(),
             override_: None,
         }
     }
@@ -785,7 +910,7 @@ pub struct Rules {
 }
 
 impl Rules {
-    fn get(&self, rule: &str) -> &RuleCell {
+    pub(crate) fn get(&self, rule: &str) -> &RuleCell {
         match rule {
             "market" => &self.market,
             "concentration" => &self.concentration,
@@ -903,6 +1028,8 @@ fn evaluated<T>(
             reasons: reasons(&calc.result),
             missing: Vec::new(),
             lines: lines(&calc.breakdown),
+            review_key: String::new(),
+            inputs: Vec::new(),
             override_: None,
         },
         Err(error) => RuleCell::bare("error", vec![error.to_string()]),
@@ -914,14 +1041,16 @@ fn with_metrics(
     names: &[&str],
     evaluate: impl FnOnce(Vec<Decimal>) -> RuleCell,
 ) -> RuleCell {
-    match metrics.get(names) {
+    let mut cell = match metrics.get(names) {
         Value3::Ok(values) => evaluate(values),
         Value3::Missing(missing) => RuleCell {
             missing,
             ..RuleCell::bare("missing", vec!["缺少指标".into()])
         },
         Value3::Invalid(reason) => RuleCell::bare("error", vec![reason]),
-    }
+    };
+    cell.inputs = names.iter().map(|name| name.to_string()).collect();
+    cell
 }
 
 fn count(value: Decimal, name: &str) -> Result<u32, CoreError> {
@@ -1279,10 +1408,7 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
             let status: Option<String> = r.get(9)?;
             let final_params: Option<String> = r.get(10)?;
             let p2 = match status.as_deref() {
-                Some("modified") => final_params
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    .and_then(|v| serde_json::from_value::<P2Decision>(v["decision"].clone()).ok())
-                    .map(RiskDecision::from),
+                Some("modified") => p2_decision(final_params.as_deref()).map(RiskDecision::from),
                 _ => None,
             };
             Ok((
@@ -1322,9 +1448,24 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
             for (risk, _) in risks.iter_mut() {
                 risk.level = level_of(&params, &risk.code).ok().map(level_text);
             }
+            let risk_basis: Vec<_> = risks
+                .iter()
+                .filter(|(risk, _)| matches!(risk.level, Some("P0" | "P1")))
+                .map(|(risk, _)| (&risk.id, risk.level, risk.version))
+                .collect();
+            let risk_param = params
+                .get(&amazon_core::ParamKey::new("screen_rule", "risk_levels"))
+                .ok()
+                .map(|r| (&r.id, r.version));
+            let risk_key = review_key(json!([
+                candidate.id,
+                as_of.to_string(),
+                risk_basis,
+                risk_param
+            ]));
             let released: Vec<String> = overrides
                 .iter()
-                .filter(|o| o.rule == "risk")
+                .filter(|o| o.rule == "risk" && o.released["reviewKey"] == risk_key)
                 .flat_map(|o| o.released["risks"].as_array().cloned().unwrap_or_default())
                 .filter_map(|id| id.as_str().map(str::to_string))
                 .collect();
@@ -1358,10 +1499,30 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
                     });
                 }
             }
+            rules.risk.review_key = risk_key;
+            for rule in RULES.into_iter().filter(|rule| *rule != "risk") {
+                let cell = rules.get_mut(rule);
+                if matches!(cell.status, "review" | "exclude") {
+                    let sources: Vec<_> = cell
+                        .inputs
+                        .iter()
+                        .filter_map(|name| metrics.get(name))
+                        .map(|m| (&m.id, m.version))
+                        .collect();
+                    cell.review_key = review_key(json!([
+                        candidate.id,
+                        rule,
+                        as_of.to_string(),
+                        sources,
+                        cell.details,
+                        cell.lines
+                    ]));
+                }
+            }
             for mut o in overrides {
                 let cell = rules.get_mut(&o.rule);
                 // 门槛明细与放行时不同（指标、规则版本或日期变了），放行失效。
-                o.stale = o.rule != "risk" && o.released != cell.details;
+                o.stale = o.released["reviewKey"] != cell.review_key || cell.review_key.is_empty();
                 cell.override_ = Some(o);
             }
             let conclusion = conclude(&rules);
