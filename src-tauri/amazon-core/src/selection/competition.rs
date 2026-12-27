@@ -2,7 +2,10 @@
 
 use rust_decimal::Decimal;
 
-use super::{invalid, line, non_negative, ratio, rule_number, RuleStatus};
+use super::{
+    count_limit, invalid, invalid_rule, line, non_negative, product, ratio, rule_limit,
+    rule_number, RuleStatus,
+};
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
 use crate::money::{Currency, Money};
@@ -64,10 +67,17 @@ pub fn concentration(
     input: &ConcentrationInput,
     params: &ParamSnapshot,
 ) -> Result<Calculation<ConcentrationResult>, CoreError> {
-    let mut refs = Vec::new();
-    let preferred_below = rule_number(params, "concentration_preferred_below", &mut refs)?;
-    let acceptable_max = rule_number(params, "concentration_acceptable_max", &mut refs)?;
-    let review_max = rule_number(params, "concentration_review_max", &mut refs)?;
+    let limit = |key| rule_limit(params, key, Some(Decimal::ONE));
+    let (preferred_below, preferred_ref) = limit("concentration_preferred_below")?;
+    let (acceptable_max, acceptable_ref) = limit("concentration_acceptable_max")?;
+    let (review_max, review_ref) = limit("concentration_review_max")?;
+    if preferred_below > acceptable_max || acceptable_max > review_max {
+        return Err(invalid_rule(
+            "concentration_acceptable_max",
+            format!("垄断系数须满足优先线 {preferred_below} ≤ 可接受上限 {acceptable_max} ≤ 人工判断上限 {review_max}"),
+        ));
+    }
+    let refs = vec![preferred_ref, acceptable_ref, review_ref];
 
     let mut lines = Vec::new();
     let mut evaluate = |name: &str, share: &Share| -> Result<ShareResult, CoreError> {
@@ -154,24 +164,42 @@ fn require_usd(field: &str, money: Money) -> Result<Decimal, CoreError> {
 
 pub fn cpc(input: &CpcInput, params: &ParamSnapshot) -> Result<Calculation<CpcResult>, CoreError> {
     let price = require_usd("price", input.price)?;
+    if price.is_zero() {
+        return Err(invalid("price", "售价须为正"));
+    }
     let cpc = require_usd("suggested_cpc", input.suggested_cpc)?;
     let mut lines = Vec::new();
 
     lines.push(line("建议 CPC", cpc, "USD", Vec::new()));
     let mut multiple_refs = Vec::new();
     let multiple = rule_number(params, "cpc_price_multiple", &mut multiple_refs)?;
-    let cpc_multiple = cpc * multiple;
+    if multiple <= Decimal::ZERO {
+        return Err(invalid_rule("cpc_price_multiple", "CPC 倍数须为正"));
+    }
+    let cpc_multiple = product("suggested_cpc", cpc, multiple)?;
     let within_price = cpc_multiple < price;
     lines.push(line("CPC × 倍数", cpc_multiple, "USD", multiple_refs));
 
-    let mut cap_refs = Vec::new();
-    let low_price_below = rule_number(params, "cpc_low_price_below_usd", &mut cap_refs)?;
-    let low_price_max = rule_number(params, "cpc_low_price_max_usd", &mut cap_refs)?;
+    let (low_price_below, threshold_ref) = rule_limit(params, "cpc_low_price_below_usd", None)?;
+    lines.push(line(
+        "低价品售价分界线",
+        low_price_below,
+        "USD",
+        vec![threshold_ref.clone()],
+    ));
     let low_price_cap_applies = price < low_price_below;
-    let within_low_price_cap = !low_price_cap_applies || cpc <= low_price_max;
-    if low_price_cap_applies {
-        lines.push(line("低价品 CPC 上限", low_price_max, "USD", cap_refs));
-    }
+    let within_low_price_cap = if low_price_cap_applies {
+        let (low_price_max, cap_ref) = rule_limit(params, "cpc_low_price_max_usd", None)?;
+        lines.push(line(
+            "低价品 CPC 上限",
+            low_price_max,
+            "USD",
+            vec![threshold_ref, cap_ref],
+        ));
+        cpc <= low_price_max
+    } else {
+        true
+    };
 
     let status = if within_price && within_low_price_cap {
         RuleStatus::Pass
@@ -214,11 +242,18 @@ pub fn amazon_retail(
     input: &AmazonRetailInput,
     params: &ParamSnapshot,
 ) -> Result<Calculation<AmazonRetailResult>, CoreError> {
-    let mut retail_refs = Vec::new();
-    let review_min = rule_number(params, "amazon_retail_review_min", &mut retail_refs)?;
-    let exclude_min = rule_number(params, "amazon_retail_exclude_min", &mut retail_refs)?;
-    let mut vc_refs = Vec::new();
-    let vc_review_min = rule_number(params, "vc_head_review_min", &mut vc_refs)?;
+    if input.retail_in_top5 > 5 {
+        return Err(invalid("retail_in_top5", "Top5 中的自营数量不能超过 5"));
+    }
+    let (review_min, review_ref) = count_limit(params, "amazon_retail_review_min")?;
+    let (exclude_min, exclude_ref) = count_limit(params, "amazon_retail_exclude_min")?;
+    let (vc_review_min, vc_ref) = count_limit(params, "vc_head_review_min")?;
+    if review_min > exclude_min {
+        return Err(invalid_rule(
+            "amazon_retail_review_min",
+            format!("自营人工审查起点 {review_min} 不能高于排除起点 {exclude_min}"),
+        ));
+    }
 
     let retail = Decimal::from(input.retail_in_top5);
     let vc = Decimal::from(input.vc_in_head);
@@ -245,8 +280,13 @@ pub fn amazon_retail(
         breakdown: Breakdown {
             as_of: params.as_of(),
             lines: vec![
-                line("Amazon 自营 Top5 个数", retail, "个", retail_refs),
-                line("VC 头部个数", vc, "个", vc_refs),
+                line(
+                    "Amazon 自营 Top5 个数",
+                    retail,
+                    "个",
+                    vec![review_ref, exclude_ref],
+                ),
+                line("VC 头部个数", vc, "个", vec![vc_ref]),
             ],
         },
     })
@@ -335,6 +375,36 @@ mod tests {
         assert_eq!(reference.id, "concentration_review_max.new");
     }
 
+    #[test]
+    fn invalid_bands_cannot_bypass_a_concentration_exclusion() {
+        let input = ConcentrationInput {
+            listing: share("61"),
+            brand: share("40"),
+            seller: share("50"),
+        };
+        for (key, value) in [
+            ("concentration_preferred_below", "0.70"),
+            ("concentration_acceptable_max", "0.65"),
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d(value)));
+            assert!(matches!(
+                concentration(&input, &params),
+                Err(CoreError::InvalidParamValue { .. })
+            ));
+        }
+        for (key, value) in [
+            ("concentration_preferred_below", "-0.01"),
+            ("concentration_review_max", "1.01"),
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d(value)));
+            assert!(
+                matches!(concentration(&input, &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
+        }
+    }
+
     fn usd(v: &str) -> Money {
         Money::new(d(v), Currency::Usd)
     }
@@ -396,6 +466,91 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn cpc_only_needs_the_cap_for_low_prices() {
+        let params = snapshot_with(
+            "cpc_low_price_max_usd",
+            ParamValue::Json(serde_json::Value::Null),
+        );
+        let mut input = CpcInput {
+            price: usd("10"),
+            suggested_cpc: usd("0.99"),
+        };
+        assert_eq!(
+            cpc(&input, &params).unwrap().result.status,
+            RuleStatus::Pass
+        );
+        input.price = usd("9.99");
+        assert!(matches!(
+            cpc(&input, &params),
+            Err(CoreError::InvalidParamValue { .. })
+        ));
+    }
+
+    #[test]
+    fn cpc_rejects_invalid_price_and_multiplier() {
+        let mut input = CpcInput {
+            price: usd("10"),
+            suggested_cpc: usd("5"),
+        };
+        let params = snapshot_with("cpc_price_multiple", ParamValue::Number(Decimal::ZERO));
+        assert!(matches!(
+            cpc(&input, &params),
+            Err(CoreError::InvalidParamValue { .. })
+        ));
+        input.price = usd("0");
+        assert!(matches!(
+            cpc(&input, &snapshot()),
+            Err(CoreError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn negative_price_rules_are_invalid_instead_of_automatic_verdicts() {
+        let input = CpcInput {
+            price: usd("9"),
+            suggested_cpc: usd("0.50"),
+        };
+        for key in ["cpc_low_price_below_usd", "cpc_low_price_max_usd"] {
+            let params = snapshot_with(key, ParamValue::Number(d("-0.01")));
+            assert!(
+                matches!(cpc(&input, &params), Err(CoreError::InvalidParamValue {key:k,..}) if k.key == key)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_retail_counts_cannot_silently_skip_review() {
+        let input = AmazonRetailInput {
+            retail_in_top5: 1,
+            amazon_basics_in_head: false,
+            vc_in_head: 0,
+        };
+        for (key, value) in [
+            ("amazon_retail_review_min", "3"),
+            ("amazon_retail_exclude_min", "1.5"),
+            ("vc_head_review_min", "-1"),
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d(value)));
+            assert!(
+                matches!(
+                    amazon_retail(&input, &params),
+                    Err(CoreError::InvalidParamValue { .. })
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_bid_returns_an_error() {
+        let input = CpcInput {
+            price: usd("20"),
+            suggested_cpc: Money::new(Decimal::MAX, Currency::Usd),
+        };
+        assert!(cpc(&input, &snapshot()).is_err());
+    }
+
     fn retail(count: u32, basics: bool, vc: u32) -> RuleStatus {
         let input = AmazonRetailInput {
             retail_in_top5: count,
@@ -414,5 +569,15 @@ mod tests {
         assert_eq!(retail(0, false, 1), RuleStatus::Pass);
         assert_eq!(retail(0, false, 2), RuleStatus::Review);
         assert_eq!(retail(2, false, 2), RuleStatus::Exclude);
+        assert_eq!(retail(5, false, 0), RuleStatus::Exclude);
+        let bad = AmazonRetailInput {
+            retail_in_top5: 6,
+            amazon_basics_in_head: false,
+            vc_in_head: 0,
+        };
+        assert!(matches!(
+            amazon_retail(&bad, &snapshot()),
+            Err(CoreError::InvalidInput { .. })
+        ));
     }
 }

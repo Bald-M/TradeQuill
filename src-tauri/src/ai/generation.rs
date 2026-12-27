@@ -150,6 +150,10 @@ fn strip_fence(text: &str) -> &str {
 /// A quoted fact must be a contiguous part of the source that does not cut a number or
 /// word in half: "MOQ：100" must not pass as an excerpt of "MOQ：1000 件".
 pub(crate) fn is_whole_excerpt(source: &str, quote: &str) -> bool {
+    whole_excerpt_start(source, quote).is_some()
+}
+
+fn whole_excerpt_start(source: &str, quote: &str) -> Option<usize> {
     // A neighbour joins the quote's edge when both are letters or digits, or when a
     // decimal point or separator sits between two digits ("12.50", "1,000").
     // A quote that ends on the separator itself ("MOQ 1,", ".50") cuts the number too.
@@ -159,18 +163,17 @@ pub(crate) fn is_whole_excerpt(source: &str, quote: &str) -> bool {
         Some('.' | ',') => edge.is_ascii_digit() && beyond.is_some_and(|b| b.is_ascii_digit()),
         _ => false,
     };
-    let (Some(first), Some(last)) = (quote.chars().next(), quote.chars().last()) else {
-        return false;
-    };
+    let first = quote.chars().next()?;
+    let last = quote.chars().next_back()?;
     if quote.trim().is_empty() {
-        return false;
+        return None;
     }
-    source.match_indices(quote).any(|(start, _)| {
+    source.match_indices(quote).find_map(|(start, _)| {
         let mut before = source[..start].chars().rev();
         let mut after = source[start + quote.len()..].chars();
         let (b1, b2) = (before.next(), before.next());
         let (a1, a2) = (after.next(), after.next());
-        !joins(first, b1, b2) && !joins(last, a1, a2)
+        (!joins(first, b1, b2) && !joins(last, a1, a2)).then_some(start)
     })
 }
 

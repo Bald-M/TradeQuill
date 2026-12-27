@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 
-use super::{line, non_negative, rule_number, RuleStatus};
+use super::{invalid, invalid_rule, line, non_negative, product, rule_limit, RuleStatus};
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
 use crate::params::ParamSnapshot;
@@ -47,11 +47,23 @@ pub fn market_tier(
 ) -> Result<Calculation<MarketResult>, CoreError> {
     non_negative("top100_monthly_units", input.top100_monthly_units)?;
     non_negative("rank5_monthly_units", input.rank5_monthly_units)?;
+    // 前五名的销量都不低于第五名，合计不可能超过同口径的 Top100。
+    if input.rank5_monthly_units > input.top100_monthly_units / Decimal::from(5) {
+        return Err(invalid(
+            "rank5_monthly_units",
+            "第五名月销量的五倍不能超过 Top100 月销量",
+        ));
+    }
     let mut lines = Vec::new();
 
-    let mut tier_refs = Vec::new();
-    let mid_large_min = rule_number(params, "market_mid_large_min_units", &mut tier_refs)?;
-    let small_min = rule_number(params, "market_small_min_units", &mut tier_refs)?;
+    let (mid_large_min, mid_ref) = rule_limit(params, "market_mid_large_min_units", None)?;
+    let (small_min, small_ref) = rule_limit(params, "market_small_min_units", None)?;
+    if small_min >= mid_large_min {
+        return Err(invalid_rule(
+            "market_small_min_units",
+            format!("小市场起点 {small_min} 须低于中大市场起点 {mid_large_min}"),
+        ));
+    }
     let units = input.top100_monthly_units;
     let (tier, status) = if units >= mid_large_min {
         (MarketTier::MidLarge, RuleStatus::Exclude)
@@ -60,36 +72,36 @@ pub fn market_tier(
     } else {
         (MarketTier::Micro, RuleStatus::Pass)
     };
-    lines.push(line("Top100 月销量", units, "件", tier_refs));
+    lines.push(line("Top100 月销量", units, "件", vec![mid_ref, small_ref]));
 
-    let mut target_refs = Vec::new();
-    let target_factor = rule_number(params, "top5_target_factor", &mut target_refs)?;
-    let target = input.rank5_monthly_units * target_factor;
+    let (target_factor, target_ref) = rule_limit(params, "top5_target_factor", None)?;
+    let (conservative_factor, conservative_ref) =
+        rule_limit(params, "scenario_conservative_factor", None)?;
+    let (upside_factor, upside_ref) = rule_limit(params, "scenario_upside_factor", None)?;
+    if conservative_factor > target_factor || target_factor > upside_factor {
+        return Err(invalid_rule(
+            "top5_target_factor",
+            format!("情景系数须满足保守 {conservative_factor} ≤ 目标 {target_factor} ≤ 上行 {upside_factor}"),
+        ));
+    }
+    let units_at = |factor| product("rank5_monthly_units", input.rank5_monthly_units, factor);
+    let target = units_at(target_factor)?;
+    let conservative = units_at(conservative_factor)?;
+    let upside = units_at(upside_factor)?;
     lines.push(line(
         "目标月销量（第 5 名 × 系数）",
         target,
         "件",
-        target_refs.clone(),
+        vec![target_ref.clone()],
     ));
-
-    let mut conservative_refs = Vec::new();
-    let conservative_factor = rule_number(
-        params,
-        "scenario_conservative_factor",
-        &mut conservative_refs,
-    )?;
-    let conservative = input.rank5_monthly_units * conservative_factor;
     lines.push(line(
         "保守情景月销量",
         conservative,
         "件",
-        conservative_refs,
+        vec![conservative_ref],
     ));
-    lines.push(line("目标情景月销量", target, "件", target_refs));
-    let mut upside_refs = Vec::new();
-    let upside_factor = rule_number(params, "scenario_upside_factor", &mut upside_refs)?;
-    let upside = input.rank5_monthly_units * upside_factor;
-    lines.push(line("上行情景月销量", upside, "件", upside_refs));
+    lines.push(line("目标情景月销量", target, "件", vec![target_ref]));
+    lines.push(line("上行情景月销量", upside, "件", vec![upside_ref]));
 
     Ok(Calculation {
         result: MarketResult {
@@ -112,12 +124,13 @@ pub fn market_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selection::tests::{d, snapshot};
+    use crate::selection::tests::{d, snapshot, snapshot_with};
+    use crate::ParamValue;
 
     fn tier(units: &str) -> (MarketTier, RuleStatus) {
         let input = MarketInput {
             top100_monthly_units: d(units),
-            rank5_monthly_units: d("1000"),
+            rank5_monthly_units: Decimal::ZERO,
         };
         let result = market_tier(&input, &snapshot()).unwrap().result;
         (result.tier, result.status)
@@ -162,5 +175,71 @@ mod tests {
             market_tier(&input, &snapshot()),
             Err(CoreError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn top_five_cannot_outsell_the_whole_market() {
+        let mut input = MarketInput {
+            top100_monthly_units: d("5000"),
+            rank5_monthly_units: d("1000"),
+        };
+        assert!(market_tier(&input, &snapshot()).is_ok());
+        input.top100_monthly_units = d("4999");
+        assert!(matches!(
+            market_tier(&input, &snapshot()),
+            Err(CoreError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_reversed_tiers_and_scenarios() {
+        let input = MarketInput {
+            top100_monthly_units: d("50000"),
+            rank5_monthly_units: d("1000"),
+        };
+        for (key, value) in [
+            ("market_small_min_units", "100000"),
+            ("top5_target_factor", "1.4"),
+            ("scenario_upside_factor", "1.0"),
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d(value)));
+            assert!(
+                matches!(
+                    market_tier(&input, &params),
+                    Err(CoreError::InvalidParamValue { .. })
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_limits_name_the_parameter_that_needs_correction() {
+        let input = MarketInput {
+            top100_monthly_units: d("20000"),
+            rank5_monthly_units: d("500"),
+        };
+        for key in [
+            "market_mid_large_min_units",
+            "scenario_conservative_factor",
+            "scenario_upside_factor",
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d("-0.1")));
+            assert!(
+                matches!(market_tier(&input, &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_sales_scenario_returns_an_error() {
+        let params = snapshot_with("scenario_upside_factor", ParamValue::Number(Decimal::MAX));
+        let input = MarketInput {
+            top100_monthly_units: d("50000"),
+            rank5_monthly_units: d("1000"),
+        };
+        assert!(market_tier(&input, &params).is_err());
     }
 }

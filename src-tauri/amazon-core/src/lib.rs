@@ -9,6 +9,7 @@
 //!   [`Calculation::breakdown`] 列出每个数字用了哪条参数的哪个版本。
 
 mod calc;
+pub mod cost;
 mod error;
 mod money;
 mod params;

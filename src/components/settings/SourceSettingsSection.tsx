@@ -27,9 +27,12 @@ export function SourceSettingsSection() {
   const [test, setTest] = useState<TestState>({ kind: "idle" });
 
   const load = useCallback(async () => {
+    setStatus(null);
+    setError("");
     try {
-      setStatus(await getSourceStatus());
-      setError("");
+      const next = await getSourceStatus();
+      if (next.credentialError) throw new Error(next.credentialError);
+      setStatus(next);
     } catch (failure) {
       setError(errorText(failure));
     }
@@ -48,11 +51,12 @@ export function SourceSettingsSection() {
       await operation();
       setKey("");
       setMessage(success);
+      await load();
     } catch (failure) {
       setError(errorText(failure));
+    } finally {
+      setBusy(false);
     }
-    await load();
-    setBusy(false);
   };
 
   const submit = (event: FormEvent) => {
@@ -64,12 +68,16 @@ export function SourceSettingsSection() {
   };
 
   const run = async () => {
-    setTest({ kind: "running" });
+    const pending = { kind: "running" } as const;
+    setTest(pending);
+    let result: TestState;
     try {
-      setTest({ kind: "success", report: await testSourceConnection() });
+      result = { kind: "success", report: await testSourceConnection() };
     } catch (failure) {
-      setTest({ kind: "error", message: errorText(failure) });
+      result = { kind: "error", message: errorText(failure) };
     }
+    // Updating or clearing the credential invalidates this specific test.
+    setTest((current) => (current === pending ? result : current));
   };
 
   const stored = status?.credentialStored ?? false;
@@ -108,11 +116,6 @@ export function SourceSettingsSection() {
         )
       ) : (
         <>
-          {status.credentialError && (
-            <p role="alert" className="text-sm text-destructive">
-              {status.credentialError}
-            </p>
-          )}
           <dl className="grid gap-2 text-sm sm:grid-cols-[6rem_1fr]">
             <dt className="text-muted-foreground">端点</dt>
             <dd className="break-all font-mono text-xs leading-5">

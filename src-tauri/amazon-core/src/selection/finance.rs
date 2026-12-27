@@ -1,4 +1,4 @@
-//! 6.3 微小市场财务门槛：毛利率、净利率、回款周期。
+//! 6.3 微小市场财务门槛：毛利率、净利率、回款周期与首批投入。
 //!
 //! 毛利/净利口径尚未统一（总览第 12 节第 8 项【待确认】）：工作流用
 //! 「净销售额 − 到岸成本」，02 用「售价 − 盈亏平衡点」。这里两种口径都算，
@@ -6,10 +6,13 @@
 
 use rust_decimal::Decimal;
 
-use super::{line, non_negative, ratio, rule_number, MarketTier, RuleStatus};
+use super::{
+    invalid, invalid_rule, line, non_negative, ratio, rule_limit, rule_number, MarketTier,
+    RuleStatus,
+};
 use crate::calc::{Breakdown, Calculation};
 use crate::error::CoreError;
-use crate::money::Money;
+use crate::money::{Currency, Money};
 use crate::params::ParamSnapshot;
 
 /// 一种口径下的单件收入、毛利对应的成本、净利润（同一币种）。
@@ -77,6 +80,8 @@ pub fn micro_finance(
     let mut net_refs = Vec::new();
     let net_min = rule_number(params, "micro_net_margin_min", &mut net_refs)?;
     let mut evaluate = |name: &str, margin: &MarginInput| -> Result<MarginResult, CoreError> {
+        non_negative(&format!("{name}.gross_cost"), margin.gross_cost.amount)?;
+        non_negative(&format!("{name}.revenue"), margin.revenue.amount)?;
         let gross = margin.revenue.checked_sub(margin.gross_cost)?;
         if margin.net_profit.currency != margin.revenue.currency {
             return Err(CoreError::CurrencyMismatch {
@@ -109,12 +114,14 @@ pub fn micro_finance(
     let break_even = evaluate("02 口径", &input.break_even)?;
 
     non_negative("payback_days", input.payback_days)?;
-    let mut payback_refs = Vec::new();
-    let payback_max = rule_number(params, "micro_payback_days_max", &mut payback_refs)?;
+    let (payback_max, payback_ref) = rule_limit(params, "micro_payback_days_max", None)?;
     let payback_ok = input.payback_days <= payback_max;
-    breakdown
-        .lines
-        .push(line("回款周期", input.payback_days, "天", payback_refs));
+    breakdown.lines.push(line(
+        "回款周期",
+        input.payback_days,
+        "天",
+        vec![payback_ref],
+    ));
 
     let mut reasons = Vec::new();
     if !payback_ok {
@@ -152,11 +159,56 @@ pub fn micro_finance(
     })
 }
 
+/// 仅微小市场的首批投入超过常规上限时单独确认。此处不决定定款资金上限。
+pub fn micro_investment(
+    tier: MarketTier,
+    investment: Money,
+    params: &ParamSnapshot,
+) -> Result<Calculation<RuleStatus>, CoreError> {
+    let mut breakdown = Breakdown {
+        as_of: params.as_of(),
+        lines: Vec::new(),
+    };
+    if tier != MarketTier::Micro {
+        return Ok(Calculation {
+            result: RuleStatus::Pass,
+            breakdown,
+        });
+    }
+    if investment.currency != Currency::Cny {
+        return Err(invalid("investment", "首批投入须以人民币计"));
+    }
+    non_negative("investment", investment.amount)?;
+    let (low, low_ref) = rule_limit(params, "micro_investment_typical_min_cny", None)?;
+    let (standard, standard_ref) = rule_limit(params, "micro_investment_standard_cny", None)?;
+    let (limit, limit_ref) = rule_limit(params, "micro_investment_review_above_cny", None)?;
+    if low > standard || standard > limit {
+        return Err(invalid_rule(
+            "micro_investment_standard_cny",
+            format!("首批投入须满足常规下限 {low} ≤ 标准投入 {standard} ≤ 单独确认线 {limit}"),
+        ));
+    }
+    breakdown.lines = vec![
+        line("首批投入常规下限", low, "CNY", vec![low_ref]),
+        line("标准首批投入", standard, "CNY", vec![standard_ref]),
+        line("首批投入单独确认线", limit, "CNY", vec![limit_ref.clone()]),
+        line("首批投入", investment.amount, "CNY", vec![limit_ref]),
+    ];
+    Ok(Calculation {
+        result: if investment.amount > limit {
+            RuleStatus::Review
+        } else {
+            RuleStatus::Pass
+        },
+        breakdown,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::money::Currency;
-    use crate::selection::tests::{d, snapshot};
+    use crate::params::ParamValue;
+    use crate::selection::tests::{d, snapshot, snapshot_with};
 
     fn margin(revenue: &str, cost: &str, net: &str) -> MarginInput {
         let usd = |v: &str| Money::new(d(v), Currency::Usd);
@@ -237,6 +289,90 @@ mod tests {
         let r = run(&i);
         assert!(!r.applies);
         assert_eq!(r.status, RuleStatus::Pass);
+    }
+
+    #[test]
+    fn negative_cost_cannot_inflate_a_margin_but_losses_are_valid() {
+        let bad = margin("100", "-1", "35");
+        assert!(matches!(
+            micro_finance(&input(bad.clone(), bad, "20"), &snapshot()),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        let loss = margin("100", "110", "-15");
+        assert_eq!(
+            run(&input(loss.clone(), loss, "20")).status,
+            RuleStatus::Exclude
+        );
+    }
+
+    #[test]
+    fn negative_payback_limit_is_a_parameter_error() {
+        let ok = margin("100", "45", "30");
+        let params = snapshot_with("micro_payback_days_max", ParamValue::Number(d("-1")));
+        assert!(
+            matches!(micro_finance(&input(ok.clone(), ok, "60"), &params),
+            Err(CoreError::InvalidParamValue { key, .. }) if key.key == "micro_payback_days_max")
+        );
+    }
+
+    #[test]
+    fn only_micro_investments_above_the_limit_require_review() {
+        let check = |tier, value: &str| {
+            micro_investment(tier, Money::new(d(value), Currency::Cny), &snapshot())
+                .unwrap()
+                .result
+        };
+        // 常规区间下限和标准投入只是参考值。
+        for value in ["11999.99", "12000", "15000", "18000"] {
+            assert_eq!(check(MarketTier::Micro, value), RuleStatus::Pass);
+        }
+        assert_eq!(check(MarketTier::Micro, "18000.01"), RuleStatus::Review);
+        assert_eq!(check(MarketTier::Small, "18000.01"), RuleStatus::Pass);
+        let params = snapshot_with(
+            "micro_investment_review_above_cny",
+            ParamValue::Number(d("19000")),
+        );
+        let calc = micro_investment(
+            MarketTier::Micro,
+            Money::new(d("19000"), Currency::Cny),
+            &params,
+        )
+        .unwrap();
+        assert_eq!(calc.result, RuleStatus::Pass);
+        assert!(calc
+            .breakdown
+            .lines
+            .iter()
+            .flat_map(|l| &l.params)
+            .any(|p| p.id == "micro_investment_review_above_cny.new"));
+    }
+
+    #[test]
+    fn investment_rejects_bad_amounts_and_inconsistent_limits() {
+        let check = |value, currency, params: &ParamSnapshot| {
+            micro_investment(MarketTier::Micro, Money::new(d(value), currency), params)
+        };
+        assert!(check("-1", Currency::Cny, &snapshot()).is_err());
+        assert!(check("15000", Currency::Usd, &snapshot()).is_err());
+        for key in [
+            "micro_investment_typical_min_cny",
+            "micro_investment_review_above_cny",
+        ] {
+            let params = snapshot_with(key, ParamValue::Number(d("-1")));
+            assert!(
+                matches!(check("15000", Currency::Cny, &params),
+                Err(CoreError::InvalidParamValue { key: k, .. }) if k.key == key),
+                "{key}"
+            );
+        }
+        let params = snapshot_with(
+            "micro_investment_standard_cny",
+            ParamValue::Number(d("19000")),
+        );
+        assert!(matches!(
+            check("15000", Currency::Cny, &params),
+            Err(CoreError::InvalidParamValue { .. })
+        ));
     }
 
     #[test]

@@ -236,6 +236,25 @@ fn inquiries_must_belong_to_the_customer_and_are_sent_only_when_asked() {
     assert!(parse(&p, &sent, &reply(&output)).is_ok());
     assert!(parse(&p, &quiet, &reply(&output)).is_err());
 
+    for (content, quote) in [
+        ("March 15 delivery.", "March 15"),
+        ("Deliver March 15\nPlease confirm.", "March 15"),
+        ("Please confirm.\n15 March delivery.", "15 March"),
+    ] {
+        conn.execute("UPDATE inquiries SET content=?1 WHERE id=1", [content])
+            .unwrap();
+        let mut data = linked(Some(1), Some(1), true);
+        data.dialogue = "Buyer: 200 pcs".into();
+        let sent = prepare(path(), &data).unwrap();
+        data.include_inquiry = false;
+        // Even if the day is already known, unticking the inquiry removes the month.
+        data.dialogue = "Buyer: 15 pcs".into();
+        let quiet = prepare(path(), &data).unwrap();
+        let dated = date_reply("3月15日交货", Some(quote));
+        assert!(parse(&p, &sent, &dated).is_ok(), "{content}");
+        assert!(parse(&p, &quiet, &date_reply("3月15日交货", None)).is_err());
+    }
+
     assert!(prepare(path(), &linked(Some(2), Some(1), true))
         .unwrap_err()
         .contains("不属于这个客户"));
@@ -244,6 +263,151 @@ fn inquiries_must_belong_to_the_customer_and_are_sent_only_when_asked() {
     assert!(prepare(path(), &linked(Some(1), Some(9), false)).is_err());
     assert!(prepare(path(), &linked(Some(1), None, true)).is_err());
     assert!(prepare(path(), &linked(Some(1), None, false)).is_ok());
+}
+
+fn date_reply(text: &str, quote: Option<&str>) -> String {
+    let confirmed =
+        quote.map(|quote| serde_json::json!({"kind":"delivery","text":text,"quote":quote}));
+    reply(&serde_json::json!({
+        "needs":[], "confirmed":confirmed.into_iter().collect::<Vec<_>>(),
+        "unknowns":[], "questions":[text]
+    }))
+}
+
+#[test]
+fn translates_english_dates_and_month_periods_in_their_own_quotes() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut rejected = Vec::new();
+    for (source, text) in [
+        ("15 March", "3月15日"),
+        ("15-Mar", "3月15日"),
+        ("March\u{a0}15", "3月15日"),
+        ("15th March", "3月15日"),
+        ("the 15th of March", "3月15日"),
+        ("15th of may", "5月15日"),
+        ("week of March 15", "3月15日当周"),
+        ("March 15。", "3月15日"),
+        ("end of April！", "4月底"),
+        ("March 15，ok", "3月15日"),
+        ("交期March 15前", "3月15日前"),
+        ("交期 March 15前", "3月15日前"),
+        ("March 15-20", "3月15日至20日"),
+        ("March 15 - April 20", "3月15日至4月20日"),
+        ("MOQ 20. March 15 delivery.", "3月15日交货"),
+        ("Delivery in March. 15 pcs per carton.", "3月交货"),
+        ("Delivery in March\n15 pcs per carton.", "3月交货"),
+        ("Sept. 3rd", "9 月 3 日"),
+        ("from April", "4月起"),
+        ("Shipment scheduled for March", "3月发货"),
+        ("March delivery", "3月交货"),
+        ("late March", "3月底"),
+        ("delivery in March", "3月交货"),
+        ("Payment in March", "3月付款"),
+        ("Pay in March", "3月付清货款"),
+        ("Ends in March", "3月结束"),
+        ("Settle in April", "4月结算"),
+        ("delivery in March", "ETA 3 月"),
+        ("ship mid-March", "3月中旬发货"),
+        ("early April", "4月初"),
+        ("early-April", "4月上旬"),
+        ("by May", "5月前"),
+        ("before June", "6月前"),
+        ("until July", "7月前"),
+        ("late August", "8月下旬"),
+        ("mid Sept.", "9月中旬"),
+        ("October 2027", "2027年10月"),
+        ("May 2", "5月2日"),
+    ] {
+        let ctx = prepare(dir.path().into(), &input(source)).unwrap();
+        if let Err(error) = parse(&p, &ctx, &date_reply(text, Some(source))) {
+            rejected.push((source, error));
+        }
+    }
+    assert!(rejected.is_empty(), "{rejected:?}");
+}
+
+#[test]
+fn month_context_cannot_support_an_unstated_day_period_or_amount() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    for (source, text) in [
+        ("we may 2 weeks late", "5月2日"),
+        ("We may ship", "5月发货"),
+        ("March", "3月交货"),
+        ("in March, 15 pcs", "3月15日"),
+        ("Delivery in March. 15 pcs per carton.", "3月15日交货"),
+        ("Delivery in March\n15 pcs per carton.", "3月15日交货"),
+        ("March 15 - April 20", "3月15日至4月15日"),
+        ("200 pcs for delivery in March", "200 件，单价 USD 3 月结"),
+        ("200 pcs for delivery in March", "200 件，单价 $3 月付"),
+        ("delivery in March", "单价 3 月结"),
+        ("delivery in March", "单价 3 月付"),
+        ("in March", "3月五日"),
+        ("in March", "3月初五"),
+        ("early April", "4月初五"),
+        ("in March", "3月上旬"),
+        ("in March", "3个月"),
+        ("in March", "3月交货，50000 件"),
+        ("mid-March, 15 pcs", "3月15日"),
+        ("early April", "4月中旬"),
+        ("in March", "3月底"),
+        ("in March", "3月交货，3 件"),
+        ("in March", "3月交货，USD 3"),
+        ("mid-March", "3月中旬预算 3 元"),
+        ("15 March, April 20", "3月20日"),
+        ("March 15-20", "3月15日至21日"),
+    ] {
+        let ctx = prepare(dir.path().into(), &input(source)).unwrap();
+        assert!(
+            parse(&p, &ctx, &date_reply(text, None)).is_err(),
+            "{source} / {text}"
+        );
+    }
+}
+
+#[test]
+fn an_amount_cannot_be_hidden_in_a_translated_month() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let source = "200 pcs for delivery in March";
+    let ctx = prepare(dir.path().into(), &input(source)).unwrap();
+    for amount in ["USD 3", "€3", "￥3", "$ 3", "3,000", "CAD 3", "AUD 3"] {
+        let text = format!("200 件，单价 {amount} 月交货");
+        assert!(
+            parse(&p, &ctx, &date_reply(&text, Some(source))).is_err(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_reformatted_quote_keeps_the_date_boundaries_of_its_source() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = input("Delivery in March\n15 pcs per carton.");
+    // A date in the notes may support a question, but not a confirmed delivery.
+    data.background = "March 15".into();
+    let ctx = prepare(dir.path().into(), &data).unwrap();
+    let flattened = Some("Delivery in March 15 pcs per carton.");
+    assert!(parse(&p, &ctx, &date_reply("3月交货", flattened)).is_ok());
+    assert!(parse(&p, &ctx, &date_reply("3月15日交货", flattened)).is_err());
+
+    let data = input("Samples in March\n15 pcs per carton. Final shipment due March 15.");
+    let ctx = prepare(dir.path().into(), &data).unwrap();
+    assert!(parse(&p, &ctx, &date_reply("3月15日", Some("March 15"))).is_ok());
+}
+
+#[test]
+fn background_dates_support_questions_but_never_complete_another_source_or_quote() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = input("Buyer: March");
+    data.background = "15 pcs. Delivery in April".into();
+    let ctx = prepare(dir.path().into(), &data).unwrap();
+    assert!(parse(&p, &ctx, &date_reply("3月15日", None)).is_err());
+    assert!(parse(&p, &ctx, &date_reply("4月交货", None)).is_ok());
+    assert!(parse(&p, &ctx, &date_reply("4月交货", Some("March"))).is_err());
 }
 
 #[test]
@@ -300,4 +464,65 @@ Buyer: Our target price is USD 4.20 per piece.";
             "{delivery} / {question}"
         );
     }
+}
+
+#[test]
+fn translated_dates_require_matching_context_and_never_supply_amounts() {
+    let p = plan("http://localhost:1/v1");
+    let dir = tempfile::tempdir().unwrap();
+    let dialogue = "We may order 200 pcs. Deliver by March 15 or April 20.";
+    let ctx = prepare(dir.path().into(), &input(dialogue)).unwrap();
+    let analyze = |question: &str| {
+        parse(
+            &p,
+            &ctx,
+            &reply(&serde_json::json!({
+                "needs":[],
+                "confirmed":[{"kind":"delivery","text":"3月15日前交货","quote":"March 15"}],
+                "unknowns":[], "questions":[question]
+            })),
+        )
+    };
+    assert!(analyze("3月15日交付 200 件？").is_ok());
+    assert!(analyze("4 月 20 日交付 200 件？").is_ok());
+    for question in [
+        "3月15日交付 3 件？",
+        "3月15日预算 3 元？",
+        "3月15日单价 USD 3.50？",
+        "3月15日单价 USD 3？",
+        "3月15日交付 50000 件？",
+        "3月15日预算 50000.50 元？",
+        "5月15日交付？",
+        "3月20日交付？",
+        "3月15件？",
+    ] {
+        assert!(analyze(question).is_err(), "{question}");
+    }
+}
+
+#[test]
+#[ignore = "sends the synthetic #156 dialogue to the configured model"]
+fn issue156_live_conversation() -> Result<(), String> {
+    let dir =
+        PathBuf::from(std::env::var_os("TRADEQUILL_DATA_DIR").expect("set TRADEQUILL_DATA_DIR"));
+    let expected = load_settings(&dir)?;
+    let dialogue = "Buyer: Hi, we are looking for 500ml stainless steel vacuum flasks with our logo printed.\n\
+Me: Sure, what quantity do you need?\n\
+Buyer: 3000 pcs for the first order. We need them delivered to Hamburg before March 15.\n\
+Buyer: Our target price is USD 4.20 per piece, FOB Ningbo.";
+    let preview = tauri::async_runtime::block_on(run(&AiRuntime::default(), async {
+        let context = prepare(dir.clone(), &input(dialogue))?;
+        let plan = super::super::plan(&dir, &KeyringStore, &expected)?;
+        Ok((plan, context))
+    }))?;
+    let meta = preview.generation;
+    let compact = preview.body.split_whitespace().collect::<String>();
+    println!(
+        "{} {:?} {} tokens in/out {:?}/{:?}",
+        meta.generated_at, meta.provider, meta.model, meta.input_tokens, meta.output_tokens
+    );
+    for detail in ["3月15日", "March15", "3000", "4.20"] {
+        assert!(compact.contains(detail), "missing {detail} in preview");
+    }
+    Ok(())
 }

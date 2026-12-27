@@ -12,8 +12,17 @@ pub const G_PER_POUND: Decimal = Decimal::from_parts(453_592, 0, 0, false, 3);
 pub const G_PER_OUNCE: Decimal = Decimal::from_parts(283_495, 0, 0, false, 4);
 /// 1 kg = 1000 g。
 pub const G_PER_KG: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
+/// 1 m³ = 100³ cm³。
+pub const CM3_PER_M3: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
+/// 1 ft³ = 12³ in³。
+pub const IN3_PER_FT3: Decimal = Decimal::from_parts(1728, 0, 0, false, 0);
 /// FBA 体积重：in³ ÷ 139 = lb。
 pub const FBA_DIM_DIVISOR_IN3_PER_LB: Decimal = Decimal::from_parts(139, 0, 0, false, 0);
+
+/// 按整体体积换算，避免逐边除以 2.54 后累积误差。
+pub(crate) fn cm3_per_in3() -> Decimal {
+    CM_PER_INCH * CM_PER_INCH * CM_PER_INCH
+}
 
 /// 长度，内部以 cm 存储。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,7 +108,7 @@ impl Dimensions {
     }
 
     pub fn volume_in3(self) -> Decimal {
-        self.length.inches() * self.width.inches() * self.height.inches()
+        self.volume_cm3() / cm3_per_in3()
     }
 
     /// FBA 体积重：in³ ÷ 139，单位 lb。

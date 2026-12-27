@@ -6,6 +6,7 @@ mod catalog;
 mod leads;
 mod pages;
 mod quote_pdf;
+mod reminder_notifications;
 mod search;
 mod sources;
 mod storage;
@@ -1500,6 +1501,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            reminder_notifications::reminder_notification_setting,
             workspace_status,
             backup_commands::create_backup,
             backup_commands::verify_backup,
