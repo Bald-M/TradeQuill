@@ -43,10 +43,13 @@ struct AgeBand {
     from_days: u32,
     per_ft3_usd: Rate,
     min_item_usd: Rate,
+    #[serde(default)]
+    exempt_categories: Vec<String>,
 }
 
 fn aged_charge(
     bands: &[AgeBand],
+    category: &str,
     age: i64,
     volume_ft3: Decimal,
     units: Decimal,
@@ -58,6 +61,9 @@ fn aged_charge(
     else {
         return Ok(Decimal::ZERO);
     };
+    if band.exempt_categories.iter().any(|c| c == category) {
+        return Ok(Decimal::ZERO);
+    }
     let volume_fee = checked(volume_ft3.checked_mul(band.per_ft3_usd.0))?;
     checked(units.checked_mul(volume_fee.max(band.min_item_usd.0)))
 }
@@ -117,10 +123,12 @@ pub(super) fn calculate(
     let (days, daily) = match input.inventory {
         Inventory::HoldDays(days) => (days, Decimal::ZERO),
         Inventory::SellThrough => {
-            let days = checked(Decimal::from(units).checked_div(input.daily_sales))?.ceil();
+            // 单日最多售完整批，避免极高日销下商值下溢，漏掉到仓当天的库存。
+            let daily = input.daily_sales.min(Decimal::from(units));
+            let days = checked(Decimal::from(units).checked_div(daily))?.ceil();
             (
                 u16::try_from(days).map_err(|_| invalid("daily_sales", "预计售罄天数超出范围"))?,
-                input.daily_sales,
+                daily,
             )
         }
     };
@@ -174,8 +182,11 @@ pub(super) fn calculate(
         let month_end = end.min(next);
         let month_days = Decimal::from((next - month).num_days());
         let average = from_quote(stock.average(start, month_end, month_days)?);
-        let chargeable =
-            from_schedule(stock.average(start.max(eligible), month_end, month_days)?);
+        let chargeable = from_schedule(if usage_rate.is_zero() {
+            Decimal::ZERO
+        } else {
+            stock.average(start.max(eligible), month_end, month_days)?
+        });
         let volume = Figure::input(package.volume_ft3);
         let label = month.format("%Y-%m").to_string();
         let rate = schedule
@@ -206,6 +217,7 @@ pub(super) fn calculate(
             );
             aged = from_schedule(aged_charge(
                 &schedule.aged,
+                &input.product.category,
                 age,
                 package.volume_ft3,
                 count.value,
@@ -238,7 +250,7 @@ pub(super) fn calculate(
                 Currency::Usd,
             )?,
             aged: detail.money(
-                &format!("{label} 超龄附加费 = 评估日库存 × max(体积 × 库龄档费率, 每件最低额)"),
+                &format!("{label} 超龄附加费 = 非豁免类目评估日库存 × max(体积 × 库龄档费率, 每件最低额)"),
                 &aged,
                 Currency::Usd,
             )?,
@@ -277,13 +289,21 @@ mod tests {
                 from_days: b["from_days"].as_u64().unwrap().try_into().unwrap(),
                 per_ft3_usd: Rate(d(&b["usd_ft3"])),
                 min_item_usd: Rate(d(&b["usd_unit"])),
+                exempt_categories: vec![],
             })
             .collect();
         let samples = data["official"]["aged"].as_array().unwrap();
         assert!(!samples.is_empty());
         for row in samples {
             let days = row["days"].as_i64().unwrap();
-            let cost = aged_charge(&bands, days, d(&row["unit_ft3"]), d(&row["units"])).unwrap();
+            let cost = aged_charge(
+                &bands,
+                "accessories",
+                days,
+                d(&row["unit_ft3"]),
+                d(&row["units"]),
+            )
+            .unwrap();
             assert_eq!(cost.round_dp(2), d(&row["total_usd"]), "{days} 天");
         }
     }

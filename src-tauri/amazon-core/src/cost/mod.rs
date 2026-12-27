@@ -248,8 +248,14 @@ impl Plan<'_> {
         let product = &input.product;
         let shipment = freight::ship(input, self.units, channel, season, self.params, detail)?;
         let fees = fba::fees(product, &self.package, season, self.params, detail)?;
-        let low_inventory =
-            fba::low_inventory(&self.package, &input.seller, &shipment, self.params)?;
+        let low_inventory = fba::low_inventory(
+            input,
+            self.units,
+            &self.package,
+            &shipment,
+            self.params,
+            detail,
+        )?;
         let fulfillment = fees.base.plus(&fees.fuel)?.plus(&low_inventory)?;
         let storage = storage::calculate(
             input,
@@ -319,7 +325,7 @@ impl Plan<'_> {
                 Currency::Usd,
             )?,
             low_inventory: detail.money(
-                "低库存水平费 = 非豁免时按 max(短期, 长期供货天数) 查档",
+                "低库存水平费 = 非豁免出库件数 × 低库存档单价 ÷ 总件数",
                 &low_inventory,
                 Currency::Usd,
             )?,

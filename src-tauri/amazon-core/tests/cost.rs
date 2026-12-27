@@ -868,3 +868,195 @@ fn exceptional_fees_use_the_event_snapshot_and_do_not_inflate_normal_per_unit_co
 
 #[path = "cost/issue57.rs"]
 mod issue57;
+
+#[test]
+fn repeating_dimensional_weights_reach_exact_batch_price_breaks() {
+    let mut i = input();
+    let carton = Carton {
+        dimensions: cm("50", "40", "25"),
+        count: 3,
+        units: 10,
+        gross_weight: Weight::from_kg(d("4")),
+    };
+    let mut q = quote("12");
+    q["billing"] = json!({"kg":{"divisor_cm3":"6000"}});
+    q["bands"] = json!([{"from":"0","rate":"12"},{"from":"25","rate":"10"}]);
+    let mut p = records();
+    change(&mut p, "freight_quote", "air/off_peak").value = ParamValue::Json(q);
+    // 3 × 50 000 / 6 000 = 25。第二组用 2 × 50 000 和 1 × 20 000，再加 5 kg 实重。
+    for cartons in [
+        vec![carton],
+        vec![
+            Carton { count: 2, ..carton },
+            Carton {
+                count: 1,
+                dimensions: cm("20", "40", "25"),
+                gross_weight: Weight::from_kg(d("3")),
+                ..carton
+            },
+            Carton {
+                count: 1,
+                dimensions: cm("20", "20", "20"),
+                gross_weight: Weight::from_kg(d("5")),
+                ..carton
+            },
+        ],
+    ] {
+        i.cartons = cartons;
+        let a = cost_matrix(&i, &snapshot(&p, &i))
+            .unwrap()
+            .result
+            .rows
+            .remove(0)
+            .off_peak
+            .unwrap();
+        assert_eq!(
+            a.freight.billable,
+            Billed::Kg(d("25")),
+            "总价 {:?}",
+            a.freight.total
+        );
+        assert_eq!(a.freight.total, cny("250"));
+    }
+    // 真正略低于 25 kg 时不能靠按小数位取整进入高档。
+    i.cartons = vec![Carton {
+        dimensions: cm("50", "40", "24.99999"),
+        ..carton
+    }];
+    let a = cost_matrix(&i, &snapshot(&p, &i))
+        .unwrap()
+        .result
+        .rows
+        .remove(0)
+        .off_peak
+        .unwrap();
+    assert_eq!(a.freight.total, cny("299.99988"));
+}
+
+#[test]
+fn cubic_centimeters_respect_exact_fba_step_boundaries() {
+    let mut i = input();
+    let p = records();
+    // 整体换算恰好 451.75 in³。先逐边换算会把 3.25 lb 算进下一档。
+    for (side, fee) in [("26", "6.23"), ("26.00001", "6.31")] {
+        i.product.dimensions = cm(side, "17.653", "16.129");
+        let result = cost_matrix(&i, &snapshot(&p, &i)).unwrap().result;
+        let a = result.rows[0].off_peak.as_ref().unwrap();
+        assert_eq!(a.base_fulfillment, usd(fee), "{} lb", a.shipping_weight_lb);
+        if side == "26" {
+            assert_eq!(i.product.dimensions.volume_in3(), d("451.75"));
+            assert_eq!(a.shipping_weight_lb, d("3.25"));
+        }
+    }
+}
+
+#[test]
+fn low_inventory_exemption_tracks_each_projected_sale() {
+    let mut i = cube();
+    i.seller.first_received_on = Some(date("2025-05-02"));
+    i.seller.supply_days_30 = d("7");
+    i.seller.supply_days_90 = d("7");
+    let p = records();
+    let fee = |i: &CostInput| {
+        let result = cost_matrix(i, &snapshot(&p, i)).unwrap().result;
+        result.rows[0].off_peak.as_ref().unwrap().low_inventory
+    };
+    // 5 月 1 日到仓，5 月 2 日起不再豁免。
+    assert_eq!(fee(&i), usd("0.50"));
+    i.inventory = Inventory::HoldDays(0);
+    assert_eq!(fee(&i), usd("0"));
+    i.inventory = Inventory::HoldDays(1);
+    assert_eq!(fee(&i), usd("0.50"));
+    i.inventory = Inventory::SellThrough;
+    i.daily_sales = d("3");
+    assert_eq!(fee(&i), usd("0.3125")); // 首日 3 件豁免，余下 5 件收费。
+    i.daily_sales = d("8.5");
+    assert_eq!(fee(&i), usd("0"));
+    i.seller.professional = false;
+    assert_eq!(fee(&i), usd("0.50"));
+}
+
+#[test]
+fn aged_exemptions_end_with_the_applicable_band() {
+    let mut p = records();
+    let mut i = cube();
+    i.ship_on = date("2026-01-15");
+    i.inventory = Inventory::HoldDays(280);
+    let ParamValue::Json(schedule) = &mut change(&mut p, "storage_monthly", "standard").value
+    else {
+        panic!()
+    };
+    schedule["aged"] = json!([
+        {"from_days":181,"per_ft3_usd":"0.50","min_item_usd":"0","exempt_categories":["apparel"]},
+        {"from_days":271,"per_ft3_usd":"5.45","min_item_usd":"0"}
+    ]);
+    p.push(number("referral_rate", "apparel", "0.15"));
+    for (category, july) in [("apparel", "0"), ("accessories", "0.50")] {
+        i.product.category = category.into();
+        let calc = cost_matrix(&i, &snapshot(&p, &i)).unwrap();
+        let a = calc.result.rows[0].off_peak.as_ref().unwrap();
+        assert_eq!(a.months[6].aged, usd(july)); // 7 月 15 日，库龄 181 天。
+        assert_eq!(a.months[9].aged, usd("5.45")); // 10 月 15 日，库龄 273 天。
+    }
+}
+
+#[test]
+fn ineligible_seller_has_no_units_in_the_utilization_breakdown() {
+    let mut i = cube();
+    i.inventory = Inventory::HoldDays(65);
+    i.seller.first_received_on = Some(date("2024-01-01"));
+    i.seller.utilization_weeks = d("25");
+    i.seller.daily_volume_ft3 = d("24.99");
+    let calc = cost_matrix(&i, &snapshot(&records(), &i)).unwrap();
+    let line = calc
+        .breakdown
+        .lines
+        .iter()
+        .find(|l| {
+            l.item
+                .starts_with("air/off_peak/2026-06 利用率附加费计费件数")
+        })
+        .unwrap();
+    assert_eq!(line.value, Decimal::ZERO);
+}
+
+#[test]
+fn first_day_sellout_always_counts_the_arrival_inventory() {
+    let mut i = cube();
+    i.inventory = Inventory::SellThrough;
+    i.daily_sales = Decimal::MAX;
+    i.turnover_days = 0;
+    i.cartons[0].units = 1;
+    i.product.purchase = cny("0.70");
+    i.product.boxing = cny("0");
+    i.product.factory_labeled = true;
+    let mut p = records();
+    change(&mut p, "freight_quote", "air/off_peak").value = ParamValue::Json(quote("0"));
+    let result = cost_matrix(&i, &snapshot(&p, &i)).unwrap().result;
+    let a = result.rows[0].off_peak.as_ref().unwrap();
+    assert_eq!(a.months.len(), 1);
+    assert_eq!(a.months[0].average_units, Decimal::ONE / d("31"));
+}
+
+#[test]
+fn girth_limit_and_dimensional_minimum_use_the_sorted_package_sides() {
+    let mut i = input();
+    i.product.dimensions = inches("1", "20", "4");
+    let mut p = records();
+    let ParamValue::Json(tiers) = &mut change(&mut p, "fba_size", "us").value else {
+        panic!()
+    };
+    tiers[2]["max_length_girth_in"] = json!("30");
+    tiers[2]["min_width_height_in"] = json!("2");
+    let s = snapshot(&p, &i);
+    let result = cost_matrix(&i, &s).unwrap().result;
+    let a = result.rows[0].off_peak.as_ref().unwrap();
+    assert_eq!(a.size_tier, "bulky");
+    assert_eq!(a.shipping_weight_lb, d("160") / d("139"));
+    assert_eq!(a.base_fulfillment, usd("7.16"));
+    // 宽高保底只用于计抛，长度加围长按实测尺寸计算。
+    i.product.dimensions = inches("4", "1.001", "20");
+    assert!(
+        matches!(cost_matrix(&i, &s), Err(CoreError::InvalidParamValue {ref key, ..}) if key.table == "fba_size")
+    );
+}

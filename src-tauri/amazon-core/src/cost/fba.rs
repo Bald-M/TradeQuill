@@ -3,9 +3,12 @@ use std::collections::BTreeSet;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::{units::FBA_DIM_DIVISOR_IN3_PER_LB, Dimensions, ParamRef, ParamSnapshot, Weight};
+use crate::{
+    units::{cm3_per_in3, CM_PER_INCH, FBA_DIM_DIVISOR_IN3_PER_LB, IN3_PER_FT3},
+    Dimensions, ParamRef, ParamSnapshot, Weight,
+};
 
-use super::{detail::*, Product, Season};
+use super::{detail::*, CostInput, Inventory, Product, Season};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,11 +61,7 @@ pub(super) fn classify(
             ));
         }
     }
-    let mut sides = [
-        dims.length.inches(),
-        dims.width.inches(),
-        dims.height.inches(),
-    ];
+    let mut sides = [dims.length.cm(), dims.width.cm(), dims.height.cm()];
     sides.sort_unstable_by(|a, b| b.cmp(a));
     let [long, mid, short] = sides;
     if short <= Decimal::ZERO || weight.g() <= Decimal::ZERO {
@@ -78,21 +77,31 @@ pub(super) fn classify(
         &Figure::input(actual),
         "lb",
     );
-    let volume_ft3 = volume / crate::units::IN3_PER_FT3;
+    let volume_ft3 = volume / (cm3_per_in3() * IN3_PER_FT3);
     detail.line(
         "单件体积 = 长 × 宽 × 高(in) ÷ 每立方英尺立方英寸数",
         &Figure::input(volume_ft3),
         "ft³",
     );
+    // 用 cm 比较边长并做宽高保底，体积一次换算到磅，避免续重边界被向上多算一档。
+    let cm = |inches: Rate| checked(inches.0.checked_mul(CM_PER_INCH));
     for tier in tiers {
-        if sides.iter().zip(tier.max_in).any(|(a, b)| *a > b.0)
-            || tier.max_length_girth_in.is_some_and(|n| length_girth > n.0)
+        let [max_long, max_mid, max_short] = tier.max_in.map(cm);
+        if long > max_long?
+            || mid > max_mid?
+            || short > max_short?
+            || tier
+                .max_length_girth_in
+                .map(cm)
+                .transpose()?
+                .is_some_and(|n| length_girth > n)
         {
             continue;
         }
-        let min = tier.min_width_height_in.map_or(Decimal::ZERO, |n| n.0);
+        let min_in = tier.min_width_height_in.unwrap_or(Rate(Decimal::ZERO));
+        let min = cm(min_in)?;
         let dim = checked(checked(long.checked_mul(mid.max(min)))?.checked_mul(short.max(min)))?
-            / FBA_DIM_DIVISOR_IN3_PER_LB;
+            / (cm3_per_in3() * FBA_DIM_DIVISOR_IN3_PER_LB);
         let weight = if tier.actual_only {
             actual
         } else {
@@ -100,8 +109,14 @@ pub(super) fn classify(
         };
         if weight <= tier.max_lb.0 {
             let weight = Figure::sourced(weight, &source);
-            detail.line(format!("FBA 体积重 = 长 × max(宽, {min}) × max(高, {min}) ÷ {FBA_DIM_DIVISOR_IN3_PER_LB}"),
-                &Figure::sourced(dim, &source), "lb");
+            let min = min_in.0;
+            detail.line(
+                format!(
+                    "FBA 体积重 = 长 × max(宽, {min}) × max(高, {min})(in) ÷ {FBA_DIM_DIVISOR_IN3_PER_LB}"
+                ),
+                &Figure::sourced(dim, &source),
+                "lb",
+            );
             let rule = if tier.actual_only {
                 "实重"
             } else {
@@ -266,10 +281,12 @@ struct SupplyBand {
 }
 
 pub(super) fn low_inventory(
+    input: &CostInput,
+    units: u32,
     package: &Package,
-    seller: &super::Seller,
     shipment: &super::freight::Shipment,
     params: &ParamSnapshot,
+    detail: &mut Detail,
 ) -> Result<Figure> {
     let (policy, source): (LowInventory, _) =
         table(params, "low_inventory", &format!("{}_usd", package.tier))?;
@@ -278,6 +295,7 @@ pub(super) fn low_inventory(
     {
         return Err(bad(&source, "低库存供货天数上限须为正且严格递增"));
     }
+    let seller = &input.seller;
     let arrival = shipment.freight.arrival_on;
     let seller_days = (arrival - seller.first_received_on.unwrap_or(arrival)).num_days();
     if seller_days < 0 {
@@ -287,13 +305,39 @@ pub(super) fn low_inventory(
         ));
     }
     let supply = seller.supply_days_30.max(seller.supply_days_90);
-    let exempt = seller.professional && seller_days < i64::from(policy.exempt_days);
-    let fee = policy
+    let remaining = if seller.professional {
+        (i64::from(policy.exempt_days) - seller_days).max(0)
+    } else {
+        0
+    };
+    let units = Decimal::from(units);
+    // 整批出库按到仓日加在库天数。逐日售罄从到仓日销售，豁免期内最多售出全部库存。
+    let exempt = match input.inventory {
+        Inventory::HoldDays(days) if i64::from(days) < remaining => units,
+        Inventory::HoldDays(_) => Decimal::ZERO,
+        Inventory::SellThrough => {
+            (input.daily_sales.min(units) * Decimal::from(remaining)).min(units)
+        }
+    };
+    let rate = policy
         .bands
         .iter()
-        .find(|b| !exempt && supply < b.below_days.0)
+        .find(|b| supply < b.below_days.0)
         .map_or(Decimal::ZERO, |b| b.usd.0);
-    Ok(Figure::sourced(fee, &source)
+    let count = Figure::sourced(units - exempt, &source)
         .with(&package.weight.refs)
-        .with(&shipment.per_unit.refs))
+        .with(&shipment.per_unit.refs);
+    detail.line(
+        format!("非豁免出库件数 = 总件数 − 到仓后前 {remaining} 天出库件数"),
+        &count,
+        "件",
+    );
+    detail.line(
+        format!("低库存档单价 = 按 max(短期, 长期供货天数) = {supply} 天查档"),
+        &Figure::sourced(rate, &source).with(&package.weight.refs),
+        "USD/件",
+    );
+    count
+        .times(&Figure::input(rate))?
+        .divided_by(&Figure::input(units))
 }

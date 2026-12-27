@@ -104,12 +104,16 @@ fn measure(
     source: &ParamRef,
     detail: &mut Detail,
 ) -> Result<Figure> {
-    let mut sum = Decimal::ZERO;
-    let unit = if matches!(quote.billing, Billing::M3) {
-        "m³"
-    } else {
-        "kg"
+    // 同一张报价共用除数。先累计分子再换算，避免循环小数把整批计费量压到降价档以下。
+    let (divisor, unit) = match quote.billing {
+        Billing::ActualKg => (Decimal::ONE, "kg"),
+        Billing::Kg { divisor_cm3 } if divisor_cm3.0.is_zero() => {
+            return Err(bad(source, "体积重除数必须为正"));
+        }
+        Billing::Kg { divisor_cm3 } => (divisor_cm3.0, "kg"),
+        Billing::M3 => (CM3_PER_M3, "m³"),
     };
+    let mut numerator = Decimal::ZERO;
     for (index, carton) in cartons.iter().enumerate() {
         let dims = carton.dimensions;
         let volume = || {
@@ -119,35 +123,27 @@ fn measure(
             )
         };
         let actual = carton.gross_weight.kg();
-        let (quantity, formula) = match quote.billing {
+        let (scaled, formula) = match quote.billing {
             Billing::ActualKg => (actual, "实重（不计抛）".to_string()),
-            Billing::Kg { divisor_cm3 } => {
-                if divisor_cm3.0.is_zero() {
-                    return Err(bad(source, "体积重除数必须为正"));
-                }
-                let dim = checked(volume()?.checked_div(divisor_cm3.0))?;
-                (
-                    actual.max(dim),
-                    format!("max({actual}, 外箱体积(cm³) ÷ {} = {dim})", divisor_cm3.0),
-                )
-            }
-            Billing::M3 => (
-                volume()? / CM3_PER_M3,
-                "外箱体积(cm³) ÷ 每立方米立方厘米数".into(),
+            Billing::Kg { .. } => (
+                checked(actual.checked_mul(divisor))?.max(volume()?),
+                format!("max({actual}, 外箱体积(cm³) ÷ {divisor})"),
             ),
+            Billing::M3 => (volume()?, "外箱体积(cm³) ÷ 每立方米立方厘米数".into()),
         };
-        let batch = checked(quantity.checked_mul(carton.count.into()))?;
+        let batch = checked(scaled.checked_mul(carton.count.into()))?;
+        numerator = checked(numerator.checked_add(batch))?;
         detail.line(
             format!(
                 "第 {} 组计费量 = {formula} × {} 箱",
                 index + 1,
                 carton.count
             ),
-            &Figure::sourced(batch, source),
+            &Figure::sourced(checked(batch.checked_div(divisor))?, source),
             unit,
         );
-        sum = checked(sum.checked_add(batch))?;
     }
+    let sum = checked(numerator.checked_div(divisor))?;
     let billed = Figure::sourced(sum.max(quote.minimum.0), source);
     detail.line(
         format!("整批计费量 = max({sum}, 起运量 {})", quote.minimum.0),
