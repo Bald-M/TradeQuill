@@ -233,21 +233,21 @@ pub(super) fn finish_upgrade_backup(
     previous_version: i64,
     committed: bool,
 ) {
-    if committed {
+    if !committed && confirmed_rollback(data_dir, previous_version) {
+        let _ = fs::remove_file(archive);
+    } else {
         prune_safety_backups(&data_dir.join(SAFETY_BACKUPS), archive);
-        return;
     }
+}
+
+fn confirmed_rollback(data_dir: &Path, previous_version: i64) -> bool {
     let Ok(db) =
         Connection::open_with_flags(data_dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)
     else {
-        return;
+        return false;
     };
     let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
-    if matches!(version, Ok(v) if v == previous_version)
-        && check_clean(&db, previous_version).is_ok()
-    {
-        let _ = fs::remove_file(archive);
-    }
+    matches!(version, Ok(v) if v == previous_version) && check_clean(&db, previous_version).is_ok()
 }
 
 fn write_safety_archive(data_dir: &Path, prefix: &str) -> Result<PathBuf, String> {

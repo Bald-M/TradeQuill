@@ -171,17 +171,20 @@ fn failed_upgrade_backup_preserves_original_bytes_and_allows_retry() {
     assert_eq!(folder_listing(&directory).len(), 1);
 }
 
+fn schema_fifteen_with_safety_backups() -> TempData {
+    let root = schema_fifteen_workspace();
+    let _exclusive = exclusive_access().unwrap();
+    for _ in 0..3 {
+        backup::write_safety_backup(&root.0).unwrap();
+    }
+    root
+}
+
 #[test]
 fn failed_upgrade_retries_do_not_displace_restorable_safety_backups() {
     let _serial = gate_serial();
-    let root = schema_fifteen_workspace();
+    let root = schema_fifteen_with_safety_backups();
     let directory = root.0.join(backup::SAFETY_BACKUPS);
-    {
-        let _exclusive = exclusive_access().unwrap();
-        for _ in 0..3 {
-            backup::write_safety_backup(&root.0).unwrap();
-        }
-    }
     let archives = folder_listing(&directory);
     let db = configured_connection(&root.0.join(DATABASE)).unwrap();
     // A second connection can keep a WAL around even after a clean rollback.
@@ -203,11 +206,14 @@ fn failed_upgrade_retries_do_not_displace_restorable_safety_backups() {
 
 #[test]
 fn failed_upgrade_keeps_the_recovery_archive_if_original_is_unavailable() {
-    let root = schema_fifteen_workspace();
+    let _serial = gate_serial();
+    let root = schema_fifteen_with_safety_backups();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
     let archive = backup::write_upgrade_backup(&root.0).unwrap();
     fs::rename(root.0.join(DATABASE), root.0.join("unavailable")).unwrap();
     backup::finish_upgrade_backup(&root.0, &archive, 15, false);
     assert!(!root.0.join(DATABASE).exists());
+    assert_eq!(folder_listing(&directory).len(), 3);
     let manifest = backup::verify_backup(&root.0, &archive).unwrap();
     assert_eq!(manifest.schema_version, 15);
     assert_eq!(manifest.counts.customers, 1);
