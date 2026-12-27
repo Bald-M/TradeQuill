@@ -1,10 +1,10 @@
 # 电商数据接入与价格监控研究
 
-[#46](https://github.com/Bald-M/TradeQuill/issues/46) 先核验电商数据源的准入、许可、站点与成本。**首发仅评估 Amazon 美国站专业卖家的自有店铺**，见 [2026-12-15 SP-API 核验记录](amazon-us-sp-api.md)。尚未申请或授权，店铺未上架，生产验证保留 `needs-info`。本次不新增付费服务，不实现采集。
+[#46](https://github.com/Bald-M/TradeQuill/issues/46) 先核验电商数据源的准入、许可、站点与成本。**首发仅评估 Amazon 美国站专业卖家的自有店铺**，见 [SP-API 核验记录](amazon-us-sp-api.md)。2026-12-27 用户确认尚无生产授权，本轮只核对公开资料。#46 和 #48–#50 保留 `needs-info`。本次不新增付费服务，不实现采集。
 
 2026-12-10，团队将 [#48](https://github.com/Bald-M/TradeQuill/issues/48)、[#49](https://github.com/Bald-M/TradeQuill/issues/49)、[#50](https://github.com/Bald-M/TradeQuill/issues/50) 限于 Amazon US，关闭了 [#47 的 eBay、Walmart 公开监价计划](https://github.com/Bald-M/TradeQuill/issues/47#issuecomment-7586662141)。Amazon 竞品监价自 2026-11-29 起由 [#72](https://github.com/Bald-M/TradeQuill/issues/72) 负责。下文保留跨平台研究和历史测算，供范围调整时复查。
 
-2026-10-04 首轮研究，2026-12-02 部分复核。2026-12-15 新核对的范围见[各路线结论](#各路线的公开资料结论2026-12-15)和许可章节。其余站点与历史能力沿用前两轮资料。文档列出支持不代表账号可用，条款分析仅供选型。
+2026-10-04 首轮研究，2026-12-02 和 2026-12-15 部分复核。2026-12-27 补查[授权与数据处理条件](#许可授权与保留边界)、[各路线结论](#各路线的公开资料结论2026-12-27)和[公开样本](#跨平台样本与接口差异)。其他站点和未列入复核的能力沿用历史资料。文档列出支持不代表账号可用，条款分析仅供选型。
 
 ## 结论与项目边界
 
@@ -27,7 +27,7 @@
 | eBay 公开商品            | Browse 的搜索/详情：价格、卖家、配送、可购买状态；`getItems` 每次最多 20 个 item ID 或 10 个 item group。[E1] · [E12]                                                                                    | Buy API 需额外许可，生产准入需申请，获批不保证；`getItems` 为 Limited Release，仅对选定合作方开放且只返回部分字段。可购买状态不等于精确库存。Marketplace Insights 不向新用户开放（2026-12-02 未复核）。[E2] · [E3] · [E10] |
 | eBay 自有店铺            | Inventory/offer、Trading/Sell Feed 等读取刊登；Sell Fulfillment 读订单；Analytics 提供流量与卖家指标；Finances 提供交易/费用/打款。[E4] · [E5] · [E6] · [E7]                                             | 需卖家 OAuth。Inventory 不保证覆盖所有历史刊登路径。Finances 的 EU/UK 居民卖家请求额外要求数字签名；不能把 Buy 准入套用于全部 Sell API。                                                                                   |
 | Walmart 目录/竞争信息    | Item Search 按关键词或 UPC/GTIN/EAN/ISBN/ASIN 查已发布商品。前次记录有价格、币种、标题、品牌、itemId 及其他卖家标记。Pricing Insights 按本店 SKU 查当前价、Buy Box 价、胜率、竞争价及建议价。[W1] · [W2] | 面向卖家业务；默认格式最多 40 个匹配项，SPEC 格式只接受一个标识、最多 1 项。尚未确认 Item Search 能否区分指定卖家及其报价。Pricing Insights 不覆盖任意竞品。                                                               |
-| Walmart 自有店铺         | Items、Inventory、Orders；Item Performance 包括销量、GMV、转化等。[W3] · [W4] · [W10] · [W11]                                                                                                            | 需卖家/服务商授权；报表异步、v3 支持期间及聚合粒度，最长回看两年。US 能力不能自动推广到其他市场。                                                                                                                          |
+| Walmart 自有店铺         | Items、Inventory、Orders；Item Performance 包括销量、GMV、转化等。[W3] · [W4] · [W10] · [W11]                                                                                                            | 需卖家/服务商授权；报表异步、v3 支持期间及聚合粒度，最长回看两年。商品表现报告 v1–v3 仅限 US。[W14]                                                                                                                        |
 | Keepa / Amazon 历史      | 商品、价格历史、报价、卖家、tracking；Product 最多 100 个 ASIN/请求。[K1] · [K2]                                                                                                                         | 第三方付费；不能追踪 Amazon Fresh。默认约一小时刷新阈值，offers 更新独立且不规律；刷新失败仍可能 HTTP 200 返回旧资料。不是 15 分钟新鲜度保证。                                                                             |
 
 Amazon 的 `ANY_OFFER_CHANGED` 仅覆盖授权卖家有 active offers 的商品，使用 SQS 工作流，不代表任意竞品实时推送。[A10] 本地运行模式优先评估有界拉取，不把远端通知设施列为第一阶段前置。
@@ -53,7 +53,9 @@ PA-API 5 已弃用；官方公告称旧调用返回 403，迁移目标为 Creato
 SP-API AUP §4.3 禁止受其约束的开发者使用、提供或推广贩售从 Amazon 网站取得数据的外部服务。[A7] 应逐项向供应商核实取数方式、许可链、内部保存期限、导出及终止删除条款。拆分模块不能替代核验。两项第三方证据如下。
 
 - Keepa 的 API 文档说明了价格历史与付费计量，没有据此确认其上游授权、桌面存储与导出权利或与 AUP 的兼容性。未取得适用合同，不采购。[K1] · [K2] · [K3]
-- 卖家精灵 [MCP FAQ 第 17 问][S1]允许内部分析保存查询结果。[插件 FAQ][S2]说明部分价格和排名取自亚马逊前台，[通用服务条款][S3]对复制及再发布有限制。插件说明不能证明每个 MCP 字段的来源，内部使用说明也不能代替 Amazon 许可。与 SP-API 同用前须按实际产品和合同核清，不把连接成功当作许可依据。
+- 卖家精灵 [MCP FAQ 第 17 问][S1]允许内部分析保存查询结果。[插件 FAQ][S2]说明部分价格和排名取自亚马逊前台，[通用服务条款][S3]对复制及再发布有限制。[MCP FAQ 第 50–51 问][S1]区分 MCP 与网页版共用的数据和插件的页面采集，提示按字段核对更新时间。仍缺 MCP 各字段的上游来源和授权链。
+
+建议申请 SP-API 前按实际使用的服务核对提供方、取数方式、是否涉及 Amazon 网站数据、再许可、保存与导出、合同结束后的删除范围。若涉及 AUP §4.3 所述服务，不能靠分库或分模块消除限制。未取得适用合同和许可依据前，Keepa 和卖家精灵与 SP-API 同用的许可均待确认。
 
 SP-API DPP 要求只按必要用途保留，撤权等情形触发删除。[A13] Orders 2026-01-01 通过角色控制个人信息访问，不再要求 RDT。[A14] 首轮不取 `BUYER`、`RECIPIENT`，订单标识与购买信息的分类及存储权限仍待核对，详见[授权与本机边界](amazon-us-sp-api.md#授权与本机边界)。
 
@@ -68,6 +70,8 @@ Walmart US 协议要求超出 Approved Purposes 的用途先获书面同意。�
 eBay 与 Walmart 网站使用条款对自动化采集要求事先许可。[E9] · [W8] 首轮未稳定取得 Amazon 零售站通用条款正文，不借用其 Shipping/Business 条款作全站结论。`robots.txt` 是抓取规则，不是访问或内容使用授权。[R1]
 
 ### 桌面授权
+
+eBay 另有一项会影响架构的准入条件。[账号删除通知指南][E17]要求新第三方开发者在第一次生产调用前订阅通知或完成豁免。接收端要能被 eBay 验证，使用 HTTPS，不能用 `localhost` 或内网地址。豁免流程针对不持久化任何 eBay 数据的应用。**若以第三方开发者身份保存刊登或订单，只有本机回环服务的方案不可用。** 需先确认适用身份及合规接收方式，再决定是否接受远端服务。本次未申请豁免、未部署服务。
 
 首发需要确认“用户自己的私有集成”还是“分发给其他卖家的服务商应用”，以及平台是否允许该桌面流程。不能把共享 client secret 打包进所有桌面安装包；原生应用内静态共享秘密不能视为保密。[R2] 个人凭据也应使用操作系统安全存储，不写入普通 SQLite、localStorage、日志或错误回显。若平台要求无法在本地模式下满足的服务端流程，该路线保持未通过，不擅自增加远端代理。
 
@@ -94,6 +98,10 @@ eBay 与 Walmart 网站使用条款对自动化采集要求事先许可。[E9] �
 - **Walmart US**：Pricing Insights 默认 2/分钟，Item Search 200/分钟（SPEC 格式另限 1,000/日），旧库存读取 200/分钟、WFS 库存读取 100/分钟，按卖家及直连/服务商分配。分页、批量和突发限制独立测算。[W9] API 协议保留按 Pricing Exhibit/另行通知计费的条款，公开资料没有可据以承诺的具体单价。[W7]
 - **Keepa**：基本 Product 请求通常每 ASIN 1 token，因此仅基础字段时四档约为 24,000/96,000/240,000/960,000 token/月。强制刷新、Buy Box、评分、库存与 offers 改变成本；offers 按找到的报价页计费且替代基础计费，不能统一写成“每次 HTTP 请求 1 token”。[K2] 月付预付订阅按每分钟 token 生成量限流，未用 token 60 分钟过期；不能只比较整月总量，还要检查运行期间速率和启动突发。套餐实际金额在账号页面确认，文档中的金额示例不当报价。[K3]
 
+以 Keepa 单站基础 Product 为例，假设每批 100 个 ASIN、每个消耗 1 token。按上表顺序，每月分别需 240、960、2,400、9,600 次 HTTP，运行期间平均每分钟约需 1.67、6.67、16.67、66.67 token。
+
+最后一档每轮要 1,000 token。按[计量说明][K3]的 60 token/分钟举例，满额启动有 3,600 token，之后 31 个间隔各补 900 个。至第 32 轮开始时累计最多供给 `3,600 + 31 × 900 = 31,500` 个，少于按时发起全部 32 轮所需的 32,000 个。按[报价页计费][K2]时，若每个商品每轮都实际刷新并找到两页报价，则每个消耗 `2 × 6 = 12` token，替代基础 1 token。缓存命中、失败及附加字段按实际规则另算，未据此选择套餐。
+
 ### #47 候选路线的 HTTP 请求测算（历史方案）
 
 观察量不等于 HTTP 请求数。下表只算 #47 范围内 eBay、Walmart 两条候选路线在“每天 8 小时、每月 30 天”下的稳定轮询请求，前提是每个对象已映射到确定的 item ID 或 UPC/GTIN。每天轮数 = 8 × 60 / 间隔分钟数（60 分钟 8 轮，15 分钟 32 轮）。
@@ -110,28 +118,43 @@ eBay 与 Walmart 网站使用条款对自动化采集要求事先许可。[E9] �
 - **Walmart Item Search**：按 200/分钟，1,000 对象一轮约 5 分钟，100 对象一轮约 30 秒，四档在速率上可行；若用 SPEC 格式（1,000/日），只有 100 × 60 分钟一档可行。一个 UPC 可能匹配多个商品，需要按 itemId 过滤；默认格式的价格是否等于当前成交价、何时更新，文档未说明，须实测。[W2] · [W9]
 - 按站点、授权与配送口径分组后分别向上取整。例如 100 个对象分为 21 和 79 两组，每轮 `getItems` 要 2 + 4 = 6 次，小时档每月 1,440 次。若每日额外启动刷新一轮、搜索翻 2 页、重试 1 次，每月增加 180 次批量请求和 60 次搜索，另加 30 次对应操作的重试。店铺调用按各自接口另算。
 
-### 各路线的公开资料结论（2026-12-15）
+### 各路线的公开资料结论（2026-12-27）
 
-**本轮没有路线通过生产验证。** 只核对文档、公开模型和示例。“待确认”包括未获批、样本不足或用途许可未明确。`wontfix` 是项目取舍，不能推导出平台不具备该能力。
+**本轮没有路线通过生产验证。** 所有平台的生产、沙箱及付费业务请求均为 0。“不可用”仅指表中指定站点、方法或用途，“待确认”包括未获批、样本不足或用途许可未明确。`wontfix` 是项目取舍，不能推导出平台不具备该能力。
 
-| 站点与用途                            | 结论     | 已核实的接口、权限与配额                                                                                                                                                                | 仍缺的证据                                                                                |
-| ------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Amazon US 自有商品与库存（#48）       | 待确认   | 私有自授权候选，Sellers v1、Listings Items 2021-08-01、FBA Inventory v1 共同可选 Product Listing。                                                                                      | 主用户准入、桌面令牌、在售商品、既有刊登覆盖、库存及撤权删除。                            |
-| Amazon US 订单（#49）                 | 待确认   | Orders 2026-01-01，按更新窗口最多回看两年。                                                                                                                                             | 非身份字段实际响应、数据分类与保留、跨页增量、退款及状态更正。                            |
-| Amazon US 经营报表（#50）             | 待确认   | Reports 2021-06-30，销售与流量报告列出 Brand Analytics。                                                                                                                                | 角色、生成延迟、失败恢复、同期间后台对账和加密处理。                                      |
-| eBay US 公开监价（#47 已关闭）        | 待确认   | [Browse v1.20.4][E12]。`getItem` 用应用令牌，`getItems` 另需 `buy.item.bulk`，两类各有 5,000 次/日的默认额度，单条详情与搜索等共享。[E10]                                               | 须申请 Buy 生产资格与额外许可。批量方法返回字段不含完整卖家与成色，不能替代逐个详情核对。 |
-| eBay US 自有刊登、订单、流量          | 待确认   | 卖家 OAuth。按用途选 [Inventory 1.18.5][E14]、[Fulfillment v1.20.7][E15]、[Analytics 1.3.2][E16] 的 `sell.inventory.readonly`、`sell.fulfillment.readonly`、`sell.analytics.readonly`。 | 既有刊登路径、实际授权、数据延迟、导出和撤权要求。没有获授权的店铺样本。                  |
-| Walmart US 指定卖家监价（#47 已关闭） | 待确认   | v3 Item Search 只返回已发布目录项，缺货或发布限制均可能导致无结果。Pricing Insights 针对本店 SKU。[W1] · [W2]                                                                           | 未确认指定卖家报价、历史使用许可、源时间及缺货原因。                                      |
-| Walmart US 自有店铺                   | 待确认   | 直连或获批服务商。v3 商品 300/分钟（带查询参数 60），按 SKU 和仓库查库存 200/分钟，全部订单 5,000/分钟，查报告状态与取下载链接各 20/小时。[W9]                                          | 店铺、角色、订单增量、实际报表期间与延迟、保存条件和费用。                                |
-| Walmart Global（CA、MX、CL）自有店铺  | 待确认   | v3 商品各 300/分钟、单 SKU 分仓库存各 200/分钟、全部订单各 60/分钟。三站的 Item Search 和多商品全仓库存均标 NA。[W12]                                                                   | 各站授权、字段与报告类型、时效、当地合同和费用。不能套用美国配额。                        |
-| Amazon 竞品                           | 移交 #72 | Creators API 在没有另行批准时不可用于本用途。第三方与 SP-API 同用待确认。                                                                                                               | 核对具体服务的数据来源和合同，不由本单批准。                                              |
+| 站点与用途                               | 结论   | 已核实的接口、权限与配额                                                                                                                                                                | 仍缺的证据                                                                                |
+| ---------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Amazon US 自有商品与库存（#48）          | 待确认 | 私有自授权候选，Sellers v1、Listings Items 2021-08-01、FBA Inventory v1 共同可选 Product Listing。                                                                                      | 主用户准入、桌面令牌、在售商品、既有刊登覆盖、库存及撤权删除。                            |
+| Amazon US 订单（#49）                    | 待确认 | Orders 2026-01-01，按创建或更新时间查询，美国站不返回超过两年的订单。                                                                                                                   | 非身份字段实际响应、数据分类与保留、跨页增量、退款及状态更正。                            |
+| Amazon US 经营报表（#50）                | 待确认 | Reports 2021-06-30，销售与流量报告列出 Brand Analytics。                                                                                                                                | 角色、生成延迟、失败恢复、同期间后台对账和加密处理。                                      |
+| eBay US 公开监价（#47 已关闭）           | 待确认 | [Browse v1.20.4][E12]。`getItem` 用应用令牌，`getItems` 另需 `buy.item.bulk`，两类各有 5,000 次/日的默认额度，单条详情与搜索等共享。[E10]                                               | 须申请 Buy 生产资格与额外许可。批量方法返回字段不含完整卖家与成色，不能替代逐个详情核对。 |
+| eBay US 自有刊登、订单、流量             | 待确认 | 卖家 OAuth。按用途选 [Inventory 1.18.5][E14]、[Fulfillment v1.20.7][E15]、[Analytics 1.3.2][E16] 的 `sell.inventory.readonly`、`sell.fulfillment.readonly`、`sell.analytics.readonly`。 | 既有刊登路径、实际授权、数据延迟、导出、撤权和[删除通知](#桌面授权)。                     |
+| Walmart US 指定卖家监价（#47 已关闭）    | 待确认 | v3 Item Search 只返回已发布目录项，缺货或发布限制均可能导致无结果。Pricing Insights 针对本店 SKU。[W1] · [W2]                                                                           | 未确认指定卖家报价、历史使用许可、源时间及缺货原因。                                      |
+| Walmart US 自有店铺                      | 待确认 | 直连或获批服务商。v3 商品 300/分钟（带查询参数 60），按 SKU 和仓库查库存 200/分钟，全部订单 5,000/分钟，查报告状态与取下载链接各 20/小时。[W9]                                          | 店铺、角色、订单增量、实际报表期间与延迟、保存条件和费用。                                |
+| Walmart Global（CA、MX、CL）自有店铺     | 待确认 | v3 商品各 300/分钟、单 SKU 分仓库存各 200/分钟、全部订单各 60/分钟。三站的 Item Search 和多商品全仓库存均标 NA。[W12]                                                                   | 各站授权、变更捕获、时效、当地合同和费用。不能套用美国配额。                              |
+| Walmart Global（CA、MX、CL）商品表现报表 | 不可用 | [报告版本表][W14]将 `ITEM_PERFORMANCE` v1–v3 限于 US。Global 可申请的 `ITEM` v1 是另一报告。                                                                                            | 缺三站等价经营指标来源。报告状态和下载接口有额度不代表支持该报告类型。                    |
+| Amazon 竞品，未经单独批准的 Creators API | 不可用 | 现有政策限制价格跟踪、卖家工具及客户端缓存。[A6]                                                                                                                                        | 仅限此来源和用途，不替 #72 选择数据源。                                                   |
+| Keepa、卖家精灵与 SP-API 同用            | 待确认 | 技术能力和计量方式见上文。                                                                                                                                                              | 缺针对实际产品的数据来源、合同与 AUP 兼容性证据。                                         |
 
-Amazon US 的逐接口速率、授权和数据删除条件、公开样本核对及四档店铺调用量见[首发核验记录](amazon-us-sp-api.md)。其余平台补充以下边界。
+### 跨平台样本与接口差异
 
-- eBay 卖家库存 `getInventoryItems` 每页最多 200，报价另查 `getOffers`。订单 `getOrders` 可按创建、修改时间或履约状态筛选，每页最多 200，最长回看两年。流量报告 `getTrafficReport` 按日或刊登汇总，单窗最多 90 天，最早起点为 730 天前，可用截止日看 `lastUpdatedDate`。[E14] · [E15] · [E16]
-- Walmart US 的 Item Search 公开参考页可读到查询条件和发布状态限制，直接 GET 该文档时返回 403，已停止此路径。沿用 2026-12-02 记录的返回字段，不据此认定指定卖家监价可用。[W2]
-- Walmart US `GET /v3/orders` 只查最近 180 天，单次查询最多覆盖 10,000 单，仍需分页。[W3] `ITEM_PERFORMANCE` v3 最多回看两年，按日、周、月、季聚合时单窗分别不超过 15 天、7 周、15 个月。[W4]
-- 若重新启动非首发市场，先逐站核准入、用途与留存，再按刊登和库存、订单、经营报表分别验收。公开监价另核许可。
+2026-12-27 逐一 GET eBay 的 [Browse][E12]、[Inventory][E14]、[Fulfillment][E15] 和 [Analytics][E16] 四份公开 OpenAPI JSON，均返回 HTTP 200，版本见上表。另核对 eBay 公开 XML 和 Walmart 官方文档示例。以下只记录字段、公开数字和差异，不保存身份资料或响应原件。Amazon US 见[首发样本](amazon-us-sp-api.md#公开样本核对)和[请求预算](amazon-us-sp-api.md#只用现有账号的调用预算)。
+
+**eBay US**
+
+- [Browse][E12] 的 `getItem` 按变体 `itemId` 核对卖家、成色、币种和商品价。用 `X-EBAY-C-ENDUSERCTX` 指定配送国家和邮编，再核对运费估算与税项。`availableCoupons` 仅覆盖商品券。库存估计须结合 `itemEndDate` 看，售出导致的数量变化不一定改变 `sellerItemRevision`，不能把它当作更新时间。批量 `getItems` 以方法说明的返回字段子集为准。
+- [ActiveInventoryReport 的 Basic Call 示例][E18]首条为 50.00 USD、数量 6，有刊登标识但 SKU 为空。字段说明将多变体价格放在 `Variations.Variation` 下。若以后恢复评估，先按刊登标识及变体核对在售清单，再与库存和报价比对。不能单靠 SKU 去重，也不能由在售清单推断停售历史。
+- [Sell Fulfillment][E15] 的 `getOrders` 无筛选默认查近 90 天，明确筛选才可回看至两年。按[发布说明 1.19.19][E5]，超过 90 天的订单会遮蔽部分礼品相关个人信息。按 `lastmodifieddate` 筛选，核对 `lastModifiedDate` 和 `paymentSummary.refunds`。列表的 `cancelStatus.cancelRequests` 固定为空，取消请求明细要单查 `getOrder` 并另计次数。空数组不足以证明没有取消请求。
+- [Inventory][E14] 的 `getInventoryItems` 默认每页 25 条，上限 200，报价按 SKU 另查 `getOffers`。同一 SKU 可有拍卖和固定价两种报价。[Fulfillment][E15] 的订单列表默认每页 50 单，上限 200。库存的 `offset` 文档按页号描述，订单按跳过条数描述，不共用翻页算法。[Analytics][E16] 的 `getTrafficReport` 按日或刊登汇总，单窗最多 90 天，最早起点为 730 天前，数据时效看 `lastUpdatedDate`。
+
+**Walmart US 与 Global**
+
+- 2026-12-15 直接 GET Walmart US 的 Item Search 参考页返回 403 后已停止该路径，本轮未重试。沿用 2026-12-02 记录的返回字段，仍未验证指定卖家监价。[W2]
+- [US 全部订单][W3]只查最近 180 天，单次查询最多覆盖 10,000 单。页面请求示例传 `limit=100`，响应示例却是 `limit=10`、`totalCount=31` 且有 `nextCursor`。示例中替换单首行商品款 10 USD、税 0.80 USD，另有已取消的零金额行。不能据此证明连续分页或同单退款。游标可能带账号信息，不记录原值。
+- [Global 全部订单][W13]的 `GET /v3/orders` 要指定 `WM_MARKET` 和 `WM_GLOBAL_VERSION=3.1`。CA、CL 分页上限各 200，MX 为 100。默认按创建时间查 CA、CL 近 7 天和 MX 近 30 天，最长历史待核。`lastModifiedStartDate` 与 `lastModifiedEndDate` 仅列 US、CA，MX、CL 暂无同等增量依据。
+- [US 商品表现报告][W4] v3 最多回看两年，按日、周、月、季聚合时单窗分别不超过 15 天、7 周、15 个月、4 季度。非整周、月、季可返回不完整期间。受理示例仅为 `RECEIVED`，待 `READY` 才下载，`ERROR` 停止，404 核对任务是否过期，429 有界退避。实际生成耗时和重试未测。
+
+若重新启动非首发市场，先逐站核准入、用途与留存，再按刊登和库存、订单、经营报表分别验收。公开监价另核许可。
 
 ### 2026-12-02 复核记录
 
@@ -169,7 +192,7 @@ Amazon US 的逐接口速率、授权和数据删除条件、公开样本核对�
 
 首发按商品与库存、订单和经营报表分别记录通过、不可用或待确认。仅对已通过的路线补入功能单的账号类型、授权、字段、同步频率和窗口、保留期限及预算。前置 Issue 关闭不自动解锁下游。
 
-验证需要：实际账号身份/资格、生产权限、公开或脱敏样本、许可依据、首发国家及字段、保留期限、历史回看窗口、实测来源时间/延迟、接口预算和可接受费用。eBay Fulfillment 发布说明 1.19.19（2023-02-16）已把历史订单检索窗口从 90 天扩到两年，超过 90 天的订单会遮蔽部分礼品相关 PII；旧指南中的 90 天不再采用，实施时仍以选定端点/版本实测。[E5]
+验证时记录实际账号身份和资格、生产权限、公开或脱敏样本、许可依据、首发国家及字段、保留期限、历史回看窗口、实测来源时间和延迟、接口预算和可接受费用。
 
 首发功能单分别覆盖自有商品/价格/库存、订单、经营报表的界面→明确 Rust 业务 IPC→本地持久化路径；不暴露任意 SQL、路径或网络代理。订单按店铺/站点/外部 ID 幂等保存，报表按任务状态处理异步失败与重试；平台同步数据不自动改本方报价/订单或向外写价格。
 
@@ -217,6 +240,8 @@ Amazon US 的逐接口速率、授权和数据删除条件、公开样本核对�
 [E14]: https://developer.ebay.com/api-docs/master/sell/inventory/openapi/3/sell_inventory_v1_oas3.json
 [E15]: https://developer.ebay.com/api-docs/master/sell/fulfillment/openapi/3/sell_fulfillment_v1_oas3.json
 [E16]: https://developer.ebay.com/api-docs/master/sell/analytics/openapi/3/sell_analytics_v1_oas3.json
+[E17]: https://developer.ebay.com/develop/guides/buy/marketplace-user-account-deletion
+[E18]: https://developer.ebay.com/devzone/merchant-data/CallRef/ActiveInventoryReport.html
 [W1]: https://developer.walmart.com/us-marketplace/docs/get-pricing-insights
 [W2]: https://developer.walmart.com/us-marketplace/reference/getsearchresult
 [W3]: https://developer.walmart.com/us-marketplace/docs/get-all-orders
@@ -231,3 +256,5 @@ Amazon US 的逐接口速率、授权和数据删除条件、公开样本核对�
 [W10]: https://developer.walmart.com/us-marketplace/reference/getallitems
 [W11]: https://developer.walmart.com/us-marketplace/docs/retrieve-inventory-data
 [W12]: https://developer.walmart.com/global-marketplace/docs/rate-limiting
+[W13]: https://developer.walmart.com/global-marketplace/reference/getallorders
+[W14]: https://developer.walmart.com/global-marketplace/reference/generatereport
