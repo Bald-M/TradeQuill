@@ -963,6 +963,27 @@ async fn a_live_session_cannot_switch_identity_or_keep_revoked_submit_permission
 }
 
 #[tokio::test]
+async fn oversized_requests_are_denied_and_audited_without_body_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let reader = register(dir.path(), &runtime, "只读", Client::Codex);
+    let rpc = Rpc::new(port, Some(&reader.token));
+    let request = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"private_input", "arguments":{"note":"a".repeat(128 * 1024)}}
+    });
+    let response = rpc.request(&request).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 413);
+    let audit = latest_audit(dir.path(), 1);
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].result, AuditResult::Denied);
+    assert_eq!(audit[0].tool, "unknown");
+    assert_eq!(audit[0].reason.as_deref(), Some("请求体过大或无效"));
+    assert!(!format!("{audit:?}").contains("private_input"));
+    runtime.stop().await;
+}
+
+#[tokio::test]
 async fn unknown_tools_and_unexpected_identity_arguments_do_not_echo_or_log_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, port) = running(dir.path()).await;

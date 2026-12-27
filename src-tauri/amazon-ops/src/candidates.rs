@@ -100,7 +100,50 @@ pub(crate) fn create_in(
     )
     .map_err(db_error)?;
     audit::created(tx, actor, "ops_candidates", &id, 1)?;
-    Ok(id.clone())
+    Ok(id)
+}
+
+/// 按同一任务、站点和 ASIN 刷新商品。不因相同内容重试而增加版本或审计记录。
+pub(crate) fn upsert_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewCandidate,
+) -> Result<String, String> {
+    let current = tx
+        .query_row(
+            "SELECT id, title, version FROM ops_candidates
+         WHERE task_id=?1 AND marketplace=?2 AND asin=?3 AND deleted=0",
+            params![input.task_id, input.marketplace, input.asin],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some((id, before, version)) = current else {
+        return create_in(tx, actor, input);
+    };
+    let title = required(&input.title, "品名")?;
+    if before != title {
+        let changed = tx.execute(
+            "UPDATE ops_candidates SET title=?1, updated_by=?2, updated_at=?3, version=version+1
+             WHERE id=?4 AND version=?5 AND deleted=0",
+            params![title, actor.to_string(), now(), id, version],
+        ).map_err(db_error)?;
+        crate::expect_current(changed)?;
+        audit::updated(
+            tx,
+            actor,
+            ("ops_candidates", &id, version + 1),
+            &serde_json::json!({"title": before}),
+            &serde_json::json!({"title":title}),
+        )?;
+    }
+    Ok(id)
 }
 
 pub fn list(conn: &Connection, task_id: &str) -> Result<Vec<Candidate>, String> {

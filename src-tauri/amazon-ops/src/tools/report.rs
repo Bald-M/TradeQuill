@@ -36,7 +36,7 @@ pub(super) struct Section {
     analysis: String,
     /// 与候选相关的证据编号，1–20 条。
     evidence_ids: Vec<String>,
-    /// 可同时引用该候选的成本试算。
+    /// 该候选的有效成本试算编号。cost 段至少引用一条，其他段可选。
     #[serde(default)]
     calculation_ids: Vec<String>,
     /// 仅 product 必填，键为 essential、lowPrice、niche、lightSmall、singleFunction、imagination。
@@ -66,10 +66,33 @@ fn version(tx: &Transaction<'_>, id: &str) -> Result<i64> {
     )?)
 }
 
+fn calculation_missing() -> ToolError {
+    ToolError::new(
+        "calculation_missing",
+        "请引用该候选至少一份含有效结果的成本试算。",
+    )
+}
+
+// 兼容只有部分渠道能算出成本的矩阵，拒绝历史上整张表都缺价的记录。
+fn has_usable_cost(output: &Value) -> bool {
+    let Some(rows) = output["rows"].as_array() else {
+        return false;
+    };
+    rows.iter()
+        .flat_map(|row| [&row["offPeak"], &row["peak"]])
+        .any(|cell| {
+            cell.get("error").is_none()
+                && cell["grossMargin"]
+                    .as_str()
+                    .is_some_and(|value| rust_decimal::Decimal::from_str_exact(value).is_ok())
+        })
+}
+
 fn validate_basis(
     tx: &Transaction<'_>,
     task_id: &str,
     candidate_id: &str,
+    section: &str,
     basis: &Basis,
 ) -> Result<()> {
     if basis.evidence.is_empty() || basis.evidence.len() > 20 || basis.calculations.len() > 20 {
@@ -81,32 +104,37 @@ fn validate_basis(
         submit::linked(tx, task_id, candidate_id, id)?;
         cache::verified(tx, task_id, id)?;
     }
+    if section == "cost" && basis.calculations.is_empty() {
+        return Err(calculation_missing());
+    }
     for id in &basis.calculations {
-        let (kind, input): (String, String) = tx
+        let (input, output): (String, String) = tx
             .query_row(
-                "SELECT kind, input FROM ops_calculations WHERE id=?1 AND task_id=?2
-                   AND (kind IN ('cost','cost_estimate') OR kind LIKE 'cost.%')
+                "SELECT input, output FROM ops_calculations WHERE id=?1 AND task_id=?2
+                   AND kind='cost.estimate'
                    AND deleted=0 AND json_extract(input,'$.candidateId')=?3",
                 params![id, task_id, candidate_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(evidence_missing)?;
+        let output: Value = serde_json::from_str(&output).map_err(|_| calculation_missing())?;
+        if !has_usable_cost(&output) {
+            return Err(calculation_missing());
+        }
         // 复核试算当时引用的原始证据，不使用后来覆盖的指标或最新费率替代。
-        if kind == "cost.estimate" {
-            let input: Value = serde_json::from_str(&input).map_err(|_| evidence_missing())?;
-            let metrics = input["metrics"]
-                .as_array()
-                .filter(|m| !m.is_empty())
+        let input: Value = serde_json::from_str(&input).map_err(|_| evidence_missing())?;
+        let metrics = input["metrics"]
+            .as_array()
+            .filter(|m| !m.is_empty())
+            .ok_or_else(evidence_missing)?;
+        let mut verified = std::collections::BTreeSet::new();
+        for metric in metrics {
+            let source = metric["origin"]["evidenceId"]
+                .as_str()
                 .ok_or_else(evidence_missing)?;
-            let mut verified = std::collections::BTreeSet::new();
-            for metric in metrics {
-                let source = metric["origin"]["evidenceId"]
-                    .as_str()
-                    .ok_or_else(evidence_missing)?;
-                if verified.insert(source) {
-                    cache::verified(tx, task_id, source)?;
-                }
+            if verified.insert(source) {
+                cache::verified(tx, task_id, source)?;
             }
         }
     }
@@ -139,7 +167,7 @@ pub(super) fn require_complete(tx: &Transaction<'_>, task: &Task) -> Result<()> 
         };
         let draft = suggestions::get(tx, &row.get::<_, String>(2)?)?;
         if draft.status != "rejected" && SECTIONS.contains(&section.as_str()) {
-            validate_basis(tx, &task.id, &candidate, &draft.basis)?;
+            validate_basis(tx, &task.id, &candidate, &section, &draft.basis)?;
             *count += 1;
         }
     }
@@ -183,7 +211,7 @@ impl Input for Section {
             evidence: self.evidence_ids,
             calculations: self.calculation_ids,
         };
-        validate_basis(tx, &task.id, &self.candidate_id, &basis)?;
+        validate_basis(tx, &task.id, &self.candidate_id, &self.section, &basis)?;
         let version = version(tx, &task.id)?;
         let input = NewSuggestion {
             task_id: Some(task.id),

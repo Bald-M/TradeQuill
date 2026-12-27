@@ -222,3 +222,43 @@ fn retries_do_not_create_extra_metrics_purchase_evidence_or_report_drafts() {
     assert_eq!(invoke(&mut db, "report_section_submit", args), restored);
     assert_eq!(suggestions::list(&db).unwrap().len(), 3);
 }
+
+#[test]
+fn changed_titles_refresh_candidate_metadata_once_and_keep_an_audit_trail() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let first = product_evidence(&mut db, &id);
+    let cid = submit(&mut db, &lease, &first);
+    let e = evidence::record(
+        &mut db,
+        &agent(),
+        NewEvidence {
+            task_id: Some(id.clone()),
+            source: "sellersprite".into(),
+            tool: "asin_detail".into(),
+            arguments: json!({"marketplace":"US","asin":"B0TEST0001"}),
+            response: json!({"asin":"B0TEST0001","title":"更新后的标题","price":"14.5"})
+                .to_string(),
+            device: "fixture".into(),
+            quota_used: 0,
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(submit(&mut db, &lease, &e), cid);
+    }
+    let after = candidates::list(&db, &id).unwrap().pop().unwrap();
+    assert_eq!(after.version, 2);
+    assert_eq!(after.title, "更新后的标题");
+    assert_eq!(after.updated_by, "agent:a1");
+    let logs = audit::list(&db).unwrap();
+    let change = logs
+        .iter()
+        .find(|l| l.entity_id == cid && l.action == "update")
+        .unwrap();
+    assert_eq!(
+        change.detail.as_ref().unwrap()["after"]["title"],
+        after.title
+    );
+}

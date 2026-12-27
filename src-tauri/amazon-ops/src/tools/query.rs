@@ -20,6 +20,22 @@ struct Scope {
     candidate_id: Option<String>,
 }
 
+// 多取的一行只用于判断是否有下一页。不能让下一页的损坏证据阻断当前页。
+fn read_page<T>(
+    rows: &mut rusqlite::Rows<'_>,
+    size: u32,
+    mut read: impl FnMut(&Row<'_>) -> Result<T>,
+) -> Result<(Vec<T>, bool)> {
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        if items.len() == size as usize {
+            return Ok((items, true));
+        }
+        items.push(read(row)?);
+    }
+    Ok((items, false))
+}
+
 impl Scope {
     fn fetch(
         &self,
@@ -27,8 +43,8 @@ impl Scope {
         size: u32,
         offset: u32,
         select: &str,
-        mut read: impl FnMut(&Row<'_>) -> Result<Value>,
-    ) -> Result<Vec<Value>> {
+        read: impl FnMut(&Row<'_>) -> Result<Value>,
+    ) -> Result<(Vec<Value>, bool)> {
         // select 由以下固定分支提供，调用方输入只通过占位符传递。
         let mut stmt = tx.prepare(&format!("{SCOPE} {select} LIMIT ?4 OFFSET ?5"))?;
         let mut rows = stmt.query(params![
@@ -38,11 +54,7 @@ impl Scope {
             size + 1,
             offset
         ])?;
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            items.push(read(row)?);
-        }
-        Ok(items)
+        read_page(&mut rows, size, read)
     }
 
     fn validate(&self) -> Result<()> {
@@ -64,7 +76,7 @@ impl Scope {
         id: &str,
         size: u32,
         offset: u32,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<(Vec<Value>, bool)> {
         let mut stmt = tx.prepare(&format!(
             "{SCOPE} {COSTS}
              SELECT line.value FROM costs, json_each(costs.breakdown) line
@@ -78,12 +90,10 @@ impl Scope {
             size + 1,
             offset
         ])?;
-        let mut lines = Vec::new();
-        while let Some(row) = rows.next()? {
+        read_page(&mut rows, size, |row| {
             let json = row.get::<_, String>(0)?;
-            lines.push(serde_json::from_str(&json).map_err(|_| ToolError::unavailable())?);
-        }
-        Ok(lines)
+            serde_json::from_str(&json).map_err(|_| ToolError::unavailable())
+        })
     }
 }
 
@@ -95,6 +105,19 @@ const SCOPE: &str = "WITH scoped AS (
       AND (?1 IS NULL OR t.id=?1)
       AND (?2 IS NULL OR (json_extract(t.input,'$.source')='category' AND json_extract(t.input,'$.value')=?2))
       AND (?3 IS NULL OR c.id=?3)
+)";
+
+// 改价或更新商品后，旧出处仍须能从候选回查。仅历史查询扩展到旧指标，
+// 不改变提交新价格和报告时的关联校验。
+const HISTORY: &str = "e.task_id=c.task_id AND (
+    (e.source='1688' AND e.tool='price_1688_submit'
+        AND json_extract(e.arguments,'$.candidateId')=c.id)
+    OR EXISTS (
+        SELECT 1 FROM ops_metrics m
+        JOIN ops_audit_log a ON a.entity='ops_metrics' AND a.entity_id=m.id
+        WHERE m.candidate_id=c.id AND m.deleted=0 AND a.action='update'
+          AND json_extract(a.detail,'$.before.evidenceId')=e.id
+    )
 )";
 
 // 成本列表与逐行明细只允许查询相同范围的试算，不能用一条计算编号跨任务读明细。
@@ -141,17 +164,17 @@ impl Input for Query {
         let offset = (page - 1) * size;
         let scope = &self.scope;
         scope.validate()?;
-        let mut items = match (self.kind, self.calculation_id.as_deref()) {
+        let (items, more) = match (self.kind, self.calculation_id.as_deref()) {
             (Kind::CostLines, Some(id)) if text_ok(id, 64) => {
                 scope.cost_lines(tx, id, size, offset)?
             }
             (Kind::CostLines, _) | (_, Some(_)) => {
                 return Err(invalid("只有 costLines 需要并接受 calculationId。"))
             }
-            (Kind::Metrics, None) => metrics(tx, scope, None, size + 1, offset)?
-                .into_iter()
-                .map(|m| m.data)
-                .collect(),
+            (Kind::Metrics, None) => {
+                let (rows, more) = metrics(tx, scope, None, size, offset)?;
+                (rows.into_iter().map(|m| m.data).collect(), more)
+            }
             (Kind::Snapshots, None) => scope.fetch(
                 tx, size, offset,
                 "SELECT * FROM scoped WHERE candidate_id IS NOT NULL ORDER BY candidate_id",
@@ -163,7 +186,7 @@ impl Input for Query {
                     "SELECT e.task_id,e.id FROM ops_evidence e
                      WHERE e.deleted=0 AND e.task_id IN (SELECT task_id FROM scoped)
                        AND (?3 IS NULL OR EXISTS (
-                         SELECT 1 FROM ops_candidates c WHERE c.id=?3 AND {}))
+                         SELECT 1 FROM ops_candidates c WHERE c.id=?3 AND ({} OR {HISTORY})))
                      ORDER BY julianday(e.fetched_at) DESC,e.id DESC", cache::RELATED
                 ),
                 |row| {
@@ -179,7 +202,7 @@ impl Input for Query {
                             u.updated_at,u.evidence_id FROM ops_usage u
                      WHERE u.deleted=0 AND u.task_id IN (SELECT task_id FROM scoped)
                        AND (?3 IS NULL OR EXISTS (
-                         SELECT 1 FROM ops_candidates c JOIN ops_evidence e ON {}
+                         SELECT 1 FROM ops_candidates c JOIN ops_evidence e ON ({} OR {HISTORY})
                          WHERE c.id=?3 AND e.id=u.evidence_id AND e.deleted=0))
                      ORDER BY u.id DESC", cache::RELATED
                 ),
@@ -206,8 +229,6 @@ impl Input for Query {
                 |row| calculation(tx, &row.get::<_, String>(0)?),
             )?,
         };
-        let more = items.len() > size as usize;
-        items.truncate(size as usize);
         let mut result = json!({"items":items,"page":page,"pageSize":size,"hasMore":more});
         if let Some(id) = self.calculation_id {
             result["calculationId"] = json!(id);
@@ -274,7 +295,7 @@ fn metrics(
     name: Option<&str>,
     limit: u32,
     offset: u32,
-) -> Result<Vec<Metric>> {
+) -> Result<(Vec<Metric>, bool)> {
     let mut stmt = tx.prepare(&format!(
         "{SCOPE}
       SELECT s.task_id,s.candidate_id,m.id,m.name,m.value,m.unit,
@@ -291,20 +312,18 @@ fn metrics(
         s.category,
         s.candidate_id,
         name,
-        limit,
+        i64::from(limit) + 1,
         offset
     ])?;
-    let mut out = Vec::new();
     let mut checked = std::collections::BTreeSet::new();
-    while let Some(row) = rows.next()? {
+    read_page(&mut rows, limit, |row| {
         if let Some(eid) = row.get::<_, Option<String>>(6)? {
             if checked.insert(eid.clone()) {
                 cache::verified(tx, &row.get::<_, String>(0)?, &eid)?;
             }
         }
-        out.push(read_metric(row)?);
-    }
-    Ok(out)
+        read_metric(row)
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -326,8 +345,8 @@ impl Input for Summary {
         if !text_ok(&self.metric, 64) {
             return Err(invalid("metric 无效。"));
         }
-        let rows = metrics(tx, &self.scope, Some(&self.metric), 2001, 0)?;
-        if rows.len() > 2000 {
+        let (rows, more) = metrics(tx, &self.scope, Some(&self.metric), 2000, 0)?;
+        if more {
             return Err(ToolError::new(
                 "scope_too_large",
                 "汇总超过 2000 个值，请缩小查询范围。",
@@ -372,7 +391,7 @@ pub(super) fn for_candidate(tx: &Transaction<'_>, id: &str) -> Result<Vec<Metric
         candidate_id: Some(id.to_string()),
     };
     scope.validate()?;
-    metrics(tx, &scope, None, u32::MAX, 0)
+    metrics(tx, &scope, None, u32::MAX, 0).map(|(rows, _)| rows)
 }
 
 pub(super) fn calculation(tx: &Transaction<'_>, id: &str) -> Result<Value> {

@@ -289,6 +289,19 @@ impl Input for Estimate {
             result,
             mut breakdown,
         } = cost::cost_matrix(&input, &snapshot).map_err(|e| calculation_error(&e))?;
+        // 单个渠道缺价时保留其余格子。整张表都没有结果时，不能生成可引用的试算编号。
+        if !result
+            .rows
+            .iter()
+            .any(|row| row.off_peak.is_ok() || row.peak.is_ok())
+        {
+            return Err(result
+                .rows
+                .first()
+                .and_then(|row| row.off_peak.as_ref().err())
+                .map(calculation_error)
+                .unwrap_or_else(bad_plan));
+        }
         breakdown.lines.push(BreakdownLine {
             item: "试算方案的日销假设".into(),
             value: input.daily_sales,

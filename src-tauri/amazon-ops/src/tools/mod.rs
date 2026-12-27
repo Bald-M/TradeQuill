@@ -162,17 +162,38 @@ fn text_ok(value: &str, limit: usize) -> bool {
 
 // 业务表不接收凭据字段；另外阻止把常见授权头和本机令牌误贴进自由文本。
 fn contains_credential(value: &str) -> bool {
+    // 源响应可能使用 JSON 的 Unicode 转义。只对这类输入额外检查解码后的字段和值。
+    has_credential_marker(value)
+        || (value.contains(r"\u")
+            && serde_json::from_str::<Value>(value)
+                .is_ok_and(|decoded| has_credential_marker(&decoded.to_string())))
+}
+
+fn has_credential_marker(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    [
-        "bearer ",
-        "secret-key",
-        "authorization:",
-        "tq_",
-        "sk-ant-",
-        "sk-proj-",
-    ]
-    .iter()
-    .any(|prefix| lower.contains(prefix))
+    // 在字段或令牌边界匹配，避免把 mask-holder 等普通商品词当作模型密钥。
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_'))
+        .any(|word| {
+            word.starts_with("tq_")
+                || (word.starts_with("sk-") && word.len() >= 8)
+                || matches!(
+                    word,
+                    "bearer"
+                        | "authorization"
+                        | "x-api-key"
+                        | "api-key"
+                        | "api_key"
+                        | "apikey"
+                        | "secret-key"
+                        | "secret_key"
+                        | "secretkey"
+                        | "access_token"
+                        | "accesstoken"
+                        | "refresh_token"
+                        | "refreshtoken"
+                )
+        })
 }
 
 fn asin(value: &str) -> Result<String> {
@@ -248,7 +269,7 @@ pub static TOOLS: &[Definition] = &[
     ),
     define::<report::Section>(
         "report_section_submit",
-        "在 reporting 阶段提交引用证据的分析段落。product 需附六项打勾和理由。正文不得自填数字。",
+        "在 reporting 阶段提交引用证据的分析段落。product 需附六项打勾和理由，cost 需用 calculationIds 引用有效试算。正文不得自填数字。",
         Access::Submit,
     ),
     define::<work::Progress>(

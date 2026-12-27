@@ -55,10 +55,57 @@ fn incomplete_unsupported_or_unsourced_report_cannot_reach_review() {
         review.clone(),
         "report_incomplete",
     );
-    for section in ["cost", "competition", "lifecycle", "ip", "reviews"] {
+    args["section"] = json!("cost");
+    reject(
+        &mut db,
+        "report_section_submit",
+        args.clone(),
+        "calculation_missing",
+    );
+    super::cost::cost_parameters(&mut db);
+    // 一条渠道缺旺季报价，不影响引用其他可用的试算。
+    db.execute(
+        "UPDATE ops_params SET status='voided' WHERE table_name='freight_quote' AND param_key='sea/peak'",
+        [],
+    ).unwrap();
+    let calc = invoke(
+        &mut db,
+        "cost_estimate",
+        json!({"candidateId":cid,"shipOn":"2026-05-01"}),
+    );
+    let cost_section = with(
+        args.clone(),
+        json!({"calculationIds":[calc["calculationId"]]}),
+    );
+    invoke(&mut db, "report_section_submit", cost_section.clone());
+    for section in ["competition", "lifecycle", "ip", "reviews"] {
         args["section"] = json!(section);
         invoke(&mut db, "report_section_submit", args.clone());
     }
+    // 旧数据中每个渠道都缺少费率的矩阵，也不能用来交审。
+    let invalid = json!({"rows":[{"offPeak":{"error":{}},"peak":{"error":{}}}]});
+    db.execute(
+        "UPDATE ops_calculations SET output=?1",
+        [invalid.to_string()],
+    )
+    .unwrap();
+    reject(
+        &mut db,
+        "report_section_submit",
+        cost_section,
+        "calculation_missing",
+    );
+    reject(
+        &mut db,
+        "task_progress",
+        review.clone(),
+        "calculation_missing",
+    );
+    db.execute(
+        "UPDATE ops_calculations SET output=?1",
+        [calc["output"].to_string()],
+    )
+    .unwrap();
     db.execute("UPDATE ops_evidence SET deleted=1 WHERE id=?1", [&eid])
         .unwrap();
     reject(&mut db, "task_progress", review.clone(), "evidence_missing");

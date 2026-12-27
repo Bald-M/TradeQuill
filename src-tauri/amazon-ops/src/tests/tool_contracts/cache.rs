@@ -58,6 +58,10 @@ fn suspect_credentials_or_tampered_responses_never_reach_agents_or_business_logs
         "Bearer example-test-token",
         "secret-key: example",
         "tq_mock_only_0123456789",
+        "模型报错 sk-synthetic-only-example",
+        "x-api-key: synthetic",
+        r#"{"apiKey":"synthetic"}"#,
+        r#"{"Authorization":"synthetic"}"#,
     ] {
         let args = with(lease.clone(), json!({"note":note,"reason":"sourceError"}));
         reject(&mut db, "task_fail", args, "invalid_arguments");
@@ -100,6 +104,53 @@ fn suspect_credentials_or_tampered_responses_never_reach_agents_or_business_logs
         json!({"taskId":id,"source":"asin","value":"B0TEST0001"}),
         "evidence_missing",
     );
+    let note = "mask-holder 和 desk-organizer 的商品资料缺失";
+    let result = invoke(
+        &mut db,
+        "task_fail",
+        with(lease, json!({"note":note,"reason":"dataMissing"})),
+    );
+    assert_eq!(result["reason"], "dataMissing");
+}
+
+#[test]
+fn source_headers_and_json_credentials_are_not_exposed_or_recorded_as_cache_hits() {
+    for response in [
+        r#"{"headers":{"X-API-Key":"synthetic"}}"#,
+        r#"{"error":"authentication failed: sk-synthetic-only"}"#,
+        r#"{"auth":{"access_token":"synthetic"}}"#,
+        r#"{"auth":{"api\u004bey":"synthetic"}}"#,
+        r#"{"error":"\u0073k-synthetic-example"}"#,
+    ] {
+        let mut db = db();
+        let id = task(&mut db);
+        evidence::record(
+            &mut db,
+            &agent(),
+            NewEvidence {
+                task_id: Some(id.clone()),
+                source: "sellersprite".into(),
+                tool: "asin_detail".into(),
+                arguments: json!({"marketplace":"US","asin":"B0TEST0001"}),
+                response: response.into(),
+                device: "test-device".into(),
+                quota_used: 0,
+            },
+        )
+        .unwrap();
+        reject(
+            &mut db,
+            "cache_lookup",
+            json!({"taskId":id,"source":"asin","value":"B0TEST0001"}),
+            "evidence_missing",
+        );
+        let hits: i64 = db
+            .query_row("SELECT count(*) FROM ops_usage WHERE cached=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(hits, 0);
+    }
 }
 
 #[test]

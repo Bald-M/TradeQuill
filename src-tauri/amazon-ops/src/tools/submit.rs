@@ -165,27 +165,16 @@ impl Input for Candidates {
             let title = text(&item, "title")
                 .filter(|t| text_ok(t, 512))
                 .ok_or_else(evidence_missing)?;
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM ops_candidates
-                 WHERE task_id=?1 AND marketplace='US' AND asin=?2 AND deleted=0",
-                    params![task.id, asin],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let id = match current {
-                Some(id) => id,
-                None => candidates::create_in(
-                    tx,
-                    &actor,
-                    NewCandidate {
-                        task_id: task.id.clone(),
-                        marketplace: "US".into(),
-                        asin,
-                        title,
-                    },
-                )?,
-            };
+            let id = candidates::upsert_in(
+                tx,
+                &actor,
+                NewCandidate {
+                    task_id: task.id.clone(),
+                    marketplace: "US".into(),
+                    asin,
+                    title,
+                },
+            )?;
             let mut count = 0;
             for &(field, name, unit) in FIELDS {
                 let Some(raw) = item.get(field).filter(|v| v.get() != "null") else {

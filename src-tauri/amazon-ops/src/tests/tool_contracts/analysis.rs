@@ -305,3 +305,113 @@ fn competition_rules_evaluate_the_three_separate_scopes_and_retail_risks() {
     assert_eq!(retail["output"]["status"], "exclude");
     assert_eq!(retail["inputs"][0]["origin"]["evidenceId"], e);
 }
+
+#[test]
+fn replacing_product_metrics_and_prices_keeps_previous_sources_in_the_candidate_history() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let first = product_evidence(&mut db, &id);
+    let cid = priced(&mut db, &lease, &first);
+    let old_price = candidates::metric(&db, &cid, "purchase_price")
+        .unwrap()
+        .unwrap()
+        .evidence_id
+        .unwrap();
+    let second = product_evidence(&mut db, &id);
+    assert_eq!(submit(&mut db, &lease, &second), cid);
+    let changed = invoke(
+        &mut db,
+        "price_1688_submit",
+        with(
+            lease.clone(),
+            json!({
+                "candidateId":cid,"evidenceId":second,"priceCny":"6.75","moq":10,
+                "url":"https://detail.1688.com/offer/789.html"
+            }),
+        ),
+    );
+    let other = invoke(
+        &mut db,
+        "candidates_submit",
+        with(
+            lease,
+            json!({
+                "items":[{"asin":"B0TEST0002","evidenceId":second}]
+            }),
+        ),
+    )["candidateIds"][0]
+        .clone();
+    for kind in ["evidence", "usage"] {
+        let rows = invoke(
+            &mut db,
+            "data_query",
+            json!({"kind":kind,"scope":{"candidateId":cid}}),
+        );
+        let ids = rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["evidenceId"].clone())
+            .collect::<Vec<_>>();
+        for source in [
+            json!(first),
+            json!(second),
+            json!(old_price),
+            changed["evidenceId"].clone(),
+        ] {
+            assert!(ids.contains(&source), "{kind} 缺少 {source}");
+        }
+        let peers = invoke(
+            &mut db,
+            "data_query",
+            json!({"kind":kind,"scope":{"candidateId":other}}),
+        );
+        assert_eq!(peers["items"].as_array().unwrap().len(), 1);
+        assert_eq!(peers["items"][0]["evidenceId"], second);
+    }
+}
+
+#[test]
+fn an_invalid_row_on_the_next_page_does_not_hide_valid_current_results() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let older = product_evidence(&mut db, &id);
+    let newer = product_evidence(&mut db, &id);
+    submit(&mut db, &lease, &newer);
+    invoke(
+        &mut db,
+        "candidates_submit",
+        with(
+            lease,
+            json!({
+                "items":[{"asin":"B0TEST0002","evidenceId":older}]
+            }),
+        ),
+    );
+    db.execute(
+        "UPDATE ops_evidence SET response='corrupt' WHERE id=?1",
+        [&older],
+    )
+    .unwrap();
+    let n: u32 = db
+        .query_row(
+            "SELECT count(*) FROM ops_metrics WHERE evidence_id=?1",
+            [&newer],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for (kind, size) in [("evidence", 1), ("snapshots", 1), ("metrics", n)] {
+        let args = json!({"kind":kind,"scope":{"taskId":id},"pageSize":size});
+        let first = invoke(&mut db, "data_query", args.clone());
+        assert_eq!(first["items"].as_array().unwrap().len(), size as usize);
+        assert_eq!(first["hasMore"], true);
+        reject(
+            &mut db,
+            "data_query",
+            with(args, json!({"page":2})),
+            "evidence_missing",
+        );
+    }
+}

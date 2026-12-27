@@ -323,8 +323,20 @@ impl Gate {
         .await
         {
             Ok(Ok(body)) => body.to_bytes(),
-            Ok(Err(_)) => return text(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大或无效。"),
-            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "等待请求体超时。"),
+            rejected => {
+                let (status, reason) = if rejected.is_err() {
+                    (StatusCode::REQUEST_TIMEOUT, "等待请求体超时")
+                } else {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "请求体过大或无效")
+                };
+                return self
+                    .reject(
+                        started,
+                        denied(status, reason, Some(agent_id)),
+                        UNKNOWN_TOOL.into(),
+                    )
+                    .await;
+            }
         };
         let caller = match self.confirm(agent_id, token_hash.clone()).await {
             Ok(caller) => caller,
@@ -466,6 +478,8 @@ fn denied_text(reason: &str) -> &'static str {
         "令牌无效" => "未授权：令牌无效。",
         "Agent 已停用" => "禁止访问：Agent 已停用。",
         "无法核对 Agent 状态" => "服务暂不可用：无法核对 Agent 状态，请稍后重试。",
+        "请求体过大或无效" => "请求体过大或无效。",
+        "等待请求体超时" => "等待请求体超时。",
         _ => "禁止访问：来源不允许。",
     }
 }

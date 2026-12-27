@@ -126,7 +126,7 @@ fn permissions_and_expired_leases_are_checked_for_the_entire_registry() {
         unique_name: None,
         ..writer()
     };
-    let mut submit_tools = 0;
+    let mut submissions = Vec::new();
     for tool in TOOLS {
         assert_eq!(
             tool.call(&mut db, &anonymous, json!({})).unwrap_err().code,
@@ -145,7 +145,6 @@ fn permissions_and_expired_leases_are_checked_for_the_entire_registry() {
             );
             continue;
         }
-        submit_tools += 1;
         let args = with(
             lease.clone(),
             match tool.name {
@@ -175,10 +174,13 @@ fn permissions_and_expired_leases_are_checked_for_the_entire_registry() {
             "{}",
             tool.name
         );
-        expire(&db, &lease);
-        reject(&mut db, tool.name, args, "lease_invalid");
+        submissions.push((tool.name, args));
     }
-    assert_eq!(submit_tools, 5);
+    assert_eq!(submissions.len(), 5);
+    expire(&db, &lease);
+    for (name, args) in submissions {
+        reject(&mut db, name, args, "lease_invalid");
+    }
     assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Screening);
     assert!(suggestions::list(&db).unwrap().is_empty());
 }

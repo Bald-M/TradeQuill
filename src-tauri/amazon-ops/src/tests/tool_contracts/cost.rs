@@ -1,6 +1,6 @@
 use super::*;
 
-fn cost_parameters(db: &mut Connection) {
+pub(super) fn cost_parameters(db: &mut Connection) {
     let records: Value = serde_json::from_str(include_str!("../fixtures/agent_cost.json")).unwrap();
     for (table, entries) in records.as_object().unwrap() {
         for (key, value) in entries.as_object().unwrap() {
@@ -211,6 +211,23 @@ fn quote_and_cost_tools_preserve_missing_cells_without_silently_using_expired_da
     let sea = &partial["output"]["rows"][1];
     assert_eq!(sea["peak"]["error"]["code"], "rate_unavailable");
     assert!(sea["offPeak"]["grossMargin"].is_string());
+    db.execute(
+        "UPDATE ops_params SET status='voided' WHERE table_name='freight_quote'",
+        [],
+    )
+    .unwrap();
+    reject(&mut db, "cost_estimate", args.clone(), "rate_unavailable");
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM ops_calculations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1, "整张矩阵无可用试算时不应留下一条成功记录");
+    db.execute(
+        "UPDATE ops_params SET status='active' WHERE table_name='freight_quote'",
+        [],
+    )
+    .unwrap();
     db.execute(
         "UPDATE ops_params SET status='voided' WHERE param_key='USD_CNY'",
         [],
