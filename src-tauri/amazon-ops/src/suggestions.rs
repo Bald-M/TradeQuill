@@ -153,6 +153,7 @@ pub(crate) fn insert(
                 }
             }
         }
+        crate::require_reference(tx, "ops_tasks", input.task_id.as_deref())?;
         tx.execute(
             "INSERT INTO ops_suggestions
                 (id, task_id, kind, params, basis, status, updated_by, updated_at)

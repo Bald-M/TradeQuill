@@ -365,6 +365,7 @@ pub(crate) fn record_calculation_in<T: Serialize>(
                 ));
         }
     }
+    crate::require_reference(tx, "ops_tasks", task_id.as_deref())?;
     tx.execute(
         "INSERT INTO ops_calculations
                 (id, task_id, kind, input, as_of, param_refs, output, breakdown,

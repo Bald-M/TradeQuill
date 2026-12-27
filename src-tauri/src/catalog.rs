@@ -986,7 +986,10 @@ pub fn set_knowledge_archived(
 }
 
 pub fn delete_knowledge(data_dir: PathBuf, document_id: i64) -> Result<(), String> {
-    let mut connection = open_catalog(data_dir)?;
+    delete_knowledge_from(&mut open_catalog(data_dir)?, document_id)
+}
+
+fn delete_knowledge_from(connection: &mut Connection, document_id: i64) -> Result<(), String> {
     // secure_delete also removes deleted BLOB/text cells from SQLite free pages.
     connection
         .pragma_update(None, "secure_delete", "ON")
@@ -1004,11 +1007,13 @@ pub fn delete_knowledge(data_dir: PathBuf, document_id: i64) -> Result<(), Strin
             [document_id],
         )
         .map_err(db_error)?;
+    // Historical versions of other documents may still share this content.
     transaction
-        .execute(
-            "DELETE FROM knowledge_contents WHERE NOT EXISTS
-         (SELECT 1 FROM knowledge_versions v WHERE v.content_id=knowledge_contents.id)",
-            [],
+        .execute_batch(
+            "DELETE FROM knowledge_content_pages WHERE NOT EXISTS
+                (SELECT 1 FROM knowledge_versions v WHERE v.content_id=knowledge_content_pages.content_id);
+             DELETE FROM knowledge_contents WHERE NOT EXISTS
+                (SELECT 1 FROM knowledge_versions v WHERE v.content_id=knowledge_contents.id);",
         )
         .map_err(db_error)?;
     // Keep only a minimal tombstone so saved answers can report deleted sources.

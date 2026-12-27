@@ -3,7 +3,7 @@
 
 use super::{
     backup, configured_connection, exclusive_access, initialize, initialize_database, unique_id,
-    StagingDir, ATTACHMENTS, DATABASE, SCHEMA_VERSION,
+    DatabaseLocation, StagingDir, ATTACHMENTS, DATABASE, SCHEMA_VERSION,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -442,15 +442,20 @@ fn stage_database(source: &Path, staging: &Path) -> Result<(), String> {
     if version > SCHEMA_VERSION {
         return Err("所选数据库由更新版本的 TradeQuill 创建，请升级应用后再加载。".into());
     }
+    // A migration can replace a child table and discard unmatched rows from the source.
+    if version < SCHEMA_VERSION {
+        super::relations::check(&source, version).map_err(|error| format!("所选数据库{error}"))?;
+    }
     source
         .execute("VACUUM INTO ?1", [staging.join(DATABASE).to_string_lossy()])
         .map_err(|error| format!("无法复制所选数据库：{error}。"))?;
     drop(source);
     let _ = fs::remove_file(&copy);
-    initialize_database(staging).map_err(|_| "所选数据库无法升级到当前版本。".to_string())?;
+    initialize_database(staging, DatabaseLocation::Staging)
+        .map_err(|_| "所选数据库无法升级到当前版本。".to_string())?;
     let staged =
         configured_connection(&staging.join(DATABASE)).map_err(|error| error.to_string())?;
-    backup::check_clean(&staged).map_err(|error| format!("所选数据库{error}"))?;
+    backup::check_clean(&staged, SCHEMA_VERSION).map_err(|error| format!("所选数据库{error}"))?;
     Ok(())
 }
 
@@ -517,9 +522,9 @@ fn replace_with(data_dir: &Path, staged: &Path, id: &str, fault: Fault<'_>) -> R
             .and_then(|()| sync_directory(data_dir))
             .map_err(io)?;
         fault(Step::MovedIn)?;
-        initialize_database(data_dir)?;
+        initialize_database(data_dir, DatabaseLocation::Workspace)?;
         let opened = configured_connection(&data_dir.join(DATABASE)).map_err(|e| e.to_string())?;
-        backup::check_clean(&opened).map_err(|error| error.to_string())?;
+        backup::check_clean(&opened, SCHEMA_VERSION).map_err(|error| error.to_string())?;
         drop(opened);
         fault(Step::Opened)?;
         sync_file(&data_dir.join(DATABASE)).map_err(io)?;
