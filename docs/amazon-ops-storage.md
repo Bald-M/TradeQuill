@@ -1,6 +1,6 @@
 # 亚马逊运营本机存储
 
-需求来源：[#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66) 与 [技术方案](amazon-ops/技术方案.md) 第 5.1 节。界面目前只有任务看板调用这些 IPC，其余运营页面仍是占位。
+需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
@@ -36,7 +36,8 @@ schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 
 - 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`dropped` 和 `finalized` 是结束状态。
 - 挂起（`hold`）叠加在状态上，状态本身不变：`paused` 暂停、`cancelled` 取消、`exception` 异常。异常原因为 `sourceError` 数据源报错、`quotaExhausted` 次数不足、`dataMissing` 数据缺失、`rateExpired` 费率过期，任一未结束、未挂起的任务都可进入（`tasks::report_exception`），由人点「已处理」后回到原状态。挂起期间不能推进状态。
 - 人在看板上的操作（`update_ops_task`）：指派负责人和 Agent、暂停、继续、取消、重跑、处理异常。取消和重跑只适用于还没有评审结论的任务（已有结论的放弃走评审改为砍）；重跑把任务放回待领取并清除挂起，已有证据、计算记录和运行记录保留。内容没有变化的操作不写入、不升版本。
-- 状态推进和报告异常目前只有 Rust 接口：Agent 工具由 #64 / #76 接入，留/砍/待定等评审结论的界面由 #68 提供。在此之前看板上的任务停在待领取，除非经这些接口推进。
+- [本机选品工具](agent-tools.md)在同一事务中校验运行记录、权限与任务状态，推进到待评审或报告异常。领取返回运行记录编号，`ops_task_runs.updated_at` 记录续租时间。暂停、改派、重跑等操作会结束旧租约。留、砍、待定等评审结论由人决定。
+- #64 复用现有表，未增加迁移。每次缓存命中会写入 `ops_usage` 并关联原证据。采购摘录保留在 `ops_evidence`，成本试算及当时的指标和参数版本保留在 `ops_calculations`。报告各段以 `selection.reportSection` 建议保存，按进入报告阶段时的任务版本区分轮次。
 - 新建任务一律进入待领取，选品任务的标题由平台按「来源：值」生成。选品任务的 `input` 为 `{ "source": "category" | "keyword" | "asin", "value": "…" }`，ASIN 须为 10 位字母或数字并转为大写。
 - 看板卡片的「P2 待判定」统计该任务下 `kind = 'selection.p2Review'` 且未处理的建议，由 #60 / #67 写入。
 - 新建前的次数预估读参数表 `selection.quotaEstimate`，键为 `category` / `keyword` / `asin`，取当天已生效的版本；缺失、过期或冲突时不估算并显示原因。参数由负责人维护，平台不内置默认值。

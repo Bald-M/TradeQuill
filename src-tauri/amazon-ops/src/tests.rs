@@ -852,3 +852,5 @@ fn ops_tables_reference_only_ops_tables() {
         assert!(targets.iter().all(|name| name.starts_with("ops_")));
     }
 }
+
+mod tool_contracts;

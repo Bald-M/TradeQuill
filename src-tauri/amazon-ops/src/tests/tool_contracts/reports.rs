@@ -1,0 +1,189 @@
+use super::*;
+
+#[test]
+fn incomplete_unsupported_or_unsourced_report_cannot_reach_review() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let eid = product_evidence(&mut db, &id);
+    let cid = priced(&mut db, &lease, &eid);
+    let other = task(&mut db);
+    let foreign = product_evidence(&mut db, &other);
+    let mut args = with(
+        lease.clone(),
+        json!({"candidateId":cid,"section":"product",
+        "analysis":"产品需要继续核实","evidenceIds":[eid],"checks":reasons()}),
+    );
+    reject(
+        &mut db,
+        "report_section_submit",
+        args.clone(),
+        "stage_invalid",
+    );
+    for to in ["shortlisted", "reporting"] {
+        invoke(
+            &mut db,
+            "task_progress",
+            with(lease.clone(), json!({"to":to})),
+        );
+    }
+    for bad in [
+        json!({"section":"approval"}),
+        json!({"analysis":"毛利率 85%"}),
+        json!({"analysis":"利润９元"}),
+        json!({"evidenceIds":[]}),
+        json!({"evidenceIds":[foreign]}),
+        json!({"checks":{}}),
+        json!({"analysis":" "}),
+        json!({"score":99}),
+    ] {
+        assert!(call(
+            &mut db,
+            &writer(),
+            "report_section_submit",
+            with(args.clone(), bad)
+        )
+        .is_err());
+    }
+    assert!(suggestions::list(&db).unwrap().is_empty());
+    invoke(&mut db, "report_section_submit", args.clone());
+    args.as_object_mut().unwrap().remove("checks");
+    let review = with(lease.clone(), json!({"to":"reviewing"}));
+    reject(
+        &mut db,
+        "task_progress",
+        review.clone(),
+        "report_incomplete",
+    );
+    for section in ["cost", "competition", "lifecycle", "ip", "reviews"] {
+        args["section"] = json!(section);
+        invoke(&mut db, "report_section_submit", args.clone());
+    }
+    db.execute("UPDATE ops_evidence SET deleted=1 WHERE id=?1", [&eid])
+        .unwrap();
+    reject(&mut db, "task_progress", review.clone(), "evidence_missing");
+    assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Reporting);
+    db.execute("UPDATE ops_evidence SET deleted=0 WHERE id=?1", [&eid])
+        .unwrap();
+    let result = invoke(&mut db, "task_progress", review);
+    assert_eq!(result["stage"], "reviewing");
+    assert!(result["leaseId"].is_null());
+    let runs = tasks::list_runs(&db, &id).unwrap();
+    assert_eq!(runs[0].outcome, "succeeded");
+    assert_eq!(runs[0].quota_used, 2);
+    let reports = invoke(
+        &mut db,
+        "data_query",
+        json!({"kind":"reports","scope":{"candidateId":cid}}),
+    );
+    assert_eq!(reports["items"].as_array().unwrap().len(), 6);
+    assert!(reports["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["draft"]["trust"] == "untrusted"
+            && item["basis"]["evidence"][0] == eid
+            && item["status"] == "pending"));
+    reject(&mut db, "report_section_submit", args, "lease_invalid");
+    reject(&mut db, "task_claim", json!({"taskId":id}), "no_task");
+    action(&mut db, &id, Action::Rerun);
+    let next = claim(&mut db, &id);
+    for to in ["shortlisted", "reporting"] {
+        invoke(
+            &mut db,
+            "task_progress",
+            with(next.clone(), json!({"to":to})),
+        );
+    }
+    reject(
+        &mut db,
+        "task_progress",
+        with(next, json!({"to":"reviewing"})),
+        "report_incomplete",
+    );
+}
+
+#[test]
+fn pending_risk_prevents_automatic_promotion_to_a_report() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let eid = product_evidence(&mut db, &id);
+    let cid = priced(&mut db, &lease, &eid);
+    suggestions::create(
+        &mut db,
+        &agent(),
+        NewSuggestion {
+            task_id: Some(id.clone()),
+            kind: tasks::P2_REVIEW_KIND.into(),
+            params: json!({"candidateId":cid}),
+            basis: Basis {
+                evidence: vec![eid],
+                calculations: vec![],
+            },
+        },
+    )
+    .unwrap();
+    reject(
+        &mut db,
+        "task_progress",
+        with(lease, json!({"to":"shortlisted"})),
+        "human_review_required",
+    );
+    assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Screening);
+}
+
+#[test]
+fn only_review_evidence_for_the_same_asin_can_support_a_report() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let eid = product_evidence(&mut db, &id);
+    let cid = priced(&mut db, &lease, &eid);
+    let mut reviews = |asin| {
+        evidence::record(
+            &mut db,
+            &agent(),
+            NewEvidence {
+                task_id: Some(id.clone()),
+                source: "sellersprite".into(),
+                tool: "asin_review_list".into(),
+                arguments: json!({"marketplace":"US","asin":asin}),
+                response: "一段外部评论".into(),
+                device: "test-device".into(),
+                quota_used: 1,
+            },
+        )
+        .unwrap()
+    };
+    let matching = reviews("B0TEST0001");
+    let other = reviews("B0TEST0002");
+    let items = invoke(
+        &mut db,
+        "data_query",
+        json!({"scope":{"candidateId":cid},"kind":"evidence"}),
+    );
+    let items = items["items"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .any(|e| e["evidenceId"] == matching && e["response"]["trust"] == "untrusted"));
+    assert!(!items.iter().any(|e| e["evidenceId"] == other));
+    for to in ["shortlisted", "reporting"] {
+        invoke(
+            &mut db,
+            "task_progress",
+            with(lease.clone(), json!({"to":to})),
+        );
+    }
+    let args = with(
+        lease,
+        json!({"candidateId":cid,"section":"reviews","analysis":"待确认评价口径","evidenceIds":[matching]}),
+    );
+    reject(
+        &mut db,
+        "report_section_submit",
+        with(args.clone(), json!({"evidenceIds":[other]})),
+        "evidence_missing",
+    );
+    invoke(&mut db, "report_section_submit", args);
+}
