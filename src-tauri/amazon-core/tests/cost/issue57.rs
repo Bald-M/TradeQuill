@@ -39,15 +39,48 @@ fn dated_rates(data: &Value) -> Vec<ParamRecord> {
             rate.version = data["version"].as_u64().unwrap().try_into().unwrap();
             rate.effective_from = date(r["from"].as_str().unwrap());
             rate.effective_to = Some(date(r["to"].as_str().unwrap()));
-            rate.source.document = Some(
-                data["sources"][r["source"].as_str().unwrap()]
-                    .as_str()
-                    .unwrap()
-                    .into(),
-            );
+            let source = r["source"].as_str().unwrap();
+            rate.source.document = Some(data["sources"][source].as_str().unwrap().into());
+            rate.source.entered_by = data["agent"].as_str().unwrap().into();
             rate
         })
         .collect()
+}
+
+fn copy_rate_evidence(target: &mut ParamRecord, original: &ParamRecord) {
+    target.version = original.version;
+    target.source = original.source.clone();
+    target.effective_from = original.effective_from;
+    target.effective_to = original.effective_to;
+}
+
+fn check_cost_sources(total: &amazon_core::BreakdownLine, snapshot: &ParamSnapshot, data: &Value) {
+    for reference in &total.params {
+        let record = snapshot.get(&reference.key).unwrap();
+        assert_eq!(*reference, record.reference());
+        assert_eq!(reference.version, data["version"], "{}", reference.id);
+        let document = match (reference.key.table.as_str(), reference.key.key.as_str()) {
+            ("fba_size", _) => "tiers",
+            ("cost_rule", "low_price_below_usd") => "low_price",
+            ("fba_fulfillment_fee", _) | ("cost_rule", "high_price_above_usd" | "fuel_rate") => {
+                "delivery"
+            }
+            ("storage_monthly", _) => "monthly",
+            _ => "synthetic",
+        };
+        assert_eq!(
+            record.source.document.as_deref(),
+            data["sources"][document].as_str(),
+            "{}",
+            reference.id
+        );
+        assert_eq!(record.source.entered_by, data["agent"]);
+        assert!(
+            record.source.confirmed_by.is_none() && record.source.confirmed_at.is_none(),
+            "模拟试算不能带人工确认记录，参数 {}",
+            reference.id
+        );
+    }
 }
 
 fn reconcile(name: &str, quote_id: &str) {
@@ -63,13 +96,17 @@ fn reconcile(name: &str, quote_id: &str) {
     let dispatch = ParamSnapshot::resolve(&rates, i.ship_on);
     let stock = ParamSnapshot::resolve(&rates, arrival);
     let outbound = ParamSnapshot::resolve(&rates, sale);
+    let key = |id: &str| ParamKey::new("issue57", data["parameters"][id]["key"].as_str().unwrap());
     let source = |at: &ParamSnapshot, id: &str| {
-        let key = ParamKey::new("issue57", data["parameters"][id]["key"].as_str().unwrap());
-        let record = at.get(&key).unwrap();
-        assert_eq!(record.id, id, "{} {key:?}", at.as_of());
+        let record = at.get(&key(id)).unwrap();
+        assert_eq!(record.id, id, "{} {:?}", at.as_of(), record.key);
         &data["parameters"][&record.id]["value"]
     };
-    let quote = source(&dispatch, quote_id);
+    let freight = dispatch.get(&key(quote_id)).unwrap();
+    assert_eq!(freight.id, quote_id);
+    let ParamValue::Json(quote) = &freight.value else {
+        panic!("缺少报价明细 {quote_id}");
+    };
     let assumptions = source(&dispatch, "S");
     let limits = source(&outbound, "T");
     let weights = source(&outbound, "W");
@@ -121,6 +158,21 @@ fn reconcile(name: &str, quote_id: &str) {
         "example",
         assumptions["duty_ratio"].as_str().unwrap(),
     ));
+    // 费率和报价沿用原始证据，未发生的费用和入库配置费采用样例的经营假设。
+    for param in &mut p {
+        let (at, id) = match (param.key.table.as_str(), param.key.key.as_str()) {
+            ("exchange_rate", _) => (&dispatch, "X"),
+            ("cost_rule", "low_price_below_usd") => (&outbound, "L"),
+            ("cost_rule", "high_price_above_usd") => (&outbound, "W"),
+            ("cost_rule", "fuel_rate") => (&outbound, "F"),
+            ("fba_size", _) => (&outbound, "T"),
+            ("storage_monthly", "standard") => (&stock, "M2"),
+            ("referral_rate" | "duty_rate" | "inbound_placement" | "low_inventory", _)
+            | ("cost_rule", "capital_monthly_rate") => (&dispatch, "S"),
+            _ => continue,
+        };
+        copy_rate_evidence(param, at.get(&key(id)).unwrap());
+    }
     let lb = |oz: &Value| json!(Weight::from_ounces(val(oz)).pounds().to_string());
     let tiers = config(&mut p, "fba_size", "us");
     tiers[0]["max_in"] = limits["small_max_in"].clone();
@@ -144,8 +196,7 @@ fn reconcile(name: &str, quote_id: &str) {
     for (label, id, at) in [("off_peak", "D1", &dispatch), ("peak", "D2", &outbound)] {
         let row = change(&mut p, "freight_quote", &format!("air/{label}"));
         row.id = format!("{quote_id}/{label}");
-        row.effective_from = date(data["parameters"][quote_id]["from"].as_str().unwrap());
-        row.effective_to = Some(date(data["parameters"][quote_id]["to"].as_str().unwrap()));
+        copy_rate_evidence(row, freight);
         row.value = ParamValue::Json(json!({
             "billing":{"kg":{"divisor_cm3":quote["divisor_cm3_kg"]}},
             "bands":[{"from":"0","rate":quote["cny_kg"]}], "minimum":"0",
@@ -159,11 +210,10 @@ fn reconcile(name: &str, quote_id: &str) {
             &format!("general/{tier}/{label}_usd"),
         );
         projection.id = format!("scenario/{id}/{tier}");
-        projection.source = at
-            .get(&ParamKey::new("issue57", "delivery"))
-            .unwrap()
-            .source
-            .clone();
+        // D2 在计划日尚未生效。情景行保留计划日可查的区间，原表的生效日期不变。
+        let delivery = at.get(&key(id)).unwrap();
+        projection.version = delivery.version;
+        projection.source = delivery.source.clone();
         let small = config(
             &mut p,
             "fba_fulfillment_fee",
@@ -210,14 +260,26 @@ fn reconcile(name: &str, quote_id: &str) {
     let Billed::Kg(kg) = peak.freight.billable else {
         panic!()
     };
-    let complete_cny = calc
-        .breakdown
-        .lines
-        .iter()
-        .find(|l| l.item.starts_with("air/peak/单件完整成本") && l.unit == "CNY")
-        .unwrap();
-    for id in [format!("{quote_id}/peak"), format!("scenario/D2/{tier}")] {
-        assert!(complete_cny.params.iter().any(|r| r.id == id));
+    let complete_cny = |season: &str| {
+        let prefix = format!("air/{season}/单件完整成本");
+        calc.breakdown
+            .lines
+            .iter()
+            .find(|l| l.item.starts_with(&prefix) && l.unit == "CNY")
+            .unwrap()
+    };
+    for (season, rate_id) in [("off_peak", "D1"), ("peak", "D2")] {
+        let total = complete_cny(season);
+        check_cost_sources(total, &s, &data);
+        let by_table = |table: &str| total.params.iter().find(|r| r.key.table == table).unwrap();
+        let quote_ref = by_table("freight_quote");
+        assert_eq!(quote_ref.id, format!("{quote_id}/{season}"));
+        assert_eq!(quote_ref.effective_from, freight.effective_from);
+        assert_eq!(quote_ref.effective_to, freight.effective_to);
+        assert_eq!(
+            by_table("fba_fulfillment_fee").id,
+            format!("scenario/{rate_id}/{tier}")
+        );
     }
     for (key, n) in [
         ("billable_kg", kg),
@@ -229,7 +291,7 @@ fn reconcile(name: &str, quote_id: &str) {
         ("break_even_usd", peak.break_even.amount),
         ("storage_usd", peak.storage.amount),
         ("complete_usd", peak.complete.amount),
-        ("complete_cny", complete_cny.value),
+        ("complete_cny", complete_cny("peak").value),
         ("break_even_gross_usd", peak.gross_profit.amount),
         ("break_even_gross_margin", peak.gross_margin.round_dp(8)),
     ] {
@@ -247,7 +309,15 @@ fn reconcile(name: &str, quote_id: &str) {
         gross_cost,
         net_profit: Money::new(net, Currency::Usd),
     };
-    let rules = default_screen_rules(date("2026-11-25"), p[0].source.clone());
+    let rules = default_screen_rules(
+        date("2026-11-25"),
+        ParamSource {
+            document: Some("docs/amazon-ops/需求-01-选品.md".into()),
+            entered_by: data["agent"].as_str().unwrap().into(),
+            confirmed_by: None,
+            confirmed_at: None,
+        },
+    );
     let finance = micro_finance(
         &FinanceInput {
             tier: MarketTier::Micro,
