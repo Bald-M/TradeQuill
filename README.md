@@ -64,7 +64,9 @@ TradeQuill 支持客户档案、询盘归档与四维组合筛选、报价和样
 
 亚马逊运营侧栏的[任务看板](docs/amazon-ops-storage.md)支持新建、指派、筛选、暂停和重跑任务，查看状态、异常和最近更新。状态变化写入本机审计日志。新任务从「待领取」开始，接入的 Agent 可按说明书推进到待评审。人工评审页面和团队实时同步尚未接入。
 
-「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本和提交报告草稿。同页可保存卖家精灵 MCP 授权并测试连接。选品工具当前只查询已有缓存，未命中时不会联网或扣费。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[验收范围](docs/validation/issue64.md)。
+[物流费率库](docs/logistics-rates.md)支持导入货代 Excel、图片、PDF 或粘贴报价原文，也可维护 FBA 配送和月度仓储费。原件随待确认记录保存在本机，绑定的负责人核对后才参与计算。可按发货日预览受影响的选品并重算，原试算保留。团队账号接入前，确认权限绑定当前系统账户的钥匙串。
+
+「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本、提交报价与报告草稿。同页可保存卖家精灵 MCP 授权并测试连接。选品工具当前只查询已有缓存，未命中时不会联网或扣费。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[验收范围](docs/validation/issue64.md)。
 
 ## 开发环境
 
@@ -133,7 +135,7 @@ Tauri 按 `com.tradequill.desktop` 标识确定应用数据目录，设置页显
 - macOS：`~/Library/Application Support/com.tradequill.desktop/`。
 - Windows：`%APPDATA%/com.tradequill.desktop/`。
 
-目录内包含 `tradequill.sqlite3`、`attachments/`，以及加载数据库时生成的 `safety-backups/`（恢复前安全备份，`.tqbackup` 格式的未加密完整副本，保留最近 3 份）。schema 16 保留客户、询盘、报价、样品进度、跟进任务和每日提醒去重记录，包含产品档案、轻量知识库、供应商、报价版本、订单及成本历史，并追加独立保存的问答与引用快照、竞品对比报告，以及线索池、线索评估、人工复核、模型核实要点与客户关联；读取的网页正文快照也保存在本机；线索和竞品的公开搜索结果不保存（schema 14 删除了之前保存的搜索结果并覆写其占用的空间；升级前已有的备份文件仍含旧结果，需要时自行删除）。AI 对话的会话与消息（schema 15 新增）也保存在本机。schema 16 为选品任务增加挂起与指定 Agent 字段。任务看板使用[运营本机存储](docs/amazon-ops-storage.md)。知识资料原件、解析文本与版本保存在 SQLite 中，未改变的内容由版本共享引用，元数据修订不重复占用内容容量；资料删除只清除无引用内容。存储、迁移与回退规则见 [内容复用方案](docs/knowledge-content-storage.md)。迁移通过事务和 `PRAGMA user_version` 控制；高于当前支持版本的数据会被拒绝，不做降级覆盖。再次启动不会清空数据。当前数据库没有应用层加密。
+目录内包含 `tradequill.sqlite3`、`attachments/`，以及加载数据库时生成的 `safety-backups/`（恢复前安全备份，`.tqbackup` 格式的未加密完整副本，保留最近 3 份）。schema 17 保留客户、询盘、报价、样品进度、跟进任务和每日提醒去重记录，包含产品档案、轻量知识库、供应商、报价版本、订单及成本历史，并追加独立保存的问答与引用快照、竞品对比报告，以及线索池、线索评估、人工复核、模型核实要点与客户关联；读取的网页正文快照也保存在本机；线索和竞品的公开搜索结果不保存（schema 14 删除了之前保存的搜索结果并覆写其占用的空间；升级前已有的备份文件仍含旧结果，需要时自行删除）。AI 对话的会话与消息（schema 15 新增）也保存在本机。schema 16 为选品任务增加挂起与指定 Agent 字段。schema 17 增加物流费率、原件与负责人凭据引用。任务看板和物流费率库使用[运营本机存储](docs/amazon-ops-storage.md)。知识资料原件、解析文本与版本保存在 SQLite 中，未改变的内容由版本共享引用，元数据修订不重复占用内容容量；资料删除只清除无引用内容。存储、迁移与回退规则见 [内容复用方案](docs/knowledge-content-storage.md)。迁移通过事务和 `PRAGMA user_version` 控制；高于当前支持版本的数据会被拒绝，不做降级覆盖。再次启动不会清空数据。当前数据库没有应用层加密。
 
 主题偏好存于本机 WebView localStorage，不纳入备份；业务数据只经 Rust 访问 SQLite。完整备份使用 `.tqbackup`，包含数据库和 `attachments/`，覆盖客户、交易、资料原件、版本与提醒去重记录，不包含系统钥匙串中的密钥。CSV / Excel 导出不能替代完整备份。
 

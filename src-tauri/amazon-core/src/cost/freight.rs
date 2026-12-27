@@ -98,6 +98,27 @@ struct Quote {
     tax_included: bool,
 }
 
+pub(super) fn validate_quote(value: &serde_json::Value) -> std::result::Result<(), &'static str> {
+    let q = Quote::deserialize(value)
+        .map_err(|_| "请检查头程计费方式、非负十进制单价和附加费、时效及包税选项。")?;
+    if !matches!(q.currency.as_str(), "USD" | "CNY") || q.transit_days == 0 || q.transit_days > 3650
+    {
+        return Err("币种须为 CNY 或 USD，时效须为 1–3650 整天。");
+    }
+    if matches!(q.billing, Billing::Kg { divisor_cm3 } if divisor_cm3.0.is_zero()) {
+        return Err("体积重除数须为正。");
+    }
+    if q.bands.is_empty()
+        || q.bands.len() > 100
+        || !ascending(&q.bands, |b| b.from)
+        || q.bands[0].from > q.minimum
+        || q.bands.iter().any(|b| b.rate.0.is_zero())
+    {
+        return Err("请填写 1–100 个单价为正的递增档位，首档须覆盖最低计费量。");
+    }
+    Ok(())
+}
+
 fn measure(
     cartons: &[Carton],
     quote: &Quote,

@@ -14,7 +14,7 @@ use chrono::NaiveDate;
 use rusqlite::{OptionalExtension, Transaction};
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[derive(Deserialize, JsonSchema)]
@@ -253,86 +253,172 @@ fn cell(result: &std::result::Result<Cost, CoreError>) -> Value {
 impl Input for Estimate {
     fn run(self, tx: &Transaction<'_>, caller: &Caller) -> Result<Value> {
         let ship_on = date(&self.ship_on)?;
-        let metrics = query::for_candidate(tx, &self.candidate_id)?;
-        let mut inputs = Vec::new();
-        let mut get = |name: &str, unit: &str, source: &str| -> Result<Decimal> {
-            let m = metrics
-                .iter()
-                .find(|m| {
-                    m.name == name
-                        && m.unit == unit
-                        && m.data["origin"]["source"] == source
-                        && m.value > Decimal::ZERO
-                })
-                .ok_or_else(evidence_missing)?;
-            inputs.push(&m.data);
-            Ok(m.value)
-        };
-        let raw = [
-            get("weight", "g", "sellersprite")?,
-            get("length", "cm", "sellersprite")?,
-            get("width", "cm", "sellersprite")?,
-            get("height", "cm", "sellersprite")?,
-            get("price", "USD", "sellersprite")?,
-            get("purchase_price", "CNY", "1688")?,
-        ];
-        let (task_id,asin):(String,String) = tx.query_row(
-            "SELECT task_id,asin FROM ops_candidates WHERE id=?1 AND marketplace='US' AND deleted=0",
-            [&self.candidate_id],|r|Ok((r.get(0)?,r.get(1)?)),
-        ).optional()?.ok_or_else(evidence_missing)?;
         let snapshot = ParamSnapshot::resolve(&params::records(tx)?, ship_on);
-        let key = ParamKey::new("selection.costPlan", format!("US/{asin}"));
-        let (config, reference) = snapshot.json(&key).map_err(|_| bad_plan())?;
-        let plan: Plan = serde_json::from_value(config.clone()).map_err(|_| bad_plan())?;
-        let input = plan.build(ship_on, raw)?;
-        let Calculation {
-            result,
-            mut breakdown,
-        } = cost::cost_matrix(&input, &snapshot).map_err(|e| calculation_error(&e))?;
-        // 单个渠道缺价时保留其余格子。整张表都没有结果时，不能生成可引用的试算编号。
-        if !result
-            .rows
-            .iter()
-            .any(|row| row.off_peak.is_ok() || row.peak.is_ok())
-        {
-            return Err(result
-                .rows
-                .first()
-                .and_then(|row| row.off_peak.as_ref().err())
-                .map(calculation_error)
-                .unwrap_or_else(bad_plan));
-        }
-        breakdown.lines.push(BreakdownLine {
-            item: "试算方案的日销假设".into(),
-            value: input.daily_sales,
-            unit: "件/日".into(),
-            params: vec![reference],
-        });
-        let season = match result.planned_season {
-            Season::OffPeak => "offPeak",
-            Season::Peak => "peak",
-        };
-        let rows = result
-            .rows
-            .iter()
-            .map(|row| {
-                json!({
-                    "channel":row.channel,"offPeak":cell(&row.off_peak),"peak":cell(&row.peak)
-                })
-            })
-            .collect::<Vec<_>>();
-        let output = json!({"plannedSeason":season,"rows":rows,"warnings":result.warnings});
-        let id = params::record_calculation_in(
-            tx,
-            &caller.actor(),
-            Some(task_id),
-            "cost.estimate",
-            &json!({"candidateId":self.candidate_id,"shipOn":self.ship_on,"metrics":inputs}),
-            &Calculation {
-                result: output,
-                breakdown,
-            },
-        )?;
+        let trial = estimate(tx, &self.candidate_id, &snapshot)?;
+        let id = trial.save(tx, &caller.actor())?;
         query::calculation(tx, &id)
+    }
+}
+
+/// 费率变动预览只试算，确认重算时才与 MCP 走同一个保存入口。
+pub(crate) struct Trial {
+    task_id: String,
+    pub(crate) input: Value,
+    pub(crate) calculation: Calculation<Value>,
+}
+
+impl Trial {
+    pub(crate) fn save(&self, tx: &Transaction<'_>, actor: &crate::Actor) -> Result<String> {
+        Ok(params::record_calculation_in(
+            tx,
+            actor,
+            Some(self.task_id.clone()),
+            "cost.estimate",
+            &self.input,
+            &self.calculation,
+        )?)
+    }
+}
+
+pub(crate) fn estimate(
+    tx: &Transaction<'_>,
+    candidate_id: &str,
+    snapshot: &ParamSnapshot,
+) -> Result<Trial> {
+    let ship_on = snapshot.as_of();
+    let metrics = query::for_candidate(tx, candidate_id)?;
+    let mut inputs = Vec::new();
+    let mut get = |name: &str, unit: &str, source: &str| -> Result<Decimal> {
+        let m = metrics
+            .iter()
+            .find(|m| {
+                m.name == name
+                    && m.unit == unit
+                    && m.data["origin"]["source"] == source
+                    && m.value > Decimal::ZERO
+            })
+            .ok_or_else(evidence_missing)?;
+        inputs.push(&m.data);
+        Ok(m.value)
+    };
+    let raw = [
+        get("weight", "g", "sellersprite")?,
+        get("length", "cm", "sellersprite")?,
+        get("width", "cm", "sellersprite")?,
+        get("height", "cm", "sellersprite")?,
+        get("price", "USD", "sellersprite")?,
+        get("purchase_price", "CNY", "1688")?,
+    ];
+    let (task_id,asin):(String,String) = tx.query_row(
+            "SELECT task_id,asin FROM ops_candidates WHERE id=?1 AND marketplace='US' AND deleted=0",
+            [candidate_id],|r|Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?.ok_or_else(evidence_missing)?;
+    let key = ParamKey::new("selection.costPlan", format!("US/{asin}"));
+    let (config, reference) = snapshot.json(&key).map_err(|_| bad_plan())?;
+    let plan: Plan = serde_json::from_value(config.clone()).map_err(|_| bad_plan())?;
+    let input = plan.build(ship_on, raw)?;
+    let Calculation {
+        result,
+        mut breakdown,
+    } = cost::cost_matrix(&input, snapshot).map_err(|e| calculation_error(&e))?;
+    // 单个渠道缺价时保留其余格子。整张表都没有结果时，不能生成可引用的试算编号。
+    if !result
+        .rows
+        .iter()
+        .any(|row| row.off_peak.is_ok() || row.peak.is_ok())
+    {
+        return Err(result
+            .rows
+            .first()
+            .and_then(|row| row.off_peak.as_ref().err())
+            .map(calculation_error)
+            .unwrap_or_else(bad_plan));
+    }
+    breakdown.lines.push(BreakdownLine {
+        item: "试算方案的日销假设".into(),
+        value: input.daily_sales,
+        unit: "件/日".into(),
+        params: vec![reference],
+    });
+    let season = match result.planned_season {
+        Season::OffPeak => "offPeak",
+        Season::Peak => "peak",
+    };
+    let rows = result
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "channel":row.channel,"offPeak":cell(&row.off_peak),"peak":cell(&row.peak)
+            })
+        })
+        .collect::<Vec<_>>();
+    let output = json!({"plannedSeason":season,"rows":rows,"warnings":result.warnings});
+    Ok(Trial {
+        task_id,
+        input: json!({"candidateId":candidate_id,"shipOn":ship_on.to_string(),"metrics":inputs}),
+        calculation: Calculation {
+            result: output,
+            breakdown,
+        },
+    })
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct QuoteDraft {
+    task_id: String,
+    lease_id: String,
+    /// 报价原文（不接受文件路径或凭据）。
+    original_text: String,
+    forwarder: String,
+    contact: String,
+    channel: String,
+    destination: String,
+    effective_from: String,
+    /// 结束日不含当天，未提供时由平台按生效期参数补全。
+    effective_to: Option<String>,
+    period: crate::rates::Period,
+    /// 与 quote_get 返回的报价同构。billing 为 actual_kg、m3 或 {"kg":{"divisor_cm3":"6000"}}。
+    /// minimum、bands（from/rate）、extra_flat、extra_per_carton、extra_rate 为非负十进制文本；
+    /// currency 为 CNY/USD，transit_days 为整数，tax_included 为布尔值。
+    quote: Value,
+}
+
+impl Input for QuoteDraft {
+    fn run(self, tx: &Transaction<'_>, caller: &Caller) -> Result<Value> {
+        use crate::rates::{self, Detail, Draft, Source};
+        super::work::check(tx, caller, &self.task_id, &self.lease_id)?;
+        if self.original_text.trim().is_empty() || super::credential_in_json(&json!(&self)) {
+            return Err(invalid("请提供不含凭据的报价原文和报价字段。"));
+        }
+        let source = Source {
+            name: "Agent 报价原文.txt".into(),
+            tool: "text".into(),
+            content: self.original_text.into_bytes(),
+            mapping: None,
+        };
+        let draft = Draft {
+            effective_from: self.effective_from,
+            effective_to: self.effective_to,
+            detail: Detail::Freight {
+                forwarder: self.forwarder,
+                contact: self.contact,
+                channel: self.channel,
+                destination: self.destination,
+                period: self.period,
+                quote: self.quote,
+            },
+        };
+        let saved =
+            rates::submit_in(tx, &caller.actor(), source, vec![draft]).map_err(
+                |err| match err.code {
+                    "rate_invalid" => {
+                        invalid("请核对渠道、日期、十进制费用、档位、时效和包税字段。")
+                    }
+                    _ => ToolError::unavailable(),
+                },
+            )?;
+        Ok(json!(saved[0]))
     }
 }

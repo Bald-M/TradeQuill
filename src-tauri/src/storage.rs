@@ -20,7 +20,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-const SCHEMA_VERSION: i64 = 16;
+pub(crate) const SCHEMA_VERSION: i64 = 17;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -498,6 +498,11 @@ fn initialize_database(data_dir: &Path) -> Result<WorkspaceStatus, String> {
         if version == 15 {
             amazon_ops::migrate_board(&transaction)?;
             transaction.pragma_update(None, "user_version", 16)?;
+            version = 16;
+        }
+        if version == 16 {
+            amazon_ops::migrate_rates(&transaction)?;
+            transaction.pragma_update(None, "user_version", 17)?;
         }
         transaction.commit()?;
         Ok(WorkspaceStatus {
@@ -527,7 +532,11 @@ fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {
 pub(crate) fn undo_schema_16(connection: &Connection) {
     connection
         .execute_batch(
-            "ALTER TABLE ops_tasks DROP COLUMN agent;
+            "DROP TABLE ops_rate_entries;
+             DROP TABLE ops_rate_sources;
+             DROP TABLE ops_rate_owner;
+             DELETE FROM ops_params WHERE table_name='logistics_policy';
+             ALTER TABLE ops_tasks DROP COLUMN agent;
              ALTER TABLE ops_tasks DROP COLUMN hold;
              ALTER TABLE ops_tasks DROP COLUMN hold_reason;
              ALTER TABLE ops_tasks DROP COLUMN hold_note;",

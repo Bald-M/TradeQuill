@@ -46,7 +46,7 @@ export const tourSteps: TourStep[] = [
   {
     target: "nav-amazon",
     title: "亚马逊运营 · 团队",
-    body: "团队选品、成本、竞品与补货的规划区。目前可用运营总览说明页和「Agent 与数据源」，其余页面尚未实现。",
+    body: "在运营总览了解分工，用任务看板跟进选品，在物流费率库核对报价，通过「Agent 与数据源」配置接入。其余页面尚未实现。",
   },
   {
     target: "nav-data",

@@ -16,6 +16,16 @@ use crate::{
     Breakdown, Calculation, CoreError, Currency, Dimensions, Money, ParamSnapshot, Weight,
 };
 
+/// 与试算共用同一套表结构和分档校验。录入时没有产品、装箱或发货计划。
+pub fn validate_rate(table: &str, value: &serde_json::Value) -> Result<(), &'static str> {
+    match table {
+        "freight_quote" => freight::validate_quote(value),
+        "fba_fulfillment_fee" => fba::validate_delivery(value),
+        "storage_monthly" => storage::validate_schedule(value),
+        _ => Err("不支持的物流费率表。"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Season {

@@ -10,6 +10,7 @@ pub mod audit;
 pub mod candidates;
 pub mod evidence;
 pub mod params;
+pub mod rates;
 pub mod suggestions;
 pub mod tasks;
 pub mod tools;
@@ -60,6 +61,22 @@ pub fn migrate(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 16：选品任务看板的挂起与指定 Agent（#66）。在 [`migrate`] 之后执行。
 pub fn migrate_board(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("board.sql"))
+}
+
+/// schema 17：物流报价原件、待确认记录及本机负责人。
+pub fn migrate_rates(transaction: &Transaction<'_>) -> Result<(), String> {
+    transaction
+        .execute_batch(include_str!("rates/schema.sql"))
+        .map_err(db_error)?;
+    let id = new_id();
+    if transaction
+        .execute(include_str!("rates/policy.sql"), [&id])
+        .map_err(db_error)?
+        == 1
+    {
+        audit::created(transaction, &Actor::Platform, "ops_params", &id, 1)?;
+    }
+    Ok(())
 }
 
 fn new_id() -> String {

@@ -1,0 +1,308 @@
+import type {
+  Draft,
+  Freight,
+  Mapping,
+  Period,
+  Sheet,
+} from "@/lib/logistics-rates";
+import { isDateValue } from "@/lib/date-input";
+
+export type FreightFields = {
+  kind: "freight";
+  forwarder: string;
+  channel: string;
+  destination: string;
+  contact: string;
+  effectiveFrom: string;
+  effectiveTo: string;
+  period: Period;
+  days: string;
+  billing: "kg" | "actual_kg" | "m3";
+  divisor: string;
+  tax: string;
+  minimum: string;
+  currency: "CNY" | "USD";
+  extraFlat: string;
+  extraPerCarton: string;
+  extraRate: string;
+  bands: { from: string; rate: string }[];
+};
+
+export const blankFreight = (today: string): FreightFields => ({
+  kind: "freight",
+  forwarder: "",
+  channel: "",
+  destination: "",
+  contact: "",
+  effectiveFrom: today,
+  effectiveTo: "",
+  period: "both",
+  days: "",
+  billing: "actual_kg",
+  divisor: "",
+  tax: "",
+  minimum: "",
+  currency: "CNY",
+  extraFlat: "0",
+  extraPerCarton: "0",
+  extraRate: "0",
+  bands: [{ from: "0", rate: "" }],
+});
+
+export function editFreight(
+  detail: Freight,
+  start: string,
+  end: string,
+): FreightFields {
+  const { quote: q, ...fields } = detail;
+  return {
+    ...fields,
+    effectiveFrom: start,
+    effectiveTo: end,
+    days: String(q.transit_days),
+    billing: typeof q.billing === "string" ? q.billing : "kg",
+    divisor: typeof q.billing === "string" ? "" : q.billing.kg.divisor_cm3,
+    currency: q.currency,
+    tax: q.tax_included ? "yes" : "no",
+    minimum: q.minimum,
+    bands: q.bands,
+    extraFlat: q.extra_flat,
+    extraPerCarton: q.extra_per_carton,
+    extraRate: q.extra_rate,
+  };
+}
+
+export class FieldError extends Error {}
+
+export function dates(
+  {
+    effectiveFrom,
+    effectiveTo,
+  }: { effectiveFrom: string; effectiveTo: string },
+  required = true,
+) {
+  if (
+    !isDateValue(effectiveFrom) ||
+    ((effectiveTo || required) && !isDateValue(effectiveTo))
+  )
+    throw new FieldError("请填写有效的生效和结束日期。");
+  if (effectiveTo && effectiveTo <= effectiveFrom)
+    throw new FieldError("结束日须晚于生效日。");
+  return { effectiveFrom, effectiveTo: effectiveTo || null };
+}
+
+export function integer(value: string, name: string) {
+  if (!/^\d{1,10}$/.test(value) || Number(value) > 4294967295)
+    throw new FieldError(name + "须为非负整数。");
+  return Number(value);
+}
+
+export function toDraft(f: FreightFields): Draft {
+  if (!f.forwarder.trim() || !f.channel.trim() || !f.destination.trim())
+    throw new FieldError("请填写货代、渠道和目的地。");
+  if (f.tax !== "yes" && f.tax !== "no")
+    throw new FieldError("请选择是否包税。");
+  if (f.bands.some((b) => !b.rate || !b.from))
+    throw new FieldError("请补全每档的起点和单价。");
+  return {
+    ...dates(f, false),
+    detail: {
+      kind: "freight",
+      forwarder: f.forwarder,
+      contact: f.contact,
+      channel: f.channel,
+      destination: f.destination,
+      period: f.period,
+      quote: {
+        billing:
+          f.billing === "kg" ? { kg: { divisor_cm3: f.divisor } } : f.billing,
+        minimum: f.minimum,
+        currency: f.currency,
+        bands: f.bands,
+        extra_flat: f.extraFlat,
+        extra_per_carton: f.extraPerCarton,
+        extra_rate: f.extraRate,
+        transit_days: integer(f.days, "承诺时效"),
+        tax_included: f.tax === "yes",
+      },
+    },
+  };
+}
+
+function tax(value: string) {
+  if (/^(?:包税|含税|是|1|yes|true)$/i.test(value)) return "yes";
+  if (/^(?:不包税|不含税|否|0|no|false)$/i.test(value)) return "no";
+  return "";
+}
+
+// 只认明确的标签或带单位的价格，避免把日期、仓库号、时效当成金额。
+export function extractFields(text: string): Partial<FreightFields> {
+  const f: Partial<FreightFields> = {};
+  const source = text.normalize("NFKC").replace(/\s+/g, " ");
+  const label = (pattern: string) =>
+    new RegExp("(?:" + pattern + ")\\s*[:=]\\s*([^\\s;,、。]+)", "i").exec(
+      source,
+    )?.[1];
+  const fields = {
+    forwarder: label("货代|物流商"),
+    channel:
+      label("渠道|运输方式") ??
+      source.match(
+        /海运快船|海运慢船|美森快船|空派|海卡|海派|铁运|商业快递/,
+      )?.[0],
+    destination:
+      label("目的地|仓库|仓点") ??
+      source.match(/美西|美中|美东|\b[A-Z]{3}\d\b/)?.[0],
+    contact: label("联系人"),
+    days:
+      label("时效")?.replace(/天$/, "") ??
+      source
+        .replace(/(?:有效期|有效|报价期|有效天数)\s*[:=]?\s*\d+\s*天/g, "")
+        .match(/(\d{1,4})\s*天(?:到达|到仓|签收)?(?:$|[\s;,。])/)?.[1],
+    minimum: label("最低计费|起运量|起运")?.replace(/(?:kg|公斤|m3|方)$/i, ""),
+    divisor: label("体积重除数|除数"),
+    effectiveFrom: label("生效日|开始日"),
+    effectiveTo: label("结束日|到期日"),
+    extraFlat: label("固定附加费"),
+    extraPerCarton: label("每箱附加费"),
+    extraRate: label("附加费率"),
+  };
+  for (const [key, value] of Object.entries(fields))
+    if (value) Object.assign(f, { [key]: value });
+  const taxText =
+    label("是否包税|包税|含税") ?? source.match(/不包税|不含税|包税|含税/)?.[0];
+  if (taxText) f.tax = tax(taxText);
+  if (/USD|美元|\$/i.test(source)) f.currency = "USD";
+  else if (/人民币|元|CNY|¥/i.test(source)) f.currency = "CNY";
+  if (/\/\s*(?:m3|方|立方米)/i.test(source)) f.billing = "m3";
+  else if (f.divisor) f.billing = "kg";
+  else if (/不计抛|实重/.test(source)) f.billing = "actual_kg";
+  // 限制连续数字长度，长 OCR 文本也能线性处理，负数或截断金额一律留给人工。
+  const prices = source.matchAll(
+    /(?:(\d{1,28}(?:\.\d{1,28})?)\s*(?:kg|公斤|m3|方)?\s*(?:\+|[-–—~至]\s*\d{1,28}(?:\.\d{1,28})?\s*(?:kg|公斤|m3|方)?)\s*[:=]?\s*)?(?:USD|CNY|[$¥])?\s*(\d{1,28}(?:\.\d{1,28})?)\s*(?:人民币|美元|元|CNY|USD)?\s*\/\s*(?:kg|公斤|m3|立方米|方)/gi,
+  );
+  const bands = [];
+  for (const match of prices) {
+    const prefix = source.slice(Math.max(0, match.index - 2), match.index);
+    if (/[−-]\s?$/.test(prefix)) continue;
+    if (/[.\d]$/.test(prefix) && !match[0].startsWith(" ")) continue;
+    bands.push({ from: match[1] ?? "0", rate: match[2] });
+  }
+  if (bands.length) f.bands = bands;
+  else if (label("单价")) f.bands = [{ from: "0", rate: label("单价")! }];
+  return f;
+}
+
+export const columnNames = {
+  channel: "渠道",
+  destination: "目的地",
+  rate: "单价",
+  from: "档位起点",
+  minimum: "最低计费",
+  days: "时效",
+  tax: "包税",
+  effectiveFrom: "生效日",
+  effectiveTo: "结束日",
+  contact: "联系人",
+  currency: "币种",
+  billing: "计费方式",
+  divisor: "除数",
+  extraFlat: "固定附加费",
+  extraPerCarton: "每箱附加费",
+  extraRate: "附加费率",
+};
+
+export function autoMap(headers: string[]) {
+  const found: Record<string, string> = {};
+  for (const [key, name] of Object.entries(columnNames)) {
+    const header = headers.find(
+      (h) => h.replace(/\s*[（(].*[)）]\s*$/, "") === name,
+    );
+    if (header) found[key] = header;
+  }
+  return found;
+}
+
+function excelDay(value: string, date1904 = false) {
+  if (/^\d{1,7}$/.test(value)) {
+    // 1900 日期系统错误地包含了 2 月 29 日，无法映射到公历。
+    const day = Number(value);
+    if (!date1904 && (day === 60 || day === 0)) return value;
+    const base = date1904
+      ? Date.UTC(1904, 0, 1)
+      : Date.UTC(1899, 11, day < 60 ? 31 : 30);
+    const time = base + day * 86_400_000;
+    if (time > Date.UTC(9999, 11, 31)) return value;
+    return new Date(time).toISOString().slice(0, 10);
+  }
+  return value.replace(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/u, (_, y, m, d) =>
+    [y, m.padStart(2, "0"), d.padStart(2, "0")].join("-"),
+  );
+}
+
+export function fromSheet(
+  sheet: Sheet,
+  { forwarder, columns }: Mapping,
+  base: FreightFields,
+): FreightFields[] {
+  if (!forwarder.trim() || !columns.channel || !columns.rate)
+    throw new FieldError("请填写货代并对应渠道和单价列。");
+  const mapped = Object.values(columns);
+  if (new Set(mapped).size !== mapped.length)
+    throw new FieldError("同一列不能重复使用。");
+  for (const header of mapped)
+    if (!sheet.headers.includes(header))
+      throw new FieldError("缺少「" + header + "」列，请重新对应。");
+  const groups = new Map<string, FreightFields>();
+  for (const [idx, row] of sheet.rows.entries()) {
+    const read = (key: keyof typeof columnNames) =>
+      row[sheet.headers.indexOf(columns[key])] ?? "";
+    const f: FreightFields = {
+      ...base,
+      forwarder,
+      channel: read("channel"),
+      bands: [],
+    };
+    for (const key of [
+      "destination",
+      "minimum",
+      "contact",
+      "days",
+      "divisor",
+      "extraFlat",
+      "extraPerCarton",
+      "extraRate",
+    ] as const)
+      if (columns[key]) f[key] = read(key);
+    if (columns.tax) f.tax = tax(read("tax"));
+    if (columns.effectiveFrom)
+      f.effectiveFrom = excelDay(read("effectiveFrom"), sheet.date1904);
+    if (columns.effectiveTo)
+      f.effectiveTo = excelDay(read("effectiveTo"), sheet.date1904);
+    const currency = read("currency").toUpperCase();
+    if (currency) {
+      if (currency === "人民币" || currency === "CNY") f.currency = "CNY";
+      else if (currency === "美元" || currency === "USD") f.currency = "USD";
+      else
+        throw new FieldError(
+          "数据第 " + (idx + 1) + " 行币种不明，请核对原表。",
+        );
+    }
+    const billing = read("billing");
+    if (/^(方|立方米|m3|m³)$/i.test(billing)) f.billing = "m3";
+    else if (/^(实重|不计抛|actual_kg)$/i.test(billing))
+      f.billing = "actual_kg";
+    else if (f.divisor || /^(计抛|体积重)$/i.test(billing)) f.billing = "kg";
+    else if (billing && !/^(公斤|kg)$/i.test(billing))
+      throw new FieldError(
+        "数据第 " + (idx + 1) + " 行计费方式不明，请核对原表。",
+      );
+    const key = JSON.stringify(f);
+    const match = groups.get(key) ?? f;
+    match.bands.push({ from: read("from") || "0", rate: read("rate") });
+    groups.set(key, match);
+  }
+  if (!groups.size || groups.size > 200)
+    throw new FieldError("请每次导入 1–200 条报价。");
+  return [...groups.values()];
+}

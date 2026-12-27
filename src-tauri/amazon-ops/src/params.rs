@@ -161,6 +161,17 @@ pub fn list(conn: &Connection) -> Result<Vec<ParamView>, String> {
     Ok(records(conn)?.into_iter().map(ParamView::from).collect())
 }
 
+/// 旧的通用 IPC 不能绕过费率库的原件、权限和生效期检查。
+pub fn save_from_desktop(conn: &mut Connection, input: ParamInput) -> Result<ParamView, String> {
+    if matches!(
+        input.table.trim(),
+        "freight_quote" | "fba_fulfillment_fee" | "storage_monthly" | "logistics_policy"
+    ) {
+        return Err("请在物流费率库提交并确认。".into());
+    }
+    save(conn, &Actor::local_human(), input)
+}
+
 /// 保存一个新版本。生效和作废只能由人操作；Agent 只能存草稿或待确认。
 pub fn save(conn: &mut Connection, actor: &Actor, input: ParamInput) -> Result<ParamView, String> {
     if matches!(input.status, Status::Active | Status::Voided) {
@@ -230,47 +241,56 @@ pub fn save(conn: &mut Connection, actor: &Actor, input: ParamInput) -> Result<P
                 record.source.entered_by = previous.source.entered_by.clone();
             }
         }
-        let (kind, text) = match &record.value {
-            ParamValue::Number(value) => ("number", value.to_string()),
-            ParamValue::Json(value) => ("json", value.to_string()),
-        };
-        tx.execute(
-            "INSERT INTO ops_params
+        insert(tx, actor, &record)?;
+        Ok(ParamView::from(record))
+    })
+}
+
+/// 调用方已在同一个写事务里执行 validate_save。
+pub(crate) fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &Actor,
+    record: &ParamRecord,
+) -> Result<(), String> {
+    let (kind, text) = match &record.value {
+        ParamValue::Number(value) => ("number", value.to_string()),
+        ParamValue::Json(value) => ("json", value.to_string()),
+    };
+    tx.execute(
+        "INSERT INTO ops_params
                 (id, version, table_name, param_key, value_kind, value, effective_from,
                  effective_to, status, document, entered_by, confirmed_by, confirmed_at,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                record.id,
-                record.version,
-                record.key.table,
-                record.key.key,
-                kind,
-                text,
-                record.effective_from.to_string(),
-                record.effective_to.map(|to| to.to_string()),
-                status_text(record.status),
-                record.source.document,
-                record.source.entered_by,
-                record.source.confirmed_by,
-                record
-                    .source
-                    .confirmed_at
-                    .map(|at| at.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()),
-                actor.to_string(),
-                now()
-            ],
-        )
-        .map_err(db_error)?;
-        audit::created(
-            tx,
-            actor,
-            "ops_params",
-            &record.id,
-            i64::from(record.version),
-        )?;
-        Ok(ParamView::from(record.clone()))
-    })
+        params![
+            record.id,
+            record.version,
+            record.key.table,
+            record.key.key,
+            kind,
+            text,
+            record.effective_from.to_string(),
+            record.effective_to.map(|to| to.to_string()),
+            status_text(record.status),
+            record.source.document,
+            record.source.entered_by,
+            record.source.confirmed_by,
+            record
+                .source
+                .confirmed_at
+                .map(|at| at.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()),
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(
+        tx,
+        actor,
+        "ops_params",
+        &record.id,
+        i64::from(record.version),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

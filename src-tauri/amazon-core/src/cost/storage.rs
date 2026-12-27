@@ -47,6 +47,46 @@ struct AgeBand {
     exempt_categories: Vec<String>,
 }
 
+impl Schedule {
+    fn validate(&self) -> std::result::Result<(), &'static str> {
+        if !(1..=28).contains(&self.assessment_day)
+            || !ascending(&self.aged, |band| band.from_days)
+            || !ascending(&self.utilization.bands, |band| band.over_weeks)
+        {
+            return Err("评估日须在每月都存在，超龄和利用率档位必须严格递增");
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_schedule(
+    value: &serde_json::Value,
+) -> std::result::Result<(), &'static str> {
+    let schedule = Schedule::deserialize(value)
+        .map_err(|_| "请检查月仓储费、利用率与超龄附加费，金额须为非负十进制文本。")?;
+    if schedule.per_ft3_usd.is_empty()
+        || schedule.per_ft3_usd.len() > 240
+        || schedule
+            .per_ft3_usd
+            .keys()
+            .any(|month| month.len() != 7 || format!("{month}-01").parse::<NaiveDate>().is_err())
+    {
+        return Err("请按 YYYY-MM 提供 1–240 个月的仓储费。");
+    }
+    if schedule.aged.len() > 100
+        || schedule.utilization.bands.len() > 100
+        || schedule.aged.iter().any(|b| {
+            b.exempt_categories.len() > 100
+                || b.exempt_categories
+                    .iter()
+                    .any(|s| s.trim().is_empty() || s.chars().count() > 80)
+        })
+    {
+        return Err("请检查仓储档位或豁免类目。");
+    }
+    schedule.validate()
+}
+
 fn aged_charge(
     bands: &[AgeBand],
     category: &str,
@@ -143,15 +183,7 @@ pub(super) fn calculate(
     let (schedule, source): (Schedule, ParamRef) =
         table(params, "storage_monthly", &package.storage_class)?;
     let usage = &schedule.utilization;
-    if !(1..=28).contains(&schedule.assessment_day)
-        || !ascending(&schedule.aged, |band| band.from_days)
-        || !ascending(&usage.bands, |band| band.over_weeks)
-    {
-        return Err(bad(
-            &source,
-            "评估日须在每月都存在，超龄和利用率档位必须严格递增",
-        ));
-    }
+    schedule.validate().map_err(|reason| bad(&source, reason))?;
     let seller = &input.seller;
     let usage_rate = usage
         .bands

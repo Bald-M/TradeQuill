@@ -1,0 +1,533 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CalendarClock, Plus, RefreshCw, Truck } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import {
+  useGuardedNavigation,
+  useNavigationSaving,
+  useUnsavedChanges,
+} from "@/components/ui/unsaved-changes";
+import {
+  bindRateOwner,
+  listRates,
+  rateError,
+  type RateLibraryData,
+  type RateEntry,
+  type RateKind,
+} from "@/lib/logistics-rates";
+import { entryName, kinds, statusNames } from "./controls";
+import { RateEditor } from "./RateEditor";
+import { RateHistory, RateSummary } from "./RateHistory";
+import { RateImpact } from "./RateImpact";
+
+type Tab = RateKind | "pending" | "impact" | "expiring";
+type View =
+  | { page: "list"; rateId?: string }
+  | { page: "detail"; entry: RateEntry }
+  | { page: "edit"; kind: RateKind; entry?: RateEntry };
+const sections: Tab[] = [
+  "freight",
+  "pending",
+  "fulfillment",
+  "storage",
+  "impact",
+];
+const labels = {
+  ...kinds,
+  pending: "待确认",
+  impact: "变动影响",
+  expiring: "即将到期",
+};
+const empty = {
+  freight: "还没有已确认的头程报价",
+  pending: "暂无待确认报价或费率",
+  fulfillment: "还没有已确认的 FBA 配送费",
+  storage: "还没有已确认的仓储费",
+  expiring: "没有即将到期的报价或费率",
+};
+const accessLabel = {
+  unbound: "尚未绑定负责人",
+  owner: "本机负责人",
+  member: "本机可录入，由负责人确认",
+  unavailable: "钥匙串不可用，暂时无法确认",
+};
+
+function RateTable({
+  rows,
+  pending,
+  disabled,
+  open,
+}: {
+  rows: RateEntry[];
+  pending: boolean;
+  disabled: boolean;
+  open: (row: RateEntry) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(30);
+  const matching = rows.filter((r) =>
+    [entryName(r), r.key, r.source.name, statusNames[r.status]]
+      .join(" ")
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
+  return (
+    <div className="grid min-w-0 gap-3 text-sm">
+      <div className="flex flex-wrap items-center gap-3">
+        <label htmlFor="rate-filter">筛选</label>
+        <Input
+          id="rate-filter"
+          className="max-w-sm flex-1"
+          value={query}
+          placeholder="渠道、货代、目的地、费组或状态"
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setLimit(30);
+          }}
+        />
+        <span className="text-muted-foreground">共 {matching.length} 条</span>
+      </div>
+      {!matching.length ? (
+        <p>没有匹配记录，请调整筛选。</p>
+      ) : (
+        <div
+          role="region"
+          aria-label="报价与费率明细"
+          tabIndex={0}
+          className="min-w-0 overflow-x-auto rounded-lg border focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <table className="w-full table-fixed text-left text-sm leading-6 tabular-nums">
+            <caption className="sr-only">
+              {pending ? "待确认报价与费率" : "已确认报价与费率"}
+            </caption>
+            <thead className="bg-muted/60">
+              <tr>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  渠道或费率
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  计费与时效
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  生效期
+                </th>
+                <th scope="col" className="w-28 px-3 py-2 font-medium">
+                  核对与追溯
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {matching.slice(0, limit).map((r) => (
+                <tr
+                  key={r.id}
+                  className="border-t align-top break-words hover:bg-muted/30"
+                >
+                  <th scope="row" className="p-3 font-medium">
+                    {entryName(r)}
+                    <span className="block text-xs font-normal break-all text-muted-foreground">
+                      {r.source.name}
+                    </span>
+                  </th>
+                  <td className="p-3">
+                    <RateSummary detail={r.draft.detail} />
+                  </td>
+                  <td className="p-3">
+                    <time className="inline-block">
+                      {r.draft.effectiveFrom}
+                    </time>{" "}
+                    至{" "}
+                    <time className="inline-block">{r.draft.effectiveTo}</time>
+                  </td>
+                  <td className="p-3">
+                    <div className="grid justify-items-start gap-2">
+                      <Badge
+                        variant={
+                          r.status === "active"
+                            ? "default"
+                            : r.status === "expiring"
+                              ? "secondary"
+                              : "outline"
+                        }
+                      >
+                        {statusNames[r.status]}
+                      </Badge>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={disabled}
+                        onClick={() => open(r)}
+                      >
+                        {pending ? "核对报价" : "查看详情"}
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {matching.length > limit && (
+        <Button
+          type="button"
+          variant="outline"
+          className="justify-self-center"
+          onClick={() => setLimit((n) => n + 30)}
+        >
+          显示更多
+        </Button>
+      )}
+    </div>
+  );
+}
+
+export function RateLibrary() {
+  const [lib, setLib] = useState<RateLibraryData>();
+  const [tab, setTab] = useState<Tab>("freight");
+  const [view, setView] = useState<View>({ page: "list" });
+  const [loading, setLoading] = useState(true);
+  const [binding, setBinding] = useState(false);
+  const [bindPrompt, setBindPrompt] = useState(false);
+  const [error, setError] = useState("");
+  const [bindError, setBindError] = useState("");
+  const [notice, setNotice] = useState("");
+  const seq = useRef(0);
+  const container = useRef<HTMLElement>(null);
+  const guard = useGuardedNavigation();
+  const saving = useNavigationSaving();
+  useUnsavedChanges({ dirty: false, busy: binding, save: async () => false });
+
+  const load = useCallback(async (message = "") => {
+    const request = ++seq.current;
+    setLoading(true);
+    setError("");
+    setNotice(message);
+    try {
+      const data = await listRates();
+      if (request !== seq.current) return false;
+      setLib(data);
+      return true;
+    } catch (e) {
+      if (request === seq.current)
+        setError(
+          (message ? message + " 刷新失败，请重试读取。" : "") +
+            rateError(e, "无法读取费率库，请重试。"),
+        );
+      return false;
+    } finally {
+      if (request === seq.current) setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+    return () => {
+      seq.current++;
+    };
+  }, [load]);
+
+  function show(next: View, section: Tab = tab) {
+    setView(next);
+    setTab(section);
+    setBindPrompt(false);
+    setBindError("");
+    setNotice("");
+    requestAnimationFrame(() => container.current?.focus());
+  }
+  async function reload(section: Tab, message: string) {
+    show({ page: "list" }, section);
+    return load(message);
+  }
+  async function bind() {
+    if (binding) return;
+    setBinding(true);
+    setBindError("");
+    try {
+      await bindRateOwner();
+      await reload(tab, "已绑定本机负责人。");
+    } catch (e) {
+      setBindError(rateError(e, "绑定失败，请检查系统钥匙串权限后重试。"));
+    } finally {
+      setBinding(false);
+    }
+  }
+
+  const pending =
+    lib?.entries.filter((e) => e.status === "pending").length ?? 0;
+  const expiring =
+    lib?.entries.filter((e) => e.status === "expiring").length ?? 0;
+  const open = (entry: RateEntry) => show({ page: "detail", entry });
+  const back = () => guard(() => show({ page: "list" }));
+  const blocked = !!error || loading;
+  return (
+    <section
+      ref={container}
+      tabIndex={-1}
+      aria-label="物流费率库"
+      className="grid min-w-0 gap-4 text-sm outline-none"
+    >
+      {loading && <p role="status">正在读取费率库…</p>}
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 rounded-md bg-destructive/10 p-4 text-destructive"
+        >
+          {error}
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => void load(notice)}
+          >
+            重试
+          </Button>
+        </div>
+      )}
+      {notice && !blocked && (
+        <p role="status" className="rounded-lg bg-muted p-3">
+          {notice}
+        </p>
+      )}
+      {lib && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="group"
+              aria-label="费率分区"
+              className="flex flex-wrap gap-1"
+            >
+              {sections.map((section) => (
+                <Button
+                  key={section}
+                  type="button"
+                  variant={tab === section ? "secondary" : "ghost"}
+                  aria-pressed={tab === section}
+                  disabled={saving || blocked}
+                  onClick={() => guard(() => show({ page: "list" }, section))}
+                >
+                  {labels[section]}
+                  {section === "pending" && (
+                    <Badge variant={pending ? "default" : "outline"}>
+                      {pending}
+                    </Badge>
+                  )}
+                </Button>
+              ))}
+            </div>
+            {view.page === "list" && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={blocked || saving}
+                onClick={() => void load()}
+              >
+                <RefreshCw aria-hidden="true" />
+                刷新
+              </Button>
+            )}
+          </div>
+          {view.page === "list" && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-muted-foreground">
+                    {lib.today} · 仅本机
+                  </span>
+                  <Badge variant="outline">{accessLabel[lib.access]}</Badge>
+                  {lib.access === "unbound" && !bindPrompt && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      className="px-1"
+                      disabled={blocked}
+                      onClick={() => setBindPrompt(true)}
+                    >
+                      绑定负责人
+                    </Button>
+                  )}
+                </div>
+                {(tab === "freight" ||
+                  tab === "pending" ||
+                  tab === "fulfillment" ||
+                  tab === "storage") && (
+                  <Button
+                    type="button"
+                    disabled={blocked || saving}
+                    onClick={() =>
+                      show({
+                        page: "edit",
+                        kind: tab === "pending" ? "freight" : tab,
+                      })
+                    }
+                  >
+                    <Plus aria-hidden="true" />
+                    {tab === "freight" || tab === "pending"
+                      ? "录入报价"
+                      : "新增费率"}
+                  </Button>
+                )}
+              </div>
+              {bindPrompt && lib.access === "unbound" && (
+                <div className="grid gap-3 rounded-lg border p-4">
+                  <p>
+                    仅限物流负责人操作。确认后，此库只接受当前系统账户钥匙串中的凭据。复制数据库不会转移确认权限。当前不支持自行换绑，请妥善保管系统账户。
+                  </p>
+                  {bindError && (
+                    <p role="alert" className="text-destructive">
+                      {bindError}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-3">
+                    <Button
+                      variant="outline"
+                      type="button"
+                      disabled={binding}
+                      onClick={() => {
+                        setBindPrompt(false);
+                        setBindError("");
+                      }}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      type="button"
+                      disabled={blocked}
+                      aria-disabled={binding}
+                      onClick={() => void bind()}
+                    >
+                      {binding ? "绑定中…" : "确认绑定本机"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {expiring > 0 && tab !== "expiring" && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-4 py-2">
+                  <CalendarClock className="size-4" aria-hidden="true" />
+                  <span>
+                    有 {expiring} 条报价或费率将在 {lib.policy.remindDays}{" "}
+                    天内到期。
+                  </span>
+                  <Button
+                    type="button"
+                    variant="link"
+                    disabled={blocked || saving}
+                    onClick={() => show({ page: "list" }, "expiring")}
+                  >
+                    查看即将到期
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+          {view.page === "list" && tab !== "impact" && !(blocked && notice) ? (
+            <Listing
+              key={tab}
+              tab={tab}
+              entries={lib.entries}
+              open={open}
+              disabled={blocked || saving}
+            />
+          ) : blocked ? (
+            <p className="text-muted-foreground">请在刷新完成后继续操作。</p>
+          ) : view.page === "edit" ? (
+            <RateEditor
+              kind={view.kind}
+              entry={view.entry}
+              lib={lib}
+              back={back}
+              saved={() => reload("pending", "已保存到待确认。")}
+            />
+          ) : view.page === "detail" ? (
+            <RateHistory
+              key={view.entry.id + ":" + view.entry.version}
+              entry={view.entry}
+              lib={lib}
+              back={back}
+              open={open}
+              edit={() =>
+                show({
+                  page: "edit",
+                  kind: view.entry.draft.detail.kind,
+                  entry: view.entry,
+                })
+              }
+              impact={() =>
+                show({ page: "list", rateId: view.entry.id }, "impact")
+              }
+              confirmed={() =>
+                reload(
+                  view.entry.draft.detail.kind,
+                  "已确认，按生效期参与计算。可在变动影响中查看引用旧版本的产品。",
+                )
+              }
+            />
+          ) : (
+            <RateImpact
+              entries={lib.entries}
+              today={lib.today}
+              initialId={view.rateId}
+            />
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function Listing({
+  tab,
+  entries,
+  open,
+  disabled,
+}: {
+  tab: Exclude<Tab, "impact">;
+  entries: RateEntry[];
+  disabled: boolean;
+  open: (entry: RateEntry) => void;
+}) {
+  const rows = entries.filter((e) =>
+    tab === "pending" || tab === "expiring"
+      ? e.status === tab
+      : e.status !== "pending" && e.draft.detail.kind === tab,
+  );
+  return rows.length ? (
+    <div className="grid min-w-0 gap-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-base font-medium">{labels[tab]}</h2>
+        <p className="text-muted-foreground">
+          {tab === "pending"
+            ? "请对照原件核对，未确认的记录不参与成本试算。"
+            : "结束日不计入生效期，详情中可追溯原件与历史。"}
+        </p>
+      </div>
+      {disabled && (
+        <p className="text-muted-foreground">
+          以下是上次读取的记录，刷新成功后可继续操作。
+        </p>
+      )}
+      <RateTable
+        rows={rows}
+        pending={tab === "pending"}
+        disabled={disabled}
+        open={open}
+      />
+    </div>
+  ) : (
+    <Card>
+      <CardContent className="grid justify-items-center gap-2 py-5 text-center">
+        <Truck aria-hidden="true" className="size-6 text-muted-foreground" />
+        <h2 className="text-base font-medium">{empty[tab]}</h2>
+        <p className="max-w-lg leading-6 text-muted-foreground">
+          {tab === "freight"
+            ? "录入 Excel、图片、PDF 或粘贴报价文字。负责人核对后，这里会显示各渠道的报价、生效期和价格走势。"
+            : tab === "pending"
+              ? "录入的报价和费率会先保存在这里。"
+              : tab === "expiring"
+                ? "可以返回各类费率查看历史。"
+                : "新增费率并由负责人核对，确认后才参与成本计算。"}
+        </p>
+      </CardContent>
+    </Card>
+  );
+}

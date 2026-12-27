@@ -6,6 +6,7 @@ mod catalog;
 mod leads;
 mod pages;
 mod quote_pdf;
+mod rate_commands;
 mod reminder_notifications;
 mod search;
 mod sources;
@@ -1477,13 +1478,14 @@ async fn test_source_connection() -> Result<sources::ToolsReport, String> {
 }
 
 pub fn run() {
-    if catalog::maybe_run_pdf_worker() {
+    if catalog::maybe_run_pdf_worker() || rate_commands::maybe_run_worker() {
         return;
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(rate_commands::Previews::default())
         .manage(ai::AiRuntime::default())
         .manage(ChatRuntime::default())
         .manage(storage::restore::RestoreRuntime::default())
@@ -1630,6 +1632,17 @@ pub fn run() {
             amazon_ops_commands::list_ops_candidates,
             amazon_ops_commands::get_ops_evidence,
             amazon_ops_commands::get_ops_calculation,
+            rate_commands::list_ops_rates,
+            rate_commands::bind_ops_rate_owner,
+            rate_commands::preview_ops_rate_file,
+            rate_commands::release_ops_rate_file,
+            rate_commands::submit_ops_rates,
+            rate_commands::revise_ops_rate,
+            rate_commands::confirm_ops_rate,
+            rate_commands::inspect_ops_rate_original,
+            rate_commands::export_ops_rate_original,
+            rate_commands::preview_ops_rate_impact,
+            rate_commands::recalculate_ops_rates,
             amazon_ops_commands::list_ops_params,
             amazon_ops_commands::save_ops_param,
             amazon_ops_commands::list_ops_suggestions,

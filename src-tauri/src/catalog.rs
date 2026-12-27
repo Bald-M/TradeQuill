@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::PathBuf, process::Command};
 
-mod pdf_process;
+pub(crate) mod pdf_process;
 use pdf_process::{KnowledgePage, PdfWorkerOutput};
 
 const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
@@ -608,7 +608,7 @@ fn validate_pages(pages: Vec<String>) -> Result<Vec<KnowledgePage>, String> {
         });
     }
     if !nonempty {
-        return Err("未提取到文字；扫描 PDF 需要先转为含文本的 PDF，本应用不提供 OCR。".into());
+        return Err("未提取到文字。知识库不提供 OCR，请先将扫描件转为含文本的 PDF。".into());
     }
     Ok(result)
 }
@@ -674,7 +674,7 @@ pub fn maybe_run_pdf_worker() -> bool {
     true
 }
 
-fn parse_pdf_bounded(bytes: Vec<u8>) -> Result<Vec<KnowledgePage>, String> {
+pub(crate) fn parse_pdf_bounded(bytes: Vec<u8>) -> Result<Vec<KnowledgePage>, String> {
     let executable = std::env::current_exe().map_err(|_| "无法启动 PDF 解析，请重试。")?;
     let mut command = Command::new(executable);
     command.arg(PDF_WORKER_FLAG);
