@@ -1,6 +1,6 @@
 # 电商数据接入与价格监控研究
 
-[#46](https://github.com/Bald-M/TradeQuill/issues/46) 先核验电商数据源的准入、许可、站点与成本。**首发仅评估 Amazon 美国站专业卖家的自有店铺**，见 [SP-API 核验记录](amazon-us-sp-api.md)。2026-12-27 用户确认尚无生产授权，本轮只核对公开资料。#46 和 #48–#50 保留 `needs-info`。本次不新增付费服务，不实现采集。
+[#46](https://github.com/Bald-M/TradeQuill/issues/46) 的公开资料核验结论是**暂不接入生产**。首发仅评估 Amazon 美国站专业卖家的自有店铺，见 [SP-API 核验记录](amazon-us-sp-api.md)。2026-12-27 用户确认尚无生产授权。#48–#50 保留 `needs-info`，账号获批且有真实样本后，按路线分别验收。本次不新增付费服务，不实现采集。
 
 2026-12-10，团队将 [#48](https://github.com/Bald-M/TradeQuill/issues/48)、[#49](https://github.com/Bald-M/TradeQuill/issues/49)、[#50](https://github.com/Bald-M/TradeQuill/issues/50) 限于 Amazon US，关闭了 [#47 的 eBay、Walmart 公开监价计划](https://github.com/Bald-M/TradeQuill/issues/47#issuecomment-7586662141)。Amazon 竞品监价自 2026-11-29 起由 [#72](https://github.com/Bald-M/TradeQuill/issues/72) 负责。下文保留跨平台研究和历史测算，供范围调整时复查。
 
@@ -138,10 +138,20 @@ eBay 另有一项会影响架构的准入条件。[账号删除通知指南][E17
 
 ### 跨平台样本与接口差异
 
-2026-12-27 逐一 GET eBay 的 [Browse][E12]、[Inventory][E14]、[Fulfillment][E15] 和 [Analytics][E16] 四份公开 OpenAPI JSON，均返回 HTTP 200，版本见上表。另核对 eBay 公开 XML 和 Walmart 官方文档示例。以下只记录字段、公开数字和差异，不保存身份资料或响应原件。Amazon US 见[首发样本](amazon-us-sp-api.md#公开样本核对)和[请求预算](amazon-us-sp-api.md#只用现有账号的调用预算)。
+2026-12-27 逐一 GET eBay 四份公开 OpenAPI JSON 和两页发布记录，均返回 HTTP 200。另核对 eBay 公开示例和 Walmart 官方文档。以下只记录字段、公开数字和差异，不保存身份资料或响应原件。Amazon US 见[首发样本](amazon-us-sp-api.md#公开样本核对)和[请求预算](amazon-us-sp-api.md#只用现有账号的调用预算)。
 
 **eBay US**
 
+上表采用下载模型的 `info.version`。对照 [Buy 发布记录][E19]与 [Sell 发布记录][E20]，模型和发布记录存在版本差异。复测时按操作核对真实响应。
+
+| 接口               | 模型版本 | 发布记录中的版本与日期 | 核对结果                                                                                                       |
+| ------------------ | -------- | ---------------------- | -------------------------------------------------------------------------------------------------------------- |
+| [Browse][E12]      | v1.20.4  | 1.20.6，2026-12-18     | 发布记录列出 `endedTime` 和 `eligibleForExtendedBidding`，下载的 `Item` 模型未列这两项。不能据此判断实际返回。 |
+| [Inventory][E14]   | 1.18.5   | 1.18.8，2026-08-24     | 新增服饰鞋类尺码校验错误，仍须单独核对既有刊登覆盖。                                                           |
+| [Fulfillment][E15] | v1.20.7  | 1.20.07，2026-10-21    | 两处版本写法不同。该条更新涉及同一订单的多次发货，不能据此推断退款字段有变化。                                 |
+| [Analytics][E16]   | 1.3.2    | 1.3.2，2024-02-14      | 版本一致。按站点核对流量报告的日期范围和时区。                                                                 |
+
+- **过期样本。** [Browse 旧版附录][E21]首个 `Get Item by Legacy Id` 示例含变体和卖家字段，成色为全新，商品价 311.50 USD。目的地均为美国、数量均为 1，三种配送方式的运费分别为 0、5、20 USD。示例标记 `IN_STOCK`，但 `itemEndDate` 早在 2017-04-05。不能据此认定当前有货、统一免运费或计算含税优惠到手价。该历史片段只用于检查旧数据的处理。
 - [Browse][E12] 的 `getItem` 按变体 `itemId` 核对卖家、成色、币种和商品价。用 `X-EBAY-C-ENDUSERCTX` 指定配送国家和邮编，再核对运费估算与税项。`availableCoupons` 仅覆盖商品券。库存估计须结合 `itemEndDate` 看，售出导致的数量变化不一定改变 `sellerItemRevision`，不能把它当作更新时间。批量 `getItems` 以方法说明的返回字段子集为准。
 - [ActiveInventoryReport 的 Basic Call 示例][E18]首条为 50.00 USD、数量 6，有刊登标识但 SKU 为空。字段说明将多变体价格放在 `Variations.Variation` 下。若以后恢复评估，先按刊登标识及变体核对在售清单，再与库存和报价比对。不能单靠 SKU 去重，也不能由在售清单推断停售历史。
 - [Sell Fulfillment][E15] 的 `getOrders` 无筛选默认查近 90 天，明确筛选才可回看至两年。按[发布说明 1.19.19][E5]，超过 90 天的订单会遮蔽部分礼品相关个人信息。按 `lastmodifieddate` 筛选，核对 `lastModifiedDate` 和 `paymentSummary.refunds`。列表的 `cancelStatus.cancelRequests` 固定为空，取消请求明细要单查 `getOrder` 并另计次数。空数组不足以证明没有取消请求。
@@ -242,6 +252,9 @@ eBay 另有一项会影响架构的准入条件。[账号删除通知指南][E17
 [E16]: https://developer.ebay.com/api-docs/master/sell/analytics/openapi/3/sell_analytics_v1_oas3.json
 [E17]: https://developer.ebay.com/develop/guides/buy/marketplace-user-account-deletion
 [E18]: https://developer.ebay.com/devzone/merchant-data/CallRef/ActiveInventoryReport.html
+[E19]: https://developer.ebay.com/develop/api/buy/release_notes
+[E20]: https://developer.ebay.com/develop/api/sell/release_notes
+[E21]: https://developer.ebay.com/devzone/rest-shared/browse-beta-5.0-appendix.html
 [W1]: https://developer.walmart.com/us-marketplace/docs/get-pricing-insights
 [W2]: https://developer.walmart.com/us-marketplace/reference/getsearchresult
 [W3]: https://developer.walmart.com/us-marketplace/docs/get-all-orders
