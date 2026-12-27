@@ -329,7 +329,8 @@ fn initialize_database(
     data_dir: &Path,
     location: DatabaseLocation,
 ) -> Result<WorkspaceStatus, String> {
-    let initialize = || -> Result<WorkspaceStatus, Box<dyn std::error::Error>> {
+    let mut upgrade_backup = None;
+    let mut initialize = || -> Result<WorkspaceStatus, Box<dyn std::error::Error>> {
         fs::create_dir_all(data_dir)?;
         let attachments_path = data_dir.join("attachments");
         fs::create_dir_all(&attachments_path)?;
@@ -348,9 +349,10 @@ fn initialize_database(
         // connection before our first write, so concurrent starts cannot race the snapshot.
         if matches!(location, DatabaseLocation::Workspace) && (1..SCHEMA_VERSION).contains(&version)
         {
-            backup::write_upgrade_backup(data_dir).map_err(|error| {
+            let archive = backup::write_upgrade_backup(data_dir).map_err(|error| {
                 format!("无法生成升级前安全备份，未执行数据库升级。请检查磁盘空间和目录权限后重试。{error}")
             })?;
+            upgrade_backup = Some((archive, version));
         }
         if version == 0 {
             transaction.execute_batch(
@@ -529,7 +531,12 @@ fn initialize_database(
             has_restore_previous: restore::has_restore_previous(data_dir),
         })
     };
-    initialize().map_err(|error| format!("无法打开本地工作区：{error}"))
+    let result = initialize();
+    // Check the outcome only after SQLite has released the migration transaction.
+    if let Some((archive, previous_version)) = upgrade_backup {
+        backup::finish_upgrade_backup(data_dir, &archive, previous_version, result.is_ok());
+    }
+    result.map_err(|error| format!("无法打开本地工作区：{error}"))
 }
 
 fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {

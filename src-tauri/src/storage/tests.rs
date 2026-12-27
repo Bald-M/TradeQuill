@@ -172,6 +172,48 @@ fn failed_upgrade_backup_preserves_original_bytes_and_allows_retry() {
 }
 
 #[test]
+fn failed_upgrade_retries_do_not_displace_restorable_safety_backups() {
+    let _serial = gate_serial();
+    let root = schema_fifteen_workspace();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    {
+        let _exclusive = exclusive_access().unwrap();
+        for _ in 0..3 {
+            backup::write_safety_backup(&root.0).unwrap();
+        }
+    }
+    let archives = folder_listing(&directory);
+    let db = configured_connection(&root.0.join(DATABASE)).unwrap();
+    // A second connection can keep a WAL around even after a clean rollback.
+    let mode: String = db
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    db.execute_batch("ALTER TABLE ops_tasks ADD COLUMN hold_note TEXT;")
+        .unwrap();
+    for _ in 0..3 {
+        let error = initialize(root.0.clone()).err().unwrap();
+        assert!(error.contains("hold_note"), "{error}");
+        assert_eq!(folder_listing(&directory), archives);
+    }
+    for archive in archives {
+        backup::verify_backup(&root.0, &directory.join(archive)).unwrap();
+    }
+}
+
+#[test]
+fn failed_upgrade_keeps_the_recovery_archive_if_original_is_unavailable() {
+    let root = schema_fifteen_workspace();
+    let archive = backup::write_upgrade_backup(&root.0).unwrap();
+    fs::rename(root.0.join(DATABASE), root.0.join("unavailable")).unwrap();
+    backup::finish_upgrade_backup(&root.0, &archive, 15, false);
+    assert!(!root.0.join(DATABASE).exists());
+    let manifest = backup::verify_backup(&root.0, &archive).unwrap();
+    assert_eq!(manifest.schema_version, 15);
+    assert_eq!(manifest.counts.customers, 1);
+}
+
+#[test]
 fn extension_migration_failure_rolls_back_schema_and_new_tables() {
     let root = TempData::new();
     let connection = legacy_schema2(&root);

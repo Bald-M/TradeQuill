@@ -643,6 +643,42 @@ fn verifies_and_migrates_schema_two_through_five_only_in_a_private_copy() {
 }
 
 #[test]
+fn rotation_orders_mixed_safety_prefixes_by_time_and_numeric_suffix_on_mtime_ties() {
+    let root = tempfile::tempdir().unwrap();
+    let names = [
+        "恢复前-20261201-120000.tqbackup",
+        "恢复前-20261201-120000-2.tqbackup",
+        "升级前-20261201-120001.tqbackup",
+        "恢复前-20261201-120002.tqbackup",
+    ];
+    let modified = std::time::SystemTime::now();
+    for name in names {
+        File::create(root.path().join(name))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    prune_safety_backups(root.path(), &root.path().join(names[3]));
+    assert!(!root.path().join(names[0]).exists());
+    for name in &names[1..] {
+        assert!(root.path().join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn missing_relation_table_has_a_safe_error() {
+    let root = tempfile::tempdir().unwrap();
+    super::super::initialize(root.path().into()).unwrap();
+    let db = configured_connection(&root.path().join(DATABASE)).unwrap();
+    db.execute_batch("DROP TABLE ops_task_runs").unwrap();
+    let error = check_clean(&db, SCHEMA_VERSION).unwrap_err().to_string();
+    assert!(
+        error.contains("关联") && !error.contains("ops_task_runs"),
+        "{error}"
+    );
+}
+
+#[test]
 fn ops_orphan_without_a_physical_constraint_blocks_backup_import_and_replacement() {
     use crate::storage::{initialize, restore, tests::gate_serial};
     let _serial = gate_serial();

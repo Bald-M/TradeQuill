@@ -214,12 +214,40 @@ fn counts(database: &Connection, version: i64) -> rusqlite::Result<Counts> {
 
 /// Before replacement, the caller holds the exclusive data gate.
 pub(super) fn write_safety_backup(data_dir: &Path) -> Result<PathBuf, String> {
-    write_safety_archive(data_dir, RESTORE_PREFIX)
+    let target = write_safety_archive(data_dir, RESTORE_PREFIX)?;
+    prune_safety_backups(&data_dir.join(SAFETY_BACKUPS), &target);
+    Ok(target)
 }
 
 /// Before migration, the caller holds the workspace's IMMEDIATE transaction.
 pub(super) fn write_upgrade_backup(data_dir: &Path) -> Result<PathBuf, String> {
     write_safety_archive(data_dir, UPGRADE_PREFIX)
+}
+
+/// A snapshot of a database that cannot migrate would also fail restore validation.
+/// Do not let repeated failures rotate out known-good archives. Only discard this
+/// attempt's snapshot after confirming that the original database is intact.
+pub(super) fn finish_upgrade_backup(
+    data_dir: &Path,
+    archive: &Path,
+    previous_version: i64,
+    committed: bool,
+) {
+    if committed {
+        prune_safety_backups(&data_dir.join(SAFETY_BACKUPS), archive);
+        return;
+    }
+    let Ok(db) =
+        Connection::open_with_flags(data_dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return;
+    };
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
+    if matches!(version, Ok(v) if v == previous_version)
+        && check_clean(&db, previous_version).is_ok()
+    {
+        let _ = fs::remove_file(archive);
+    }
 }
 
 fn write_safety_archive(data_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
@@ -235,7 +263,6 @@ fn write_safety_archive(data_dir: &Path, prefix: &str) -> Result<PathBuf, String
         suffix += 1;
     }
     write_archive(&staging.0, &manifest, &target)?;
-    prune_safety_backups(&directory, &target);
     Ok(target)
 }
 
@@ -638,17 +665,24 @@ fn prune_safety_backups(directory: &Path, newest: &Path) {
     };
     let mut backups: Vec<_> = entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            entry.path() != newest
-                && name.ends_with(".tqbackup")
-                && (name.starts_with(RESTORE_PREFIX) || name.starts_with(UPGRADE_PREFIX))
-        })
-        .map(|entry| {
-            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
-            // Same-second names get a "-2" suffix, so longer names are newer on a timestamp tie.
+        .filter_map(|entry| {
+            if entry.path() == newest || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
             let name = entry.file_name();
-            (modified, name.len(), name, entry.path())
+            let stem = name.to_str()?.strip_suffix(".tqbackup")?;
+            let stamp = stem
+                .strip_prefix(RESTORE_PREFIX)
+                .or_else(|| stem.strip_prefix(UPGRADE_PREFIX))?;
+            // Compare the timestamp without the purpose prefix, then the same-second suffix.
+            let time =
+                chrono::NaiveDateTime::parse_from_str(stamp.get(..15)?, "%Y%m%d-%H%M%S").ok()?;
+            let sequence: u32 = match stamp.get(15..)? {
+                "" => 1,
+                rest => rest.strip_prefix('-')?.parse().ok()?,
+            };
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            Some((modified, time, sequence, entry.path()))
         })
         .collect();
     backups.sort_by(|left, right| right.cmp(left));

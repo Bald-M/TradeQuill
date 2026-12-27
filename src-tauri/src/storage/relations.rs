@@ -103,7 +103,11 @@ pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {
 
 pub(super) fn check(database: &Connection, version: i64) -> Result<(), Box<dyn std::error::Error>> {
     let reject_orphans = |sql: &str| -> Result<(), Box<dyn std::error::Error>> {
-        if database.prepare(sql)?.exists([])? {
+        let orphan = database
+            .prepare(sql)
+            .and_then(|mut query| query.exists([]))
+            .map_err(|_| "关联记录检查失败，请确认数据库结构完整后重试。")?;
+        if orphan {
             return Err("数据库存在无效的关联记录。".into());
         }
         Ok(())
