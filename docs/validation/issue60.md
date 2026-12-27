@@ -44,4 +44,4 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-core selectio
 
 ## 尚待人工对账
 
-[Issue #57](https://github.com/Bald-M/TradeQuill/issues/57) 需提供至少两款产品经人工核对的脱敏成本、费率生效期、来源和公式。届时应保留以上回归样例，另加真实基准对应的脱敏用例，分别核对两种利润口径、门禁和压力结果。成本引擎逐项核对由 [#59](https://github.com/Bald-M/TradeQuill/issues/59) 跟踪。合成样例通过不满足 [#60](https://github.com/Bald-M/TradeQuill/issues/60) 的关闭条件。
+仍需按 [#57 人工对账表](issue57.md#真实产品人工对账)核对至少两款真实产品的成本、费率生效期、来源和公式。届时应保留以上回归样例，另加真实基准对应的脱敏用例，分别核对两种利润口径、门禁和压力结果。成本引擎逐项核对由 [#59](https://github.com/Bald-M/TradeQuill/issues/59) 跟踪。合成样例通过不满足 [#60](https://github.com/Bald-M/TradeQuill/issues/60) 的关闭条件。

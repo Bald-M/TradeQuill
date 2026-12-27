@@ -1,6 +1,8 @@
 # Issue #57 美国站 FBA 公开费率与两款成本样例
 
-2026-12-27，Codex 在浏览器中逐页核对了 Seller Central 美国站公开帮助页。本次覆盖两款非服装、非危险品标准件的配送与仓储，另核对超龄费各档。**官方示例可复算，采购、头程报价和经营数据均为虚构，真实产品的人工对账仍未完成。** [#57](https://github.com/Bald-M/TradeQuill/issues/57) 保持开放。
+2026-12-27，Codex 在浏览器中逐页核对了 Seller Central 美国站公开帮助页。本次覆盖两款非服装、非危险品标准件的配送与仓储，另核对超龄费各档。两款样例各有 18 项结果，均与成本引擎和选品计算的复算结果一致。
+
+[#57](https://github.com/Bald-M/TradeQuill/issues/57) 按公开费率和合成样例验收。**采购、头程报价和经营数据均为虚构。** [#59](https://github.com/Bald-M/TradeQuill/issues/59) 保留两款真实产品的[人工对账要求](#真实产品人工对账)。
 
 [测试数据](../../src-tauri/amazon-core/tests/fixtures/cost_golden.json) 中的 `official` 保存官方例题及费率表对照值，`synthetic` 保存两款试算输入和预期结果。参数按编号查 `parameters`，按 `source` 查 `sources`。本次快照为 v1，日期区间均含开始日、不含结束日。以下金额默认以 USD 计。
 
@@ -76,12 +78,30 @@
 
 用 2026-11-25 的选品约束 V1.1 测试微小市场财务门槛（毛利率 ≥ 50%、净利率 ≥ 30%、回款 ≤ 60 天）。手机壳只有工作流口径通过，交人判断。熨斗两种口径的净利率都未达标。这些结论仅用于检查规则。
 
-## 复跑与验收边界
+## 用成本引擎复跑
+
+2026-12-27 在 macOS Apple Silicon 上，以下三组测试分别通过 6 项、28 项和 1 项。第二组含 3 项直接读取本页样例的测试，第三组逐一校验上面的 6 个超龄费例题。依赖已按锁文件安装时，可在仓库根目录离线复跑。
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-core --test cost_golden
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked -p amazon-core --test cost_golden
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked -p amazon-core --test cost
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked -p amazon-core --lib issue57_aged
 ```
 
-2026-12-27 在 macOS Apple Silicon 上 6 项通过。[集成测试](../../src-tauri/amazon-core/tests/cost_golden.rs)用 `ParamSnapshot` 分日期取值，复用核心的单位换算、汇率换算、`sensitivity` 基准净利和 `micro_finance`。配送、头程和仓储等公式只在测试中复算选定行，尚未验证 [#59 成本引擎](https://github.com/Bald-M/TradeQuill/issues/59) 的生产计算。与 [#60 原有合成样例](issue60.md) 分开保留。
+[核对表测试](../../src-tauri/amazon-core/tests/cost_golden.rs)按业务日期取参数，独立复算所列公式。[成本矩阵测试](../../src-tauri/amazon-core/tests/cost/issue57.rs)把同一组原始输入交给 [`cost_matrix`](../../src-tauri/amazon-core/src/cost/mod.rs)，再用 `micro_finance` 核对两种利润口径。两条路径只在断言时使用预期值。月仓储另有两道 7 月例题，超龄费直接调用[仓储模块的计费函数](../../src-tauri/amazon-core/src/cost/storage.rs)。
 
-按[技术方案第 10、11 节](../amazon-ops/技术方案.md#10-验证方式)，仍需物流维护人用至少两款实际产品对照采购利润表、货代原件和卖家后台，逐行记录报价编号、适用时段、公式、核对人、日期及差异原因。原件和真实金额仅留在 `local/`。脱敏后另加可公开复算的用例，再与成本引擎逐项比对。
+10 月 14 日的发货计划使用 Q1 或 Q2，两列都保留原报价的版本和有效期。测试分别取 10 月 14 日的 D1 和 12 月 1 日的 D2，映射到计划日可试算的淡旺季两列。11 月在库用 M2，12 月 1 日出库核对旺季列。测试按两列完整成本明细中的每条引用查回参数，核对来源、录入者和版本。模拟数据不填人工确认人和确认时间。详见[成本矩阵试算说明](issue59.md)。
+
+另在隔离副本中逐项改动 36 个预期值，金额和重量各增加 0.00001，利润率各增加 0.00000001。每次只有对应产品的对照测试失败，并指出被改动的字段。还原后全部通过。
+
+## 真实产品人工对账
+
+[技术方案第 10、11 节](../amazon-ops/技术方案.md#10-验证方式)的 M0 人工核对仍待完成。[#59](https://github.com/Bald-M/TradeQuill/issues/59) 关闭前，物流维护人需对至少两款实际产品逐项核对采购利润表、适用货代报价和卖家后台费率。[#60](https://github.com/Bald-M/TradeQuill/issues/60) 另需用脱敏基准核对选品规则。两项均保留原验收要求。
+
+每款产品在本机按费用逐行记录，至少覆盖头程、关税、到岸、配送、仓储、完整成本及两种口径的利润。下表可复制到 `local/选品数据/` 下的核对表，每项费用单独一行。
+
+| 产品代号 | 费用项与单位 | 原件编号与版本 | 适用期与取值日 | 公式与舍入规则 | 人工值 | 引擎值 | 差额与原因 | 核对人及日期 |
+| -------- | ------------ | -------------- | -------------- | -------------- | ------ | ------ | ---------- | ------------ |
+|          |              |                |                |                |        |        |            |              |
+
+先独立填写人工值，再按同一批次、币种和日期对照引擎明细。逐项解释差异并复跑，保留原始核对记录。报价原件、真实金额和核对人信息仅留在 `local/`。公开仓库只新增脱敏后可独立复算的用例，保留本页的固定样例。

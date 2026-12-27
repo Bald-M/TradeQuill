@@ -1,4 +1,4 @@
-//! #57 的公开对账表，见 docs/validation/issue57.md。这里只复算选定行，#59 再接入成本引擎。
+//! #57 公开核对表的独立复算，见 docs/validation/issue57.md。成本引擎对照见 cost/issue57.rs。
 
 use amazon_core::selection::{
     default_screen_rules, micro_finance, sensitivity, FinanceInput, MarginInput, MarketTier,
