@@ -13,6 +13,7 @@ mod risk;
 mod score;
 mod sensitivity;
 mod sku;
+mod summary;
 
 pub use competition::{
     amazon_retail, concentration, cpc, AmazonRetailInput, AmazonRetailResult, ConcentrationBand,
@@ -28,6 +29,7 @@ pub use score::{
 };
 pub use sensitivity::{sensitivity, SensitivityInput, SensitivityResult, UnitEconomics};
 pub use sku::{sku_screen, LaunchSku, SkuResult};
+pub use summary::{summarize, MetricSummary};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;

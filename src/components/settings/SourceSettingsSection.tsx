@@ -142,8 +142,8 @@ export function SourceSettingsSection() {
               id="source-key-hint"
               className="text-xs leading-5 text-muted-foreground"
             >
-              只存系统钥匙串，保存后不再显示。过渡期内外部 Agent 仍可按
-              sellersprite 技能直连，source_query 上线后移除直连配置。
+              授权只存系统钥匙串，保存后不再显示。source_query
+              仅查询有效缓存，未命中时不会联网或扣费。
             </p>
             <div className="flex flex-wrap gap-2">
               <Button

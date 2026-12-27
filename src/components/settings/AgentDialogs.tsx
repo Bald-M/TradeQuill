@@ -1,4 +1,9 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import {
+  useState,
+  type FormEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Dialog } from "radix-ui";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Button } from "@/components/ui/button";
@@ -23,6 +28,7 @@ function Shell({
   title,
   description,
   children,
+  returnFocus,
   persistent = false,
 }: {
   open: boolean;
@@ -30,6 +36,7 @@ function Shell({
   title: string;
   description: string;
   children: ReactNode;
+  returnFocus?: RefObject<HTMLButtonElement | null>;
   /** Only an explicit button closes it: no Esc, no outside click. */
   persistent?: boolean;
 }) {
@@ -44,6 +51,12 @@ function Shell({
         <Dialog.Overlay className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm" />
         <Dialog.Content
           className={contentClass}
+          onCloseAutoFocus={(event) => {
+            if (returnFocus?.current) {
+              event.preventDefault();
+              returnFocus.current.focus();
+            }
+          }}
           onEscapeKeyDown={persistent ? (e) => e.preventDefault() : undefined}
           onInteractOutside={persistent ? (e) => e.preventDefault() : undefined}
         >
@@ -68,12 +81,12 @@ const permissionOptions: { value: Permission; label: string; hint: string }[] =
     {
       value: "read",
       label: "只读",
-      hint: "只读：查询规则、选品数据和分析结果",
+      hint: "可查选品数据、规则和试算结果。领取任务会锁定 15 分钟，不能续租或提交。",
     },
     {
       value: "read-submit",
       label: "只读 + 提交",
-      hint: "只读 + 提交：另可领任务、提交候选和报告段落（仍需人审批）（相关工具随 #64 上线）",
+      hint: "另可续租、提交候选、采购价和报告，报告异常或推进至待评审。产品去留由人决定。",
     },
   ];
 
@@ -83,11 +96,13 @@ const defaultName = (client: Client, platform: Platform) =>
 export function NewAgentDialog({
   open,
   platform,
+  returnFocus,
   onClose,
   onCreate,
 }: {
   open: boolean;
   platform: Platform;
+  returnFocus?: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   /** Resolves null once created, or an error; the form stays filled on failure. */
   onCreate: (input: NewAgentInput) => Promise<string | null>;
@@ -121,6 +136,7 @@ export function NewAgentDialog({
   return (
     <Shell
       open={open}
+      returnFocus={returnFocus}
       onClose={() => {
         if (busy) return;
         reset();

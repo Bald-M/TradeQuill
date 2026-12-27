@@ -1467,3 +1467,5 @@ mod shortlist_view {
         assert_eq!((checks.len(), checks[0].passed), (1, true));
     }
 }
+
+mod tool_contracts;

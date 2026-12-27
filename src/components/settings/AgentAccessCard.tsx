@@ -116,6 +116,7 @@ export function AgentAccessCard() {
   const [tab, setTab] = useState<Client>("claude-code");
   const [test, setTest] = useState<TestState>({ kind: "idle" });
   const [creating, setCreating] = useState(false);
+  const createTrigger = useRef<HTMLButtonElement>(null);
   const [resetting, setResetting] = useState<AgentRecord | null>(null);
   const [resetError, setResetError] = useState("");
   const [revealed, setRevealed] = useState<{
@@ -367,6 +368,7 @@ export function AgentAccessCard() {
                   已登记的 Agent
                 </h3>
                 <Button
+                  ref={createTrigger}
                   variant="outline"
                   disabled={busy}
                   onClick={() => setCreating(true)}
@@ -596,6 +598,7 @@ export function AgentAccessCard() {
             <NewAgentDialog
               open={creating}
               platform={overview.platform}
+              returnFocus={revealed ? undefined : createTrigger}
               onClose={() => setCreating(false)}
               onCreate={create}
             />

@@ -62,9 +62,9 @@ TradeQuill 支持客户档案、询盘归档与四维组合筛选、报价和样
 
 ### 选品任务与外部 Agent
 
-亚马逊运营侧栏的[任务看板](docs/amazon-ops-storage.md)支持新建、指派、筛选、暂停和重跑任务，查看状态、异常和最近更新。状态变化写入本机审计日志。新任务从「待领取」开始，自动推进、人工评审页面和团队实时同步尚未接入。
+亚马逊运营侧栏的[任务看板](docs/amazon-ops-storage.md)支持新建、指派、筛选、暂停和重跑任务，查看状态、异常和最近更新。状态变化写入本机审计日志。新任务从「待领取」开始，接入的 Agent 可按说明书推进到待评审。人工评审页面和团队实时同步尚未接入。
 
-「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`，目前只提供 `whoami`。同页可保存卖家精灵 MCP 授权并测试连接。详见[Agent 接入](docs/agent-access.md)和 [Windows 与 macOS 验收记录](docs/validation/issue76.md)。
+「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本和提交报告草稿。同页可保存卖家精灵 MCP 授权并测试连接。选品工具当前只查询已有缓存，未命中时不会联网或扣费。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[验收范围](docs/validation/issue64.md)。
 
 ## 开发环境
 
@@ -120,7 +120,7 @@ pnpm exec shadcn add input dialog table
 - `src-tauri/src/storage.rs`：应用目录、SQLite 事务迁移、业务校验和持久化。
 - `src-tauri/src/storage/commerce/`：产品、报价、订单、定点计算与统计。
 - `src-tauri/src/quote_pdf.rs`：从交易快照生成离线中文/英文 PDF。
-- `src-tauri/amazon-ops/`：亚马逊运营的本机存储与审计。
+- `src-tauri/amazon-ops/`：亚马逊运营的本机存储、审计和 Agent 业务工具。
 - `src-tauri/src/lib.rs`：异步桌面命令，磁盘操作在阻塞任务池执行。
 - `.github/workflows/package.yml`：Windows/macOS 安装包矩阵构建与产物上传。
 - `scripts/build-desktop-all.mjs`：触发远端打包、等待结果并下载全部产物。

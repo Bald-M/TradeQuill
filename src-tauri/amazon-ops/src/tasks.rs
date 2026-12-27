@@ -2,7 +2,7 @@
 
 use amazon_core::{ParamKey, ParamSnapshot};
 use chrono::NaiveDate;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,7 +40,7 @@ impl Module {
 }
 
 /// 选品看板的状态列（需求-01 第 4.2 节）。其他模块的状态由各自的需求定义时再扩展。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
     /// 待领取
@@ -82,7 +82,7 @@ impl Stage {
         Self::Finalized,
     ];
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Screening => "screening",
@@ -103,7 +103,7 @@ impl Stage {
     }
 
     /// 允许的下一步。初筛时所有候选都找到 1688 价，可以跳过待补价。
-    fn next(self) -> &'static [Self] {
+    pub(crate) fn next(self) -> &'static [Self] {
         match self {
             Self::Pending => &[Self::Screening],
             Self::Screening => &[Self::Pricing, Self::Shortlisted],
@@ -161,7 +161,7 @@ impl Hold {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ExceptionKind {
     /// 数据源报错
@@ -532,52 +532,62 @@ pub fn create(conn: &mut Connection, actor: &Actor, input: NewTask) -> Result<Ta
 
 /// 在读取时的版本上修改任务并写审计；`apply` 校验并给出修改后的任务。
 fn change(
-    conn: &mut Connection,
+    tx: &Transaction<'_>,
     actor: &Actor,
     id: &str,
     version: i64,
     apply: impl FnOnce(&Task) -> Result<Task, String>,
 ) -> Result<Task, String> {
-    write(conn, |tx| {
-        let before = get(tx, id)?;
-        if before.version != version {
-            expect_current(0)?;
-        }
-        let next = apply(&before)?;
-        if before.module == Module::Selection
-            && before.status != next.status
-            && matches!(next.status, Stage::Reporting | Stage::Reviewing)
+    let before = get(tx, id)?;
+    if before.version != version {
+        expect_current(0)?;
+    }
+    let next = apply(&before)?;
+    if next == before {
+        return Ok(before);
+    }
+    if before.module == Module::Selection
+        && before.status != next.status
+        && matches!(next.status, Stage::Reporting | Stage::Reviewing)
+    {
+        crate::shortlist::require_p2_review(tx, id)?;
+    }
+    if matches!(actor, Actor::Human(_))
+        && before.module == Module::Selection
+        && (next.agent != before.agent || next.hold.is_some() || next.status == Stage::Pending)
+    {
+        // 解除暂停、改回原指派后，旧 Agent 也不能凭此前的运行编号继续写入。
+        for run in list_runs(tx, id)?
+            .into_iter()
+            .filter(|r| r.outcome == "running")
         {
-            crate::shortlist::require_p2_review(tx, id)?;
+            end_run(tx, &run, actor, Some("看板操作已结束本次领取"))?;
         }
-        if next == before {
-            return Ok(before);
-        }
-        let changed = tx
-            .execute(
-                "UPDATE ops_tasks SET status = ?3, hold = ?4, hold_reason = ?5, hold_note = ?6,
+    }
+    let changed = tx
+        .execute(
+            "UPDATE ops_tasks SET status = ?3, hold = ?4, hold_reason = ?5, hold_note = ?6,
                     assignee = ?7, agent = ?8,
                     version = version + 1, updated_by = ?9, updated_at = ?10
                  WHERE id = ?1 AND version = ?2 AND deleted = 0",
-                params![
-                    id,
-                    version,
-                    next.status.as_str(),
-                    next.hold.map(Hold::as_str),
-                    next.exception.map(ExceptionKind::as_str),
-                    next.hold_note,
-                    next.assignee,
-                    next.agent,
-                    actor.to_string(),
-                    now()
-                ],
-            )
-            .map_err(db_error)?;
-        expect_current(changed)?;
-        let after = get(tx, id)?;
-        audit::updated(tx, actor, ("ops_tasks", id, after.version), &before, &after)?;
-        Ok(after)
-    })
+            params![
+                id,
+                version,
+                next.status.as_str(),
+                next.hold.map(Hold::as_str),
+                next.exception.map(ExceptionKind::as_str),
+                next.hold_note,
+                next.assignee,
+                next.agent,
+                actor.to_string(),
+                now()
+            ],
+        )
+        .map_err(db_error)?;
+    expect_current(changed)?;
+    let after = get(tx, id)?;
+    audit::updated(tx, actor, ("ops_tasks", id, after.version), &before, &after)?;
+    Ok(after)
 }
 
 fn released(task: &Task) -> Task {
@@ -605,49 +615,51 @@ fn require_running(task: &Task, action: &str) -> Result<(), String> {
 pub fn act(conn: &mut Connection, actor: &Actor, input: TaskAction) -> Result<Task, String> {
     actor.require_human("修改任务")?;
     let action = input.action;
-    change(conn, actor, &input.id, input.version, |task| match action {
-        Action::Assign { assignee, agent } => Ok(Task {
-            assignee: optional_name(assignee),
-            agent: optional_name(agent),
-            ..task.clone()
-        }),
-        Action::Pause => {
-            require_running(task, "暂停")?;
-            Ok(Task {
-                hold: Some(Hold::Paused),
+    write(conn, |tx| {
+        change(tx, actor, &input.id, input.version, |task| match action {
+            Action::Assign { assignee, agent } => Ok(Task {
+                assignee: optional_name(assignee),
+                agent: optional_name(agent),
                 ..task.clone()
-            })
-        }
-        Action::Resume if task.hold == Some(Hold::Paused) => Ok(released(task)),
-        Action::Resume => Err("只有已暂停的任务可以继续。".into()),
-        Action::Cancel => {
-            if !task.status.before_decision() {
-                return Err("任务已有评审结论，不能取消；需要放弃请在评审中改为砍。".into());
+            }),
+            Action::Pause => {
+                require_running(task, "暂停")?;
+                Ok(Task {
+                    hold: Some(Hold::Paused),
+                    ..task.clone()
+                })
             }
-            if task.hold == Some(Hold::Cancelled) {
-                return Err("任务已取消。".into());
+            Action::Resume if task.hold == Some(Hold::Paused) => Ok(released(task)),
+            Action::Resume => Err("只有已暂停的任务可以继续。".into()),
+            Action::Cancel => {
+                if !task.status.before_decision() {
+                    return Err("任务已有评审结论，不能取消；需要放弃请在评审中改为砍。".into());
+                }
+                if task.hold == Some(Hold::Cancelled) {
+                    return Err("任务已取消。".into());
+                }
+                Ok(Task {
+                    hold: Some(Hold::Cancelled),
+                    exception: None,
+                    hold_note: None,
+                    ..task.clone()
+                })
             }
-            Ok(Task {
-                hold: Some(Hold::Cancelled),
-                exception: None,
-                hold_note: None,
-                ..task.clone()
-            })
-        }
-        Action::Rerun => {
-            if !task.status.before_decision() {
-                return Err("任务已有评审结论，不能重跑；需要重新筛选请新建任务。".into());
+            Action::Rerun => {
+                if !task.status.before_decision() {
+                    return Err("任务已有评审结论，不能重跑；需要重新筛选请新建任务。".into());
+                }
+                if task.status == Stage::Pending && task.hold.is_none() {
+                    return Err("任务还在待领取，无需重跑。".into());
+                }
+                Ok(Task {
+                    status: Stage::Pending,
+                    ..released(task)
+                })
             }
-            if task.status == Stage::Pending && task.hold.is_none() {
-                return Err("任务还在待领取，无需重跑。".into());
-            }
-            Ok(Task {
-                status: Stage::Pending,
-                ..released(task)
-            })
-        }
-        Action::ResolveException if task.hold == Some(Hold::Exception) => Ok(released(task)),
-        Action::ResolveException => Err("该任务没有待处理的异常。".into()),
+            Action::ResolveException if task.hold == Some(Hold::Exception) => Ok(released(task)),
+            Action::ResolveException => Err("该任务没有待处理的异常。".into()),
+        })
     })
 }
 
@@ -659,10 +671,20 @@ pub fn advance(
     version: i64,
     to: Stage,
 ) -> Result<Task, String> {
+    write(conn, |tx| advance_in(tx, actor, id, version, to))
+}
+
+pub(crate) fn advance_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    id: &str,
+    version: i64,
+    to: Stage,
+) -> Result<Task, String> {
     if to.decided_by_human() {
         actor.require_human("评审结论、排雷和定款")?;
     }
-    change(conn, actor, id, version, |task| {
+    change(tx, actor, id, version, |task| {
         require_running(task, "推进")?;
         if !task.status.next().contains(&to) {
             return Err("任务不能从当前状态直接进入该状态。".into());
@@ -683,7 +705,20 @@ pub fn report_exception(
     kind: ExceptionKind,
     note: Option<String>,
 ) -> Result<Task, String> {
-    change(conn, actor, id, version, |task| {
+    write(conn, |tx| {
+        report_exception_in(tx, actor, id, version, kind, note)
+    })
+}
+
+pub(crate) fn report_exception_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    id: &str,
+    version: i64,
+    kind: ExceptionKind,
+    note: Option<String>,
+) -> Result<Task, String> {
+    change(tx, actor, id, version, |task| {
         require_running(task, "报告异常")?;
         Ok(Task {
             hold: Some(Hold::Exception),
@@ -694,7 +729,7 @@ pub fn report_exception(
     })
 }
 
-fn get_run(conn: &Connection, id: &str) -> Result<TaskRun, String> {
+pub(crate) fn get_run(conn: &Connection, id: &str) -> Result<TaskRun, String> {
     conn.query_row(
         &format!("SELECT {RUN_COLUMNS} FROM ops_task_runs WHERE id = ?1 AND deleted = 0"),
         [id],
@@ -716,20 +751,26 @@ pub fn list_runs(conn: &Connection, task_id: &str) -> Result<Vec<TaskRun>, Strin
     rows.collect::<Result<_, _>>().map_err(db_error)
 }
 
-/// 领取互斥与租约由 #71 在服务器上实现，这里只记录一次运行。
+/// 仅记录一次运行。本机领取由工具层串行化，团队租约由 #71 仲裁。
 pub fn start_run(conn: &mut Connection, actor: &Actor, task_id: &str) -> Result<TaskRun, String> {
+    write(conn, |tx| start_run_in(tx, actor, task_id))
+}
+
+pub(crate) fn start_run_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    task_id: &str,
+) -> Result<TaskRun, String> {
     let id = new_id();
-    write(conn, |tx| {
-        tx.execute(
-            "INSERT INTO ops_task_runs
+    tx.execute(
+        "INSERT INTO ops_task_runs
                 (id, task_id, runner, started_at, outcome, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, 'running', ?3, ?4)",
-            params![id, task_id, actor.to_string(), now()],
-        )
-        .map_err(db_error)?;
-        audit::created(tx, actor, "ops_task_runs", &id, 1)?;
-        get_run(tx, &id)
-    })
+        params![id, task_id, actor.to_string(), now()],
+    )
+    .map_err(db_error)?;
+    audit::created(tx, actor, "ops_task_runs", &id, 1)?;
+    get_run(tx, &id)
 }
 
 /// 结束一次运行；`error` 有值表示失败。消耗次数按本次运行期间的证据由调用方汇总。
@@ -740,28 +781,51 @@ pub fn finish_run(
     quota_used: u32,
     error: Option<String>,
 ) -> Result<TaskRun, String> {
-    write(conn, |tx| {
-        let before = get_run(tx, id)?;
-        let changed = tx
-            .execute(
-                "UPDATE ops_task_runs SET ended_at = ?2, quota_used = ?3, error = ?4,
+    write(conn, |tx| finish_run_in(tx, actor, id, quota_used, error))
+}
+
+fn finish_run_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    id: &str,
+    quota_used: u32,
+    error: Option<String>,
+) -> Result<TaskRun, String> {
+    let before = get_run(tx, id)?;
+    let changed = tx
+        .execute(
+            "UPDATE ops_task_runs SET ended_at = ?2, quota_used = ?3, error = ?4,
                     outcome = CASE WHEN ?4 IS NULL THEN 'succeeded' ELSE 'failed' END,
                     version = version + 1, updated_by = ?5, updated_at = ?2
                  WHERE id = ?1 AND outcome = 'running' AND deleted = 0",
-                params![id, now(), quota_used, error, actor.to_string()],
-            )
-            .map_err(db_error)?;
-        if changed == 0 {
-            return Err("该运行已经结束。".into());
-        }
-        let after = get_run(tx, id)?;
-        audit::updated(
-            tx,
-            actor,
-            ("ops_task_runs", id, after.version),
-            &before,
-            &after,
-        )?;
-        Ok(after)
-    })
+            params![id, now(), quota_used, error, actor.to_string()],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Err("该运行已经结束。".into());
+    }
+    let after = get_run(tx, id)?;
+    audit::updated(
+        tx,
+        actor,
+        ("ops_task_runs", id, after.version),
+        &before,
+        &after,
+    )?;
+    Ok(after)
+}
+
+/// 用本次运行的账本结算，不接受 Agent 自报次数。
+pub(crate) fn end_run(
+    tx: &Transaction<'_>,
+    run: &TaskRun,
+    actor: &Actor,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let used: u32 = tx.query_row(
+        "SELECT coalesce(sum(quota_used),0) FROM ops_usage
+         WHERE deleted = 0 AND task_id = ?1 AND used_by = ?2 AND julianday(updated_at) >= julianday(?3)",
+        params![run.task_id, run.runner, run.started_at], |r| r.get(0)).map_err(db_error)?;
+    finish_run_in(tx, actor, &run.id, used, error.map(str::to_owned))?;
+    Ok(())
 }

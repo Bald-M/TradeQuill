@@ -301,7 +301,7 @@ pub struct CalculationRecord {
     pub calculated_at: String,
 }
 
-fn reference(param: &ParamRef) -> Value {
+pub(crate) fn reference(param: &ParamRef) -> Value {
     json!({
         "id": param.id,
         "version": param.version,
@@ -312,9 +312,37 @@ fn reference(param: &ParamRef) -> Value {
     })
 }
 
+pub(crate) fn lines(breakdown: &amazon_core::Breakdown) -> Vec<Value> {
+    breakdown
+        .lines
+        .iter()
+        .map(|line| {
+            json!({
+                "item": line.item,
+                "value": line.value.to_string(),
+                "unit": line.unit,
+                "params": line.params.iter().map(reference).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
 /// 保存平台计算的输入、参数版本、输出和明细。引用的参数版本必须是该参数的最新版本、已生效且覆盖计算日期。
 pub fn record_calculation<T: Serialize>(
     conn: &mut Connection,
+    actor: &Actor,
+    task_id: Option<String>,
+    kind: &str,
+    input: &impl Serialize,
+    calculation: &Calculation<T>,
+) -> Result<String, String> {
+    write(conn, |tx| {
+        record_calculation_in(tx, actor, task_id, kind, input, calculation)
+    })
+}
+
+pub(crate) fn record_calculation_in<T: Serialize>(
+    tx: &Transaction<'_>,
     actor: &Actor,
     task_id: Option<String>,
     kind: &str,
@@ -329,61 +357,47 @@ pub fn record_calculation<T: Serialize>(
         .flat_map(|line| &line.params)
         .map(|param| ((param.id.as_str(), param.version), param))
         .collect();
-    let lines: Vec<Value> = breakdown
-        .lines
-        .iter()
-        .map(|line| {
-            json!({
-                "item": line.item,
-                "value": line.value.to_string(),
-                "unit": line.unit,
-                "params": line.params.iter().map(reference).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    write(conn, |tx| {
-        for (param_id, version) in refs.keys() {
-            let found: bool = tx
-                .query_row(
-                    // 与 ParamSnapshot::resolve 一致：只认每个参数的最新版本。之后被作废或
-                    // 替换的旧版本仍标为 active，不能再进入新的计算记录。
-                    "SELECT EXISTS (SELECT 1 FROM ops_params p
+    for (param_id, version) in refs.keys() {
+        let found: bool = tx
+            .query_row(
+                // 与 ParamSnapshot::resolve 一致：只认每个参数的最新版本。之后被作废或
+                // 替换的旧版本仍标为 active，不能再进入新的计算记录。
+                "SELECT EXISTS (SELECT 1 FROM ops_params p
                         WHERE id = ?1 AND version = ?2 AND deleted = 0 AND status = 'active'
                           AND effective_from <= ?3 AND (effective_to IS NULL OR ?3 < effective_to)
                           AND version = (SELECT max(version) FROM ops_params
                                          WHERE id = p.id AND deleted = 0))",
-                    params![param_id, version, breakdown.as_of.to_string()],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
-            if !found {
-                return Err(format!(
+                params![param_id, version, breakdown.as_of.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if !found {
+            return Err(format!(
                     "计算引用的参数 {param_id} 第 {version} 版不在参数表里、在计算日期未生效或已被新版本取代，请重新计算。"
                 ));
-            }
         }
-        tx.execute(
-            "INSERT INTO ops_calculations
+    }
+    tx.execute(
+        "INSERT INTO ops_calculations
                 (id, task_id, kind, input, as_of, param_refs, output, breakdown,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                id,
-                task_id,
-                required(kind, "计算类型")?,
-                serde_json::to_string(input).map_err(json_error)?,
-                breakdown.as_of.to_string(),
-                Value::from_iter(refs.values().map(|param| reference(param))).to_string(),
-                serde_json::to_string(&calculation.result).map_err(json_error)?,
-                Value::from(lines).to_string(),
-                actor.to_string(),
-                now()
-            ],
-        )
-        .map_err(db_error)?;
-        audit::created(tx, actor, "ops_calculations", &id, 1)?;
-        Ok(id.clone())
-    })
+        params![
+            id,
+            task_id,
+            required(kind, "计算类型")?,
+            serde_json::to_string(input).map_err(json_error)?,
+            breakdown.as_of.to_string(),
+            Value::from_iter(refs.values().map(|param| reference(param))).to_string(),
+            serde_json::to_string(&calculation.result).map_err(json_error)?,
+            Value::from(lines(breakdown)).to_string(),
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(tx, actor, "ops_calculations", &id, 1)?;
+    Ok(id)
 }
 
 pub fn get_calculation(conn: &Connection, id: &str) -> Result<CalculationRecord, String> {

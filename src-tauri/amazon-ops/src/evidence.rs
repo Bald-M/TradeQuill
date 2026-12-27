@@ -46,45 +46,51 @@ pub struct Evidence {
 
 /// 保存一次真实调用的证据，并在同一事务里记账。
 pub fn record(conn: &mut Connection, actor: &Actor, input: NewEvidence) -> Result<String, String> {
+    write(conn, |tx| record_in(tx, actor, input))
+}
+
+pub(crate) fn record_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewEvidence,
+) -> Result<String, String> {
     let id = new_id();
     let at = now();
     let hash = format!("{:x}", Sha256::digest(input.response.as_bytes()));
-    write(conn, |tx| {
-        tx.execute(
-            "INSERT INTO ops_evidence
+    tx.execute(
+        "INSERT INTO ops_evidence
                 (id, task_id, source, tool, arguments, response, response_hash, fetched_at,
                  device, requested_by, quota_used, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?10, ?8)",
-            params![
-                id,
-                input.task_id,
-                required(&input.source, "数据源")?,
-                required(&input.tool, "工具名")?,
-                input.arguments.to_string(),
-                input.response,
-                hash,
-                at,
-                required(&input.device, "电脑")?,
-                actor.to_string(),
-                input.quota_used
-            ],
-        )
-        .map_err(db_error)?;
-        audit::created(tx, actor, "ops_evidence", &id, 1)?;
-        insert_usage(
-            tx,
-            actor,
-            NewUsage {
-                task_id: input.task_id,
-                evidence_id: Some(id.clone()),
-                source: input.source,
-                tool: input.tool,
-                quota_used: input.quota_used,
-                cached: false,
-            },
-        )?;
-        Ok(id.clone())
-    })
+        params![
+            id,
+            input.task_id,
+            required(&input.source, "数据源")?,
+            required(&input.tool, "工具名")?,
+            input.arguments.to_string(),
+            input.response,
+            hash,
+            at,
+            required(&input.device, "电脑")?,
+            actor.to_string(),
+            input.quota_used
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(tx, actor, "ops_evidence", &id, 1)?;
+    insert_usage(
+        tx,
+        actor,
+        NewUsage {
+            task_id: input.task_id,
+            evidence_id: Some(id.clone()),
+            source: input.source,
+            tool: input.tool,
+            quota_used: input.quota_used,
+            cached: false,
+        },
+    )?;
+    Ok(id.clone())
 }
 
 pub fn record_usage(
@@ -95,7 +101,11 @@ pub fn record_usage(
     write(conn, |tx| insert_usage(tx, actor, input))
 }
 
-fn insert_usage(tx: &Transaction<'_>, actor: &Actor, input: NewUsage) -> Result<String, String> {
+pub(crate) fn insert_usage(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewUsage,
+) -> Result<String, String> {
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_usage
