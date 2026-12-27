@@ -6,6 +6,8 @@
 
 [#48](https://github.com/Bald-M/TradeQuill/issues/48) 仍需在售商品和实测通过的连接，[#49](https://github.com/Bald-M/TradeQuill/issues/49) 和 [#50](https://github.com/Bald-M/TradeQuill/issues/50) 各自还需订单、报表证据。三单保留 `needs-info`。[#73](https://github.com/Bald-M/TradeQuill/issues/73) 复用同一连接，不额外接入。竞品价格归 [#72](https://github.com/Bald-M/TradeQuill/issues/72)。
 
+**当前不启动同步。** 没有获准的生产查询窗口、同步频率或本地保留期限。下文的 7 天窗口和 15 或 60 分钟间隔仅为抽样与测算假设。即使调研单关闭，也要等主用户完成私有应用自授权，按[连接步骤](#获授权后怎样验收)验证本机授权，再逐项核对真实样本。
+
 ## 准入与请求范围
 
 只评估本组织自用的私有卖家应用。美国站 `ATVPDKIKX0DER` 走北美端点 `sellingpartnerapi-na.amazon.com`，下表按[站点表][store]、[区域角色映射][roles]和[官方模型][models]核对。速率为默认每秒请求数，斜线后为突发容量。实测记录可见的 `x-amzn-RateLimit-Limit`，缺失时标未知，该响应头也不涵盖全部[限额][limits]。
@@ -26,7 +28,7 @@
 
 1. 具备测试条件后，由[专业卖家主用户][private]确认自用身份，注册 Solution Provider Portal，接受适用政策、提交安全问卷并核对获批角色。记录日期和角色或拒绝原因。[AUP][aup] §3.5 规定会删除 90 天无成功调用的密钥，避免提前申请闲置密钥。
 2. 主用户创建私有应用，可在草稿状态[自授权][self]。[接入指南][onboarding]将私有应用限于本组织，每个应用最多 10 个自授权。每个获授权账号生成刷新令牌，新增角色后重新自授权。私有流程不要求为其他卖家架设回调服务。若要对外分发同一应用身份或需远端服务，先单独决策。
-3. 另行确认本机录入方式后，应用密钥与刷新令牌只进系统钥匙串，访问令牌仅驻内存。本机向 [LWA][lwa] 发送 `POST https://api.amazon.com/auth/o2/token` 换取访问令牌，按返回有效期刷新（通常 1 小时）。不把共享密钥打进安装包，不经聊天、文件、日志、同步目录或前端存储传递。分别验证 Windows 和 macOS 的换取、刷新、重启和失效处理。
+3. 另行确认本机录入方式后，应用密钥与刷新令牌只进系统钥匙串，访问令牌仅驻内存。本机向 [LWA][lwa] 发送 `POST https://api.amazon.com/auth/o2/token` 换取访问令牌，按返回有效期刷新（通常 1 小时）。不把共享密钥打进安装包，不经聊天、文件、日志、同步目录或前端存储传递。项目已有 [Windows 和 macOS 系统凭据存储依赖](../../src-tauri/Cargo.toml)及[凭据读写和删除接口](../../src-tauri/src/ai.rs)，仍须分别验证 SP-API 的换取、刷新、重启和失效处理。
 4. [DPP][dpp] §1.4.2 要求程序凭据静态加密、限权访问、至少每 12 个月轮换，怀疑泄露时立即轮换。LWA 应用密钥按[更短的 180 天周期][rotate]轮换，手动生成新密钥 7 天后旧密钥失效，所有获准设备应及时切换。
 5. [接入指南][onboarding]把年度续权写在公开应用流程下。[通用错误指南][errors]提到 365 天，[授权 FAQ][faq]另述超过 365 天未续权且无调用的清理条件。私有自授权页仅称长期有效，暂不推定私有刷新令牌的固定到期日，按账号提示核验。重新生成令牌不会自动使旧令牌失效。由主用户在 [Manage Authorizations 的 Self-Authorizations][revoke] 显式撤权，另测旧授权停用和本机清理。
 
@@ -51,10 +53,15 @@
 
 ### 容易误读的字段
 
+2026-12-27 通过公开搜索索引核对了 Amazon 的[刊登指南][stock]、[订单排错说明][order-errors]和[报表排错说明][report-errors]。随后直接请求这三页均返回 HTTP 403，已停止访问。下文订单金额另按可直接下载的官方模型复算。
+
 - **时间。** 截至 2026-12-27，示例订单的创建日期（2024-12-25）和报告起点（2021-06-11）均已超出各自的两年窗口。复测时改用获准且有记录的近期时段。刊登的 `lastUpdatedDate` 不能代表每个报价的更新时间，具体来源时间缺失时只记录观察时间。
 - **库存与状态。** [刊登指南][stock]举例，卖家提交 1 件后售出，`attributes.fulfillment_availability` 仍为 1，`fulfillmentAvailability` 已为 0。自配送核对后者的渠道和数量。能搜到（`DISCOVERABLE`）和可购买（`BUYABLE`）分别记录，缺货、过期、缺报价、受限都可能导致不可购买。FBA 另读 `inventoryDetails.fulfillableQuantity`，不用 `totalQuantity` 代替。
 - **订单隐私。** [美国站字段表][pii]把礼品留言和定制链接列为受限信息，无受限角色时预期不返回。公开 `searchOrders` 示例的首行同时有 `fulfillment.packing.giftOption.giftMessage` 和 `product.customization.customizedUrl`。[新版订单模型][orders]的 `getOrder` 第 3 个静态成功示例还含汽车业务专用的 `paymentApplication.applicants`。它们不能证明最小权限查询会收到这些字段，但说明只排除 `BUYER`、`RECIPIENT` 两个数据集不足以代替响应白名单。
-- **金额与退款。** 美站订单示例两行 `proceedsTotal` 分别为 100.00 和 49.99 USD。两行合计比订单总额少 5.00 USD，差额是订单级 `DELIVERY_TIP`，不分摊到商品。折扣金额核对 `proceeds.breakdowns` 的 `DISCOUNT`，促销 ID 不能给出金额。[报告 schema][schema] 的 `SalesByDate` 有 `unitsRefunded`，`SalesByAsin` 未定义该字段。日期汇总无法还原逐单退款，也不能把缺失的 SKU 退款数填成零。
+- **金额。** [美站订单示例][orders]首行 `product.price.unitPrice` 为 49.99 USD，2 件的 `ITEM` 为 99.98 USD，另列税 0.02 USD。加上第二行的 49.99 USD 和订单级 `DELIVERY_TIP` 5.00 USD，合计 154.99 USD。对照旧版 `ItemPrice` 时按[订单排错说明][order-errors]核对整行 `ITEM`，税未单列时可能已含在内。不能再乘一次数量或重复加税。小费不分摊到商品。
+- **折扣与退款。** 折扣金额核对 `proceeds.breakdowns` 的 `DISCOUNT`，促销 ID 不能给出金额。[报告 schema][schema] 的 `SalesByDate` 有 `unitsRefunded`，`SalesByAsin` 未定义该字段。日期汇总无法还原逐单退款，也不能把缺失的 SKU 退款数填成零。
+- **缺货与下架。** [刊登指南][stock]说明，零库存商品可同时出现在活跃和非活跃刊登报告中。关闭刊登会使其不可购买，删除才会将其从卖家库存中移除。指南给出的库存数据时效目标为 3 小时，也提示同一卖家后续请求可能读到 1–6 小时前的数据。两个清单不能直接相加，单次缺行也不足以确认删除。
+- **空报告与重试。** [报表排错说明][report-errors]区分 `DONE` 空文档、`CANCELLED` 和 `FATAL`。前者已生成但没有行，先核对站点与期间。取消状态不附原因，需另查是否主动取消。生成失败时核对报告类型、参数和请求间隔。同一卖家的同一报告类型跨应用计算请求间隔，重新创建也算一次请求。先核对已有任务再决定是否重试。
 
 ## 获授权后怎样验收
 
@@ -133,3 +140,5 @@
 [sandbox]: https://developer-docs.amazon/sp-api/docs/fba-inventory-api-v1-dynamic-sandbox-guide
 [pii]: https://developer-docs.amazon/sp-api/docs/access-orders-pii
 [reportlife]: https://developer-docs.amazon/sp-api/docs/report-type-values
+[order-errors]: https://developer-docs.amazon/sp-api/docs/troubleshoot-orders-api
+[report-errors]: https://developer-docs.amazon/sp-api/docs/troubleshoot-reports-api

@@ -1,4 +1,4 @@
-//! #59 公开算例和合成参数。真实报价、采购及后台费率的人工核对由 #57 跟踪。
+//! #59 公开算例和合成参数。#57 的模拟报价没有经过真实采购与货代对账。
 use amazon_core::cost::*;
 use amazon_core::{
     CoreError, Currency, Dimensions, Length, Money, ParamKey, ParamRecord, ParamSnapshot,
@@ -45,7 +45,7 @@ fn entry(table: &str, key: &str, value: Value) -> ParamRecord {
         source: ParamSource {
             document: Some("公开算例与脱敏试算".into()),
             entered_by: "test".into(),
-            confirmed_by: Some("test".into()),
+            confirmed_by: None,
             confirmed_at: None,
         },
     }

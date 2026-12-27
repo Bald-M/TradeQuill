@@ -8,7 +8,7 @@
 
 本机工具层见 [Issue #64 选品、成本、数据分析与任务说明书](validation/issue64.md)。使用 Claude Code 和合成缓存跑通初筛到待评审，#63 在线代理和 Windows 桌面交互尚未验证。
 
-核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)和 [Issue #60 选品规则合成样例](validation/issue60.md)。#57 的真实产品和货代报价仍待人工对账。
+核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)和 [Issue #60 选品规则合成样例](validation/issue60.md)。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
 
 ## 已通过
 
