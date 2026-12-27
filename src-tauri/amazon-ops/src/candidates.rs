@@ -1,6 +1,6 @@
 //! 候选产品与指标值。
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -75,26 +75,75 @@ fn metric_row(r: &Row<'_>) -> rusqlite::Result<Metric> {
 }
 
 pub fn create(conn: &mut Connection, actor: &Actor, input: NewCandidate) -> Result<String, String> {
+    write(conn, |tx| create_in(tx, actor, input))
+}
+
+pub(crate) fn create_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewCandidate,
+) -> Result<String, String> {
     let id = new_id();
-    write(conn, |tx| {
-        tx.execute(
-            "INSERT INTO ops_candidates
+    tx.execute(
+        "INSERT INTO ops_candidates
                 (id, task_id, marketplace, asin, title, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                id,
-                input.task_id,
-                required(&input.marketplace, "站点")?,
-                required(&input.asin, "ASIN")?,
-                required(&input.title, "品名")?,
-                actor.to_string(),
-                now()
-            ],
+        params![
+            id,
+            input.task_id,
+            required(&input.marketplace, "站点")?,
+            required(&input.asin, "ASIN")?,
+            required(&input.title, "品名")?,
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(tx, actor, "ops_candidates", &id, 1)?;
+    Ok(id)
+}
+
+/// 按同一任务、站点和 ASIN 刷新商品。不因相同内容重试而增加版本或审计记录。
+pub(crate) fn upsert_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewCandidate,
+) -> Result<String, String> {
+    let current = tx
+        .query_row(
+            "SELECT id, title, version FROM ops_candidates
+         WHERE task_id=?1 AND marketplace=?2 AND asin=?3 AND deleted=0",
+            params![input.task_id, input.marketplace, input.asin],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
         )
+        .optional()
         .map_err(db_error)?;
-        audit::created(tx, actor, "ops_candidates", &id, 1)?;
-        Ok(id.clone())
-    })
+    let Some((id, before, version)) = current else {
+        return create_in(tx, actor, input);
+    };
+    let title = required(&input.title, "品名")?;
+    if before != title {
+        let changed = tx.execute(
+            "UPDATE ops_candidates SET title=?1, updated_by=?2, updated_at=?3, version=version+1
+             WHERE id=?4 AND version=?5 AND deleted=0",
+            params![title, actor.to_string(), now(), id, version],
+        ).map_err(db_error)?;
+        crate::expect_current(changed)?;
+        audit::updated(
+            tx,
+            actor,
+            ("ops_candidates", &id, version + 1),
+            &serde_json::json!({"title": before}),
+            &serde_json::json!({"title":title}),
+        )?;
+    }
+    Ok(id)
 }
 
 pub fn list(conn: &Connection, task_id: &str) -> Result<Vec<Candidate>, String> {
@@ -146,27 +195,49 @@ pub fn set_metric(
     actor: &Actor,
     input: MetricInput,
 ) -> Result<Metric, String> {
+    write(conn, |tx| set_metric_in(tx, actor, input))
+}
+
+pub(crate) fn metric(
+    conn: &Connection,
+    candidate_id: &str,
+    name: &str,
+) -> Result<Option<Metric>, String> {
+    conn.query_row(
+        &format!(
+            "SELECT {METRIC_COLUMNS} FROM ops_metrics
+             WHERE candidate_id = ?1 AND name = ?2 AND deleted = 0"
+        ),
+        params![candidate_id, name],
+        metric_row,
+    )
+    .optional()
+    .map_err(db_error)
+}
+
+pub(crate) fn set_metric_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: MetricInput,
+) -> Result<Metric, String> {
     let name = required(&input.name, "指标名")?;
     let (evidence_id, calculation_id) = match &input.provenance {
         Provenance::Evidence(id) => (Some(id), None),
         Provenance::Calculation(id) => (None, Some(id)),
     };
-    write(conn, |tx| {
-        let read = || {
-            tx.query_row(
-                &format!(
-                    "SELECT {METRIC_COLUMNS} FROM ops_metrics
-                     WHERE candidate_id = ?1 AND name = ?2 AND deleted = 0"
-                ),
-                params![input.candidate_id, name],
-                metric_row,
-            )
-            .optional()
-            .map_err(db_error)
-        };
-        let before = read()?;
-        tx.execute(
-            "INSERT INTO ops_metrics
+    let read = || metric(tx, &input.candidate_id, &name);
+    let before = read()?;
+    if let Some(current) = &before {
+        if current.value == input.value.to_string()
+            && current.unit == input.unit.trim()
+            && current.evidence_id.as_ref() == evidence_id
+            && current.calculation_id.as_ref() == calculation_id
+        {
+            return Ok(current.clone());
+        }
+    }
+    tx.execute(
+        "INSERT INTO ops_metrics
                 (id, candidate_id, name, value, unit, evidence_id, calculation_id,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -175,27 +246,26 @@ pub fn set_metric(
                 evidence_id = excluded.evidence_id, calculation_id = excluded.calculation_id,
                 version = version + 1, updated_by = excluded.updated_by,
                 updated_at = excluded.updated_at, deleted = 0",
-            params![
-                new_id(),
-                input.candidate_id,
-                name,
-                input.value.to_string(),
-                input.unit.trim(),
-                evidence_id,
-                calculation_id,
-                actor.to_string(),
-                now()
-            ],
-        )
-        .map_err(db_error)?;
-        let after = read()?.ok_or("运营数据操作失败，请重试。")?;
-        match before {
-            None => audit::created(tx, actor, "ops_metrics", &after.id, after.version)?,
-            Some(before) => {
-                let entity = ("ops_metrics", after.id.as_str(), after.version);
-                audit::updated(tx, actor, entity, &before, &after)?;
-            }
+        params![
+            new_id(),
+            input.candidate_id,
+            name,
+            input.value.to_string(),
+            input.unit.trim(),
+            evidence_id,
+            calculation_id,
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    let after = read()?.ok_or("运营数据操作失败，请重试。")?;
+    match before {
+        None => audit::created(tx, actor, "ops_metrics", &after.id, after.version)?,
+        Some(before) => {
+            let entity = ("ops_metrics", after.id.as_str(), after.version);
+            audit::updated(tx, actor, entity, &before, &after)?;
         }
-        Ok(after)
-    })
+    }
+    Ok(after)
 }

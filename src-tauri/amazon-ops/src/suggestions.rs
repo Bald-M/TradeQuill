@@ -1,6 +1,6 @@
 //! 待处理建议：Agent 或平台提出，只能由人决定。回看结果由 #72 写入。
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -120,11 +120,20 @@ pub fn create(
     actor: &Actor,
     input: NewSuggestion,
 ) -> Result<Suggestion, String> {
+    write(conn, |tx| insert(tx, actor, input))
+}
+
+/// 在调用方的事务里新建一条待处理建议。
+pub(crate) fn insert(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewSuggestion,
+) -> Result<Suggestion, String> {
     if input.basis.evidence.is_empty() && input.basis.calculations.is_empty() {
         return Err("建议必须引用证据或计算记录。".into());
     }
     let id = new_id();
-    write(conn, |tx| {
+    {
         for (table, ids) in [
             ("ops_evidence", &input.basis.evidence),
             ("ops_calculations", &input.basis.calculations),
@@ -161,7 +170,7 @@ pub fn create(
         .map_err(db_error)?;
         audit::created(tx, actor, "ops_suggestions", &id, 1)?;
         get(tx, &id)
-    })
+    }
 }
 
 /// 采纳、修改后采纳或驳回，必须由人写明理由；已决定的不能再改。

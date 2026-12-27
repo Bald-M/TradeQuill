@@ -12,6 +12,7 @@ pub mod evidence;
 pub mod params;
 pub mod suggestions;
 pub mod tasks;
+pub mod tools;
 
 use std::fmt;
 

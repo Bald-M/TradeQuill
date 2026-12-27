@@ -62,9 +62,9 @@ Full live Brave lead conversion, selected service failure and offline scenarios,
 
 ### Selection tasks and external agents
 
-The Amazon operations [task board](docs/amazon-ops-storage.md) lets you create, assign, filter, pause and rerun tasks and inspect status, exceptions and the latest update. Status changes are logged locally for auditing. New tasks start unclaimed. Automatic progression, the review screen and real-time team synchronization remain pending.
+The Amazon operations [task board](docs/amazon-ops-storage.md) lets you create, assign, filter, pause and rerun tasks and inspect status, exceptions and the latest update. Status changes are logged locally for auditing. New tasks start unclaimed. Connected agents can follow the task instructions up to human review. The review screen and real-time team synchronization are pending.
 
-Open “Agent 与数据源” (Agents & data sources) to register Claude Code, Codex or DeepSeek Harness and copy client configurations. The local MCP service listens only on `127.0.0.1` and exposes only `whoami`. You can also save a SellerSprite MCP credential and test the connection. See [agent access](docs/agent-access.md) and [Windows and macOS validation](docs/validation/issue76.md). The linked documentation is in Chinese.
+Open “Agent 与数据源” (Agents & data sources) to register Claude Code, Codex or DeepSeek Harness and copy client configurations. The local MCP service listens only on `127.0.0.1`. Check your identity with `whoami`. Depending on permissions, agents can claim product selection tasks, inspect evidence, summarize metrics, estimate costs and submit draft reports. You can save a SellerSprite MCP credential and test the connection. Selection tools currently use cached evidence only. A cache miss makes no external request and consumes no quota. See [agent access](docs/agent-access.md), [tools and task instructions](docs/agent-tools.md) and [validation scope](docs/validation/issue64.md) in Chinese.
 
 ## Development environment
 
@@ -120,7 +120,7 @@ pnpm exec shadcn add input dialog table
 - `src-tauri/src/storage.rs`: application directory, transactional SQLite migrations, business validation, and persistence.
 - `src-tauri/src/storage/commerce/`: catalogs, quotation revisions, orders, fixed-point calculations and reports.
 - `src-tauri/src/quote_pdf.rs`: offline bilingual PDF generation from saved snapshots.
-- `src-tauri/amazon-ops/`: local storage and audit log for the Amazon operations module.
+- `src-tauri/amazon-ops/`: local storage, audit logs and agent tools for Amazon operations.
 - `src-tauri/src/lib.rs`: asynchronous desktop commands, with disk operations handled by the blocking task pool.
 - `.github/workflows/package.yml`: matrix builds and artifact uploads for Windows/macOS installers.
 - `scripts/build-desktop-all.mjs`: triggers remote packaging, waits for completion, and downloads every artifact.

@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -103,6 +104,20 @@ it("failed_service_shows_reason_and_port_entry", async () => {
   expect(agents.setAgentPort).toHaveBeenCalledWith(47824);
 });
 
+it("restores keyboard focus after inspecting the two permission levels", async () => {
+  const user = userEvent.setup();
+  render(<AgentAccessCard />);
+  const trigger = await screen.findByRole("button", { name: "新建 Agent" });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "新建 Agent" });
+  await user.click(within(dialog).getByRole("radio", { name: /只读 \+ 提交/ }));
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(agents.createAgent).not.toHaveBeenCalled();
+  expect(await screen.findByText(/source_query 仅查询有效缓存/)).toBeVisible();
+});
+
 it("create_shows_token_once", async () => {
   const token = "tq_SECRETsecretSECRETsecret0123456789";
   render(<AgentAccessCard />);
@@ -110,6 +125,11 @@ it("create_shows_token_once", async () => {
     await screen.findByRole("button", { name: "新建 Agent" }),
   );
   const dialog = await screen.findByRole("dialog", { name: "新建 Agent" });
+  expect(
+    within(dialog).getByRole("radio", { name: /领取任务会锁定 15 分钟/ }),
+  ).toBeChecked();
+  expect(within(dialog).getByText(/推进至待评审/)).toBeVisible();
+  expect(within(dialog).queryByText(/随 #64 上线/)).toBeNull();
   expect(within(dialog).getByLabelText("名称")).toHaveValue(
     "Claude Code · Mac",
   );

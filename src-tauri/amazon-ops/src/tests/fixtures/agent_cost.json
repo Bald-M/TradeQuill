@@ -1,0 +1,181 @@
+{
+  "selection.costPlan": {
+    "US/B0TEST0001": {
+      "channels": ["air", "sea"],
+      "feeGroup": "general",
+      "category": "sample",
+      "boxingCny": "0.20",
+      "labelingAndPackingCny": "0.50",
+      "factoryLabeled": false,
+      "cartons": [
+        {
+          "count": 1,
+          "units": 10,
+          "dimensionsCm": ["40", "30", "20"],
+          "grossWeightG": "2000"
+        }
+      ],
+      "placement": "optimized",
+      "seller": {
+        "professional": true,
+        "firstReceivedOn": null,
+        "dailyVolumeFt3": "0",
+        "utilizationWeeks": "0",
+        "supplyDays30": "0",
+        "supplyDays90": "0"
+      },
+      "holdDays": 10,
+      "dailySales": "2",
+      "turnoverDays": 40
+    }
+  },
+  "exchange_rate": {
+    "USD_CNY": "7"
+  },
+  "cost_rule": {
+    "season": "off_peak",
+    "low_price_below_usd": "10",
+    "high_price_above_usd": "50",
+    "fuel_rate": "0",
+    "purchase_share": "0.55",
+    "capital_monthly_rate": "0.02",
+    "carton_limits": {
+      "max_lb": "50",
+      "max_units": 150,
+      "max_side_in": "36"
+    }
+  },
+  "referral_rate": {
+    "sample": "0.15"
+  },
+  "fba_size": {
+    "us": [
+      {
+        "name": "standard",
+        "max_in": ["18", "14", "8"],
+        "max_lb": "20",
+        "actual_only": false,
+        "storage_class": "standard"
+      }
+    ]
+  },
+  "inbound_placement": {
+    "standard/optimized_usd": [
+      {
+        "max_lb": "20",
+        "usd": "0"
+      }
+    ]
+  },
+  "low_inventory": {
+    "standard_usd": {
+      "exempt_days": 365,
+      "bands": [
+        {
+          "below_days": "28",
+          "usd": "0.50"
+        }
+      ]
+    }
+  },
+  "storage_monthly": {
+    "standard": {
+      "per_ft3_usd": {
+        "2026-05": "0.70",
+        "2026-06": "0.75"
+      },
+      "utilization": {
+        "after_seller_days": 365,
+        "min_ft3": "25",
+        "after_stock_days": 30,
+        "bands": []
+      },
+      "assessment_day": 15,
+      "aged": []
+    }
+  },
+  "fba_fulfillment_fee": {
+    "general/standard/off_peak_usd": [
+      {
+        "max_lb": "20",
+        "low_usd": "3.90",
+        "regular_usd": "4.20",
+        "high_usd": "5.00"
+      }
+    ],
+    "general/standard/peak_usd": [
+      {
+        "max_lb": "20",
+        "low_usd": "3.90",
+        "regular_usd": "4.40",
+        "high_usd": "5.00"
+      }
+    ]
+  },
+  "freight_quote": {
+    "air/off_peak": {
+      "billing": "actual_kg",
+      "minimum": "0",
+      "bands": [
+        {
+          "from": "0",
+          "rate": "9"
+        }
+      ],
+      "currency": "CNY",
+      "extra_flat": "0",
+      "extra_rate": "0",
+      "extra_per_carton": "0",
+      "transit_days": 2,
+      "tax_included": true
+    },
+    "sea/off_peak": {
+      "billing": "actual_kg",
+      "minimum": "0",
+      "bands": [
+        {
+          "from": "0",
+          "rate": "4"
+        }
+      ],
+      "currency": "CNY",
+      "extra_flat": "0",
+      "extra_rate": "0",
+      "extra_per_carton": "0",
+      "transit_days": 23,
+      "tax_included": true
+    },
+    "air/peak": {
+      "billing": "actual_kg",
+      "minimum": "0",
+      "bands": [
+        {
+          "from": "0",
+          "rate": "12"
+        }
+      ],
+      "currency": "CNY",
+      "extra_flat": "0",
+      "extra_rate": "0",
+      "extra_per_carton": "0",
+      "transit_days": 2,
+      "tax_included": true
+    },
+    "sea/peak": {
+      "billing": "actual_kg",
+      "minimum": "0",
+      "bands": [
+        {
+          "from": "0",
+          "rate": "7"
+        }
+      ],
+      "currency": "CNY",
+      "extra_flat": "0",
+      "extra_rate": "0",
+      "extra_per_carton": "0",
+      "transit_days": 23,
+      "tax_included": true
+    }
+  }
+}

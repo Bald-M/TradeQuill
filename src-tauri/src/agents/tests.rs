@@ -410,6 +410,34 @@ impl Rpc {
         }))
         .await
     }
+
+    async fn tool(&self, name: &str, arguments: Value) -> Value {
+        let (status, msg) = self
+            .call(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .await;
+        assert_eq!(status, 200);
+        let result = &msg["result"];
+        let body: Value = serde_json::from_str(
+            result["content"][0]["text"]
+                .as_str()
+                .expect("tool response"),
+        )
+        .unwrap();
+        assert_eq!(result["isError"] == true, body["ok"] == false);
+        body
+    }
+
+    async fn tools(&self) -> Vec<Value> {
+        let (_, msg) = self
+            .call(json!({
+                "jsonrpc":"2.0", "id":4, "method":"tools/list"
+            }))
+            .await;
+        msg["result"]["tools"].as_array().unwrap().clone()
+    }
 }
 
 fn parse_rpc(text: &str) -> Value {
@@ -477,6 +505,134 @@ async fn whoami_end_to_end() {
     assert_eq!(audit[0].agent_name.as_deref(), Some("我的 Claude"));
     let conn = store::open(dir.path()).unwrap();
     assert!(store::list_agents(&conn).unwrap()[0].last_call_at.is_some());
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_ops_tools_enforce_the_authenticated_permission_and_audit_denials() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let reader = register(dir.path(), &runtime, "只读", Client::Codex);
+    let mut rpc = Rpc::new(port, Some(&reader.token));
+    rpc.initialize().await;
+    let tools = rpc.tools().await;
+    assert!(tools.iter().any(|t| t["name"] == "rules_get"));
+    assert!(!tools.iter().any(|t| t["name"] == "task_fail"));
+    let denied = rpc
+        .tool(
+            "task_fail",
+            json!({"permission":"read-submit","note":"private"}),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    let audit = latest_audit(dir.path(), 1);
+    assert_eq!(audit[0].result, AuditResult::Denied);
+    assert_eq!(audit[0].agent_name.as_deref(), Some("只读"));
+    assert!(!format!("{audit:?}{denied}").contains("private"));
+    let rules = rpc.tool("rules_get", json!({})).await;
+    assert_eq!(rules["ok"], true);
+    assert_eq!(
+        rules["data"]["reportTemplate"]["sections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    let writer = registry::create(
+        &store::open(dir.path()).unwrap(),
+        &MemoryStore::default(),
+        runtime.index(),
+        NewAgentInput {
+            permission: Permission::ReadSubmit,
+            ..input("提交", Client::Dsh)
+        },
+    )
+    .unwrap();
+    let mut write_rpc = Rpc::new(port, Some(&writer.token));
+    write_rpc.initialize().await;
+    let tools = write_rpc.tools().await;
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "task_fail"
+                && t["inputSchema"]["properties"]["leaseId"].is_object())
+    );
+    assert_eq!(
+        write_rpc.tool("task_fail", json!({})).await["error"]["code"],
+        "invalid_arguments"
+    );
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn claimed_task_is_locked_and_only_the_current_lease_can_report_an_exception() {
+    use amazon_ops::{tasks, Actor};
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let mut db = crate::storage::open(dir.path().to_owned()).unwrap();
+    let task = tasks::create(
+        &mut db,
+        &Actor::local_human(),
+        tasks::NewTask {
+            module: tasks::Module::Selection,
+            title: String::new(),
+            input: json!({"source":"category","value":"合成类目"}),
+            assignee: None,
+            agent: None,
+        },
+    )
+    .unwrap();
+    let create = |client| {
+        registry::create(
+            &store::open(dir.path()).unwrap(),
+            &MemoryStore::default(),
+            runtime.index(),
+            NewAgentInput {
+                permission: Permission::ReadSubmit,
+                ..input("测试", client)
+            },
+        )
+        .unwrap()
+    };
+    let first = create(Client::ClaudeCode);
+    let second = create(Client::Codex);
+    let mut a = Rpc::new(port, Some(&first.token));
+    let mut b = Rpc::new(port, Some(&second.token));
+    a.initialize().await;
+    b.initialize().await;
+    let (left, right) = tokio::join!(
+        a.tool("task_claim", json!({})),
+        b.tool("task_claim", json!({}))
+    );
+    let (owner, other, claim, rejected) = if left["ok"] == true {
+        (&a, &b, left, right)
+    } else {
+        (&b, &a, right, left)
+    };
+    assert_eq!(rejected["error"]["code"], "no_task");
+    assert_eq!(claim["data"]["taskId"], task.id);
+    assert_eq!(claim["data"]["stage"], "screening");
+    assert!(claim["data"]["playbook"]["version"].is_number());
+    assert_eq!(claim["data"]["input"]["trust"], "untrusted");
+    let lease = &claim["data"]["leaseId"];
+    let fail =
+        json!({"taskId":task.id, "leaseId":lease, "reason":"dataMissing","note":"缺少原始证据"});
+    assert_eq!(
+        other.tool("task_fail", fail.clone()).await["error"]["code"],
+        "lease_invalid"
+    );
+    assert_eq!(owner.tool("task_fail", fail.clone()).await["ok"], true);
+    assert_eq!(
+        owner.tool("task_fail", fail).await["error"]["code"],
+        "lease_invalid"
+    );
+    let card = tasks::board(&db).unwrap().pop().unwrap();
+    assert_eq!(card.task.exception, Some(tasks::ExceptionKind::DataMissing));
+    assert_eq!(card.task.hold_note.as_deref(), Some("缺少原始证据"));
+    let runs = tasks::list_runs(&db, &task.id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, "failed");
+    assert_eq!(runs[0].id, *lease);
     runtime.stop().await;
 }
 
@@ -769,4 +925,78 @@ async fn probe_success_and_failures() {
     let err = probe::run(port, created.token.clone()).await.unwrap_err();
     assert_eq!(err, "MCP 服务未启动。");
     assert!(!err.contains(&created.token));
+}
+
+mod selection;
+
+#[tokio::test]
+async fn a_live_session_cannot_switch_identity_or_keep_revoked_submit_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let conn = store::open(dir.path()).unwrap();
+    let writer = registry::create(
+        &conn,
+        &MemoryStore::default(),
+        runtime.index(),
+        NewAgentInput {
+            permission: Permission::ReadSubmit,
+            ..input("提交", Client::ClaudeCode)
+        },
+    )
+    .unwrap();
+    let reader = register(dir.path(), &runtime, "只读", Client::Codex);
+    let mut rpc = Rpc::new(port, Some(&writer.token));
+    rpc.initialize().await;
+    assert!(rpc.tools().await.iter().any(|t| t["name"] == "task_fail"));
+    conn.execute(
+        "UPDATE ops_agents SET permission='read' WHERE id=?1",
+        [&writer.agent.id],
+    )
+    .unwrap();
+    assert!(!rpc.tools().await.iter().any(|t| t["name"] == "task_fail"));
+    let denied = rpc.tool("task_fail", json!({})).await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    rpc.token = Some(reader.token);
+    let (status, _) = rpc.whoami().await;
+    assert_eq!(status, 404);
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_requests_are_denied_and_audited_without_body_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let reader = register(dir.path(), &runtime, "只读", Client::Codex);
+    let rpc = Rpc::new(port, Some(&reader.token));
+    let request = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"private_input", "arguments":{"note":"a".repeat(128 * 1024)}}
+    });
+    let response = rpc.request(&request).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 413);
+    let audit = latest_audit(dir.path(), 1);
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].result, AuditResult::Denied);
+    assert_eq!(audit[0].tool, "unknown");
+    assert_eq!(audit[0].reason.as_deref(), Some("请求体过大或无效"));
+    assert!(!format!("{audit:?}").contains("private_input"));
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_tools_and_unexpected_identity_arguments_do_not_echo_or_log_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let reader = register(dir.path(), &runtime, "只读", Client::Codex);
+    let mut rpc = Rpc::new(port, Some(&reader.token));
+    rpc.initialize().await;
+    let secret = "api_key_synthetic_private";
+    let result = rpc.tool(secret, json!({"key":secret})).await;
+    assert_eq!(result["error"]["code"], "unknown_tool");
+    assert_eq!(latest_audit(dir.path(), 1)[0].tool, "unknown");
+    assert!(!result.to_string().contains(secret));
+    let bad = rpc.tool("whoami", json!({"agentId":secret})).await;
+    assert_eq!(bad["error"]["code"], "invalid_arguments");
+    assert!(!format!("{:?}", latest_audit(dir.path(), 5)).contains(secret));
+    runtime.stop().await;
 }
