@@ -36,6 +36,20 @@ macOS 15.2（Apple Silicon），Tauri 调试应用与 WKWebView，17 项检查�
 | 历史单     | [补选候选](issue67/mac-legacy-light.jpg)、[错链提示](issue67/mac-legacy-conflict-light.jpg)                                                                                                                      |
 | 读取失败   | [首次失败](issue67/mac-read-failure-light.jpg)、[刷新失败](issue67/mac-refresh-failure-dark.jpg)                                                                                                                 |
 
+### Windows
+
+[GitHub 托管的 Windows x64 运行记录](https://github.com/Bald-M/TradeQuill/actions/runs/52461280907)使用系统版本 10.0.26100、Tauri 调试应用和 WebView2（Edge 158）。16 项检查通过。构建前比对产品前后端源码及依赖清单，随后在临时副本里用原生窗口驱动替代 MCP 监听。驱动通过测试进程的标准输入输出操作应用内的 WebView2 控件，使用独立应用标识和隔离库。驱动及其调试接口不进入交付版本。
+
+900 × 600 可视区中，主表和门槛表的滚动区均宽 595，内容分别宽 4079 和 1550，页面没有额外横向滚动。核对了两季头程、配送费、换算与报价失效边界，以及键盘操作、人工判定、放行撤销、旧单处理和两种失败后的重试。
+
+| 场景       | Windows 截图                                                                                                                                                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 首次打开   | [空状态](issue67/win-empty-light.jpg)、[加载](issue67/win-loading-light.jpg)                                                                                                                                                    |
+| 主表与成本 | [基本信息](issue67/win-products-light.jpg)、[淡旺季](issue67/win-cost-light.jpg)、[报价过期](issue67/win-expired-dark.jpg)、[出处](issue67/win-source-light.jpg)                                                                |
+| 门槛与人审 | [分层和目标](issue67/win-gates-dark.jpg)、[垄断和竞价](issue67/win-competition-dark.jpg)、[判定入口](issue67/win-review-dark.jpg)、[带理由放行](issue67/win-released-dark.jpg)、[P0 和 P1 确认](issue67/win-accessory-dark.jpg) |
+| 历史单     | [补选候选](issue67/win-legacy-light.jpg)、[错链提示](issue67/win-legacy-conflict-light.jpg)                                                                                                                                     |
+| 读取失败   | [首次失败](issue67/win-read-failure-light.jpg)、[刷新失败](issue67/win-refresh-failure-dark.jpg)                                                                                                                                |
+
 ### 本地检查
 
 - Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。`pnpm format:check`、`pnpm build` 通过，Vite 提示主包大于 500 kB。`pnpm test --maxWorkers=1 --reporter=verbose` 通过全部 36 个文件、377 项测试，其中简化表 21 项。较早两轮有报价和知识库用例超时或等待元素失败，降低并发后按原时限复测通过。
