@@ -103,7 +103,9 @@ fn failed_business_rebuild_preserves_original_file_and_retries() {
     db.execute_batch("CREATE TABLE chat_messages_v19(blocker TEXT);")
         .unwrap();
     let before = fs::read(&path).unwrap();
-    assert!(initialize(root.0.clone()).is_err());
+    let message = initialize(root.0.clone()).err().expect("rebuild conflict");
+    assert!(!message.contains("chat_messages_v19") && !message.contains("CREATE TABLE"));
+    assert!(message.contains("升级") && message.contains("重试"));
     assert_eq!(fs::read(&path).unwrap(), before);
     db.execute_batch("DROP TABLE chat_messages_v19;").unwrap();
     assert_eq!(

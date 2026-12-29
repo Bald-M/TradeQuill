@@ -530,7 +530,15 @@ fn initialize_database(
             version = 18;
         }
         if version == 18 {
-            transaction.execute_batch(include_str!("storage/schema_19.sql"))?;
+            // SQLite can include the entire failing DDL statement in the error.
+            transaction
+                .execute_batch(include_str!("storage/schema_19.sql"))
+                .map_err(|error| match error.sqlite_error_code() {
+                    Some(rusqlite::ErrorCode::DiskFull) => {
+                        "升级业务数据的磁盘空间不足，请释放空间后重试。"
+                    }
+                    _ => "业务数据升级失败。请保留原数据库和备份，若重试仍失败，请联系维护者。",
+                })?;
             relations::check(&transaction, 19)?;
             transaction.pragma_update(None, "user_version", 19)?;
         }
