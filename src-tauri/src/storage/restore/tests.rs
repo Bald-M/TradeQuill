@@ -279,6 +279,7 @@ fn attachment_hashes(directory: &Path) -> std::collections::BTreeMap<String, Str
 fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     let _serial = crate::storage::tests::gate_serial();
     let data = backup::tests::synthetic_data();
+    backup::tests::seed_confirmed_rate(data.path());
     let expected_answers = crate::catalog::answers::list_answers(data.path().into()).unwrap();
     assert_eq!(
         expected_answers.len(),
@@ -353,6 +354,9 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     assert_eq!(expected["knowledge_answers"].len(), 1);
     assert_eq!(expected["competitor_pages"].len(), 1);
     assert_eq!(expected["ops_tasks"].len(), 1);
+    assert_eq!(expected["ops_rate_sources"].len(), 1);
+    assert_eq!(expected["ops_rate_entries"].len(), 1);
+    assert_eq!(expected["ops_rate_owner"].len(), 1);
     assert_eq!(expected["chat_sessions"].len(), 1);
     let expected_files = attachment_hashes(&data.path().join(ATTACHMENTS));
     let output = tempfile::tempdir().unwrap();

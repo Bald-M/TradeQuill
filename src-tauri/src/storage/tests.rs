@@ -130,7 +130,10 @@ fn concurrent_startup_backs_up_schema_fifteen_once_before_upgrading() {
         for _ in 0..2 {
             scope.spawn(|| {
                 barrier.wait();
-                assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 16);
+                assert_eq!(
+                    initialize(root.0.clone()).unwrap().schema_version,
+                    SCHEMA_VERSION
+                );
             });
         }
     });
@@ -167,7 +170,10 @@ fn failed_upgrade_backup_preserves_original_bytes_and_allows_retry() {
     assert!(!root.0.join(backup::BACKUP_STAGING).exists());
     assert_eq!(fs::read(&directory).unwrap(), b"blocked");
     fs::remove_file(&directory).unwrap();
-    assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 16);
+    assert_eq!(
+        initialize(root.0.clone()).unwrap().schema_version,
+        SCHEMA_VERSION
+    );
     assert_eq!(folder_listing(&directory).len(), 1);
 }
 
