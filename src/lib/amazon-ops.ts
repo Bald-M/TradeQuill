@@ -337,12 +337,23 @@ export interface ShortlistRow {
   };
 }
 
+export interface LegacyP2 {
+  id: string;
+  version: number;
+  candidateId: string | null;
+  label: string;
+  evidenceId: string | null;
+  decision: P2Decision | null;
+  reason: string | null;
+}
+
 export interface ShortlistView {
   taskId: string;
   asOf: string;
   channels: string[];
   rulesUnavailable: string[];
   canLoadDefaults: boolean;
+  legacyP2: LegacyP2[];
   rows: ShortlistRow[];
 }
 
@@ -403,13 +414,14 @@ export function revokeOverride(
 }
 
 export function decideP2(
-  risk: Pick<RiskView, "id" | "version">,
+  risk: Pick<RiskView, "id" | "version"> & { legacyCandidateId?: string },
   decision: P2Decision,
   reason: string,
   asOf: string,
 ): Promise<void> {
   return invoke("decide_ops_p2", {
     input: { riskId: risk.id, version: risk.version, decision, reason },
+    legacyCandidateId: risk.legacyCandidateId ?? null,
     asOf,
   });
 }

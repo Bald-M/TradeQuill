@@ -76,6 +76,7 @@ function RuleButton({
 
 type Editing =
   | { kind: "override"; rowId: string }
+  | { kind: "legacy"; reviewId: string; rowId?: never }
   | { kind: "p2"; rowId: string; riskId: string }
   | null;
 
@@ -132,6 +133,76 @@ export function GateTable({
         表中按计划发货日试算，进入报告时按当天的风险规则复核。P2
         风险须逐条判定，待判定和补资料期间不能进入报告。
       </p>
+      {view.legacyP2.map((review) => {
+        const candidate = view.rows.find((r) => r.id === review.candidateId);
+        const source = review.evidenceId;
+        return (
+          <div
+            key={review.id}
+            className="space-y-2 rounded-md border p-3 text-sm"
+          >
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-medium">历史 P2 · {review.label}</span>
+              <span>
+                {candidate
+                  ? `${candidate.product.titleZh ?? candidate.title} · ${candidate.asin}`
+                  : "尚未关联候选"}
+              </span>
+              {source && (
+                <NumberButton
+                  label="历史 P2 依据"
+                  onClick={() =>
+                    onFocus({
+                      kind: "evidence",
+                      label: "历史 P2 依据",
+                      evidenceId: source,
+                    })
+                  }
+                >
+                  查看依据
+                </NumberButton>
+              )}
+              {review.decision ? (
+                <span
+                  className={
+                    review.decision === "exclude" ? "text-destructive" : ""
+                  }
+                >
+                  {p2Labels[review.decision]} · {review.reason}
+                </span>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={readOnly || !!busyId}
+                  onClick={(e) =>
+                    edit(
+                      { kind: "legacy", reviewId: review.id },
+                      e.currentTarget,
+                    )
+                  }
+                >
+                  去判定历史 P2
+                </Button>
+              )}
+            </div>
+            {editing?.kind === "legacy" &&
+              editing.reviewId === review.id &&
+              !review.decision && (
+                <fieldset disabled={readOnly}>
+                  <P2Form
+                    row={candidate}
+                    risk={review}
+                    legacyRows={view.rows}
+                    asOf={view.asOf}
+                    onClose={close}
+                    onSaved={afterSave}
+                  />
+                </fieldset>
+              )}
+          </div>
+        );
+      })}
       <div
         ref={table}
         role="region"

@@ -68,6 +68,9 @@ export function Provenance({
               </Button>
             </Dialog.Close>
           </div>
+          {focus.kind === "evidence" && (
+            <SourceDetail evidenceId={focus.evidenceId} />
+          )}
           {focus.kind === "metric" && <MetricSource metric={focus.metric} />}
           {focus.kind === "check" && (
             <>

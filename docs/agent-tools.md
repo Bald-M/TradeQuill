@@ -36,7 +36,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 1. `task_claim` 从待领取进入 `screening`。通过 `rules_get` 查筛选标准，查缓存后按证据编号提交候选。平台从证据提取数值。仅任务指定的 Agent 编号或可唯一识别的名称能接手已指派任务。
 2. 需要补价时进入 `pricing`，所有候选已有采购价时也可直接进入 `shortlisted`。采购页链接采用 `https://detail.1688.com/offer/123.html` 形式。`priceCny` 是起订量对应的正十进制文本，`moq` 是正整数。`tiers` 最多 20 项，每项包含 `minQuantity` 和 `priceCny`，件数从起订量以上依次递增。
-3. 在 `shortlisted` 核对指标、规则和试算，进入 `reporting`。未判定和待补资料的 P2 都会阻止进入报告。未放行的 P0/P1、P2 判为排除的候选不能写入报告。所有候选都被排除时也不能推进。
+3. 在 `shortlisted` 核对指标、规则和试算，进入 `reporting`。未判定和待补资料的 P2 都会阻止进入报告。未放行的 P0/P1、P2 判为排除的候选不能写入报告。所有候选都被排除时也不能推进。原先被排除的候选在 `shortlisted` 或 `reporting` 放行后，续租返回的说明书会列出 `missingPriceCandidateIds`。仅未录过价、现已符合风险要求且在清单中的候选可由持租约者补首笔采购价，已有报价不能在这两个阶段改写。
 4. 为每个候选提交 `product`、`cost`、`competition`、`lifecycle`、`ip`、`reviews` 六段草稿。每段附 1–20 条关联证据，最多引用 20 份本候选的有效试算。成本段必须引用至少一份，其他段可选。正文和理由只写分析，数值由平台根据引用提供。产品段的 `checks` 按 `rules_get` 模板填写，每项为 `{"passed":true,"reason":"…"}`。
 5. 交到 `reviewing` 前，平台重新检查每个候选本轮最新的六段和依据。重跑后旧稿保留，不能用来补齐新一轮。判断留、砍、待定和执行后续业务操作由人负责。
 

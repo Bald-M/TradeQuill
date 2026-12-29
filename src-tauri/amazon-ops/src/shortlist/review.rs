@@ -1,7 +1,5 @@
 //! 看板按当天的规则计数。报告、交审、补价共用同一套风险判定，已排除的候选仍保留在简化表中。
-use super::{
-    db_error, level_of, level_text, p2_decision, review_key, snapshot, P2Decision, P2_REVIEW_KIND,
-};
+use super::{db_error, level_of, level_text, p2_decision, review_key, snapshot, P2Decision};
 use amazon_core::{ParamKey, ParamSnapshot};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -71,33 +69,32 @@ pub(crate) fn risk_reviews(
     task_id: Option<&str>,
 ) -> Result<BTreeMap<String, RiskReview>, String> {
     let mut reviews = BTreeMap::<String, RiskReview>::new();
-    // 兼容早于简化表、未关联风险行的待判定建议。
+    for item in super::legacy::list(conn, task_id)? {
+        let review = reviews.entry(item.task_id).or_default();
+        match (item.decision, item.candidate_id) {
+            (Some(P2Decision::Exclude), Some(id)) => {
+                review.excluded.insert(id);
+            }
+            (Some(P2Decision::ContinueWithConditions), Some(_)) => {}
+            _ => review.pending += 1,
+        }
+    }
     let mut stmt = conn
         .prepare(&format!(
             "SELECT c.task_id,r.code,s.final_params,c.id,r.id,r.version,o.released
          FROM ops_candidate_risks r JOIN ops_candidates c ON c.id=r.candidate_id AND c.deleted=0
          {DECISION_JOIN}
          LEFT JOIN ops_rule_overrides o ON o.candidate_id=c.id AND o.rule='risk' AND o.deleted=0
-         WHERE r.deleted=0 AND (?1 IS NULL OR c.task_id=?1)
-         UNION ALL
-         SELECT s.task_id,NULL,NULL,NULL,NULL,NULL,NULL FROM ops_suggestions s
-         WHERE s.kind=?2 AND s.deleted=0 AND s.status='pending' AND s.task_id IS NOT NULL
-           AND (?1 IS NULL OR s.task_id=?1)
-           AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id=s.id)",
+         WHERE r.deleted=0 AND (?1 IS NULL OR c.task_id=?1)",
         ))
         .map_err(db_error)?;
-    let mut rows = stmt
-        .query(params![task_id, P2_REVIEW_KIND])
-        .map_err(db_error)?;
+    let mut rows = stmt.query(params![task_id]).map_err(db_error)?;
     let mut rules = None;
     let mut releases: BTreeMap<(String, String), (ReleaseBasis, Value)> = BTreeMap::new();
     while let Some(row) = rows.next().map_err(db_error)? {
         let task: String = row.get(0).map_err(db_error)?;
         let review = reviews.entry(task.clone()).or_default();
-        let Some(code) = row.get::<_, Option<String>>(1).map_err(db_error)? else {
-            review.pending += 1;
-            continue;
-        };
+        let code: String = row.get(1).map_err(db_error)?;
         let params = match &rules {
             Some(params) => params,
             None => rules.insert(snapshot(conn, chrono::Local::now().date_naive())?),

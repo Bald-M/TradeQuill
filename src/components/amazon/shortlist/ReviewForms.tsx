@@ -183,16 +183,20 @@ export function OverrideForm({
 export function P2Form({
   row,
   risk,
+  legacyRows,
   asOf,
   onClose,
   onSaved,
 }: {
-  row: ShortlistRow;
-  risk: RiskView;
+  row?: ShortlistRow;
+  risk: Pick<RiskView, "id" | "version" | "label"> & { note?: string | null };
+  legacyRows?: ShortlistRow[];
   asOf: string;
   onClose: () => void;
   onSaved: () => Promise<boolean>;
 }) {
+  const [assigned, setAssigned] = useState("");
+  const candidateId = row?.id ?? assigned;
   const id = useId();
   const [decision, setDecision] = useState<P2Decision | "">("");
   const [reason, setReason] = useState("");
@@ -200,6 +204,10 @@ export function P2Form({
   const [error, setError] = useState("");
   const save = async () => {
     if (busy) return false;
+    if (!candidateId) {
+      setError("请选择历史判定单对应的候选产品。");
+      return false;
+    }
     if (!decision || !reason.trim()) {
       setError(!decision ? "请选择判定结果。" : "请填写判定理由。");
       return false;
@@ -207,7 +215,10 @@ export function P2Form({
     setBusy(true);
     setError("");
     try {
-      await decideP2(risk, decision, reason.trim(), asOf);
+      const target = legacyRows
+        ? { id: risk.id, version: risk.version, legacyCandidateId: candidateId }
+        : risk;
+      await decideP2(target, decision, reason.trim(), asOf);
     } catch (failure) {
       setError(errorText(failure));
       setBusy(false);
@@ -216,7 +227,7 @@ export function P2Form({
     return onSaved();
   };
   useUnsavedChanges({
-    dirty: decision !== "" || reason.trim() !== "",
+    dirty: decision !== "" || reason.trim() !== "" || !!assigned,
     busy,
     save,
     discard: onClose,
@@ -231,8 +242,29 @@ export function P2Form({
       }}
     >
       <p id={`${id}-title`} className="text-sm font-medium">
-        判定「{row.title}」的 P2 风险 {risk.label}
+        判定{row ? `「${row.product.titleZh ?? row.title}」的` : "历史"} P2 风险{" "}
+        {risk.label}
       </p>
+      {!row && legacyRows && (
+        <div className="space-y-1">
+          <label id={`${id}-candidate`} className="text-sm font-medium">
+            对应候选产品
+          </label>
+          <SelectField
+            aria-labelledby={`${id}-candidate`}
+            value={assigned}
+            disabled={busy}
+            options={[
+              { value: "", label: "请选择候选产品" },
+              ...legacyRows.map((r) => ({
+                value: r.id,
+                label: `${r.product.titleZh ?? r.title} · ${r.asin}`,
+              })),
+            ]}
+            onValueChange={setAssigned}
+          />
+        </div>
+      )}
       {risk.note && (
         <p className="text-sm text-muted-foreground">Agent 备注：{risk.note}</p>
       )}

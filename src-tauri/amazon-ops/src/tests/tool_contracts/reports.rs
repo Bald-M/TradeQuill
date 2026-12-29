@@ -152,32 +152,80 @@ fn incomplete_unsupported_or_unsourced_report_cannot_reach_review() {
 
 #[test]
 fn pending_risk_prevents_automatic_promotion_to_a_report() {
-    let mut db = db();
-    let id = task(&mut db);
-    let lease = claim(&mut db, &id);
-    let eid = product_evidence(&mut db, &id);
-    let cid = priced(&mut db, &lease, &eid);
-    suggestions::create(
-        &mut db,
-        &agent(),
-        NewSuggestion {
-            task_id: Some(id.clone()),
-            kind: tasks::P2_REVIEW_KIND.into(),
-            params: json!({"candidateId":cid}),
-            basis: Basis {
-                evidence: vec![eid],
-                calculations: vec![],
+    use shortlist::P2Decision::*;
+    for final_decision in [Exclude, ContinueWithConditions] {
+        let mut db = db();
+        let id = task(&mut db);
+        let lease = claim(&mut db, &id);
+        let eid = product_evidence(&mut db, &id);
+        let cid = priced(&mut db, &lease, &eid);
+        suggestions::create(
+            &mut db,
+            &agent(),
+            NewSuggestion {
+                task_id: Some(id.clone()),
+                kind: tasks::P2_REVIEW_KIND.into(),
+                params: json!({"candidateId":cid}),
+                basis: Basis {
+                    evidence: vec![eid.clone()],
+                    calculations: vec![],
+                },
             },
-        },
-    )
-    .unwrap();
-    reject(
-        &mut db,
-        "task_progress",
-        with(lease, json!({"to":"shortlisted"})),
-        "human_review_required",
-    );
-    assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Screening);
+        )
+        .unwrap();
+        reject(
+            &mut db,
+            "task_progress",
+            with(lease.clone(), json!({"to":"shortlisted"})),
+            "human_review_required",
+        );
+        assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Screening);
+        let pending = json!(shortlist::view(&db, &id, date("2026-05-01")).unwrap());
+        assert_eq!(pending["legacyP2"][0]["candidateId"], cid);
+        assert_eq!(pending["legacyP2"][0]["evidenceId"], eid);
+        let decide = |db: &mut Connection, actor: &Actor, sid: &str, cid: &str, decision| {
+            shortlist::decide_legacy_p2(
+                db,
+                actor,
+                shortlist::P2DecisionInput {
+                    risk_id: sid.to_owned(),
+                    version: 1,
+                    decision,
+                    reason: "核对历史依据".into(),
+                },
+                cid,
+            )
+        };
+        let sid = pending["legacyP2"][0]["id"].as_str().unwrap();
+        assert!(decide(&mut db, &agent(), sid, &cid, Exclude).is_err());
+        assert!(decide(&mut db, &human(), sid, "wrong", Exclude).is_err());
+        decide(&mut db, &human(), sid, &cid, NeedMoreInfo).unwrap();
+        assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 1);
+        assert!(shortlist::report_exclusions(&db, &id).is_err());
+        assert!(decide(&mut db, &human(), sid, &cid, ContinueWithConditions).is_err());
+        let next = shortlist::view(&db, &id, date("2026-05-01"))
+            .unwrap()
+            .legacy_p2
+            .remove(0);
+        decide(&mut db, &human(), &next.id, &cid, final_decision).unwrap();
+        assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 0);
+        if final_decision == Exclude {
+            assert!(shortlist::report_exclusions(&db, &id).is_err());
+            assert_eq!(
+                shortlist::view(&db, &id, date("2026-05-01")).unwrap().rows[0]
+                    .rules
+                    .risk
+                    .status,
+                "exclude"
+            );
+            continue;
+        }
+        invoke(
+            &mut db,
+            "task_progress",
+            with(lease, json!({"to":"shortlisted"})),
+        );
+    }
 }
 
 #[test]

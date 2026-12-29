@@ -191,6 +191,7 @@ function view(overrides: Partial<ShortlistView> = {}): ShortlistView {
     rulesUnavailable: [],
     channels: [],
     canLoadDefaults: false,
+    legacyP2: [],
     rows: [row()],
     ...overrides,
   };
@@ -432,6 +433,64 @@ it("stays after save-and-leave if the write succeeded but the re-read failed", a
   await user.click(screen.getByRole("button", { name: "返回看板" }));
   expect(leave).toHaveBeenCalledOnce();
   expect(api.decideP2).toHaveBeenCalledOnce();
+});
+
+it("requires a candidate and a reason before deciding a legacy P2 without a risk row", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist)
+    .mockResolvedValueOnce({
+      ...view(),
+      legacyP2: [
+        {
+          id: "old",
+          version: 1,
+          candidateId: null,
+          label: "旧版风险",
+          decision: null,
+          reason: null,
+          evidenceId: "e1",
+        },
+      ],
+    })
+    .mockResolvedValue(view());
+  vi.mocked(api.decideP2).mockResolvedValue(undefined);
+  renderGuardedPage();
+  await screen.findByText("B0TEST0001");
+  await user.click(screen.getByRole("button", { name: "去判定历史 P2" }));
+  await user.click(screen.getByLabelText("有条件继续"));
+  await user.type(screen.getByLabelText(/判定理由/), "已核对来源");
+  await user.click(screen.getByRole("button", { name: "保存判定" }));
+  expect(api.decideP2).not.toHaveBeenCalled();
+  expect(screen.getByText(/请选择历史判定单对应的候选产品/)).toBeVisible();
+  const target = screen.getByRole("combobox", { name: "对应候选产品" });
+  // jsdom 没有滚动布局。只为 Radix 的键盘定位补齐该浏览器方法。
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "scrollIntoView",
+  );
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    value: vi.fn(),
+  });
+  try {
+    target.focus();
+    await user.keyboard("{Enter}");
+    await screen.findByRole("option", { name: /B0TEST0001/ });
+    await user.keyboard("{End}{Enter}");
+  } finally {
+    if (original)
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+  await user.click(screen.getByRole("button", { name: "保存判定" }));
+  expect(api.decideP2).toHaveBeenCalledWith(
+    expect.objectContaining({ id: "old", legacyCandidateId: "c1" }),
+    "continueWithConditions",
+    "已核对来源",
+    "2026-12-14",
+  );
+  expect(screen.queryByText("旧版风险")).toBeNull();
 });
 
 it("loads the default rules after a confirmation that defaults to cancel", async () => {

@@ -94,6 +94,7 @@ export function shortTime(value: string) {
 }
 
 export type Focus =
+  | { kind: "evidence"; label: string; evidenceId: string }
   | { kind: "metric"; label: string; metric: Metric }
   | { kind: "rule"; label: string; cell: RuleCell; inputs: Metric[] }
   | { kind: "check"; label: string; check: Check }

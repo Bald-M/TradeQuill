@@ -277,11 +277,20 @@ pub(crate) async fn decide_ops_p2(
     app: tauri::AppHandle,
     input: shortlist::P2DecisionInput,
     as_of: String,
+    legacy_candidate_id: Option<String>,
 ) -> Result<(), OpsError> {
     check_id(&input.risk_id)?;
     let as_of = ship_date(&as_of)?;
+    if let Some(id) = &legacy_candidate_id {
+        check_id(id)?;
+    }
     ops_task(app, move |conn| {
-        shortlist::decide_p2(conn, &Actor::local_human(), input, as_of).map(|_| ())
+        let actor = Actor::local_human();
+        match legacy_candidate_id {
+            Some(id) => shortlist::decide_legacy_p2(conn, &actor, input, &id),
+            None => shortlist::decide_p2(conn, &actor, input, as_of),
+        }
+        .map(|_| ())
     })
     .await
     .map_err(failure("OPS_P2_REJECTED"))

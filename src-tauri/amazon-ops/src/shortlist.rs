@@ -8,9 +8,11 @@
 
 mod cost;
 mod finance;
+mod legacy;
 mod product;
 mod review;
 pub use cost::{Options, Preview as CostPreview};
+pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
 pub(crate) use review::{report_exclusions, risk_reviews};
 
@@ -943,6 +945,7 @@ pub struct ShortlistView {
     /// 参数表里还没有某些默认规则的键，可以一键载入。
     pub can_load_defaults: bool,
     pub channels: Vec<String>,
+    pub legacy_p2: Vec<LegacyP2>,
     pub rows: Vec<ShortlistRow>,
 }
 
@@ -1456,6 +1459,7 @@ pub fn view_with_options(
         },
     )?;
 
+    let legacy_p2 = legacy::list(conn, Some(task_id))?;
     let mut channels = std::collections::BTreeSet::new();
     let rows = candidates
         .into_iter()
@@ -1548,6 +1552,7 @@ pub fn view_with_options(
                 };
                 cell.override_ = Some(o);
             }
+            legacy::apply(&legacy_p2, &candidate.id, &mut rules.risk);
             let conclusion = conclude(&rules);
             ShortlistRow {
                 id: candidate.id,
@@ -1570,6 +1575,7 @@ pub fn view_with_options(
         rules_unavailable: unavailable,
         can_load_defaults,
         channels: channels.into_iter().collect(),
+        legacy_p2,
         rows,
     })
 }
