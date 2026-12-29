@@ -7,23 +7,41 @@ use std::{
     path::Path,
 };
 
-fn lock(dir: &Path, name: &str) -> Result<File, ToolError> {
-    let unavailable = |_| ToolError::unavailable();
-    std::fs::create_dir_all(dir).map_err(unavailable)?;
-    let file = OpenOptions::new()
+const QUERY_LOCK: &str = "source-query.lock";
+
+fn open_lock(dir: &Path, name: &str) -> std::io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join(name))
-        .map_err(unavailable)?;
-    fs2::FileExt::lock_exclusive(&file).map_err(unavailable)?;
+}
+
+fn lock(dir: &Path, name: &str) -> Result<File, ToolError> {
+    let file = open_lock(dir, name).map_err(|_| ToolError::unavailable())?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|_| ToolError::unavailable())?;
     Ok(file)
 }
 
 /// 从查缓存前持有到证据落库。进程退出时由操作系统释放，不依赖删除锁文件。
 pub fn query_lock(dir: &Path) -> Result<File, ToolError> {
-    lock(dir, "source-query.lock")
+    lock(dir, QUERY_LOCK)
+}
+
+/// 另一实例可能正在等待扣次回执。不能在它保存证据之前替换整个业务库。
+pub fn before_replacement(dir: &Path) -> Result<File, String> {
+    const FAILED: &str = "无法锁定本机工作区，本机数据未改动。";
+    let file = open_lock(dir, QUERY_LOCK).map_err(|_| FAILED)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            "正在查询卖家精灵或替换数据，请稍后重新选择文件。本机数据未改动。"
+        } else {
+            FAILED
+        }
+    })?;
+    Ok(file)
 }
 
 pub fn settings_lock(dir: &Path) -> Result<File, ToolError> {

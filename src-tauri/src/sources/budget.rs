@@ -205,7 +205,8 @@ impl Attempt<'_> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut task = budget.used;
-        if self.query.budget.is_some() {
+        let mut needed = self.query.estimate.max(budget.first_estimate.unwrap_or(0));
+        if self.query.budget.is_some() || budget.first_estimate.is_some() {
             // 导入的业务库可能含异机用量，也可能比本机账本旧。按调用编号去重，再加未核实预留。
             let mut stmt = db.prepare(
                 "SELECT usage_hash,coalesce(charged_units,estimated_units) FROM source_requests
@@ -213,14 +214,18 @@ impl Attempt<'_> {
             )?;
             let mut rows = stmt.query([digest(&self.query.task_id)])?;
             while let Some(row) = rows.next()? {
+                // 即使首笔回执未到，或恢复了更早的业务库，也不能再按整单预估检查。
+                needed = self.query.estimate;
+                if self.query.budget.is_none() {
+                    break;
+                }
                 if !budget.booked.contains(&row.get::<_, String>(0)?) {
                     task = task.saturating_add(row.get::<_, i64>(1)?);
                 }
             }
         }
-        let over = |used: i64, limit: u32| {
-            used.saturating_add(i64::from(budget.needed)) > i64::from(limit)
-        };
+        let over =
+            |used: i64, limit: u32| used.saturating_add(i64::from(needed)) > i64::from(limit);
         if over(daily, settings.daily_limit)
             || over(monthly, settings.monthly_limit)
             || self.query.budget.is_some_and(|n| over(task, n))

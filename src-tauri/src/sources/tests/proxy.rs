@@ -491,3 +491,44 @@ async fn a_restored_workspace_does_not_erase_a_confirmed_local_charge() {
     );
     assert_eq!(f.calls(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_or_restored_first_request_does_not_restart_the_whole_estimate() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    for (interrupted, limited) in [(false, true), (true, true), (true, false)] {
+        let mut f = Fixture::create(2, 2).await;
+        if limited {
+            task_budget(&mut f, 2);
+        }
+        set_limit(
+            &mut f,
+            tasks::QUOTA_ESTIMATE_TABLE,
+            "keyword",
+            amazon_ops::params::Content::Number("2".into()),
+        );
+        if interrupted {
+            assert_eq!(
+                f.run("asin_list", json!({"keyword":"rejected"}))
+                    .unwrap_err()
+                    .code,
+                "source_rejected"
+            );
+        } else {
+            f.run("asin_list", json!({"keyword":"one"})).unwrap();
+            f.db.execute("DELETE FROM ops_usage", []).unwrap();
+        }
+        assert_eq!(
+            f.run("asin_list", json!({"keyword":"second"})).unwrap()["quotaUsed"],
+            1
+        );
+        assert_eq!(
+            f.run("asin_list", json!({"keyword":"third"}))
+                .unwrap_err()
+                .code,
+            "quota_exhausted"
+        );
+        assert_eq!(f.calls(), 2);
+        let summary = budget::usage(&f.local, Utc::now()).unwrap();
+        assert_eq!(summary.used + summary.pending, 2);
+    }
+}

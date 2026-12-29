@@ -1825,3 +1825,48 @@ fn journal_cleanup_failure_during_startup_never_reports_the_workspace_ready() {
     assert_eq!(fs::read(target.path().join(DATABASE)).unwrap(), original);
     assert!(leftovers(target.path()).is_empty());
 }
+
+#[test]
+fn a_source_request_in_another_instance_prevents_import_or_restore_before_backup() {
+    let _serial = crate::storage::tests::gate_serial();
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    initialize(source.path().into()).unwrap();
+    initialize(target.path().into()).unwrap();
+    let db = configured_connection(&source.path().join(DATABASE)).unwrap();
+    db.execute("INSERT INTO customers(name) VALUES('Only in backup')", [])
+        .unwrap();
+    drop(db);
+    let output = tempfile::tempdir().unwrap();
+    let archive = output.path().join("sample.tqbackup");
+    backup::create_backup(source.path(), &archive).unwrap();
+    let original = fs::read(target.path().join(DATABASE)).unwrap();
+    let runtime = RestoreRuntime::default();
+    let prepared = runtime.prepare_restore(target.path(), &archive).unwrap();
+    // 独立文件句柄模拟另一实例，刻意不持有本进程的 DATA_GATE。
+    let lock = crate::sources::access::query_lock(target.path()).unwrap();
+    for message in [
+        runtime
+            .confirm_restore(target.path(), &prepared.token)
+            .expect_err("restore blocked"),
+        import_database(target.path().into(), &source.path().join(DATABASE)).unwrap_err(),
+    ] {
+        assert!(message.contains("查询"), "{message}");
+    }
+    assert_eq!(fs::read(target.path().join(DATABASE)).unwrap(), original);
+    assert!(!target.path().join(backup::SAFETY_BACKUPS).exists());
+    assert!(leftovers(target.path()).is_empty());
+    drop(lock);
+    let prepared = runtime.prepare_restore(target.path(), &archive).unwrap();
+    runtime
+        .confirm_restore(target.path(), &prepared.token)
+        .unwrap();
+    assert_eq!(
+        crate::storage::business_snapshot(target.path().into())
+            .unwrap()
+            .customers[0]
+            .name,
+        "Only in backup"
+    );
+    import_database(target.path().into(), &source.path().join(DATABASE)).unwrap();
+}

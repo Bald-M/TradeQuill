@@ -404,7 +404,7 @@ pub struct SourceReply {
 
 /// 只在平台内部核对两本账。恢复旧备份不会退回本机额度，已有的扣次也不重复算。
 pub struct SourceBudget {
-    pub needed: u32,
+    pub first_estimate: Option<u32>,
     pub used: i64,
     pub booked: HashSet<String>,
 }
@@ -425,27 +425,24 @@ impl SourceRequest {
         }
         let mut booked = HashSet::new();
         let mut used = 0i64;
-        let mut needed = self.estimate;
+        let mut first_estimate = None;
         let mut stmt = tx.prepare(
             "SELECT uid,quota_used FROM ops_usage
              WHERE task_id=?1 AND source='sellersprite' AND deleted=0 AND cached=0",
         )?;
         let mut rows = stmt.query([&self.task_id])?;
-        // 纯缓存任务无需预算。首次联网核对整单预估，只为本次请求预留实际可能消耗的次数。
-        if let Some(first) = rows.next()? {
-            if budget.is_some() {
-                let mut account = |row: &rusqlite::Row<'_>| -> Result<()> {
-                    let uid: String = row.get(0)?;
-                    booked.insert(format!("{:x}", Sha256::digest(uid.as_bytes())));
-                    used = used.saturating_add(row.get::<_, i64>(1)?);
-                    Ok(())
-                };
-                account(first)?;
-                while let Some(row) = rows.next()? {
-                    account(row)?;
-                }
+        let mut first = true;
+        while let Some(row) = rows.next()? {
+            first = false;
+            if budget.is_none() {
+                break;
             }
-        } else {
+            let uid: String = row.get(0)?;
+            booked.insert(format!("{:x}", Sha256::digest(uid.as_bytes())));
+            used = used.saturating_add(row.get::<_, i64>(1)?);
+        }
+        // 最终是否首次联网，还要看本机是否已经预留或扣次。仅命中缓存不消耗预算。
+        if first {
             let input: crate::tasks::SelectionInput =
                 serde_json::from_value(task.input).map_err(|_| invalid("选品任务参数无效。"))?;
             if let crate::tasks::QuotaEstimate::Ready { units, .. } =
@@ -459,17 +456,19 @@ impl SourceRequest {
                     .ok_or_else(|| {
                         ToolError::new("invalid_budget", "请核对选品任务的预估次数。")
                     })?;
-                needed = needed.max(estimate);
+                first_estimate = Some(estimate);
             }
         }
-        if budget.is_some_and(|limit| used.saturating_add(i64::from(needed)) > i64::from(limit)) {
+        if budget
+            .is_some_and(|limit| used.saturating_add(i64::from(self.estimate)) > i64::from(limit))
+        {
             return Err(ToolError::new(
                 "quota_exhausted",
                 "任务预算不足，请负责人核对说明书后继续。",
             ));
         }
         Ok(SourceBudget {
-            needed,
+            first_estimate,
             used,
             booked,
         })
