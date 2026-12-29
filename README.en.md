@@ -22,7 +22,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/LICENSE-APACHE%202.0-06b6d4?style=for-the-badge&amp;labelColor=525252" alt="License: Apache 2.0"></a>
-    <img src="https://img.shields.io/badge/VERSION-0.1.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="Version: 0.1.0">
+    <img src="https://img.shields.io/badge/VERSION-0.2.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="Version: 0.2.0">
     <img src="https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-16a34a?style=for-the-badge&amp;labelColor=525252" alt="Status: In development">
   </p>
   <p>
@@ -38,7 +38,7 @@
 
 ## Current scope
 
-[Download v0.1.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.1.0) · [Changelog](CHANGELOG.md) · [Validation records](docs/validation.md)
+[Download v0.2.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.2.0) · [Changelog](CHANGELOG.md) · [Validation records](docs/validation.md)
 
 ### Local business workflows
 
@@ -46,7 +46,7 @@ TradeQuill keeps customer records, inquiries with four-dimensional filtering, qu
 
 The [product catalog and knowledge library](docs/catalog-workflow.md) support product specifications, MOQ, lead time, text and FAQ entries, previewed TXT, Markdown and text-based PDF imports, local search and version history. Suppliers, structured quotations and PDFs, orders, costs, profit and period reports share the catalog. See the [commerce workflow](docs/commerce-workflow.md).
 
-Data management lets you create, verify and restore full backups. Create and verify a backup before upgrading. Personal business records stay on this device without automatic synchronization. No database server is required. The app uses no telemetry or remote fonts. CSV and Excel import and export remain unavailable.
+Data management lets you create, verify and restore full backups. Create and verify a backup before upgrading. Personal business records stay on this device without automatic synchronization. No database server is required. The app uses no telemetry or remote fonts. CSV and Excel import and export for business records such as customers and orders remain unavailable.
 
 ### Optional AI and public search
 
@@ -69,6 +69,8 @@ Open [选品简化表 (Shortlist)](docs/validation/issue67.md) for a task with c
 The [logistics rate library](docs/logistics-rates.md) accepts freight quotes from Excel, images, PDFs and pasted text. It also stores FBA fulfillment and monthly storage fees. Originals stay in the local database. Only the designated owner can confirm a draft for use in cost estimates. Until team accounts are available, that permission is tied to the current OS account’s credential store. Preview the impact by shipping date and recalculate affected candidates while keeping earlier estimates.
 
 Open “Agent 与数据源” (Agents & data sources) to register Claude Code, Codex or DeepSeek Harness and copy client configurations. The local MCP service listens only on `127.0.0.1`. Check your identity with `whoami`. Depending on permissions, agents can claim product selection tasks, inspect evidence, summarize metrics, estimate costs and submit draft freight quotes and reports. SellerSprite queries use the cache by default. Save a credential, set daily and monthly limits, and enable online queries to allow agents with a valid task lease to request US marketplace data on cache misses. The page shows usage by agent and the remaining budget on this device. See [agent access](docs/agent-access.md), [tools and task instructions](docs/agent-tools.md) and [live category validation](docs/validation/issue63.md) in Chinese.
+
+Cost and selection checks use [published rates and simulated costs](docs/validation/issue59.md) and [two sample products](docs/validation/issue60.md). Real procurement and freight costs and the resulting selection decisions still need manual review (#208, #209). Check estimates against actual quotes and effective dates.
 
 ## Development environment
 
@@ -137,7 +139,13 @@ Tauri uses the `com.tradequill.desktop` identifier to determine the application 
 - macOS: `~/Library/Application Support/com.tradequill.desktop/`.
 - Windows: `%APPDATA%/com.tradequill.desktop/`.
 
-The directory contains `tradequill.sqlite3`, `attachments/`, and the `safety-backups/` folder. Before upgrading an existing database, loading a database file, or restoring a backup, the app saves a full, unencrypted `.tqbackup` copy of the previous data. It keeps the newest three copies. Schema 18 preserves customers, inquiries, quotes, sample progress, follow-up tasks, and daily reminder records, and includes product records, the lightweight knowledge library, suppliers, quotation versions, orders and cost history, independently saved answers and citations, competitor reports, leads, evaluations, human reviews, model verification briefs and customer links. Explicitly fetched page snapshots and AI chat history are also local. Schema 14 removed stored search results. Backups created before that migration can still contain those results. Schema 16 adds pause and assigned-agent fields to selection tasks. Schema 17 adds original rate documents, rate entries and a reference to the owner credential. Schema 18 adds the six candidate checks, risk flags and manual overrides. The [local operations storage](docs/amazon-ops-storage.md) powers the task board, the logistics rate library and the shortlist. Original document copies, extracted text, and versions are stored in SQLite; revisions share unchanged content, so metadata edits do not duplicate content storage. Deletion transactionally clears only unreferenced content. See the [content storage and migration rules](docs/knowledge-content-storage.md) (Chinese). Migrations use transactions and `PRAGMA user_version`; data with a schema version newer than the application supports is rejected rather than overwritten or downgraded. Restarting the application does not clear existing data. The database currently has no application-level encryption.
+The directory contains `tradequill.sqlite3`, `attachments/`, and the `safety-backups/` folder. Before upgrading an existing database, loading a database file, or restoring a backup, the app saves a full, unencrypted `.tqbackup` copy of the previous data. It keeps the newest three copies.
+
+**Before upgrading from v0.1.0**, create and verify a full backup in Data management and allow enough free disk space. On first launch, the business database moves from schema 16 to 21 and the agent access database from version 1 to 3. The app stores the pre-upgrade agent database separately in `agent-access-backups/`. The business backup excludes it. Older versions cannot open the upgraded databases. To roll back, quit the app and use compatible pre-upgrade copies of both databases. See [backup and recovery](docs/backup-restore.md).
+
+The business database preserves customers, inquiries, quotes, sample progress, follow-up tasks, and daily reminder records, and includes product records, the lightweight knowledge library, suppliers, quotation versions, orders and cost history, independently saved answers and citations, competitor reports, leads, evaluations, human reviews, model verification briefs and customer links. Explicitly fetched page snapshots and AI chat history are also local. Schema 14 removed stored search results. Backups created before that migration can still contain those results. Schema 16 adds pause and assigned-agent fields to selection tasks. Schema 17 adds original rate documents, rate entries and a reference to the owner credential. Schema 18 adds the six candidate checks, risk flags and manual overrides. [Schemas 19 and 20](docs/adr/0001-sqlite-keys-and-relations.md) introduce local auto-incrementing primary keys and preserve business identifiers. The app checks relationships within each transaction. Schema 21 attributes usage for new online queries to the run that sent the request. The [local operations storage](docs/amazon-ops-storage.md) powers the task board, the logistics rate library and the shortlist.
+
+Original document copies, extracted text, and versions are stored in SQLite; revisions share unchanged content, so metadata edits do not duplicate content storage. Deletion transactionally clears only unreferenced content. See the [content storage and migration rules](docs/knowledge-content-storage.md) (Chinese). Migrations use transactions and `PRAGMA user_version`; data with a schema version newer than the application supports is rejected rather than overwritten or downgraded. Restarting the application does not clear existing data. The database currently has no application-level encryption.
 
 Theme preferences stay in the local WebView's localStorage and are excluded from backups. Business data is accessed in SQLite only through Rust. A full `.tqbackup` archive includes the database and `attachments/`, covering customers, transactions, source documents, versions, and reminder deduplication records. System keychain secrets are excluded. CSV / Excel exports cannot replace a full backup.
 
