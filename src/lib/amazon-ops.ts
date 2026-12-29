@@ -120,7 +120,10 @@ export function actorLabel(actor: string) {
 export function errorText(error: unknown) {
   return typeof error === "string"
     ? error
-    : error instanceof Error
+    : error &&
+        typeof error === "object" &&
+        "message" in error &&
+        typeof error.message === "string"
       ? error.message
       : "操作失败，请重试。";
 }
@@ -177,13 +180,42 @@ export interface RuleOverride {
   updatedAt: string;
 }
 
-export interface RuleCell {
+interface Share {
+  ratio: string;
+  band: string;
+}
+interface RuleDetails {
+  market: { tier: string; top100Units: string; targetUnits: string };
+  concentration: { listing: Share; brand: Share; seller: Share };
+  cpc: {
+    price: string;
+    cpc: string;
+    cpcMultiple: string;
+    multiplier: string;
+    withinPrice: boolean;
+    lowPriceCapApplies: boolean;
+  };
+  amazonRetail: { retailInTop5: string };
+  risk: unknown;
+  finance: {
+    workflowGross: string;
+    workflowNet: string;
+    breakEvenGross: string;
+    breakEvenNet: string;
+    paybackDays: string;
+    investmentCny: string;
+  };
+}
+
+export interface RuleCell<Details = unknown> {
   status: RuleStatus;
-  // 各门槛的明细结构不同，按门槛读取。
-  details: Record<string, any> | null;
+  details: Details | null;
   reasons: string[];
   missing: string[];
   lines: LineView[];
+  inputs: string[];
+  /** 平台提供的当前判定依据，放行时原样回传，避免覆盖已变化的数据。 */
+  reviewKey: string;
   override: RuleOverride | null;
 }
 
@@ -228,6 +260,7 @@ export type P2Decision = "exclude" | "continueWithConditions" | "needMoreInfo";
 
 export interface RiskView {
   id: string;
+  label: string;
   code: string;
   level: "P0" | "P1" | "P2" | "P3" | null;
   decision: "undecided" | "release" | P2Decision;
@@ -241,15 +274,63 @@ export interface RiskView {
   updatedAt: string;
 }
 
+export interface ShortlistOptions {
+  channel: string | null;
+  dailySales: string | null;
+}
+
+interface Money {
+  amount: string;
+  currency: "USD" | "CNY";
+  equivalent?: { amount: string; currency: "USD" | "CNY" } | null;
+}
+
+export interface SeasonValues {
+  sizeTier: string;
+  freight: Money;
+  fulfillment: Money;
+  storage: Money;
+  months: { month: string; total: Money }[];
+  duty: Money;
+  landed: Money;
+  grossMargin: string;
+  roi: string;
+  cashTied: Money;
+  purchaseCeiling: Money;
+}
+
+export interface CostSide {
+  status: "ready" | "expired" | "unavailable";
+  message: string | null;
+  lines: LineView[];
+  values: SeasonValues | null;
+}
+
+export interface CostPreview extends ShortlistOptions {
+  plannedSeason: "offPeak" | "peak" | null;
+  warnings: string[];
+  offPeak: CostSide;
+  peak: CostSide;
+}
+
 export interface ShortlistRow {
   id: string;
   asin: string;
   marketplace: string;
   title: string;
+  product: {
+    titleZh: string | null;
+    titleEn: string | null;
+    category: string | null;
+    notes: string | null;
+    image: string | null;
+    offerUrl: string | null;
+  };
+  cost: CostPreview;
   metrics: Record<string, Metric>;
   checks: Check[];
   risks: RiskView[];
-  rules: Record<RuleKey, RuleCell>;
+  rules: { [K in RuleKey]: RuleCell<RuleDetails[K]> };
   conclusion: {
     status: "pass" | "review" | "pending" | "exclude";
     reasons: string[];
@@ -259,6 +340,7 @@ export interface ShortlistRow {
 export interface ShortlistView {
   taskId: string;
   asOf: string;
+  channels: string[];
   rulesUnavailable: string[];
   canLoadDefaults: boolean;
   rows: ShortlistRow[];
@@ -268,7 +350,6 @@ export interface Evidence {
   id: string;
   source: string;
   tool: string;
-  arguments: unknown;
   fetchedAt: string;
   device: string;
   requestedBy: string;
@@ -287,8 +368,9 @@ export interface CalculationRecord {
 export function getShortlist(
   taskId: string,
   asOf: string,
+  options: ShortlistOptions,
 ): Promise<ShortlistView> {
-  return invoke<ShortlistView>("get_ops_shortlist", { taskId, asOf });
+  return invoke<ShortlistView>("get_ops_shortlist", { taskId, asOf, options });
 }
 
 export function loadDefaultRules(): Promise<number> {
@@ -301,9 +383,13 @@ export function overrideRule(
   rule: RuleKey,
   reason: string,
   asOf: string,
+  options: ShortlistOptions,
+  reviewKey: string,
+  ownerConfirmed: boolean,
 ): Promise<RuleOverride> {
   return invoke<RuleOverride>("override_ops_rule", {
-    input: { candidateId, rule, reason },
+    input: { candidateId, rule, reason, reviewKey, ownerConfirmed },
+    options,
     asOf,
   });
 }
@@ -321,7 +407,7 @@ export function decideP2(
   decision: P2Decision,
   reason: string,
   asOf: string,
-): Promise<unknown> {
+): Promise<void> {
   return invoke("decide_ops_p2", {
     input: { riskId: risk.id, version: risk.version, decision, reason },
     asOf,

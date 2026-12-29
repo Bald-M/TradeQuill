@@ -13,16 +13,9 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const CHECKS: [&str; 6] = [
-    "essential",
-    "lowPrice",
-    "niche",
-    "lightSmall",
-    "singleFunction",
-    "imagination",
-];
+pub(super) use crate::shortlist::CHECK_CODES as CHECKS;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,9 +38,16 @@ pub(super) struct Section {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Check {
-    passed: bool,
-    reason: String,
+pub(super) struct Check {
+    pub(super) passed: bool,
+    pub(super) reason: String,
+}
+
+pub(super) fn valid_checks(checks: &BTreeMap<String, Check>) -> bool {
+    checks.len() == CHECKS.len()
+        && CHECKS
+            .iter()
+            .all(|k| checks.get(*k).is_some_and(|c| prose(&c.reason, 300)))
 }
 
 fn prose(value: &str, limit: usize) -> bool {
@@ -141,7 +141,11 @@ fn validate_basis(
     Ok(())
 }
 
-pub(super) fn require_complete(tx: &Transaction<'_>, task: &Task) -> Result<()> {
+pub(super) fn require_complete(
+    tx: &Transaction<'_>,
+    task: &Task,
+    excluded: &BTreeSet<String>,
+) -> Result<()> {
     let version = version(tx, &task.id)?;
     // 同一候选、同一段落只认当前轮最新稿。不能用已驳回稿之前的版本凑齐段落。
     let mut query = tx.prepare(
@@ -161,6 +165,9 @@ pub(super) fn require_complete(tx: &Transaction<'_>, task: &Task) -> Result<()> 
     let mut counts = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let candidate: String = row.get(0)?;
+        if excluded.contains(&candidate) {
+            continue;
+        }
         let count = counts.entry(candidate.clone()).or_insert(0usize);
         let Some(section) = row.get::<_, Option<String>>(1)? else {
             continue;
@@ -174,7 +181,7 @@ pub(super) fn require_complete(tx: &Transaction<'_>, task: &Task) -> Result<()> 
     if counts.is_empty() || counts.values().any(|&n| n != SECTIONS.len()) {
         return Err(ToolError::new(
             "report_incomplete",
-            "请为每个候选补齐本轮报告的六个段落。",
+            "请为未被风险排除的候选补齐本轮报告的六个段落。",
         ));
     }
     Ok(())
@@ -189,17 +196,19 @@ impl Input for Section {
                 "请在报告生成阶段提交段落。",
             ));
         }
+        if work::report_exclusions(tx, &task.id)?.contains(&self.candidate_id) {
+            return Err(ToolError::new(
+                "candidate_excluded",
+                "该候选已被风险规则排除，不能提交报告。",
+            ));
+        }
         if !SECTIONS.contains(&self.section.as_str()) || !prose(&self.analysis, 3000) {
             return Err(invalid(
                 "按模板填写 section，analysis 只允许不含数字的分析文字。",
             ));
         }
         match (&self.checks, self.section.as_str()) {
-            (Some(checks), "product")
-                if checks.len() == CHECKS.len()
-                    && CHECKS
-                        .iter()
-                        .all(|k| checks.get(*k).is_some_and(|c| prose(&c.reason, 300))) => {}
+            (Some(checks), "product") if valid_checks(checks) => {}
             (None, "product") | (Some(_), _) => {
                 return Err(invalid(
                     "仅 product 必须完整填写六项判断，每项附不含数字的理由。",

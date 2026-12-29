@@ -335,7 +335,7 @@ pub struct BoardCard {
     #[serde(flatten)]
     pub task: Task,
     pub candidates: i64,
-    /// 待人判定的 P2 风险，即该任务下未处理的 [`P2_REVIEW_KIND`] 建议。
+    /// 待判定、补资料或尚无法确认级别的风险，含旧版未关联风险行的待判定建议。
     pub p2_pending: i64,
 }
 
@@ -443,7 +443,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Task>, String> {
 
 /// 选品看板：全部选品任务，新建的在前。
 pub fn board(conn: &Connection) -> Result<Vec<BoardCard>, String> {
-    let reviews = crate::shortlist::p2_reviews(conn, None)?;
+    let reviews = crate::shortlist::risk_reviews(conn, None)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {TASK_COLUMNS},
@@ -550,7 +550,7 @@ fn change(
         && before.status != next.status
         && matches!(next.status, Stage::Reporting | Stage::Reviewing)
     {
-        crate::shortlist::require_p2_review(tx, id)?;
+        crate::shortlist::report_exclusions(tx, id)?;
     }
     if matches!(actor, Actor::Human(_))
         && before.module == Module::Selection

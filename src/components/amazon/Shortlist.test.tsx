@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import * as api from "@/lib/amazon-ops";
@@ -41,13 +41,15 @@ const task: BoardCard = {
   p2Pending: 1,
 };
 
-function cell(overrides: Partial<RuleCell> = {}): RuleCell {
+function cell<T = never>(overrides: Partial<RuleCell<T>> = {}): RuleCell<T> {
   return {
     status: "pass",
     details: null,
     reasons: [],
     missing: [],
     lines: [],
+    inputs: [],
+    reviewKey: "reviewed-source",
     override: null,
     ...overrides,
   };
@@ -68,6 +70,32 @@ function row(overrides: Partial<ShortlistRow> = {}): ShortlistRow {
     asin: "B0TEST0001",
     marketplace: "US",
     title: "硅胶烘焙垫",
+    product: {
+      titleZh: null,
+      titleEn: null,
+      category: null,
+      image: null,
+      offerUrl: null,
+      notes: null,
+    },
+    cost: {
+      channel: null,
+      dailySales: null,
+      plannedSeason: null,
+      warnings: [],
+      offPeak: {
+        status: "unavailable",
+        message: "缺少方案",
+        values: null,
+        lines: [],
+      },
+      peak: {
+        status: "unavailable",
+        message: "缺少方案",
+        values: null,
+        lines: [],
+      },
+    },
     metrics: {
       price: {
         id: "m1",
@@ -94,6 +122,7 @@ function row(overrides: Partial<ShortlistRow> = {}): ShortlistRow {
       {
         id: "r1",
         code: "liquid_paste_powder",
+        label: "液体、膏体或粉末",
         level: "P2",
         decision: "undecided",
         status: "pending",
@@ -124,11 +153,13 @@ function row(overrides: Partial<ShortlistRow> = {}): ShortlistRow {
         reasons: ["品牌口径超过上限"],
       }),
       cpc: cell({
+        inputs: ["price", "core_keyword_cpc"],
         status: "exclude",
         details: {
           price: "7.99",
           cpc: "1.10",
           cpcMultiple: "11",
+          multiplier: "10",
           withinPrice: false,
           lowPriceCapApplies: true,
         },
@@ -154,6 +185,7 @@ function view(overrides: Partial<ShortlistView> = {}): ShortlistView {
     taskId: "t1",
     asOf: "2026-12-14",
     rulesUnavailable: [],
+    channels: [],
     canLoadDefaults: false,
     rows: [row()],
     ...overrides,
@@ -202,7 +234,6 @@ it("shows cost columns as not calculated and opens the provenance of a number", 
     id: "e1",
     source: "sellersprite",
     tool: "asin_detail",
-    arguments: {},
     fetchedAt: "2026-12-10T08:00:00.000Z",
     device: "mac",
     requestedBy: "agent:codex",
@@ -219,7 +250,11 @@ it("shows cost columns as not calculated and opens the provenance of a number", 
     await screen.findByText(/sellersprite · asin_detail/),
   ).toBeInTheDocument();
   expect(api.getEvidence).toHaveBeenCalledWith("e1");
-
+  expect(screen.getByRole("dialog")).toHaveTextContent(/出处/);
+  await user.keyboard("{Escape}");
+  expect(
+    screen.getByRole("button", { name: /硅胶烘焙垫 售价 7.99 USD/ }),
+  ).toHaveFocus();
   await user.click(
     screen.getByRole("button", { name: /硅胶烘焙垫 CPC：查看出处/ }),
   );
@@ -261,6 +296,9 @@ it("requires a reason to release a red gate", async () => {
     "concentration",
     "差异化明显",
     "2026-12-14",
+    { channel: null, dailySales: null },
+    "reviewed-source",
+    false,
   );
   expect(api.getShortlist).toHaveBeenCalledTimes(2);
 });
@@ -269,12 +307,10 @@ it("judges a P2 risk with a decision and a reason", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);
   vi.mocked(api.getShortlist).mockResolvedValue(view());
-  vi.mocked(api.decideP2).mockResolvedValue({});
+  vi.mocked(api.decideP2).mockResolvedValue(undefined);
   render(<Shortlist />);
   await screen.findByText("B0TEST0001");
-  await user.click(
-    screen.getByRole("button", { name: "去判定 liquid_paste_powder" }),
-  );
+  await user.click(screen.getByRole("button", { name: /去判定.*液体/ }));
   const form = screen.getByRole("form", {
     name: /判定「硅胶烘焙垫」的 P2 风险/,
   });
@@ -315,7 +351,7 @@ it("loads the default rules after a confirmation that defaults to cancel", async
   expect(
     await screen.findByRole("heading", { name: /市场与竞争硬门槛/ }),
   ).toBeInTheDocument();
-  expect(screen.queryByText(/没有可用的选品规则参数/)).toBeNull();
+  expect(screen.queryByText(/部分选品规则参数不可用/)).toBeNull();
 });
 
 it("marks a stale release, keeps the gate red and lets it be revoked", async () => {
@@ -362,7 +398,6 @@ it("shows the band in text and lists input sources for a gate", async () => {
     id: "e1",
     source: "sellersprite",
     tool: "keyword_batch_info",
-    arguments: {},
     fetchedAt: "2026-12-10T08:00:00.000Z",
     device: "mac",
     requestedBy: "agent:codex",
@@ -371,8 +406,10 @@ it("shows the band in text and lists input sources for a gate", async () => {
   render(<Shortlist />);
   await screen.findByText("B0TEST0001");
   expect(
-    screen.getByText("52%（需人工判断） / 63%（超上限） / 45%"),
-  ).toBeInTheDocument();
+    screen.getByRole("button", { name: /硅胶烘焙垫 垄断系数：查看出处/ }),
+  ).toHaveTextContent("52%（需人工判断） / 63%（超上限） / 45%");
+  expect(screen.getByText("45%")).not.toHaveClass("text-destructive");
+  expect(screen.getByText("63%（超上限）")).toHaveClass("text-destructive");
   await user.click(
     screen.getByRole("button", { name: /硅胶烘焙垫 CPC：查看出处/ }),
   );
@@ -384,4 +421,288 @@ it("shows the band in text and lists input sources for a gate", async () => {
   expect(
     screen.getByRole("button", { name: /硅胶烘焙垫 CPC：查看出处/ }),
   ).toHaveFocus();
+});
+
+function costView(): ShortlistView {
+  const data = row();
+  const money = (amount: string, currency: "USD" | "CNY" = "USD") => ({
+    amount,
+    currency,
+  });
+  data.product = {
+    titleZh: "硅胶烘焙垫",
+    titleEn: "Baking Mat",
+    category: "Kitchen",
+    image: "data:image/png;base64,iVBORw0KGgo=",
+    offerUrl: "https://detail.1688.com/offer/123.html",
+    notes: "可组合",
+  };
+  data.cost = {
+    channel: "air",
+    dailySales: "2",
+    plannedSeason: "offPeak",
+    warnings: [],
+    offPeak: {
+      status: "ready",
+      message: null,
+      values: {
+        sizeTier: "standard",
+        freight: {
+          ...money("1.8", "CNY"),
+          equivalent: money("0.2571428571428571428571428571"),
+        },
+        fulfillment: money("4.2"),
+        storage: money("0.0036171332185184055407480894"),
+        months: [{ month: "2026-05", total: money("1") }],
+        duty: money("0"),
+        landed: money("1.5"),
+        grossMargin: "0.32",
+        roi: "0.7",
+        cashTied: money("839.2", "CNY"),
+        purchaseCeiling: money("8", "CNY"),
+      },
+      lines: [
+        {
+          item: "air/off_peak/头程",
+          value: "1.8",
+          unit: "CNY",
+          params: [
+            {
+              ...param,
+              table: "freight_quote",
+              key: "air/off_peak",
+              version: 3,
+            },
+          ],
+        },
+      ],
+    },
+    peak: {
+      status: "expired",
+      message: "air/peak 报价已于 2026-05-02 过期",
+      values: null,
+      lines: [],
+    },
+  };
+  return view({ channels: ["air", "sea"], rows: [data] });
+}
+
+it("renders F2 fields, seasonal costs, expiry and scoped source details", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(costView());
+  vi.mocked(api.getEvidence).mockResolvedValue({
+    id: "e1",
+    source: "sellersprite",
+    tool: "asin_list",
+    fetchedAt: "2026-05-01T10:00:00Z",
+    device: "qa",
+    requestedBy: "agent:codex",
+    quotaUsed: 1,
+  });
+  render(<Shortlist />);
+  await screen.findByText("B0TEST0001");
+  expect(screen.getByText("Baking Mat")).toBeVisible();
+  expect(screen.getByText("Kitchen")).toBeVisible();
+  expect(screen.getByRole("img", { name: /硅胶烘焙垫/ })).toHaveAttribute(
+    "src",
+    expect.stringMatching(/^data:image/),
+  );
+  expect(screen.getByText("可组合")).toBeVisible();
+  expect(screen.getByRole("button", { name: /复制.*1688/ })).toBeEnabled();
+  expect(screen.getByText("standard")).toBeVisible();
+  expect(screen.getByText("32%")).toBeVisible();
+  expect(screen.getByText("70%")).toBeVisible();
+  const amount = screen.getByRole("button", { name: /淡季 头程/ });
+  expect(amount).toHaveTextContent(/1\.8.*CNY/);
+  expect(amount).toHaveTextContent("0.2571 USD");
+  const storage = screen.getByRole("button", { name: /淡季 月仓储费/ });
+  expect(storage).toHaveTextContent("0.0036 USD");
+  expect(storage).not.toHaveTextContent("0.003617133218");
+  await user.click(storage);
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "0.0036171332185184055407480894 USD",
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent("2026-05");
+  await user.keyboard("{Escape}");
+  await user.click(amount);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("freight_quote/air/off_peak 第 3 版");
+  expect(
+    await within(dialog).findByText(/sellersprite · asin_list/),
+  ).toBeVisible();
+  await user.keyboard("{Escape}");
+  expect(amount).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: /旺季 头程/ }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("2026-05-02 过期");
+});
+
+it("recalculates with a positive daily target and prevents acting on stale results", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(costView());
+  render(<Shortlist />);
+  await screen.findByText("B0TEST0001");
+  expect(screen.getByRole("combobox", { name: "头程渠道" })).toBeEnabled();
+  const input = screen.getByRole("textbox", { name: /目标日销/ });
+  await user.type(input, "0");
+  expect(input).toHaveAttribute("aria-invalid", "true");
+  expect(screen.getByRole("button", { name: "放行" })).toBeDisabled();
+  await user.clear(input);
+  await user.type(input, "3");
+  expect(api.getShortlist).toHaveBeenLastCalledWith("t1", expect.any(String), {
+    channel: null,
+    dailySales: "3",
+  });
+  expect(screen.getByRole("button", { name: "放行" })).toBeEnabled();
+  vi.mocked(api.getShortlist).mockRejectedValueOnce("失败");
+  await user.click(screen.getByRole("button", { name: "刷新" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("刷新失败");
+  expect(screen.getByRole("button", { name: "放行" })).toBeDisabled();
+});
+
+it("requires explicit owner confirmation before releasing a P0 exclusion", async () => {
+  const user = userEvent.setup();
+  const data = row();
+  data.rules.cpc = cell();
+  data.rules.concentration = cell();
+  data.rules.risk = cell({ status: "exclude" });
+  data.risks = [
+    {
+      ...data.risks[0],
+      code: "baby",
+      label: "母婴",
+      level: "P0",
+      status: "exclude",
+    },
+  ];
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view({ rows: [data] }));
+  render(<Shortlist />);
+  await user.click(await screen.findByRole("button", { name: "放行" }));
+  await user.type(screen.getByLabelText(/放行理由/), "已复核");
+  await user.click(screen.getByRole("button", { name: "确认放行" }));
+  expect(api.overrideRule).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("checkbox", { name: /负责人/ }));
+  await user.click(screen.getByRole("button", { name: "确认放行" }));
+  expect(api.overrideRule).toHaveBeenCalledWith(
+    "c1",
+    "risk",
+    "已复核",
+    "2026-12-14",
+    expect.any(Object),
+    "reviewed-source",
+    true,
+  );
+});
+
+it("preserves the newest calculation when an older daily sales request finishes last", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  let finish!: (data: ShortlistView) => void;
+  const delayed = new Promise<ShortlistView>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(api.getShortlist)
+    .mockResolvedValueOnce(costView())
+    .mockReturnValueOnce(delayed)
+    .mockResolvedValueOnce(view({ rows: [row({ asin: "B0LATEST01" })] }));
+  render(<Shortlist />);
+  await screen.findByText("B0TEST0001");
+  const daily = screen.getByRole("textbox", { name: /目标日销/ });
+  await user.type(daily, "1");
+  expect(screen.getByRole("button", { name: "放行" })).toBeDisabled();
+  expect(screen.getByText(/正在重新计算/)).toBeVisible();
+  await user.type(daily, "2");
+  await screen.findByText("B0LATEST01");
+  await act(async () => finish(costView()));
+  expect(screen.queryByText("B0TEST0001")).toBeNull();
+  expect(screen.getByRole("button", { name: "放行" })).toBeEnabled();
+});
+
+it("keeps focus during refresh, prevents duplicate reads and still lets users inspect the last result", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  let fail!: (error: unknown) => void;
+  vi.mocked(api.getShortlist)
+    .mockResolvedValueOnce(view())
+    .mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    );
+  render(<Shortlist />);
+  await screen.findByText("B0TEST0001");
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  refresh.focus();
+  await user.keyboard("{Enter}{Enter}");
+  expect(refresh).toHaveFocus();
+  expect(refresh).toHaveAttribute("aria-disabled", "true");
+  expect(api.getShortlist).toHaveBeenCalledTimes(2);
+  await act(async () =>
+    fail({ code: "OPS_SHORTLIST_UNAVAILABLE", message: "请重试读取。" }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("请重试读取");
+  expect(screen.getByRole("button", { name: "放行" })).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: /硅胶烘焙垫 CPC：查看出处/ }),
+  ).toBeEnabled();
+});
+
+it("keeps an entered reason on write failure and only retries the read after the write succeeds", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist)
+    .mockResolvedValueOnce(view())
+    .mockRejectedValueOnce("网络不可用")
+    .mockResolvedValueOnce(view());
+  vi.mocked(api.decideP2)
+    .mockRejectedValueOnce({
+      code: "OPS_P2_REJECTED",
+      message: "这条风险已更新。",
+    })
+    .mockResolvedValueOnce(undefined);
+  render(<Shortlist />);
+  await user.click(await screen.findByRole("button", { name: /去判定/ }));
+  await user.click(screen.getByLabelText("补资料"));
+  const reason = screen.getByLabelText(/判定理由/);
+  await user.type(reason, "补齐成分说明");
+  await user.click(screen.getByRole("button", { name: "保存判定" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("这条风险已更新");
+  expect(reason).toHaveValue("补齐成分说明");
+  await user.click(screen.getByRole("button", { name: "保存判定" }));
+  expect(screen.queryByRole("form")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("刷新失败");
+  expect(screen.getByRole("button", { name: /去判定/ })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "刷新" }));
+  expect(api.decideP2).toHaveBeenCalledTimes(2);
+  expect(api.getShortlist).toHaveBeenCalledTimes(3);
+});
+
+it("recovers an evidence lookup in the dialog without refreshing the table", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view());
+  vi.mocked(api.getEvidence)
+    .mockRejectedValueOnce("证据暂时不可用")
+    .mockResolvedValueOnce({
+      id: "e1",
+      source: "sellersprite",
+      tool: "asin_detail",
+      fetchedAt: "2026-12-10T08:00:00.000Z",
+      device: "test",
+      requestedBy: "agent:qa",
+      quotaUsed: 1,
+    });
+  render(<Shortlist />);
+  await user.click(
+    await screen.findByRole("button", { name: /硅胶烘焙垫 售价/ }),
+  );
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("证据暂时不可用");
+  await user.click(dialog.getByRole("button", { name: "重试" }));
+  expect(await dialog.findByText(/sellersprite · asin_detail/)).toBeVisible();
+  expect(api.getEvidence).toHaveBeenCalledTimes(2);
+  expect(api.getShortlist).toHaveBeenCalledOnce();
 });

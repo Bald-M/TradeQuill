@@ -2,12 +2,13 @@
 //! 每次调用在一个事务里完成，防止校验租约之后被暂停、重领或换掉依据。
 
 mod cache;
-mod cost;
+pub(crate) use cache::verified;
+pub(crate) mod cost;
 mod playbook;
 mod query;
 mod report;
 mod rules;
-mod submit;
+pub(crate) mod submit;
 mod work;
 
 use crate::Actor;
@@ -151,7 +152,7 @@ fn evidence_missing() -> ToolError {
     )
 }
 
-fn text_ok(value: &str, limit: usize) -> bool {
+pub(crate) fn text_ok(value: &str, limit: usize) -> bool {
     !value.trim().is_empty()
         && value.chars().count() <= limit
         && !contains_credential(value)
@@ -310,7 +311,7 @@ pub static TOOLS: &[Definition] = &[
     ),
     define::<submit::Candidates>(
         "candidates_submit",
-        "初筛时批量引用本任务的商品证据，平台从中读取售价、销量、尺寸等原始指标。",
+        "初筛时引用本任务的商品证据，可附六项判断和风险代码。平台提取原始指标并判定风险级别。",
         Access::Submit,
     ),
     define::<submit::Price>(

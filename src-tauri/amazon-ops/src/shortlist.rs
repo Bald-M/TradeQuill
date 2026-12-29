@@ -6,6 +6,14 @@
 //!   明细带参数版本。
 //! - 放行、P2 判定、载入默认规则只能由人操作，每次写入都进审计。
 
+mod cost;
+mod finance;
+mod product;
+mod review;
+pub use cost::{Options, Preview as CostPreview};
+pub use product::ProductInfo;
+pub(crate) use review::{report_exclusions, risk_reviews};
+
 use std::collections::BTreeMap;
 
 use amazon_core::selection::{
@@ -106,8 +114,8 @@ const CHECK_COLUMNS: &str = "id, code, passed, reason, version, updated_by, upda
 
 fn review_reason(reason: &str, label: &str) -> Result<String, String> {
     let reason = required(reason, label)?;
-    if reason.chars().count() > 1000 {
-        return Err(format!("{label}不能超过 1000 字。"));
+    if !crate::tools::text_ok(&reason, 1000) {
+        return Err(format!("{label}不能超过 1000 字或包含凭据。"));
     }
     Ok(reason)
 }
@@ -121,58 +129,69 @@ pub fn set_check(
     passed: bool,
     reason: &str,
 ) -> Result<Check, String> {
+    write(conn, |tx| {
+        set_check_in(tx, actor, candidate_id, code, passed, reason)
+    })
+}
+
+pub(crate) fn set_check_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    candidate_id: &str,
+    code: &str,
+    passed: bool,
+    reason: &str,
+) -> Result<Check, String> {
     if !CHECK_CODES.contains(&code) {
         return Err(format!("未知的打勾项：{code}。"));
     }
     let reason = review_reason(reason, "打勾理由")?;
-    write(conn, |tx| {
-        candidate_task(tx, candidate_id)?;
-        let read = || {
-            tx.query_row(
-                &format!(
-                    "SELECT {CHECK_COLUMNS} FROM ops_candidate_checks
+    candidate_task(tx, candidate_id)?;
+    let read = || {
+        tx.query_row(
+            &format!(
+                "SELECT {CHECK_COLUMNS} FROM ops_candidate_checks
                      WHERE candidate_id = ?1 AND code = ?2 AND deleted = 0"
-                ),
-                params![candidate_id, code],
-                check_row,
-            )
-            .optional()
-            .map_err(db_error)
-        };
-        let before = read()?;
-        if let Some(before) = &before {
-            if before.passed == passed && before.reason == reason {
-                return Ok(before.clone());
-            }
+            ),
+            params![candidate_id, code],
+            check_row,
+        )
+        .optional()
+        .map_err(db_error)
+    };
+    let before = read()?;
+    if let Some(before) = &before {
+        if before.passed == passed && before.reason == reason {
+            return Ok(before.clone());
         }
-        tx.execute(
-            "INSERT INTO ops_candidate_checks
+    }
+    tx.execute(
+        "INSERT INTO ops_candidate_checks
                 (id, candidate_id, code, passed, reason, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (candidate_id, code) DO UPDATE SET
                 passed = excluded.passed, reason = excluded.reason, version = version + 1,
                 updated_by = excluded.updated_by, updated_at = excluded.updated_at, deleted = 0",
-            params![
-                new_id(),
-                candidate_id,
-                code,
-                passed,
-                reason,
-                actor.to_string(),
-                now()
-            ],
-        )
-        .map_err(db_error)?;
-        let after = read()?.ok_or("运营数据操作失败，请重试。")?;
-        match before {
-            None => audit::created(tx, actor, "ops_candidate_checks", &after.id, after.version)?,
-            Some(before) => {
-                let entity = ("ops_candidate_checks", after.id.as_str(), after.version);
-                audit::updated(tx, actor, entity, &before, &after)?;
-            }
+        params![
+            new_id(),
+            candidate_id,
+            code,
+            passed,
+            reason,
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    let after = read()?.ok_or("运营数据操作失败，请重试。")?;
+    match before {
+        None => audit::created(tx, actor, "ops_candidate_checks", &after.id, after.version)?,
+        Some(before) => {
+            let entity = ("ops_candidate_checks", after.id.as_str(), after.version);
+            audit::updated(tx, actor, entity, &before, &after)?;
         }
-        Ok(after)
-    })
+    }
+    Ok(after)
 }
 
 pub struct NewRisk {
@@ -215,74 +234,81 @@ pub fn flag_risk(
     input: NewRisk,
     as_of: NaiveDate,
 ) -> Result<(), String> {
+    write(conn, |tx| flag_risk_in(tx, actor, input, as_of))
+}
+
+pub(crate) fn flag_risk_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewRisk,
+    as_of: NaiveDate,
+) -> Result<(), String> {
     let code = required(&input.code, "风险代码")?;
-    write(conn, |tx| {
-        let level = level_of(&snapshot(tx, as_of)?, &code)?;
-        let task_id = candidate_task(tx, &input.candidate_id)?;
-        let evidence_task: Option<Option<String>> = tx
-            .query_row(
-                "SELECT task_id FROM ops_evidence WHERE id = ?1 AND deleted = 0",
-                [&input.evidence_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if evidence_task.flatten().as_deref() != Some(task_id.as_str()) {
-            return Err("风险证据须是该选品任务下的证据。".into());
-        }
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM ops_candidate_risks
+    let level = level_of(&snapshot(tx, as_of)?, &code)?;
+    let task_id = candidate_task(tx, &input.candidate_id)?;
+    let evidence_task: Option<Option<String>> = tx
+        .query_row(
+            "SELECT task_id FROM ops_evidence WHERE id = ?1 AND deleted = 0",
+            [&input.evidence_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if evidence_task.flatten().as_deref() != Some(task_id.as_str()) {
+        return Err("风险证据须是该选品任务下的证据。".into());
+    }
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM ops_candidate_risks
                     WHERE candidate_id = ?1 AND code = ?2 AND deleted = 0)",
-                params![input.candidate_id, code],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        if exists {
-            return Err(format!("该候选产品已标记风险 {code}。"));
-        }
-        let suggestion_id = match level {
-            RiskLevel::P2 => Some(
-                suggestions::insert(
-                    tx,
-                    actor,
-                    NewSuggestion {
-                        task_id: Some(task_id),
-                        kind: P2_REVIEW_KIND.into(),
-                        params: json!({ "candidateId": input.candidate_id, "code": code }),
-                        basis: Basis {
-                            evidence: vec![input.evidence_id.clone()],
-                            calculations: Vec::new(),
-                        },
-                    },
-                )?
-                .id,
-            ),
-            _ => None,
-        };
-        let id = new_id();
-        tx.execute(
-            "INSERT INTO ops_candidate_risks
-                (id, candidate_id, code, note, evidence_id, suggestion_id, updated_by, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                id,
-                input.candidate_id,
-                code,
-                input
-                    .note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty()),
-                input.evidence_id,
-                suggestion_id,
-                actor.to_string(),
-                now()
-            ],
+            params![input.candidate_id, code],
+            |r| r.get(0),
         )
         .map_err(db_error)?;
-        audit::created(tx, actor, "ops_candidate_risks", &id, 1)
-    })
+    if exists {
+        return Err(format!("该候选产品已标记风险 {code}。"));
+    }
+    let suggestion_id = match level {
+        RiskLevel::P2 => Some(
+            suggestions::insert(
+                tx,
+                actor,
+                NewSuggestion {
+                    task_id: Some(task_id),
+                    kind: P2_REVIEW_KIND.into(),
+                    params: json!({ "candidateId": input.candidate_id, "code": code }),
+                    basis: Basis {
+                        evidence: vec![input.evidence_id.clone()],
+                        calculations: Vec::new(),
+                    },
+                },
+            )?
+            .id,
+        ),
+        _ => None,
+    };
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO ops_candidate_risks
+                (id, candidate_id, code, note, evidence_id, suggestion_id, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            input.candidate_id,
+            code,
+            input
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty()),
+            input.evidence_id,
+            suggestion_id,
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(tx, actor, "ops_candidate_risks", &id, 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -344,6 +370,16 @@ pub fn override_rule(
     input: OverrideInput,
     as_of: NaiveDate,
 ) -> Result<Override, String> {
+    override_with_options(conn, actor, input, as_of, &Options::default())
+}
+
+pub fn override_with_options(
+    conn: &mut Connection,
+    actor: &Actor,
+    input: OverrideInput,
+    as_of: NaiveDate,
+    options: &Options,
+) -> Result<Override, String> {
     actor.require_human("放行门槛")?;
     if !RULES.contains(&input.rule.as_str()) {
         return Err(format!("未知的门槛：{}。", input.rule));
@@ -351,10 +387,7 @@ pub fn override_rule(
     let reason = review_reason(&input.reason, "放行理由")?;
     write(conn, |tx| {
         let task_id = candidate_task(tx, &input.candidate_id)?;
-        let view = view(tx, &task_id, as_of)?;
-        if !view.rules_unavailable.is_empty() {
-            return Err("规则参数不可用，不能放行。".into());
-        }
+        let view = view_with_options(tx, &task_id, as_of, options)?;
         let row = view
             .rows
             .into_iter()
@@ -443,6 +476,9 @@ pub fn revoke_override(
     input: RevokeInput,
 ) -> Result<(), String> {
     actor.require_human("撤销放行")?;
+    if input.version < 1 {
+        return Err("放行版本无效，请刷新后重试。".into());
+    }
     write(conn, |tx| {
         let (_, before, _) = read_override(tx, &input.id)?;
         let changed = tx
@@ -499,6 +535,9 @@ pub fn decide_p2(
     as_of: NaiveDate,
 ) -> Result<suggestions::Suggestion, String> {
     actor.require_human("判定 P2 风险")?;
+    if input.version < 1 {
+        return Err("风险版本无效，请刷新后重试。".into());
+    }
     let reason = review_reason(&input.reason, "判定理由")?;
     write(conn, |tx| {
         let before = read_risk(tx, &input.risk_id)?;
@@ -622,78 +661,9 @@ fn read_risk(tx: &Transaction<'_>, id: &str) -> Result<RiskRecord, String> {
     .ok_or_else(|| "找不到该风险标记。".to_string())
 }
 
-#[derive(Default)]
-pub(crate) struct P2Review {
-    pub pending: i64,
-    excluded: bool,
-}
-
-/// 看板和报告推进使用当天的风险级别。补资料仍待判定，级别调整后不沿用旧的待办数。
-/// 兼容早于简化表、未关联风险行的待判定建议。
-pub(crate) fn p2_reviews(
-    conn: &Connection,
-    task_id: Option<&str>,
-) -> Result<BTreeMap<String, P2Review>, String> {
-    let mut reviews = BTreeMap::<String, P2Review>::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT c.task_id, r.code, s.final_params
-         FROM ops_candidate_risks r JOIN ops_candidates c ON c.id = r.candidate_id AND c.deleted = 0
-         LEFT JOIN ops_suggestions s ON s.id = r.suggestion_id AND s.task_id = c.task_id
-             AND s.kind = ?2 AND s.deleted = 0 AND s.status = 'modified'
-         WHERE r.deleted = 0 AND (?1 IS NULL OR c.task_id = ?1)
-         UNION ALL
-         SELECT s.task_id, NULL, NULL FROM ops_suggestions s
-         WHERE s.kind = ?2 AND s.deleted = 0 AND s.status = 'pending' AND s.task_id IS NOT NULL
-           AND (?1 IS NULL OR s.task_id = ?1)
-           AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id = s.id)",
-        )
-        .map_err(db_error)?;
-    let mut rows = stmt
-        .query(params![task_id, P2_REVIEW_KIND])
-        .map_err(db_error)?;
-    let mut rules = None;
-    while let Some(row) = rows.next().map_err(db_error)? {
-        let id: String = row.get(0).map_err(db_error)?;
-        let code: Option<String> = row.get(1).map_err(db_error)?;
-        let mut decision: Option<String> = row.get(2).map_err(db_error)?;
-        if let Some(code) = code {
-            let params = match &rules {
-                Some(params) => params,
-                None => rules.insert(snapshot(conn, chrono::Local::now().date_naive())?),
-            };
-            // 无法分级的风险不得静默通过。
-            match level_of(params, &code) {
-                Ok(RiskLevel::P2) => {}
-                Ok(_) => continue,
-                Err(_) => decision = None,
-            }
-        }
-        let review = reviews.entry(id).or_default();
-        match p2_decision(decision.as_deref()) {
-            Some(P2Decision::ContinueWithConditions) => {}
-            Some(P2Decision::Exclude) => review.excluded = true,
-            _ => review.pending += 1,
-        }
-    }
-    Ok(reviews)
-}
-
 fn p2_decision(text: Option<&str>) -> Option<P2Decision> {
     let value = serde_json::from_str::<Value>(text?).ok()?;
     serde_json::from_value(value["decision"].clone()).ok()
-}
-
-pub(crate) fn require_p2_review(conn: &Connection, task_id: &str) -> Result<(), String> {
-    if let Some(review) = p2_reviews(conn, Some(task_id))?.get(task_id) {
-        if review.pending > 0 {
-            return Err("仍有 P2 风险待判定或补资料，请先在选品简化表中处理。".into());
-        }
-        if review.excluded {
-            return Err("存在已判定排除的 P2 风险，不能进入报告。".into());
-        }
-    }
-    Ok(())
 }
 
 /// 把选品约束 V1.1 的默认规则以「已生效」写入参数表，只补参数表里还没有的键。
@@ -885,6 +855,7 @@ fn decision_text(decision: RiskDecision) -> &'static str {
 #[serde(rename_all = "camelCase")]
 pub struct RiskView {
     pub id: String,
+    pub label: String,
     pub code: String,
     pub level: Option<&'static str>,
     pub decision: &'static str,
@@ -948,6 +919,8 @@ pub struct ShortlistRow {
     pub asin: String,
     pub marketplace: String,
     pub title: String,
+    pub product: ProductInfo,
+    pub cost: CostPreview,
     pub metrics: BTreeMap<String, Metric>,
     pub checks: Vec<Check>,
     pub risks: Vec<RiskView>,
@@ -960,10 +933,11 @@ pub struct ShortlistRow {
 pub struct ShortlistView {
     pub task_id: String,
     pub as_of: String,
-    /// 规则参数不可用的原因；非空时门槛一律为 unavailable。
+    /// 生效日未就绪的规则参数，仅影响实际使用它们的门槛。
     pub rules_unavailable: Vec<String>,
     /// 参数表里还没有某些默认规则的键，可以一键载入。
     pub can_load_defaults: bool,
+    pub channels: Vec<String>,
     pub rows: Vec<ShortlistRow>,
 }
 
@@ -1032,7 +1006,17 @@ fn evaluated<T>(
             inputs: Vec::new(),
             override_: None,
         },
-        Err(error) => RuleCell::bare("error", vec![error.to_string()]),
+        Err(error) => {
+            let status = match error {
+                CoreError::MissingParam { .. }
+                | CoreError::ExpiredParam { .. }
+                | CoreError::NotYetEffective { .. }
+                | CoreError::ConflictingParams { .. }
+                | CoreError::InvalidParamValue { .. } => "unavailable",
+                _ => "error",
+            };
+            RuleCell::bare(status, vec![error.to_string()])
+        }
     }
 }
 
@@ -1172,6 +1156,7 @@ fn evaluate_rules(
                     "price": d(v[0]),
                     "cpc": d(v[1]),
                     "cpcMultiple": d(r.cpc_multiple),
+                    "multiplier": params.number(&amazon_core::ParamKey::new("screen_rule","cpc_price_multiple")).ok().map(|(n,_)|d(n)),
                     "withinPrice": r.within_price,
                     "lowPriceCapApplies": r.low_price_cap_applies,
                     "withinLowPriceCap": r.within_low_price_cap,
@@ -1245,9 +1230,17 @@ fn evaluate_rules(
                 .filter(|item| item.status != RuleStatus::Pass)
                 .map(|item| match item.status {
                     RuleStatus::Pending => {
-                        format!("{} {} 待人判定", level_text(item.level), item.code)
+                        format!(
+                            "{} {} 待人判定",
+                            level_text(item.level),
+                            review::risk_label(&item.code)
+                        )
                     }
-                    _ => format!("{} {}", level_text(item.level), item.code),
+                    _ => format!(
+                        "{} {}",
+                        level_text(item.level),
+                        review::risk_label(&item.code)
+                    ),
                 })
                 .collect()
         },
@@ -1256,7 +1249,7 @@ fn evaluate_rules(
     let finance = match tier {
         Some(MarketTier::Micro) => RuleCell::bare(
             "pending",
-            vec!["微小市场须通过财务门槛，成本引擎（#59）接入前无法计算".into()],
+            vec!["请先核对计划发货日的成本、渠道与财务假设".into()],
         ),
         Some(_) => RuleCell::bare("notApplicable", vec!["非微小市场不套用".into()]),
         None => RuleCell::bare("pending", vec!["市场分层未算出".into()]),
@@ -1335,6 +1328,20 @@ fn rules_unavailable(params: &ParamSnapshot, as_of: NaiveDate) -> Vec<String> {
 
 /// 读取一个选品任务的简化表，门槛按 `as_of`（计划发货日期）的参数快照计算。
 pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<ShortlistView, String> {
+    view_with_options(conn, task_id, as_of, &Options::default())
+}
+
+pub fn view_with_options(
+    conn: &Connection,
+    task_id: &str,
+    as_of: NaiveDate,
+    options: &Options,
+) -> Result<ShortlistView, String> {
+    let selection = options.validate()?;
+    let task = crate::tasks::get(conn, task_id)?;
+    if task.module != crate::tasks::Module::Selection {
+        return Err("请选择选品任务。".into());
+    }
     let records = param_store::records(conn)?;
     let params = ParamSnapshot::resolve(&records, as_of);
     let unavailable = rules_unavailable(&params, as_of);
@@ -1403,8 +1410,10 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
                 r.version
          FROM ops_candidate_risks r JOIN ops_candidates p ON p.id = r.candidate_id
          LEFT JOIN ops_suggestions s ON s.id = r.suggestion_id AND s.deleted = 0
+             AND s.task_id=p.task_id AND s.kind='selection.p2Review'
          WHERE p.task_id = ?1 AND r.deleted = 0 ORDER BY r.code",
         |r| {
+            let code: String = r.get(2)?;
             let status: Option<String> = r.get(9)?;
             let final_params: Option<String> = r.get(10)?;
             let p2 = match status.as_deref() {
@@ -1416,7 +1425,8 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
                 (
                     RiskView {
                         id: r.get(1)?,
-                        code: r.get(2)?,
+                        label: review::risk_label(&code).into(),
+                        code,
                         level: None,
                         decision: "undecided",
                         status: None,
@@ -1434,54 +1444,47 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
         },
     )?;
 
+    let mut channels = std::collections::BTreeSet::new();
     let rows = candidates
         .into_iter()
         .map(|candidate| {
-            let metrics: BTreeMap<String, Metric> = candidate
+            let mut metrics: BTreeMap<String, Metric> = candidate
                 .metrics
                 .into_iter()
                 .map(|m| (m.name.clone(), m))
                 .collect();
+            let (mut product, sources) =
+                product::read(conn, task_id, &candidate.id, &candidate.asin, &mut metrics);
+            if product.category.is_none() && task.input["source"] == "category" {
+                product.category = task.input["value"].as_str().map(String::from);
+            }
             let overrides = overrides.remove(&candidate.id).unwrap_or_default();
             let row_checks = checks.remove(&candidate.id).unwrap_or_default();
             let mut risks = risks.remove(&candidate.id).unwrap_or_default();
             for (risk, _) in risks.iter_mut() {
                 risk.level = level_of(&params, &risk.code).ok().map(level_text);
             }
-            let risk_basis: Vec<_> = risks
-                .iter()
-                .filter(|(risk, _)| matches!(risk.level, Some("P0" | "P1")))
-                .map(|(risk, _)| (&risk.id, risk.level, risk.version))
-                .collect();
-            let risk_param = params
-                .get(&amazon_core::ParamKey::new("screen_rule", "risk_levels"))
-                .ok()
-                .map(|r| (&r.id, r.version));
-            let risk_key = review_key(json!([
-                candidate.id,
-                as_of.to_string(),
-                risk_basis,
-                risk_param
-            ]));
+            let mut basis = review::ReleaseBasis::default();
+            for (risk, _) in &risks {
+                basis.add(&risk.id, risk.level, risk.version);
+            }
+            let risk_key = basis.key(&candidate.id, &params);
             let released: Vec<String> = overrides
                 .iter()
-                .filter(|o| o.rule == "risk" && o.released["reviewKey"] == risk_key)
+                .filter(|o| o.rule == "risk" && basis.covered(&candidate.id, &params, &o.released))
                 .flat_map(|o| o.released["risks"].as_array().cloned().unwrap_or_default())
                 .filter_map(|id| id.as_str().map(str::to_string))
                 .collect();
-            let mut rules = if unavailable.is_empty() {
-                evaluate_rules(&params, &Metrics { values: &metrics }, &risks, &released).0
-            } else {
-                let cell = || RuleCell::bare("unavailable", vec!["规则参数不可用".into()]);
-                Rules {
-                    market: cell(),
-                    concentration: cell(),
-                    cpc: cell(),
-                    amazon_retail: cell(),
-                    risk: cell(),
-                    finance: cell(),
-                }
-            };
+            let mut rules =
+                evaluate_rules(&params, &Metrics { values: &metrics }, &risks, &released).0;
+            let cost = cost::Request {
+                asin: &candidate.asin,
+                params: &params,
+                metrics: &metrics,
+                sources: &sources,
+                selection: &selection,
+            }
+            .preview(&mut channels, &mut rules);
             if let Value::Array(items) = &rules.risk.details {
                 for ((risk, _), item) in risks.iter_mut().zip(items) {
                     risk.decision = match item["decision"].as_str() {
@@ -1522,7 +1525,11 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
             for mut o in overrides {
                 let cell = rules.get_mut(&o.rule);
                 // 门槛明细与放行时不同（指标、规则版本或日期变了），放行失效。
-                o.stale = o.released["reviewKey"] != cell.review_key || cell.review_key.is_empty();
+                o.stale = if o.rule == "risk" {
+                    !basis.covered(&candidate.id, &params, &o.released)
+                } else {
+                    cell.review_key.is_empty() || o.released["reviewKey"] != cell.review_key
+                };
                 cell.override_ = Some(o);
             }
             let conclusion = conclude(&rules);
@@ -1531,6 +1538,8 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
                 asin: candidate.asin,
                 marketplace: candidate.marketplace,
                 title: candidate.title,
+                product,
+                cost,
                 metrics,
                 checks: row_checks,
                 risks: risks.into_iter().map(|(risk, _)| risk).collect(),
@@ -1544,6 +1553,7 @@ pub fn view(conn: &Connection, task_id: &str, as_of: NaiveDate) -> Result<Shortl
         as_of: as_of.to_string(),
         rules_unavailable: unavailable,
         can_load_defaults,
+        channels: channels.into_iter().collect(),
         rows,
     })
 }

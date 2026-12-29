@@ -77,7 +77,7 @@ struct Instructions {
 pub(super) fn for_stage(tx: &Transaction<'_>, stage: Stage, caller: &Caller) -> Result<Value> {
     let (goal, steps): (_, &[&str]) = match stage {
         Stage::Screening => (
-            "按规则初筛，核对来源并提交候选。无数据时报告异常，不得直连卖家精灵。",
+            "按规则初筛，核对来源并提交候选、六项判断和风险。无数据时报告异常，不得直连卖家精灵。",
             &[
                 "rules_get",
                 "cache_lookup",
@@ -101,7 +101,7 @@ pub(super) fn for_stage(tx: &Transaction<'_>, stage: Stage, caller: &Caller) -> 
             ],
         ),
         Stage::Reporting => (
-            "按模板为每个候选提交六段有依据的文字分析，交人评审。",
+            "按模板为未被风险排除的候选提交六段有依据的文字分析，交人评审。",
             &[
                 "rules_get",
                 "data_query",

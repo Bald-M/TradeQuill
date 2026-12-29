@@ -1443,7 +1443,7 @@ mod shortlist_view {
         decide(&mut conn, 1, P2Decision::Exclude).unwrap();
         assert!(decide(&mut conn, 2, P2Decision::ContinueWithConditions).is_err());
         assert_eq!(view(&conn, &task_id).rows[0].rules.risk.status, "exclude");
-        assert!(shortlist::require_p2_review(&conn, &task_id).is_err());
+        assert!(shortlist::report_exclusions(&conn, &task_id).is_err());
     }
 
     #[test]

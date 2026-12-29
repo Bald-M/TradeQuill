@@ -1,4 +1,4 @@
-//! 亚马逊运营的业务 IPC（#62、#66）。界面只能读取，以及以本机操作人身份新建任务、在看板上
+//! 亚马逊运营的业务 IPC（#62、#66、#67）。界面只能读取，以及以本机操作人身份新建任务、在看板上
 //! 指派/暂停/继续/取消/重跑/处理异常、保存参数和处理建议，以及在选品简化表上放行门槛、
 //! 判定 P2 风险、载入默认规则；状态推进、证据、指标、六项打勾、风险标记、计算记录、
 //! 用量和审计只由 Rust 端写入。
@@ -70,23 +70,89 @@ pub(crate) async fn list_ops_candidates(
     ops_task(app, move |conn| candidates::list(conn, &task_id)).await
 }
 
+// 与系统通知等业务 IPC 一致，成功直接返回业务数据，失败通过 Tauri 的错误分支返回稳定错误码。
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct OpsError {
+    code: &'static str,
+    message: String,
+}
+
+fn failure(code: &'static str) -> impl FnOnce(String) -> OpsError {
+    move |message| OpsError { code, message }
+}
+
+fn check_id(id: &str) -> Result<(), OpsError> {
+    if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() {
+        return Err(failure("OPS_INVALID_ID")("请刷新后选择有效的记录。".into()));
+    }
+    Ok(())
+}
+
+// 数字出处只需要定位来源的字段，不把数据源参数、原始响应或计算输入带进 WebView。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EvidenceSource {
+    id: String,
+    source: String,
+    tool: String,
+    fetched_at: String,
+    device: String,
+    requested_by: String,
+    quota_used: i64,
+}
+
 #[tauri::command]
 pub(crate) async fn get_ops_evidence(
     app: tauri::AppHandle,
     evidence_id: String,
-) -> Result<evidence::Evidence, String> {
-    ops_task(app, move |conn| evidence::get(conn, &evidence_id)).await
+) -> Result<EvidenceSource, OpsError> {
+    check_id(&evidence_id)?;
+    ops_task(app, move |conn| {
+        let e = evidence::get(conn, &evidence_id)?;
+        Ok(EvidenceSource {
+            id: e.id,
+            source: e.source,
+            tool: e.tool,
+            fetched_at: e.fetched_at,
+            device: e.device,
+            requested_by: e.requested_by,
+            quota_used: e.quota_used,
+        })
+    })
+    .await
+    .map_err(failure("OPS_EVIDENCE_UNAVAILABLE"))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CalculationSource {
+    id: String,
+    kind: String,
+    as_of: String,
+    param_refs: serde_json::Value,
+    calculated_by: String,
+    calculated_at: String,
 }
 
 #[tauri::command]
 pub(crate) async fn get_ops_calculation(
     app: tauri::AppHandle,
     calculation_id: String,
-) -> Result<params::CalculationRecord, String> {
+) -> Result<CalculationSource, OpsError> {
+    check_id(&calculation_id)?;
     ops_task(app, move |conn| {
-        params::get_calculation(conn, &calculation_id)
+        let c = params::get_calculation(conn, &calculation_id)?;
+        Ok(CalculationSource {
+            id: c.id,
+            kind: c.kind,
+            as_of: c.as_of,
+            param_refs: c.param_refs,
+            calculated_by: c.calculated_by,
+            calculated_at: c.calculated_at,
+        })
     })
     .await
+    .map_err(failure("OPS_CALCULATION_UNAVAILABLE"))
 }
 
 #[tauri::command]
@@ -134,24 +200,39 @@ pub(crate) async fn get_ops_shortlist(
     app: tauri::AppHandle,
     task_id: String,
     as_of: String,
-) -> Result<shortlist::ShortlistView, String> {
+    options: shortlist::Options,
+) -> Result<shortlist::ShortlistView, OpsError> {
+    check_id(&task_id)?;
     let as_of = ship_date(&as_of)?;
-    ops_task(app, move |conn| shortlist::view(conn, &task_id, as_of)).await
+    ops_task(app, move |conn| {
+        // 同一轮读取中，Agent 可以继续写入；所有行必须来自同一份数据库快照。
+        let tx = conn
+            .transaction()
+            .map_err(|_| "暂时不能读取运营数据，请重试。".to_string())?;
+        shortlist::view_with_options(&tx, &task_id, as_of, &options)
+    })
+    .await
+    .map_err(failure("OPS_SHORTLIST_UNAVAILABLE"))
 }
 
-fn ship_date(value: &str) -> Result<chrono::NaiveDate, String> {
+fn ship_date(value: &str) -> Result<chrono::NaiveDate, OpsError> {
     value
-        .parse()
-        .map_err(|_| "计划发货日期格式应为 YYYY-MM-DD。".to_string())
+        .parse::<chrono::NaiveDate>()
+        .ok()
+        .filter(|date| value.len() == 10 && !value.starts_with("0000") && date.to_string() == value)
+        .ok_or_else(|| {
+            failure("OPS_INVALID_SHIP_DATE")("计划发货日期应为有效日期，格式为 YYYY-MM-DD。".into())
+        })
 }
 
 #[tauri::command]
-pub(crate) async fn load_ops_default_rules(app: tauri::AppHandle) -> Result<usize, String> {
+pub(crate) async fn load_ops_default_rules(app: tauri::AppHandle) -> Result<usize, OpsError> {
     let today = chrono::Local::now().date_naive();
     ops_task(app, move |conn| {
         shortlist::load_default_rules(conn, &Actor::local_human(), today)
     })
     .await
+    .map_err(failure("OPS_RULES_LOAD_FAILED"))
 }
 
 #[tauri::command]
@@ -159,23 +240,36 @@ pub(crate) async fn override_ops_rule(
     app: tauri::AppHandle,
     input: shortlist::OverrideInput,
     as_of: String,
-) -> Result<shortlist::Override, String> {
+    options: shortlist::Options,
+) -> Result<shortlist::Override, OpsError> {
+    check_id(&input.candidate_id)?;
     let as_of = ship_date(&as_of)?;
+    if input.rule.len() > 32
+        || input.review_key.len() != 64
+        || !input.review_key.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(failure("OPS_INVALID_REVIEW")(
+            "请刷新后选择要放行的门槛。".into(),
+        ));
+    }
     ops_task(app, move |conn| {
-        shortlist::override_rule(conn, &Actor::local_human(), input, as_of)
+        shortlist::override_with_options(conn, &Actor::local_human(), input, as_of, &options)
     })
     .await
+    .map_err(failure("OPS_OVERRIDE_REJECTED"))
 }
 
 #[tauri::command]
 pub(crate) async fn revoke_ops_override(
     app: tauri::AppHandle,
     input: shortlist::RevokeInput,
-) -> Result<(), String> {
+) -> Result<(), OpsError> {
+    check_id(&input.id)?;
     ops_task(app, move |conn| {
         shortlist::revoke_override(conn, &Actor::local_human(), input)
     })
     .await
+    .map_err(failure("OPS_REVOKE_REJECTED"))
 }
 
 #[tauri::command]
@@ -183,10 +277,41 @@ pub(crate) async fn decide_ops_p2(
     app: tauri::AppHandle,
     input: shortlist::P2DecisionInput,
     as_of: String,
-) -> Result<suggestions::Suggestion, String> {
+) -> Result<(), OpsError> {
+    check_id(&input.risk_id)?;
     let as_of = ship_date(&as_of)?;
     ops_task(app, move |conn| {
-        shortlist::decide_p2(conn, &Actor::local_human(), input, as_of)
+        shortlist::decide_p2(conn, &Actor::local_human(), input, as_of).map(|_| ())
     })
     .await
+    .map_err(failure("OPS_P2_REJECTED"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_record_identifiers_are_accepted() {
+        assert!(check_id(&uuid::Uuid::now_v7().to_string()).is_ok());
+        assert_eq!(check_id("invalid").unwrap_err().code, "OPS_INVALID_ID");
+    }
+
+    #[test]
+    fn planned_date_requires_a_complete_calendar_date() {
+        assert!(ship_date("2026-02-28").is_ok());
+        for date in [
+            "0000-01-01",
+            "2026-02-29",
+            "2026-2-1",
+            " 2026-05-10",
+            "2026-06-02T00:00",
+        ] {
+            assert_eq!(
+                ship_date(date).unwrap_err().code,
+                "OPS_INVALID_SHIP_DATE",
+                "{date}"
+            );
+        }
+    }
 }
