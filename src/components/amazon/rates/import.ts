@@ -168,12 +168,16 @@ export function extractFields(text: string): Partial<FreightFields> {
   if (surcharge !== undefined) f.extraRate = amountText(surcharge) ?? "";
   for (const [key, value] of Object.entries(fields))
     if (value) Object.assign(f, { [key]: value });
-  const explicit = label("是否包税|是否含税|包税|含税");
   const terms = Array.from(
-    source.matchAll(/(?:^|[\s;,、。:])([不未非]?[包含]税)(?=$|[\s;,、。])/g),
+    source.matchAll(
+      /(?:^|[\s;,、。:])([不未非]?[包含]税)(?!\s*[:=])(?=$|[\s;,、。])/g,
+    ),
     (m) => tax(m[1]),
   );
-  if (explicit !== undefined) terms.push(tax(explicit));
+  for (const [, negative, value] of source.matchAll(
+    /(?:是否)?([不未非]?)[包含]税\s*[:=]\s*([^\s;,、。]*)/g,
+  ))
+    terms.push(negative ? "" : tax(value));
   if (terms.length) {
     f.tax =
       new Set(terms).size === 1 &&
@@ -208,7 +212,8 @@ export function extractFields(text: string): Partial<FreightFields> {
 
 function currencyOf(value?: string): FreightFields["currency"] | undefined {
   if (!value) return;
-  return /^(?:USD|美元|\$)$/i.test(value) ? "USD" : "CNY";
+  if (/^(?:USD|美元|\$)$/i.test(value)) return "USD";
+  if (/^(?:CNY|人民币|元|¥)$/i.test(value)) return "CNY";
 }
 
 function amountText(raw: string) {
@@ -241,9 +246,12 @@ function labeledPrice(raw: string) {
 // 从单位向前读取完整价格。币种只取自同一价格或明确的币种标签，歧义留给人工核对。
 function extractPrices(text: string) {
   const bands: FreightFields["bands"] = [];
-  let currency = currencyOf(
-    /币种\s*[:=]\s*(USD|CNY|美元|人民币|元|[$¥])/i.exec(text)?.[1],
-  );
+  let currency: FreightFields["currency"] | undefined;
+  for (const [, raw] of text.matchAll(/币种\s*[:=]\s*([^\s;,、。]*)/g)) {
+    const next = currencyOf(raw);
+    if (!next || (currency && currency !== next)) return;
+    currency = next;
+  }
   let volume: boolean | undefined;
   for (const unit of text.matchAll(
     /\/\s*(kg|公斤|m3|立方米|方)(?![a-z0-9])/gi,
@@ -311,7 +319,7 @@ function headingParts(header: string) {
   const text = header.normalize("NFKC").trim();
   const parts =
     /^(.+?)\s*\(([^()]*)\)$/.exec(text) ??
-    /^(.+?)\s+(\S+\s*\/\s*\S+|[a-z]{3}|人民币|美元|元|[$¥%]|kg|公斤|m3|立方米|方)$/i.exec(
+    /^(.+?)\s+(\S+\s*\/\s*\S+|[a-z]{3}|人民币|美元|元|[$¥%‰]|kg|公斤|m3|立方米|方|百分比|百分数|小数)$/i.exec(
       text,
     );
   return { name: parts?.[1] ?? text, unit: parts?.[2].replace(/\s/g, "") };
@@ -357,9 +365,12 @@ function headingTerms(columns: Mapping["columns"]) {
     const header = columns[key]?.normalize("NFKC");
     if (!header) continue;
     const { unit } = headingParts(header);
-    if (key === "extraRate" && header.includes("%"))
+    if (
+      key === "extraRate" &&
+      (/[％%‰]|百分/.test(header) || (unit !== undefined && unit !== "小数"))
+    )
       throw new FieldError(
-        "附加费率列标注了百分号。请先将原表统一为小数并注明小数，例如 3% 填 0.03。",
+        "请先将附加费率列统一为小数并注明小数，例如 3% 填 0.03。",
       );
     if (key === "extraRate") continue;
     if (!unit && /[/%]/.test(header))
@@ -374,12 +385,15 @@ function headingTerms(columns: Mapping["columns"]) {
     if (
       !parts ||
       (!parts[1] && !parts[2]) ||
+      (parts[1] && (key === "minimum" || key === "from")) ||
+      (parts[2] && key === "extraFlat") ||
+      (parts[2] && key === "extraPerCarton" && parts[2] !== "箱") ||
       (parts[2] === "箱" && key !== "extraPerCarton")
     )
       throw new FieldError(
         "请核对「" +
           columns[key] +
-          "」的单位，支持人民币或美元，按公斤或立方米计费。",
+          "」的单位。单价按公斤或立方米计费，固定费只标币种，每箱费可标注 USD/箱。",
       );
     const cur = currencyOf(parts[1]);
     if (currency && cur && cur !== currency)

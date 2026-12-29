@@ -168,6 +168,8 @@ it("keeps an entire price token and pairs its units and currency locally", () =>
     "21kg+ 9元/kg 45kg+ 2美元/kg",
     "21kg+ 9元/kg 45kg+ 200元/方",
     "USD 2 人民币/kg",
+    "币种：EUR；单价：12/kg",
+    "币种：美元；币种：人民币；单价：12/kg",
     "单价：1,20",
     "单价：-1",
     "22元/kg，35元/kg",
@@ -184,8 +186,13 @@ it("never infers positive tax coverage or mixes surcharge currencies", () => {
     "包税，未包税",
     "包税待定",
     "包税或不包税",
+    "是否包税：是；是否包税：否",
+    "包税：是；含税：否",
+    "不包税：是",
   ])
     expect(extractFields(text).tax).not.toBe("yes");
+  expect(extractFields("包税 ：否；是否含税：否").tax).toBe("no");
+  expect(extractFields("包税：否；包税：是").tax).toBe("");
   expect(extractFields("21kg+ 8元/kg；固定附加费：30 美元")).toMatchObject({
     currency: "CNY",
     extraFlat: "",
@@ -242,6 +249,24 @@ it("retains Excel heading units and refuses incompatible or ambiguous annotation
   expect(() =>
     read(["单价（USD/m³）", "附加费率（%）"], ["210.00", "3"]),
   ).toThrow(/小数/);
+  expect(() =>
+    read(["单价（USD/m³）", "附加费率（百分比）"], ["210.00", "3"]),
+  ).toThrow(/小数/);
+  for (const name of ["固定附加费", "每箱附加费"])
+    expect(() =>
+      read(["单价（USD/m³）", name + "（USD/m³）"], ["210", "3"]),
+    ).toThrow(/单位/);
+  expect(
+    read(
+      ["单价", "固定附加费（USD）", "每箱附加费（USD/箱）", "附加费率（小数）"],
+      ["10", "22", "3", "0.03"],
+    ),
+  ).toMatchObject({
+    currency: "USD",
+    extraFlat: "22",
+    extraPerCarton: "3",
+    extraRate: "0.03",
+  });
   expect(() => read(["单价（USD/m³）", "币种"], ["210.00", "CNY"])).toThrow(
     /币种/,
   );
@@ -252,6 +277,10 @@ it("retains Excel heading units and refuses incompatible or ambiguous annotation
     /单位/,
   );
   expect(() => read(["单价（USD/lb）"], ["2"])).toThrow(/单位/);
+  expect(() => read(["单价（USD/kg）", "最低计费（USD）"], ["2", "3"])).toThrow(
+    /单位/,
+  );
+  expect(() => read(["单价", "附加费率 百分比"], ["2", "3"])).toThrow(/小数/);
   expect(() =>
     read(["单价（USD/kg）", "每箱附加费（CNY）"], ["2", "20"]),
   ).toThrow(/币种/);

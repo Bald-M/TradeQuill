@@ -72,6 +72,7 @@ struct Slot<'a> {
     target: &'a ParamRecord,
     channel: String,
     period: &'static str,
+    used_elsewhere: bool,
 }
 
 fn slots<'a>(output: &Value, targets: &[&'a ParamRecord]) -> Vec<Slot<'a>> {
@@ -87,6 +88,7 @@ fn slots<'a>(output: &Value, targets: &[&'a ParamRecord]) -> Vec<Slot<'a>> {
                         target,
                         channel: channel.to_owned(),
                         period,
+                        used_elsewhere: false,
                     });
                 }
             }
@@ -112,15 +114,8 @@ fn collect_previous<'a>(
     let used: Vec<Value> = serde_json::from_str(&row.get::<_, String>(2)?)?;
     let mut cells = Vec::new();
     let mut revisions = Vec::new();
-    unresolved.retain(|slot| {
+    unresolved.retain_mut(|slot| {
         let target = slot.target;
-        let reference = used
-            .iter()
-            .find(|v| v["table"] == target.key.table && v["key"] == target.key.key);
-        if reference.is_some_and(|r| r["id"] == target.id && r["version"] == target.version) {
-            // 这次试算已用新参数，不能在下一次预览里重复提出同一次更新。
-            return false;
-        }
         let Some(route) = output["rows"]
             .as_array()
             .into_iter()
@@ -129,9 +124,19 @@ fn collect_previous<'a>(
         else {
             return false; // 渠道已移除，不能跨过这一期查更早的记录。
         };
+        let reference = used
+            .iter()
+            .find(|v| v["table"] == target.key.table && v["key"] == target.key.key);
+        let current =
+            reference.is_some_and(|r| r["id"] == target.id && r["version"] == target.version);
         let cell = &route[slot.period];
         if cell.get("error").is_some() {
+            // 共享参数可能仅用于另一格。保留本格最后成功的旧值，补价后才能比较。
+            slot.used_elsewhere |= current;
             return true;
+        }
+        if current {
+            return false;
         }
         let (Some(reference), Some(price)) = (reference, amount(cell)) else {
             return false;
@@ -279,7 +284,6 @@ fn preview(tx: &Transaction<'_>, request: &ImpactRequest) -> Result<(Preview, Ve
         let Some(mut base) = previous.first() else {
             continue;
         };
-        digest.update(row.get::<_, String>(0)?);
         let mut magnitude = None;
         let mut change = None;
         let mut reason = None;
@@ -306,6 +310,16 @@ fn preview(tx: &Transaction<'_>, request: &ImpactRequest) -> Result<(Preview, Ve
                 }
             }
         };
+        // 其他格已用新费率，本次仍全部缺价时，不能重复提交同一份部分成功的试算。
+        if change.is_none()
+            && previous
+                .iter()
+                .flat_map(|old| &old.cells)
+                .all(|(slot, _)| slot.used_elsewhere)
+        {
+            continue;
+        }
+        digest.update(row.get::<_, String>(0)?);
         let item = Impact {
             asin: row.get(5)?,
             title: row.get(6)?,

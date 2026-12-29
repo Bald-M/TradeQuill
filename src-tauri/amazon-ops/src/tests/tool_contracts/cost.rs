@@ -465,6 +465,23 @@ fn shared_delivery_rates_compare_the_last_success_for_each_channel_independently
         1
     );
     assert!(rates::impact(&mut db, &request).unwrap().items.is_empty());
+    // 5 月 10 日只有空派成功使用新配送费。海运恢复后应从其 5 月 9 日的旧价继续算。
+    db.execute_batch("UPDATE ops_params SET effective_to='2026-07-01' WHERE table_name='freight_quote' AND param_key LIKE 'sea/%';").unwrap();
+    let request = ImpactRequest {
+        ship_on: "2026-05-11".into(),
+        ..request
+    };
+    let resumed = rates::impact(&mut db, &request).unwrap();
+    assert_eq!(resumed.items.len(), 1);
+    assert_eq!(resumed.items[0].previous_id, incomplete);
+    assert_eq!(resumed.items[0].change.as_ref().unwrap().channel, "sea");
+    assert_eq!(
+        rates::recalculate(&mut db, &human(), &request, &resumed.token)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(rates::impact(&mut db, &request).unwrap().items.is_empty());
 }
 
 #[test]
