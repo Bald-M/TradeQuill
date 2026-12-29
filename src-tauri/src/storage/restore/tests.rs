@@ -207,7 +207,7 @@ fn orphan_originals_remain_until_explicit_cleanup_and_active_recovery_is_protect
     );
 }
 
-const fn amazon_ops_tables() -> [&'static str; 10] {
+const fn amazon_ops_tables() -> [&'static str; 13] {
     [
         "ops_audit_log",
         "ops_calculations",
@@ -215,6 +215,9 @@ const fn amazon_ops_tables() -> [&'static str; 10] {
         "ops_evidence",
         "ops_metrics",
         "ops_params",
+        "ops_rate_entries",
+        "ops_rate_sources",
+        "ops_rate_owner",
         "ops_suggestions",
         "ops_task_runs",
         "ops_tasks",
@@ -276,6 +279,7 @@ fn attachment_hashes(directory: &Path) -> std::collections::BTreeMap<String, Str
 fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     let _serial = crate::storage::tests::gate_serial();
     let data = backup::tests::synthetic_data();
+    backup::tests::seed_confirmed_rate(data.path());
     let expected_answers = crate::catalog::answers::list_answers(data.path().into()).unwrap();
     assert_eq!(
         expected_answers.len(),
@@ -343,13 +347,16 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     let expected = business_tables(data.path());
     assert_eq!(
         expected.len(),
-        43,
+        46,
         "all tables except transient previews, including SQLite sequence and residue fixture"
     );
     assert_eq!(expected["competitor_reports"].len(), 1);
     assert_eq!(expected["knowledge_answers"].len(), 1);
     assert_eq!(expected["competitor_pages"].len(), 1);
     assert_eq!(expected["ops_tasks"].len(), 1);
+    assert_eq!(expected["ops_rate_sources"].len(), 1);
+    assert_eq!(expected["ops_rate_entries"].len(), 1);
+    assert_eq!(expected["ops_rate_owner"].len(), 1);
     assert_eq!(expected["chat_sessions"].len(), 1);
     let expected_files = attachment_hashes(&data.path().join(ATTACHMENTS));
     let output = tempfile::tempdir().unwrap();
@@ -1161,8 +1168,7 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
     assert_eq!(expected["knowledge_versions"].len(), 3);
     assert_eq!(expected["knowledge_contents"].len(), 2);
     assert_eq!(expected["knowledge_content_pages"].len(), 3);
-    // Schemas 6–15 only append empty answer, competitor report, lead, ops, page and chat
-    // tables (14 drops the search tables again); all schema 5 rows must be identical.
+    // All schema 5 rows must be identical. Check the new policy and its audit below.
     expected.insert("knowledge_answers".into(), vec![]);
     expected.insert("competitor_reports".into(), vec![]);
     expected.insert("lead_candidates".into(), vec![]);
@@ -1223,7 +1229,19 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
         .unwrap()
         .unwrap()
         .path();
-    assert_eq!(business_tables(&staged), expected);
+    let migrated = business_tables(&staged);
+    let policy = &migrated["ops_params"];
+    let audit = &migrated["ops_audit_log"];
+    assert_eq!(policy.len(), 1);
+    assert_eq!(audit.len(), 1);
+    let text = |s: &str| rusqlite::types::Value::Text(s.to_owned());
+    assert_eq!(policy[0][2], text("logistics_policy"));
+    assert_eq!(policy[0][3], text("quote_window"));
+    assert_eq!(audit[0][2], text("ops_params"));
+    assert_eq!(audit[0][3], policy[0][0]);
+    expected.insert("ops_params".into(), policy.clone());
+    expected.insert("ops_audit_log".into(), audit.clone());
+    assert_eq!(migrated, expected);
     let result = runtime
         .confirm_restore(target.path(), &prepared.token)
         .unwrap();

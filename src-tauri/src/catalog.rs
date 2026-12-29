@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::PathBuf, process::Command};
 
-mod pdf_process;
+pub(crate) mod pdf_process;
 use pdf_process::{KnowledgePage, PdfWorkerOutput};
 
 const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
@@ -12,6 +12,12 @@ const MAX_PAGES: usize = 100;
 const MAX_DOCUMENTS: i64 = 100;
 const MAX_MANAGED_BYTES: i64 = 500 * 1024 * 1024;
 const PDF_WORKER_FLAG: &str = "--tradequill-extract-pdf";
+const RATE_ORIGINAL_FLAG: &str = "--rate-original";
+
+pub(crate) enum PdfUse {
+    Knowledge,
+    RateOriginal,
+}
 
 pub(crate) mod answers;
 pub(crate) mod competitors;
@@ -608,7 +614,7 @@ fn validate_pages(pages: Vec<String>) -> Result<Vec<KnowledgePage>, String> {
         });
     }
     if !nonempty {
-        return Err("未提取到文字；扫描 PDF 需要先转为含文本的 PDF，本应用不提供 OCR。".into());
+        return Err("未提取到文字。知识库不提供 OCR，请先将扫描件转为含文本的 PDF。".into());
     }
     Ok(result)
 }
@@ -626,7 +632,7 @@ fn file_format(name: &str) -> Result<&'static str, String> {
     }
 }
 
-fn extract_pdf(bytes: &[u8]) -> Result<Vec<KnowledgePage>, String> {
+fn extract_pdf(bytes: &[u8], usage: PdfUse) -> Result<Vec<KnowledgePage>, String> {
     let document =
         pdf_extract::Document::load_mem(bytes).map_err(|_| "无法解析 PDF，请检查文件是否损坏。")?;
     if document.is_encrypted() {
@@ -637,6 +643,23 @@ fn extract_pdf(bytes: &[u8]) -> Result<Vec<KnowledgePage>, String> {
         return Err("PDF 必须包含 1–100 页。".into());
     }
     drop(document);
+    let text = pdf_text(bytes, count);
+    // 只有能打开且通过页数、加密检查的费率原件才可转 OCR 或手录。
+    // 混排 PDF 也要逐页识别，不能只给出含文字的部分报价。
+    if matches!(usage, PdfUse::RateOriginal)
+        && !matches!(&text, Ok(pages) if pages.iter().all(|p| !p.text.is_empty()))
+    {
+        return Ok((1..=count)
+            .map(|page| KnowledgePage {
+                page: page as i64,
+                text: String::new(),
+            })
+            .collect());
+    }
+    text
+}
+
+fn pdf_text(bytes: &[u8], count: usize) -> Result<Vec<KnowledgePage>, String> {
     let pages = pdf_extract::extract_text_from_mem_by_pages(bytes)
         .map_err(|_| "PDF 文字提取失败，请换用 TXT/Markdown 或另一份 PDF。")?;
     if pages.len() != count {
@@ -660,7 +683,12 @@ pub fn maybe_run_pdf_worker() -> bool {
         if bytes.len() > MAX_FILE_BYTES {
             return Err("PDF 超过 5 MiB 上限。".into());
         }
-        extract_pdf(&bytes)
+        let usage = if std::env::args().any(|a| a == RATE_ORIGINAL_FLAG) {
+            PdfUse::RateOriginal
+        } else {
+            PdfUse::Knowledge
+        };
+        extract_pdf(&bytes, usage)
     })
     .unwrap_or_else(|_| Err("PDF 解析失败，请换用 TXT/Markdown。".into()));
     let output = match result {
@@ -674,10 +702,16 @@ pub fn maybe_run_pdf_worker() -> bool {
     true
 }
 
-fn parse_pdf_bounded(bytes: Vec<u8>) -> Result<Vec<KnowledgePage>, String> {
+pub(crate) fn parse_pdf_bounded(
+    bytes: Vec<u8>,
+    usage: PdfUse,
+) -> Result<Vec<KnowledgePage>, String> {
     let executable = std::env::current_exe().map_err(|_| "无法启动 PDF 解析，请重试。")?;
     let mut command = Command::new(executable);
     command.arg(PDF_WORKER_FLAG);
+    if matches!(usage, PdfUse::RateOriginal) {
+        command.arg(RATE_ORIGINAL_FLAG);
+    }
     pdf_process::parse(command, bytes, pdf_process::PDF_TIMEOUT)
 }
 
@@ -693,7 +727,9 @@ fn preview_knowledge_import_with_capacity(
     input: FileImportInput,
     max_bytes: i64,
 ) -> Result<ImportPreview, String> {
-    preview_knowledge_import_with_parser(data_dir, input, max_bytes, parse_pdf_bounded)
+    preview_knowledge_import_with_parser(data_dir, input, max_bytes, |bytes| {
+        parse_pdf_bounded(bytes, PdfUse::Knowledge)
+    })
 }
 
 fn preview_knowledge_import_with_parser(

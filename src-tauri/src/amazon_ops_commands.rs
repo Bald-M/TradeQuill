@@ -99,8 +99,8 @@ pub(crate) async fn list_ops_params(
 pub(crate) async fn save_ops_param(
     app: tauri::AppHandle,
     input: params::ParamInput,
-) -> Result<params::ParamView, String> {
-    ops_task(app, |conn| params::save(conn, &Actor::local_human(), input)).await
+) -> Result<params::ParamView, amazon_ops::rates::Error> {
+    crate::rate_commands::task(app, move |conn| params::save_from_desktop(conn, input)).await
 }
 
 #[tauri::command]

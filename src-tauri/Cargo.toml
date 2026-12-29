@@ -41,6 +41,8 @@ html5ever = "0.38"
 encoding_rs = "0.8"
 url = "2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 unicode-normalization = "0.1"
 fs2 = "0.4"
 tauri-plugin-clipboard-manager = "=2.3.2"
@@ -72,8 +74,11 @@ harness = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+objc2 = "0.6"
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequest", "VNObservation", "VNRequestHandler"] }
+objc2-pdf-kit = { version = "0.3", default-features = false, features = ["std", "PDFDocument", "PDFPage", "objc2-app-kit"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSBundle", "NSString"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationSettings"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["UI_Notifications"] }
+windows = { version = "0.62", features = ["UI_Notifications", "Data_Pdf", "Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }

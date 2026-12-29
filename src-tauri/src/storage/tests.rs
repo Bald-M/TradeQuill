@@ -130,7 +130,10 @@ fn concurrent_startup_backs_up_schema_fifteen_once_before_upgrading() {
         for _ in 0..2 {
             scope.spawn(|| {
                 barrier.wait();
-                assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 16);
+                assert_eq!(
+                    initialize(root.0.clone()).unwrap().schema_version,
+                    SCHEMA_VERSION
+                );
             });
         }
     });
@@ -167,7 +170,10 @@ fn failed_upgrade_backup_preserves_original_bytes_and_allows_retry() {
     assert!(!root.0.join(backup::BACKUP_STAGING).exists());
     assert_eq!(fs::read(&directory).unwrap(), b"blocked");
     fs::remove_file(&directory).unwrap();
-    assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 16);
+    assert_eq!(
+        initialize(root.0.clone()).unwrap().schema_version,
+        SCHEMA_VERSION
+    );
     assert_eq!(folder_listing(&directory).len(), 1);
 }
 
@@ -671,7 +677,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 10);
+        assert_eq!(count(ops), 13);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -727,6 +733,57 @@ fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
             ("pending".into(), "screening".into())
         );
     }
+}
+
+#[test]
+fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals() {
+    let root = TempData::new();
+    initialize(root.0.clone()).unwrap();
+    let conn = configured_connection(&root.0.join(DATABASE)).unwrap();
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS ops_rate_entries;
+         DROP TABLE IF EXISTS ops_rate_sources;
+         DROP TABLE IF EXISTS ops_rate_owner;
+         DELETE FROM ops_params WHERE table_name='logistics_policy';
+         CREATE TABLE ops_rate_entries(blocker TEXT);
+         PRAGMA user_version = 16;",
+    )
+    .unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert!(initialize(root.0.clone()).is_err());
+    assert_eq!(count("PRAGMA user_version"), 16);
+    assert_eq!(
+        count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM sqlite_master WHERE name IN ('ops_rate_sources', 'ops_rate_owner')"),
+        0
+    );
+    conn.execute_batch("DROP TABLE ops_rate_entries;").unwrap();
+    initialize(root.0.clone()).unwrap();
+    conn.execute_batch(
+        "INSERT INTO ops_rate_sources(uid, name, tool, content, sha256, updated_by, updated_at)
+         VALUES ('source','sample.txt','text',x'616263','ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad','human:local','2026-12-01T00:00:00Z');",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        initialize(root.0.clone()).unwrap();
+        assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
+        assert_eq!(
+            count("SELECT count(*) FROM ops_rate_sources WHERE content=x'616263'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+            1
+        );
+    }
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(initialize(root.0.clone()).is_err());
+    assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION + 1);
+    assert_eq!(count("SELECT count(*) FROM ops_rate_sources"), 1);
 }
 
 #[test]

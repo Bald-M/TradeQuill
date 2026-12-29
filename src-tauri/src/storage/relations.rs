@@ -126,5 +126,9 @@ pub(super) fn check(database: &Connection, version: i64) -> Result<(), Box<dyn s
               WHERE v.document_id = p.document_id AND v.version = p.version)",
         )?;
     }
+    if version >= 17 {
+        amazon_ops::rates::check_integrity(database)
+            .map_err(|_| "物流费率关联或原件完整性检查失败，请核对数据库或备份。")?;
+    }
     Ok(())
 }

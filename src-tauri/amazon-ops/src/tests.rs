@@ -937,3 +937,5 @@ fn ops_tables_reference_only_ops_tables() {
 }
 
 mod tool_contracts;
+
+mod rates;

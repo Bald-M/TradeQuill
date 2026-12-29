@@ -109,10 +109,22 @@ it("opens the task board instead of a placeholder", async () => {
   expect(screen.queryByText("任务看板尚未实现")).toBeNull();
 });
 
+it("keeps the rate library unavailable until the desktop workspace connects", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "物流费率库" }));
+  expect(screen.queryByText("物流费率库尚未实现")).not.toBeInTheDocument();
+  expect(screen.getByText(/需要桌面环境/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "录入报价" })).toBeNull();
+});
+
 it.each(
   amazonPages.filter(
     ({ id }) =>
-      id !== "ops-overview" && id !== "ops-board" && id !== "ops-agents",
+      id !== "ops-overview" &&
+      id !== "ops-board" &&
+      id !== "ops-agents" &&
+      id !== "ops-rates",
   ),
 )("marks $label as not implemented", async ({ label }) => {
   const user = userEvent.setup();
