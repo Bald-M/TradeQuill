@@ -2,6 +2,48 @@
 
 验证范围为选品简化表、市场与竞争硬门槛、风险判定和报告入口。使用合成数据。费率和报价只用于验证计算及显示，生产对账见 [#59](issue59.md)。
 
+## 2026-12-29 桌面验收
+
+产品代码为 [`5f33c25`](https://github.com/Bald-M/TradeQuill/commit/5f33c25ab8f3ea7d395b56f74dfff25f56a31eb6)。隔离库包含 3 个虚构商品、43 条指标、54 个参数和两份合成证据。样本经运营模块测试工具写入，故障与历史单场景在隔离库内构造。验收通过桌面页面调用 Rust 业务 IPC，未连接真实店铺、团队服务器或外部模型。
+
+### 成本与门槛
+
+- 计划发货日为 2026-12-29，第一件商品的空运淡季和旺季头程分别为 1.8 和 2.4 CNY，FBA 配送费分别为 4.2 和 4.4 USD。切到 2026-12-30 后，旺季报价到期标黄，淡季仍有结果。另两件商品没有方案，成本列显示「未计算」。
+- 空运日销从 2 改为 3，淡季压款估算从 839.2 变为 1258.8 CNY。改用海运后为 1138.8 CNY，日销改为 3.5 后为 1328.6 CNY。输入 0 时提示错误并禁用放行。
+- 用 Enter 打开淡季头程出处，核对 `sellersprite · asin_list`、`1688 · price_1688_submit`、取数时间、执行者和 `air/off_peak` 参数。没有混入旺季参数。Escape 关闭后焦点返回原数字。用 Home、End 和 Enter 切换渠道。
+- P2 空提交显示错误，补资料后可继续判定。按审计记录核对有条件继续、带理由放行和撤销。新增 P1 后原 P0 放行失效，重新放行要同时确认负责人身份和不带电低认证配件条件。负责人身份为本机用户声明，账号权限验证仍属 [#71](https://github.com/Bald-M/TradeQuill/issues/71)。
+- 旧 P2 的编号和分类是数字时，必须人工指定同任务候选。保存后重读，候选与人工选择一致。模拟原始编号与终判冲突，界面只提示核对并保留依据入口。报告阻断、已排除候选过滤和分级变化由 [Rust 用例](../../src-tauri/amazon-ops/src/tests/tool_contracts/reports.rs)和[简化表流程测试](../../src-tauri/amazon-ops/src/tests/tool_contracts/shortlist_flow.rs)核对。
+- 用独占锁观察加载状态。临时改名隔离库的检查表后，首次读取失败可重试，刷新失败保留上次结果并禁用写操作。恢复表名后成功重试，`foreign_key_check` 无异常，`integrity_check` 返回 `ok`。
+
+### macOS
+
+macOS 15.2（Apple Silicon），Tauri 调试应用与 WKWebView，17 项检查通过。临时应用使用独立标识、数据目录和原生窗口驱动，启动时以测试驱动替代外部 MCP 监听。产品页面、命令、数据库及计算代码与上述版本一致。900 × 600 窗口中网页可视区为 900 × 572，两张表的滚动区各宽 595，横向滚动不撑宽页面。另测 [1280 × 820 的布局](issue67/mac-cost-wide-light.jpg)。
+
+在另一个空库中，默认规则确认框的初始焦点在「取消」。[确认载入](issue67/mac-rules-saved-light.jpg)后生成 34 条互不重复的生效规则和 34 条创建审计。重启后再次确认，界面提示「已有规则，未重复写入」，两项计数均为 34。
+
+[同库重启](issue67/mac-restart-light.jpg)后，页面保留 3 个候选、历史单的有条件继续和 P0/P1 放行。数据库仍有 3 张已处理建议单、1 条有效放行及 133 条审计记录，完整性检查通过。
+
+另用两个隔离副本检查启动兼容性。
+
+- 按[迁移测试构造旧库的方法](../../src-tauri/src/storage.rs)，在隔离副本上移除 schema 17 新增的三张表，将版本设为 16，保留一张未判定历史单及合成附件。连续启动两次，只生成一份 schema 16 的升级前备份。[升级后的页面](issue67/mac-migrated-light.jpg)可处理历史单。解包核对备份和当前库，两边均有 1 个任务、3 个候选、43 条指标和 1 张待判定单，附件内容一致。
+- 将另一份合成库的版本标为 18。首次打开和重试均[提示升级应用](issue67/mac-newer-light.jpg)，数据库文件摘要保持不变，没有生成迁移备份。
+
+| 场景       | macOS 截图                                                                                                                                                                                                       |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 首次打开   | [空状态](issue67/mac-empty-light.jpg)、[加载](issue67/mac-loading-light.jpg)                                                                                                                                     |
+| 主表与成本 | [基本信息](issue67/mac-products-light.jpg)、[淡旺季](issue67/mac-cost-light.jpg)、[报价过期](issue67/mac-expired-dark.jpg)、[出处](issue67/mac-source-light.jpg)、[参数版本](issue67/mac-trace-params-light.jpg) |
+| 门槛与人审 | [判定入口](issue67/mac-review-dark.jpg)、[带理由放行](issue67/mac-released-dark.jpg)、[P0 和 P1 确认](issue67/mac-accessory-dark.jpg)                                                                            |
+| 历史单     | [补选候选](issue67/mac-legacy-light.jpg)、[错链提示](issue67/mac-legacy-conflict-light.jpg)                                                                                                                      |
+| 读取失败   | [首次失败](issue67/mac-read-failure-light.jpg)、[刷新失败](issue67/mac-refresh-failure-dark.jpg)                                                                                                                 |
+
+### 本地检查
+
+- Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。`pnpm format:check`、`pnpm build` 通过，Vite 提示主包大于 500 kB。`pnpm test --maxWorkers=1 --reporter=verbose` 通过全部 36 个文件、377 项测试，其中简化表 21 项。较早两轮有报价和知识库用例超时或等待元素失败，降低并发后按原时限复测通过。
+- `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`pnpm check:rust` 通过。`cargo test --manifest-path src-tauri/Cargo.toml --locked` 通过 506 项，按项目设置跳过 3 项（Claude Code、真实模型对话、系统钥匙串）。本机开发配置关闭调试符号。
+- `pnpm tauri build --no-bundle` 完成 macOS arm64 正式版原生编译，核对可执行文件为 arm64 Mach-O。桌面交互验收使用上述隔离调试版。
+- [迁移测试](../../src-tauri/src/storage/tests.rs)覆盖 schema 16 → 17 冲突回滚、重试建表、重复启动保留原任务、较高版本拒绝打开，以及升级前备份失败不改原库、并发升级只生成一份备份。回退需使用升级前的完整备份，见[存储说明](../amazon-ops-storage.md#备份与回退)。
+- 本次未验证真实商品对账、安装包安装和签名。腾讯文档同步与报告编辑页不在 #67 范围内。
+
 ## 复核步骤
 
 1. 用隔离的空库启动客户端，进入「亚马逊运营 → 选品简化表」。没有候选时确认有空状态、刷新和载入默认规则的入口。首次提交含风险的样本前由人确认规则。
@@ -14,4 +56,4 @@
 
 早期 macOS 验证发现并修正日期栏过窄及长结论不折行。以下截图仅记录当时的规则载入和布局，不能证明之后接入的成本与风险流程。
 
-截图：[规则参数不可用](issue67/desktop-rules-unavailable-light-1280.jpg)、[载入确认](issue67/desktop-load-defaults-confirm-light.jpg)、[主表](issue67/desktop-main-table-light-1280.jpg)、[硬门槛表（折行修复前）](issue67/desktop-gates-light-1280-before-wrap-fix.jpg)。\n
+截图：[规则参数不可用](issue67/desktop-rules-unavailable-light-1280.jpg)、[载入确认](issue67/desktop-load-defaults-confirm-light.jpg)、[主表](issue67/desktop-main-table-light-1280.jpg)、[硬门槛表（折行修复前）](issue67/desktop-gates-light-1280-before-wrap-fix.jpg)。
