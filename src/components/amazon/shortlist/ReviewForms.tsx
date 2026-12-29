@@ -15,7 +15,7 @@ import {
   type ShortlistRow,
   type ShortlistOptions,
 } from "@/lib/amazon-ops";
-import { p2Labels } from "./common";
+import { p2Labels, productName } from "./common";
 
 export function OverrideForm({
   row,
@@ -94,7 +94,7 @@ export function OverrideForm({
       }}
     >
       <p id={`${id}-title`} className="text-sm font-medium">
-        放行「{row.title}」的标红门槛
+        放行「{productName(row)}」的标红门槛
       </p>
       <div className="space-y-1.5">
         <label id={`${id}-rule`} className="text-sm font-medium">
@@ -242,8 +242,7 @@ export function P2Form({
       }}
     >
       <p id={`${id}-title`} className="text-sm font-medium">
-        判定{row ? `「${row.product.titleZh ?? row.title}」的` : "历史"} P2 风险{" "}
-        {risk.label}
+        判定{row ? `「${productName(row)}」的` : "历史"} P2 风险 {risk.label}
       </p>
       {!row && legacyRows && (
         <div className="space-y-1">
@@ -258,7 +257,7 @@ export function P2Form({
               { value: "", label: "请选择候选产品" },
               ...legacyRows.map((r) => ({
                 value: r.id,
-                label: `${r.product.titleZh ?? r.title} · ${r.asin}`,
+                label: `${productName(r)} · ${r.asin}`,
               })),
             ]}
             onValueChange={setAssigned}

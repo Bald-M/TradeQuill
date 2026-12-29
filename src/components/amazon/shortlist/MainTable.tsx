@@ -8,6 +8,7 @@ import {
 } from "@/lib/amazon-ops";
 import {
   failing,
+  productName,
   share,
   ruleFocus,
   count,
@@ -58,9 +59,13 @@ function MetricCell({
   return (
     <NumberButton
       danger={danger}
-      label={`${row.title} ${label} ${text}`}
+      label={`${productName(row)} ${label} ${text}`}
       onClick={() =>
-        onFocus({ kind: "metric", label: `${row.title} · ${label}`, metric })
+        onFocus({
+          kind: "metric",
+          label: `${productName(row)} · ${label}`,
+          metric,
+        })
       }
     >
       {text}
@@ -125,7 +130,7 @@ function ProductImage({ row }: { row: ShortlistRow }) {
   const [failed, setFailed] = useState(false);
   return row.product.image && !failed ? (
     <img
-      alt={`${row.title} 主图`}
+      alt={`${productName(row)} 主图`}
       className="size-12 rounded-md border object-contain"
       src={row.product.image}
       onError={() => setFailed(true)}
@@ -151,11 +156,11 @@ function CostCells({
         <span className="mr-1">{cost.channel ?? "无方案"}</span>
         {cost.dailySales && (
           <NumberButton
-            label={`${row.title} 目标日销`}
+            label={`${productName(row)} 目标日销`}
             onClick={() =>
               onFocus({
                 kind: "cost",
-                label: `${row.title} · 目标日销`,
+                label: `${productName(row)} · 目标日销`,
                 side: cost[cost.plannedSeason ?? "offPeak"],
                 row,
                 asOf,
@@ -196,11 +201,11 @@ function CostCells({
               className={`${td} ${season === "offPeak" ? "border-l" : ""} ${expired ? "bg-warning text-warning-foreground" : planned ? "bg-muted/40 font-medium" : ""}`}
             >
               <NumberButton
-                label={`${row.title} ${label} ${title} ${number ?? (expired ? "报价过期" : "未计算")}${equivalent ? " / " + equivalent : ""}`}
+                label={`${productName(row)} ${label} ${title} ${number ?? (expired ? "报价过期" : "未计算")}${equivalent ? " / " + equivalent : ""}`}
                 onClick={() =>
                   onFocus({
                     kind: "cost",
-                    label: `${row.title} · ${label}${title}`,
+                    label: `${productName(row)} · ${label}${title}`,
                     field,
                     side,
                     row,
@@ -327,7 +332,7 @@ export function MainTable({
             {view.rows.map((row, index) => {
               const concentration = row.rules.concentration;
               const product = row.product;
-              const zh = product.titleZh ?? row.title;
+              const zh = productName(row);
               const side = row.cost.offPeak.values
                 ? row.cost.offPeak
                 : row.cost.peak;
@@ -375,11 +380,11 @@ export function MainTable({
                       <td key={code} className={td}>
                         {check ? (
                           <NumberButton
-                            label={`${row.title} ${label} ${check.passed ? "符合" : "不符合"}`}
+                            label={`${zh} ${label} ${check.passed ? "符合" : "不符合"}`}
                             onClick={() =>
                               onFocus({
                                 kind: "check",
-                                label: `${row.title} · ${label}`,
+                                label: `${zh} · ${label}`,
                                 check,
                               })
                             }
@@ -435,11 +440,11 @@ export function MainTable({
                   </td>
                   <td className={td}>
                     <NumberButton
-                      label={`${row.title} 尺寸分段`}
+                      label={`${zh} 尺寸分段`}
                       onClick={() =>
                         onFocus({
                           kind: "cost",
-                          label: `${row.title} · 尺寸分段`,
+                          label: `${zh} · 尺寸分段`,
                           side,
                           row,
                           asOf: view.asOf,
@@ -452,7 +457,7 @@ export function MainTable({
                   <td className={td}>
                     {concentration.details?.listing ? (
                       <NumberButton
-                        label={`${row.title} Listing 口径垄断系数`}
+                        label={`${zh} Listing 口径垄断系数`}
                         danger={
                           failing(concentration) &&
                           ["exclude", "review"].includes(
@@ -461,11 +466,7 @@ export function MainTable({
                         }
                         onClick={() =>
                           onFocus(
-                            ruleFocus(
-                              row,
-                              "concentration",
-                              `${row.title} · 垄断系数`,
-                            ),
+                            ruleFocus(row, "concentration", `${zh} · 垄断系数`),
                           )
                         }
                       >

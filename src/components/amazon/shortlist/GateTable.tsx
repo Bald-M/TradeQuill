@@ -20,6 +20,7 @@ import {
   tierLabels,
   p2Labels,
   failing,
+  productName,
   share,
   ruleFocus,
   count,
@@ -57,10 +58,12 @@ function RuleButton({
   return (
     <div className="space-y-0.5">
       <NumberButton
-        label={`${row.title} ${ruleLabels[rule]}`}
+        label={`${productName(row)} ${ruleLabels[rule]}`}
         danger={rule !== "concentration" && failing(cell)}
         onClick={() =>
-          onFocus(ruleFocus(row, rule, `${row.title} · ${ruleLabels[rule]}`))
+          onFocus(
+            ruleFocus(row, rule, `${productName(row)} · ${ruleLabels[rule]}`),
+          )
         }
       >
         {plain ? statusLabels[cell.status] : children}
@@ -151,7 +154,7 @@ export function GateTable({
               ) : (
                 <span>
                   {candidate
-                    ? `${candidate.product.titleZh ?? candidate.title} · ${candidate.asin}`
+                    ? `${productName(candidate)} · ${candidate.asin}`
                     : "尚未关联候选"}
                 </span>
               )}
@@ -290,7 +293,7 @@ export function GateTable({
                       scope="row"
                       className={`${tdWrap} ${pinned} text-left font-medium`}
                     >
-                      {row.product.titleZh ?? row.title}
+                      {productName(row)}
                       <span
                         className="block font-mono text-xs font-normal text-muted-foreground"
                         aria-label={row.asin}
@@ -307,13 +310,13 @@ export function GateTable({
                     <td className={td}>
                       {market?.targetUnits ? (
                         <NumberButton
-                          label={`${row.title} Top5 目标月销`}
+                          label={`${productName(row)} Top5 目标月销`}
                           onClick={() =>
                             onFocus(
                               ruleFocus(
                                 row,
                                 "market",
-                                `${row.title} · Top5 目标与情景`,
+                                `${productName(row)} · Top5 目标与情景`,
                               ),
                             )
                           }
@@ -406,7 +409,7 @@ export function GateTable({
                           {row.risks.map((risk) => (
                             <li key={risk.id}>
                               <NumberButton
-                                label={`${row.title} 风险 ${risk.label}`}
+                                label={`${productName(row)} 风险 ${risk.label}`}
                                 danger={
                                   risk.status === "exclude" ||
                                   risk.status === "pending"
@@ -414,7 +417,7 @@ export function GateTable({
                                 onClick={() =>
                                   onFocus({
                                     kind: "risk",
-                                    label: `${row.title} · 风险 ${risk.label}`,
+                                    label: `${productName(row)} · 风险 ${risk.label}`,
                                     risk,
                                     cell: r.risk,
                                   })

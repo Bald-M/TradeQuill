@@ -342,6 +342,37 @@ it("shows cost columns as not calculated and opens the provenance of a number", 
   ).toBeInTheDocument();
 });
 
+it("keeps the displayed Chinese name on the number, gate and manual override", async () => {
+  const user = userEvent.setup();
+  const candidate = row({ title: "烘焙工具" });
+  candidate.product.titleZh = "硅胶烘焙垫";
+  vi.mocked(api.getEvidence).mockResolvedValue({
+    id: "e1",
+    source: "sellersprite",
+    tool: "asin_detail",
+    fetchedAt: "2026-12-10T08:00:00.000Z",
+    device: "mac",
+    requestedBy: "agent:codex",
+    quotaUsed: 1,
+  });
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view({ rows: [candidate] }));
+  render(<Shortlist />);
+
+  await user.click(
+    await screen.findByRole("button", { name: /硅胶烘焙垫 CPC：查看出处/ }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent("硅胶烘焙垫 · CPC");
+  await user.keyboard("{Escape}");
+  expect(
+    screen.getByRole("button", { name: /硅胶烘焙垫 售价 7\.99 USD/ }),
+  ).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "放行" }));
+  expect(
+    screen.getByRole("form", { name: /放行「硅胶烘焙垫」/ }),
+  ).toBeVisible();
+});
+
 it("requires a reason to release a red gate", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);

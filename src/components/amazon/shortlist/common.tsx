@@ -12,6 +12,11 @@ import {
   type SeasonValues,
 } from "@/lib/amazon-ops";
 
+/** 表格、出处和人工判定显示同一个品名。 */
+export function productName(row: ShortlistRow) {
+  return row.product.titleZh ?? row.title;
+}
+
 export const statusLabels: Record<RuleCell["status"], string> = {
   pass: "通过",
   review: "人工判断",
