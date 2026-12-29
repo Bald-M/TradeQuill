@@ -1,6 +1,10 @@
 //! SellerSprite data source: credential in the OS keychain, connection test
 //! that only lists tools (never calls one).
 
+pub mod access;
+pub mod budget;
+pub mod query;
+
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -94,6 +98,7 @@ pub async fn test(store: &dyn SecretStore, endpoint: &str) -> Result<ToolsReport
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
         .timeout(TEST_TIMEOUT)
         .build()

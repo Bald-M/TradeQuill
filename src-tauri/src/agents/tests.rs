@@ -37,14 +37,15 @@ fn store_creates_and_reopens_keeping_rows() {
     let v: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, store::SCHEMA_VERSION);
 }
 
 #[test]
 fn store_refuses_newer_schema() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store::open(dir.path()).unwrap();
-    conn.pragma_update(None, "user_version", 3).unwrap();
+    conn.pragma_update(None, "user_version", store::SCHEMA_VERSION + 1)
+        .unwrap();
     drop(conn);
     let path = dir.path().join("agent-access.sqlite3");
     let before = std::fs::read(&path).unwrap();

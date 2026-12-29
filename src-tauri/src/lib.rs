@@ -1458,18 +1458,56 @@ async fn test_agent_connection(
 }
 
 #[tauri::command]
+async fn source_usage(
+    app: tauri::AppHandle,
+) -> Result<sources::budget::Usage, amazon_ops::tools::ToolError> {
+    let dir = app_data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _settings = sources::access::settings_lock(&dir)?;
+        let mut db = agents::store::open(&dir)?;
+        let tx = db.transaction()?;
+        sources::budget::usage(&tx, chrono::Utc::now())
+    })
+    .await
+    .map_err(|_| amazon_ops::tools::ToolError::unavailable())?
+}
+
+#[tauri::command]
+async fn save_source_policy(
+    app: tauri::AppHandle,
+    input: sources::budget::Policy,
+) -> Result<sources::budget::Usage, amazon_ops::tools::ToolError> {
+    let dir = app_data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sources::access::save_policy(&dir, &source_keys(), input)
+    })
+    .await
+    .map_err(|_| amazon_ops::tools::ToolError::unavailable())?
+}
+
+#[tauri::command]
 async fn source_status(app: tauri::AppHandle) -> Result<sources::SourceStatus, String> {
-    settings_blocking(&app, |_| Ok(sources::status(&source_keys()))).await
+    settings_blocking(&app, |dir| {
+        let _settings = sources::access::settings_lock(&dir).map_err(|e| e.message.to_string())?;
+        Ok(sources::status(&source_keys()))
+    })
+    .await
 }
 
 #[tauri::command]
 async fn set_source_credential(app: tauri::AppHandle, key: String) -> Result<(), String> {
-    settings_blocking(&app, move |_| sources::set_credential(&source_keys(), &key)).await
+    settings_blocking(&app, move |dir| {
+        sources::access::update_credential(&dir, &source_keys(), Some(&key))
+    })
+    .await
 }
 
 #[tauri::command]
 async fn clear_source_credential(app: tauri::AppHandle) -> Result<(), String> {
-    settings_blocking(&app, |_| sources::clear_credential(&source_keys())).await
+    settings_blocking(&app, |dir| {
+        sources::access::update_credential(&dir, &source_keys(), None)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1620,6 +1658,8 @@ pub fn run() {
             reset_agent_token,
             test_agent_connection,
             source_status,
+            source_usage,
+            save_source_policy,
             set_source_credential,
             clear_source_credential,
             test_source_connection,

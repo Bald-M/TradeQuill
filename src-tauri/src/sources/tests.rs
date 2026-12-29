@@ -1,3 +1,5 @@
+mod proxy;
+
 use super::*;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -74,11 +76,11 @@ impl Fake {
 impl ServerHandler for Fake {
     async fn call_tool(
         &self,
-        _request: CallToolRequestParams,
+        request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.counts.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(CallToolResponse::Complete(CallToolResult::success(vec![])))
+        Ok(CallToolResponse::Complete(proxy::replay(request)))
     }
 }
 
@@ -189,4 +191,94 @@ fn credential_validation_and_status() {
     assert!(status(&store).credential_stored);
     clear_credential(&store).unwrap();
     assert!(!status(&store).credential_stored);
+}
+
+#[test]
+fn query_lock_spans_instances_and_does_not_block_disabling_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = access::query_lock(dir.path()).unwrap();
+    let other = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("source-query.lock"))
+        .unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&other).is_err());
+    let _settings = access::settings_lock(dir.path()).unwrap();
+    drop(lock);
+    fs2::FileExt::try_lock_exclusive(&other).unwrap();
+}
+
+#[test]
+fn only_a_fresh_policy_can_enable_a_replaced_key_even_after_failed_keychain_writes() {
+    struct Keys<'a>(&'a std::path::Path, bool);
+    impl SecretStore for Keys<'_> {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some(KEY.into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            // 模拟第二个实例试图在写入过程中读取新版本再启用。此时应已关闭联网且设置锁仍被占用。
+            let db = crate::agents::store::open(self.0)?;
+            assert!(
+                !budget::usage(&db, chrono::Utc::now())
+                    .unwrap()
+                    .policy
+                    .enabled
+            );
+            let other = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.0.join("source-settings.lock"))
+                .unwrap();
+            assert!(fs2::FileExt::try_lock_exclusive(&other).is_err());
+            if self.1 {
+                Err("测试失败".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn delete(&self, a: &str) -> Result<(), String> {
+            self.set(a, "")
+        }
+    }
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::agents::store::open(dir.path()).unwrap();
+        let keys = Keys(dir.path(), fail);
+        let initial = budget::Policy {
+            enabled: true,
+            daily_limit: 2,
+            monthly_limit: 6,
+            revision: 1,
+        };
+        let old = access::save_policy(dir.path(), &keys, initial)
+            .unwrap()
+            .policy;
+        let result = access::update_credential(dir.path(), &keys, Some(KEY));
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(
+            access::save_policy(dir.path(), &keys, old)
+                .unwrap_err()
+                .code,
+            "policy_changed"
+        );
+        let mut fresh = budget::usage(&db, chrono::Utc::now()).unwrap().policy;
+        assert!(!fresh.enabled);
+        fresh.enabled = true;
+        assert!(
+            access::save_policy(dir.path(), &keys, fresh)
+                .unwrap()
+                .policy
+                .enabled
+        );
+        assert_eq!(
+            access::update_credential(dir.path(), &keys, None).is_err(),
+            fail
+        );
+        assert!(
+            !budget::usage(&db, chrono::Utc::now())
+                .unwrap()
+                .policy
+                .enabled
+        );
+    }
 }

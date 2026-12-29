@@ -15,6 +15,7 @@ use std::{
 pub(crate) mod backup;
 pub mod commerce;
 mod relations;
+pub(crate) use relations::AGENT_RELATIONS;
 pub(crate) mod restore;
 
 pub use restore::import_database;
@@ -22,7 +23,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 20;
+pub(crate) const SCHEMA_VERSION: i64 = 21;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -551,6 +552,12 @@ fn initialize_database(
             amazon_ops::migrate_uids(&transaction).map_err(rebuild_error)?;
             relations::check(&transaction, amazon_ops::UID_SCHEMA)?;
             transaction.pragma_update(None, "user_version", amazon_ops::UID_SCHEMA)?;
+            version = amazon_ops::UID_SCHEMA;
+        }
+        if version == amazon_ops::UID_SCHEMA {
+            amazon_ops::migrate_usage_runs(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 21)?;
+            transaction.pragma_update(None, "user_version", 21)?;
         }
         transaction.commit()?;
         connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;

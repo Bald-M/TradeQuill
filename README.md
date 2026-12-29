@@ -68,7 +68,7 @@ TradeQuill 支持客户档案、询盘归档与四维组合筛选、报价和样
 
 [物流费率库](docs/logistics-rates.md)支持导入货代 Excel、图片、PDF 或粘贴报价原文，也可维护 FBA 配送和月度仓储费。原件随待确认记录保存在本机，绑定的负责人核对后才参与计算。可按发货日预览受影响的选品并重算，原试算保留。团队账号接入前，确认权限绑定当前系统账户的钥匙串。
 
-「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本、提交报价与报告草稿。同页可保存卖家精灵 MCP 授权并测试连接。选品工具当前只查询已有缓存，未命中时不会联网或扣费。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[验收范围](docs/validation/issue64.md)。
+「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本、提交报价与报告草稿。卖家精灵默认只查缓存。同页保存授权、填写每日和每月上限并明确启用联网后，持有任务租约的 Agent 才能在缓存未命中时通过平台查询美国站数据。页面按 Agent 显示用量和本机剩余预算。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[真实类目验收](docs/validation/issue63.md)。
 
 ## 开发环境
 

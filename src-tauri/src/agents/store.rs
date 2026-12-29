@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 const DATABASE: &str = "agent-access.sqlite3";
-const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 const UPDATED_BY: &str = "local-user";
 
 fn now() -> String {
@@ -34,9 +34,9 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
         .map_err(db_error)?;
     let mut snapshot = None;
     if let Err(error) = migrate(&mut conn, dir, &mut snapshot) {
-        // Only discard this attempt's copy after SQLite has rolled back to a healthy v1.
-        if let Some(path) = snapshot {
-            if conn.is_autocommit() && valid_v1(&conn).unwrap_or(false) {
+        // Only discard this attempt's copy after SQLite has rolled back to a healthy original.
+        if let Some((path, version)) = snapshot {
+            if conn.is_autocommit() && valid_snapshot(&conn, version).unwrap_or(false) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -50,7 +50,7 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
 fn migrate(
     conn: &mut Connection,
     dir: &Path,
-    snapshot: &mut Option<PathBuf>,
+    snapshot: &mut Option<(PathBuf, i64)>,
 ) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -67,33 +67,62 @@ fn migrate(
     if version == 0 {
         tx.execute_batch(include_str!("schema_v1.sql"))
             .map_err(db_error)?;
-    } else if version == 1 {
+    } else if version < SCHEMA_VERSION {
         // The IMMEDIATE transaction reserves the writer before the separate snapshot reads.
-        *snapshot = Some(backup_v1(dir).map_err(|_| {
-            "无法备份 Agent 接入记录，未执行升级。请检查磁盘空间和目录权限后重试。"
-        })?);
+        *snapshot = Some((
+            backup(dir, version).map_err(|_| {
+                "无法备份 Agent 接入记录，未执行升级。请检查磁盘空间和目录权限后重试。"
+            })?,
+            version,
+        ));
     }
     if version < 2 {
         tx.execute_batch(include_str!("schema_v2.sql"))
             .map_err(db_error)?;
-        tx.pragma_update(None, "user_version", 2)
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("schema_v3.sql"))
+            .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO source_policy(device_uid,enabled,daily_limit,monthly_limit,updated_at)
+            VALUES(?1,0,0,0,?2)",
+            params![new_id(), now()],
+        )
+        .map_err(db_error)?;
+        for &(since, (child, column, parent, key)) in crate::storage::AGENT_RELATIONS {
+            if since <= version {
+                continue;
+            }
+            let sql = format!(
+                "SELECT 1 FROM {child} c WHERE c.{column} IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM {parent} p WHERE p.{key}=c.{column})"
+            );
+            if tx
+                .prepare(&sql)
+                .and_then(|mut rows| rows.exists([]))
+                .map_err(db_error)?
+            {
+                return Err("接入记录缺少关联的 Agent，已取消升级。".into());
+            }
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)
 }
 
-fn valid_v1(db: &Connection) -> rusqlite::Result<bool> {
+fn valid_snapshot(db: &Connection, expected: i64) -> rusqlite::Result<bool> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    Ok(version == 1 && integrity == "ok")
+    Ok(version == expected && integrity == "ok")
 }
 
 /// This file is local to the device. Never include it in a portable business backup.
-fn backup_v1(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn backup(dir: &Path, version: i64) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let directory = dir.join("agent-access-backups");
     crate::storage::backup::owned_directory(&directory)?;
     let snapshot = tempfile::Builder::new()
-        .prefix("agent-access-v1-")
+        .prefix(&format!("agent-access-v{version}-"))
         .suffix(".sqlite3")
         .tempfile_in(&directory)?;
     let readonly = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
@@ -103,7 +132,7 @@ fn backup_v1(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         [snapshot.path().to_str().ok_or("invalid path")?],
     )?;
     let copy = Connection::open_with_flags(snapshot.path(), readonly)?;
-    if !valid_v1(&copy)? {
+    if !valid_snapshot(&copy, version)? {
         return Err("invalid snapshot".into());
     }
     drop(copy);

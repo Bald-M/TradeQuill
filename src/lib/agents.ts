@@ -139,3 +139,28 @@ export async function clearSourceCredential(): Promise<void> {
 export async function testSourceConnection(): Promise<ToolsReport> {
   return invoke("test_source_connection");
 }
+
+export interface SourcePolicy {
+  enabled: boolean;
+  dailyLimit: number;
+  monthlyLimit: number;
+  revision: number;
+}
+export interface SourceUsage {
+  policy: SourcePolicy;
+  month: string;
+  today: number;
+  todayPending: number;
+  used: number;
+  pending: number;
+  inferred: number;
+  balance: { remaining: number; at: string } | null;
+  agents: { id: string; name: string; used: number; pending: number }[];
+}
+
+export function getSourceUsage(): Promise<SourceUsage> {
+  return invoke("source_usage");
+}
+export function saveSourcePolicy(input: SourcePolicy): Promise<SourceUsage> {
+  return invoke("save_source_policy", { input });
+}

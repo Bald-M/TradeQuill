@@ -36,7 +36,7 @@ async fn old_registration_authenticates_over_mcp_and_can_be_reset_and_disabled()
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     let audit = store::recent_audit(&db, 1).unwrap();
     assert_eq!(audit[0].agent_name.as_deref(), Some("Legacy"));
@@ -186,4 +186,36 @@ fn blocked_backup_or_late_copy_error_preserves_original_bytes_and_allows_retry()
         assert_eq!(version(&db, UID), 4);
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn interrupted_source_upgrade_preserves_v2_and_reopens_with_paid_access_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-access.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../schema_v1.sql")).unwrap();
+    db.execute_batch(include_str!("../schema_v2.sql")).unwrap();
+    db.pragma_update(None, "user_version", 2).unwrap();
+    store::insert_agent(&db, &row("test")).unwrap();
+    db.execute("CREATE TABLE source_requests(blocker TEXT)", [])
+        .unwrap();
+    drop(db);
+    assert!(store::open(dir.path()).is_err());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(db.prepare("SELECT * FROM source_policy").is_err());
+    db.execute("DROP TABLE source_requests", []).unwrap();
+    drop(db);
+    let db = store::open(dir.path()).unwrap();
+    assert!(!db
+        .query_row("SELECT enabled FROM source_policy", [], |r| r
+            .get::<_, bool>(0))
+        .unwrap());
+    assert_eq!(store::list_agents(&db).unwrap()[0].id, "test");
+    drop(db);
+    assert!(store::open(dir.path()).is_ok());
 }

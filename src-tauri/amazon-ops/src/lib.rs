@@ -141,6 +141,11 @@ pub fn migrate_uids(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("schema_20.sql"))
 }
 
+/// schema 21：按请求发起时的运行编号结算。旧记录保留原值，不推测所属运行。
+pub fn migrate_usage_runs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("schema_21.sql"))
+}
+
 fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }

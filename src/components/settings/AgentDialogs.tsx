@@ -81,7 +81,7 @@ const permissionOptions: { value: Permission; label: string; hint: string }[] =
     {
       value: "read",
       label: "只读",
-      hint: "可查选品数据、规则和试算结果。领取任务会锁定 15 分钟，不能续租或提交。",
+      hint: "可查选品数据、规则和试算结果。领取任务会锁定 15 分钟，不能续租或提交。启用联网后，查询可能消耗卖家精灵额度。",
     },
     {
       value: "read-submit",

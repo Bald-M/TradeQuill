@@ -27,6 +27,8 @@ vi.mock("@/lib/agents", async (importOriginal) => ({
   resetAgentToken: vi.fn(),
   testAgentConnection: vi.fn(),
   getSourceStatus: vi.fn(),
+  getSourceUsage: vi.fn(),
+  saveSourcePolicy: vi.fn(),
   setSourceCredential: vi.fn(),
   clearSourceCredential: vi.fn(),
   testSourceConnection: vi.fn(),
@@ -56,12 +58,25 @@ const source: agents.SourceStatus = {
   endpoint: "https://mcp.sellersprite.com/v2/mcp",
 };
 
+const usage: agents.SourceUsage = {
+  policy: { enabled: false, dailyLimit: 0, monthlyLimit: 0, revision: 1 },
+  month: "2026-12",
+  today: 0,
+  todayPending: 0,
+  used: 0,
+  pending: 0,
+  inferred: 0,
+  balance: null,
+  agents: [],
+};
+
 const storedSource = { ...source, credentialStored: true };
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(agents.getAgentOverview).mockResolvedValue(empty);
   vi.mocked(agents.getSourceStatus).mockResolvedValue(source);
+  vi.mocked(agents.getSourceUsage).mockResolvedValue(usage);
   vi.mocked(writeText).mockResolvedValue(undefined);
 });
 afterEach(cleanup);
@@ -115,7 +130,7 @@ it("restores keyboard focus after inspecting the two permission levels", async (
   await user.keyboard("{Escape}");
   await waitFor(() => expect(trigger).toHaveFocus());
   expect(agents.createAgent).not.toHaveBeenCalled();
-  expect(await screen.findByText(/source_query 仅查询有效缓存/)).toBeVisible();
+  expect(await screen.findByText(/缓存命中不扣次/)).toBeVisible();
 });
 
 it("create_shows_token_once", async () => {
@@ -348,9 +363,11 @@ it("ignores a connection result for a credential that was cleared", async () => 
   ).toBeDisabled();
 });
 
-it("usage_shows_not_connected", async () => {
+it("new_install_never_enables_billable_queries_by_default", async () => {
   render(<AgentAccessCard />);
-  expect(await screen.findByText(/未接入（#63）/)).toBeVisible();
+  expect(await screen.findByText("本月暂无联网查询")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /允许联网查询/ })).toBeDisabled();
+  expect(agents.saveSourcePolicy).not.toHaveBeenCalled();
   expect(
     screen.getByText(/测试只列出工具清单，不消耗查询次数。/),
   ).toBeVisible();
@@ -430,4 +447,98 @@ it("env_step_shows_new_terminal_hint", async () => {
       "写入后新开一个终端窗口（或执行 source ~/.zshrc）再运行下一步。",
     ),
   ).toBeVisible();
+});
+
+it("shows actual local charges, held quota and per-agent use on retry", async () => {
+  vi.mocked(agents.getSourceUsage)
+    .mockRejectedValueOnce(new Error("暂时不可读"))
+    .mockResolvedValue({
+      ...usage,
+      policy: {
+        ...usage.policy,
+        enabled: true,
+        monthlyLimit: 10,
+        dailyLimit: 5,
+      },
+      used: 6,
+      pending: 1,
+      today: 4,
+      todayPending: 1,
+      inferred: 2,
+      balance: { remaining: 42, at: "2026-12-08T11:47:00Z" },
+      agents: [{ id: "qa", name: "验收助手", used: 6, pending: 1 }],
+    });
+  render(<AgentAccessCard />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "重试读取用量" }),
+  );
+  expect(await screen.findByText("验收助手")).toBeVisible();
+  expect(screen.getByText(/本月已用 6 · 剩余 3/)).toBeVisible();
+  expect(screen.getByText(/上次回执.*账号剩余 42/)).toBeVisible();
+  expect(screen.getByText(/今日.*已达/)).toBeVisible();
+  expect(screen.getByText(/按返回.*推算/)).toBeVisible();
+});
+
+it("requires positive daily and monthly caps before opting in and keeps a failed draft", async () => {
+  vi.mocked(agents.getSourceStatus).mockResolvedValue(storedSource);
+  vi.mocked(agents.saveSourcePolicy)
+    .mockRejectedValueOnce({
+      code: "policy_changed",
+      message: "其他窗口已修改",
+    })
+    .mockResolvedValue({
+      ...usage,
+      policy: { dailyLimit: 3, monthlyLimit: 9, enabled: true, revision: 2 },
+    });
+  render(<AgentAccessCard />);
+  const user = userEvent.setup();
+  const checkbox = await screen.findByRole("checkbox", {
+    name: /允许联网查询/,
+  });
+  checkbox.focus();
+  await user.keyboard(" ");
+  const save = screen.getByRole("button", { name: "保存查询设置" });
+  await user.click(save);
+  expect(agents.saveSourcePolicy).not.toHaveBeenCalled();
+  const daily = screen.getByLabelText("每日上限");
+  await user.clear(daily);
+  await user.type(daily, "3");
+  const monthly = screen.getByLabelText("每月上限");
+  await user.clear(monthly);
+  await user.type(monthly, "9");
+  await user.click(save);
+  expect(await screen.findByText("其他窗口已修改")).toBeVisible();
+  expect(daily).toHaveValue(3);
+  expect(checkbox).toBeChecked();
+  await user.click(save);
+  expect(agents.saveSourcePolicy).toHaveBeenLastCalledWith({
+    dailyLimit: 3,
+    monthlyLimit: 9,
+    enabled: true,
+    revision: 1,
+  });
+  expect(await screen.findByText(/本月已用 0 · 剩余 9/)).toBeVisible();
+});
+
+it("keeps keyboard focus and prevents a second submit while saving source limits", async () => {
+  let rejectSave!: (reason: unknown) => void;
+  vi.mocked(agents.saveSourcePolicy).mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectSave = reject;
+      }),
+  );
+  const user = userEvent.setup();
+  render(<AgentAccessCard />);
+  await user.type(await screen.findByLabelText("每日上限"), "3");
+  const save = screen.getByRole("button", { name: "保存查询设置" });
+  save.focus();
+  await user.keyboard("{Enter}");
+  expect(save).toHaveAttribute("aria-disabled", "true");
+  expect(save).not.toBeDisabled();
+  await user.keyboard("{Enter}");
+  expect(agents.saveSourcePolicy).toHaveBeenCalledTimes(1);
+  await act(async () => rejectSave({ message: "保存失败，请重试" }));
+  expect(await screen.findByText("保存失败，请重试")).toBeVisible();
+  expect(save).toHaveFocus();
 });

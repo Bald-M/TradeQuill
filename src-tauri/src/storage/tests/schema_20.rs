@@ -3,7 +3,13 @@ use super::*;
 
 #[test]
 fn refusing_newer_databases_does_not_checkpoint_pending_wal_frames() {
-    for (name, future) in [(DATABASE, SCHEMA_VERSION + 1), ("agent-access.sqlite3", 3)] {
+    for (name, future) in [
+        (DATABASE, SCHEMA_VERSION + 1),
+        (
+            "agent-access.sqlite3",
+            crate::agents::store::SCHEMA_VERSION + 1,
+        ),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(name);
         let wal = root.path().join(format!("{name}-wal"));
@@ -110,7 +116,7 @@ fn failed_ops_rebuild_is_atomic_and_retryable() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        20
+        SCHEMA_VERSION
     );
 }
 
@@ -207,7 +213,10 @@ fn upgrades_and_restores_ops_data_from_each_supported_board_era() {
         let original = root.0.join("original.sqlite3");
         fs::copy(&path, &original).unwrap();
         for _ in 0..2 {
-            assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 20);
+            assert_eq!(
+                initialize(root.0.clone()).unwrap().schema_version,
+                SCHEMA_VERSION
+            );
             compare_original_ops(&original, &path, version);
         }
         let directory = root.0.join(backup::SAFETY_BACKUPS);
@@ -220,7 +229,7 @@ fn upgrades_and_restores_ops_data_from_each_supported_board_era() {
             .prepare_restore(&target.0, &directory.join(&archives[0]))
             .unwrap();
         assert_eq!(prepared.backup.schema_version, version);
-        assert_eq!(prepared.target_schema_version, 20);
+        assert_eq!(prepared.target_schema_version, SCHEMA_VERSION);
         runtime.confirm_restore(&target.0, &prepared.token).unwrap();
         compare_original_ops(&original, &target.0.join(DATABASE), version);
     }
@@ -277,4 +286,48 @@ fn board_sources_and_tool_queries_still_use_business_ids_after_upgrade() {
     assert_eq!(item("usage")["evidenceId"], evidence);
     assert_eq!(item("costs")["calculationId"], calculation);
     assert_eq!(item("reports")["draftId"], suggestion.id);
+}
+
+#[test]
+fn usage_run_migration_preserves_unattributed_rows_and_rolls_back_on_failure() {
+    let _serial = gate_serial();
+    let root = legacy_workspace(19);
+    populate(&root, 19);
+    let path = root.0.join(DATABASE);
+    let mut db = Connection::open(&path).unwrap();
+    let tx = db.transaction().unwrap();
+    amazon_ops::migrate_uids(&tx).unwrap();
+    tx.pragma_update(None, "user_version", 20).unwrap();
+    tx.commit().unwrap();
+    let before: String = db
+        .query_row("SELECT uid FROM ops_usage LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    db.execute_batch("CREATE INDEX ops_usage_run_idx ON ops_usage(used_by)")
+        .unwrap();
+    assert!(initialize(root.0.clone()).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        20
+    );
+    assert!(db.prepare("SELECT run_id FROM ops_usage").is_err());
+    db.execute_batch("DROP INDEX ops_usage_run_idx;").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let db = open(root.0.clone()).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT uid FROM ops_usage WHERE run_id IS NULL LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            before
+        );
+    }
+    let db = open(root.0.clone()).unwrap();
+    db.execute("UPDATE ops_usage SET run_id='missing'", [])
+        .unwrap();
+    assert!(relations::check(&db, SCHEMA_VERSION).is_err());
+    assert!(relations::check(&db, 20).is_ok());
 }

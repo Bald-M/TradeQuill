@@ -1,0 +1,27 @@
+{
+  "dataMode": "NEAR_30_DAYS",
+  "dataMonth": null,
+  "items": [
+    {
+      "asin": "B0TEST0001",
+      "bsr": 351,
+      "currency": "USD",
+      "dimensions": "3 x 3 x 0 inches",
+      "monthlySales": 275,
+      "monthlySalesScope": "representative_variant",
+      "pkgDimensions": "10 x 4 x 1 inches",
+      "pkgWeight": "0.5 pounds",
+      "price": 15.15,
+      "rating": 4.3,
+      "title": "Fixture",
+      "weight": "0.2 pounds"
+    }
+  ],
+  "page": {
+    "cursor": 0,
+    "hasMore": true,
+    "nextCursor": 1,
+    "size": 1,
+    "truncated": false
+  }
+}

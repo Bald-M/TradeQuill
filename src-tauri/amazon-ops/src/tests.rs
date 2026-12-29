@@ -26,6 +26,7 @@ fn test_database(rates: bool) -> Connection {
     }
     migrate_shortlist(&tx).unwrap();
     migrate_uids(&tx).unwrap();
+    migrate_usage_runs(&tx).unwrap();
     tx.commit().unwrap();
     conn
 }

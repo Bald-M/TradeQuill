@@ -195,6 +195,7 @@ impl RestoreRuntime {
                 .expect("preparation was checked under the same lock")
         };
         // Taking ownership before waiting makes cancel/reuse unable to remove an active copy.
+        let _queries = crate::sources::access::before_replacement(&data_dir)?;
         let _exclusive = exclusive_access()?;
         if Instant::now() >= pending.expires_at {
             return Err("恢复确认已过期，请重新选择备份。".into());
@@ -373,6 +374,7 @@ pub(super) fn import_with(
     {
         return Err("请选择应用数据目录之外的数据库副本。本机数据未改动。".into());
     }
+    let _queries = crate::sources::access::before_replacement(&data_dir)?;
     {
         // Recovery must not run while another load holds the exclusive gate mid-swap.
         let _access = super::shared_access()?;

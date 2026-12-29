@@ -5,6 +5,12 @@ use rusqlite::Connection;
 // 子表、关联字段、父表、被引用字段。标识符只取自本清单，不读入外部 SQL。
 type Relation = (&'static str, &'static str, &'static str, &'static str);
 
+// Agent 接入库使用独立版本号和快照，不参与业务库备份检查。
+pub(crate) const AGENT_RELATIONS: &[(i64, Relation)] = &[
+    (2, ("ops_audit_log", "agent_id", "ops_agents", "uid")),
+    (3, ("source_requests", "agent_id", "ops_agents", "uid")),
+];
+
 const RELATIONS: &[(i64, &[Relation])] = &[
     (
         2,
@@ -97,6 +103,7 @@ const RELATIONS: &[(i64, &[Relation])] = &[
         &[("ops_rate_entries", "source_uid", "ops_rate_sources", "uid")],
     ),
     (18, amazon_ops::SHORTLIST_RELATIONS),
+    (21, &[("ops_usage", "run_id", "ops_task_runs", "uid")]),
 ];
 
 pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {
