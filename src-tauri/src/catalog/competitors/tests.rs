@@ -426,10 +426,11 @@ fn schema_six_upgrades_to_seven_and_keeps_answers() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 17);
-    assert!(serde_json::to_string(&status)
-        .unwrap()
-        .contains("\"schemaVersion\":17"));
+    assert_eq!(version, crate::storage::SCHEMA_VERSION);
+    assert!(serde_json::to_string(&status).unwrap().contains(&format!(
+        "\"schemaVersion\":{}",
+        crate::storage::SCHEMA_VERSION
+    )));
     let answers: i64 = conn
         .query_row("SELECT count(*) FROM knowledge_answers", [], |r| r.get(0))
         .unwrap();
@@ -805,7 +806,7 @@ fn schema_ten_upgrades_to_current_and_keeps_reports() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, crate::storage::SCHEMA_VERSION);
     assert_eq!(list_reports(dir.path().into()).unwrap().len(), 1);
     assert!(search::list(dir.path().into()).unwrap().is_empty());
 }
@@ -952,7 +953,7 @@ fn schema_twelve_upgrades_to_current_and_keeps_reports() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, crate::storage::SCHEMA_VERSION);
     assert_eq!(list_reports(dir.path().into()).unwrap().len(), 1);
 }
 

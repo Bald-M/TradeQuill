@@ -92,7 +92,7 @@ const RELATIONS: &[(i64, &[Relation])] = &[
         15,
         &[("chat_messages", "session_id", "chat_sessions", "id")],
     ),
-    (17, amazon_ops::SHORTLIST_RELATIONS),
+    (18, amazon_ops::SHORTLIST_RELATIONS),
 ];
 
 pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {
@@ -126,6 +126,10 @@ pub(super) fn check(database: &Connection, version: i64) -> Result<(), Box<dyn s
              (SELECT 1 FROM knowledge_versions v
               WHERE v.document_id = p.document_id AND v.version = p.version)",
         )?;
+    }
+    if version >= 17 {
+        amazon_ops::rates::check_integrity(database)
+            .map_err(|_| "物流费率关联或原件完整性检查失败，请核对数据库或备份。")?;
     }
     Ok(())
 }

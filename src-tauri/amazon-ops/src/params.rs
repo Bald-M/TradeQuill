@@ -115,12 +115,41 @@ fn invalid<E>(_: E) -> String {
 
 /// 全部参数的全部版本，供 [`amazon_core::ParamSnapshot::resolve`] 取快照。
 pub fn records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(conn, "ORDER BY id,version")
+}
+
+pub(crate) fn policy_records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(
+        conn,
+        "AND table_name='logistics_policy' ORDER BY id,version",
+    )
+}
+
+pub(crate) fn published_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(conn, "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly') AND document LIKE 'ops-rate:%'")
+}
+
+/// 仅取未由费率库管理的旧参数，避免打开列表时把已发布的全部价格历史反序列化一遍。
+pub(crate) fn legacy_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(
+        conn,
+        "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly')
+        AND version=(SELECT max(version) FROM ops_params p WHERE p.id=ops_params.id AND p.deleted=0)
+        AND status!='voided' AND (document IS NULL OR document NOT LIKE 'ops-rate:%')
+        AND id NOT IN (SELECT json_extract(r.value,'$.id') FROM ops_rate_entries e,
+                       json_each(e.param_refs) r WHERE json_type(r.value,'$.id')='text')
+        ORDER BY table_name,param_key,effective_from,id",
+    )
+}
+
+// 查询范围由本模块固定，不接受前端、文件或工具提供的 SQL 片段。
+fn read_records(conn: &Connection, scope: &'static str) -> Result<Vec<ParamRecord>, String> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, version, table_name, param_key, value_kind, value, effective_from,
                 effective_to, status, document, entered_by, confirmed_by, confirmed_at
-             FROM ops_params WHERE deleted = 0 ORDER BY id, version",
-        )
+             FROM ops_params WHERE deleted = 0 {scope}",
+        ))
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;
     let mut out = Vec::new();
@@ -159,6 +188,28 @@ pub fn records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
 
 pub fn list(conn: &Connection) -> Result<Vec<ParamView>, String> {
     Ok(records(conn)?.into_iter().map(ParamView::from).collect())
+}
+
+/// 旧的通用 IPC 不能绕过费率库的原件、权限和生效期检查。
+pub fn save_from_desktop(
+    conn: &mut Connection,
+    input: ParamInput,
+) -> Result<ParamView, crate::rates::Error> {
+    if matches!(
+        input.table.trim(),
+        "freight_quote" | "fba_fulfillment_fee" | "storage_monthly" | "logistics_policy"
+    ) {
+        return Err(crate::rates::Error::new(
+            "rate_review_required",
+            "请在物流费率库提交并确认。",
+        ));
+    }
+    save(conn, &Actor::local_human(), input).map_err(|_| {
+        crate::rates::Error::new(
+            "param_save_failed",
+            "保存参数失败，请核对内容、生效期和版本后重试。",
+        )
+    })
 }
 
 /// 保存一个新版本。生效和作废只能由人操作；Agent 只能存草稿或待确认。
@@ -209,80 +260,83 @@ pub(crate) fn confirmed_now() -> NaiveDateTime {
         .unwrap_or(at)
 }
 
-/// 在调用方的事务里校验并写入一个参数版本。`id_given` 表示编号来自调用方而不是平台新生成。
+/// 在调用方的事务里校验并写入一个参数版本。`input_id_given` 表示编号来自调用方而不是平台新生成。
 pub(crate) fn insert_version(
     tx: &Transaction<'_>,
     actor: &Actor,
     mut record: ParamRecord,
     input_id_given: bool,
 ) -> Result<ParamView, String> {
-    {
-        let existing = records(tx)?;
-        let previous = existing
-            .iter()
-            .filter(|other| other.id == record.id)
-            .max_by_key(|other| other.version);
-        match previous {
-            // 前端或 Agent 自带的编号必须是已有参数，新参数一律由平台生成 UUIDv7。
-            None if input_id_given => return Err("参数不存在，请刷新后重试。".into()),
-            // 已生效参数的新版本会让旧版本退出计算，等同作废，只能由人操作。
-            Some(previous) if previous.status == ParamStatus::Active => {
-                actor.require_human("修改已生效的参数")?;
-            }
-            _ => {}
+    let existing = records(tx)?;
+    let previous = existing
+        .iter()
+        .filter(|other| other.id == record.id)
+        .max_by_key(|other| other.version);
+    match previous {
+        // 前端或 Agent 自带的编号必须是已有参数，新参数一律由平台生成 UUIDv7。
+        None if input_id_given => return Err("参数不存在，请刷新后重试。".into()),
+        // 已生效参数的新版本会让旧版本退出计算，等同作废，只能由人操作。
+        Some(previous) if previous.status == ParamStatus::Active => {
+            actor.require_human("修改已生效的参数")?;
         }
-        validate_save(&existing, &record).map_err(|error| error.to_string())?;
-        // 只改状态（如确认草稿）时，录入人仍是原来的人。
-        if let Some(previous) = existing
-            .iter()
-            .filter(|other| other.id == record.id)
-            .max_by_key(|other| other.version)
-        {
-            if previous.value == record.value {
-                record.source.entered_by = previous.source.entered_by.clone();
-            }
+        _ => {}
+    }
+    validate_save(&existing, &record).map_err(|error| error.to_string())?;
+    // 只改状态（如确认草稿）时，录入人仍是原来的人。
+    if let Some(previous) = previous {
+        if previous.value == record.value {
+            record.source.entered_by = previous.source.entered_by.clone();
         }
-        let (kind, text) = match &record.value {
-            ParamValue::Number(value) => ("number", value.to_string()),
-            ParamValue::Json(value) => ("json", value.to_string()),
-        };
-        tx.execute(
-            "INSERT INTO ops_params
+    }
+    insert(tx, actor, &record)?;
+    Ok(ParamView::from(record))
+}
+
+/// 调用方已在同一个写事务里执行 validate_save。
+pub(crate) fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &Actor,
+    record: &ParamRecord,
+) -> Result<(), String> {
+    let (kind, text) = match &record.value {
+        ParamValue::Number(value) => ("number", value.to_string()),
+        ParamValue::Json(value) => ("json", value.to_string()),
+    };
+    tx.execute(
+        "INSERT INTO ops_params
                 (id, version, table_name, param_key, value_kind, value, effective_from,
                  effective_to, status, document, entered_by, confirmed_by, confirmed_at,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                record.id,
-                record.version,
-                record.key.table,
-                record.key.key,
-                kind,
-                text,
-                record.effective_from.to_string(),
-                record.effective_to.map(|to| to.to_string()),
-                status_text(record.status),
-                record.source.document,
-                record.source.entered_by,
-                record.source.confirmed_by,
-                record
-                    .source
-                    .confirmed_at
-                    .map(|at| at.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()),
-                actor.to_string(),
-                now()
-            ],
-        )
-        .map_err(db_error)?;
-        audit::created(
-            tx,
-            actor,
-            "ops_params",
-            &record.id,
-            i64::from(record.version),
-        )?;
-        Ok(ParamView::from(record))
-    }
+        params![
+            record.id,
+            record.version,
+            record.key.table,
+            record.key.key,
+            kind,
+            text,
+            record.effective_from.to_string(),
+            record.effective_to.map(|to| to.to_string()),
+            status_text(record.status),
+            record.source.document,
+            record.source.entered_by,
+            record.source.confirmed_by,
+            record
+                .source
+                .confirmed_at
+                .map(|at| at.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()),
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(
+        tx,
+        actor,
+        "ops_params",
+        &record.id,
+        i64::from(record.version),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

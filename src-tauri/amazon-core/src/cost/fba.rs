@@ -156,6 +156,31 @@ struct Step {
     usd: Rate,
 }
 
+pub(super) fn validate_delivery(
+    value: &serde_json::Value,
+) -> std::result::Result<(), &'static str> {
+    let bands = Vec::<Band>::deserialize(value)
+        .map_err(|_| "请检查配送重量档、三档美元单价和续重费，均须为非负十进制文本。")?;
+    if bands.is_empty() || bands.len() > 500 {
+        return Err("请填写 1–500 个配送重量档。");
+    }
+    validate_bands(&bands)
+}
+
+fn validate_bands(bands: &[Band]) -> std::result::Result<(), &'static str> {
+    if !ascending(bands, |b| b.max_lb)
+        || bands.iter().any(|b| {
+            b.max_lb.0.is_zero()
+                || b.step
+                    .as_ref()
+                    .is_some_and(|s| s.every_lb.0.is_zero() || s.above_lb >= b.max_lb)
+        })
+    {
+        return Err("配送重量档须严格递增，续重起点须低于上限且步长为正");
+    }
+    Ok(())
+}
+
 pub(super) struct Fees {
     pub low_price: bool,
     pub base: Figure,
@@ -176,19 +201,7 @@ pub(super) fn fees(
         season.key()
     );
     let (bands, source): (Vec<Band>, ParamRef) = table(params, "fba_fulfillment_fee", &key)?;
-    if !ascending(&bands, |b| b.max_lb)
-        || bands.iter().any(|b| {
-            b.max_lb.0.is_zero()
-                || b.step
-                    .as_ref()
-                    .is_some_and(|s| s.every_lb.0.is_zero() || s.above_lb >= b.max_lb)
-        })
-    {
-        return Err(bad(
-            &source,
-            "配送重量档须严格递增，续重起点须低于上限且步长为正",
-        ));
-    }
+    validate_bands(&bands).map_err(|reason| bad(&source, reason))?;
     let band = bands
         .iter()
         .find(|b| package.weight.value <= b.max_lb.0)

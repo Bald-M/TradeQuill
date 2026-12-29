@@ -1,4 +1,4 @@
--- schema 17：选品简化表（#67）。六项打勾和风险标记由 Agent 提交，人工放行由人写入。
+-- schema 18：选品简化表（#67）。六项打勾和风险标记由 Agent 提交，人工放行由人写入。
 -- local_id 是 SQLite 自增主键。id 为运营模块的 UUIDv7 业务编号，引用在写入事务内校验。
 CREATE TABLE ops_candidate_checks (
     local_id INTEGER PRIMARY KEY,

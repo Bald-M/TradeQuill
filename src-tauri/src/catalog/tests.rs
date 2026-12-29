@@ -437,14 +437,14 @@ fn synthetic_pdf(with_text: bool) -> Vec<u8> {
 
 #[test]
 fn actual_pdf_text_and_page_location_reject_scan_and_malformed_files() {
-    let pages = extract_pdf(&synthetic_pdf(true)).unwrap();
+    let pages = extract_pdf(&synthetic_pdf(true), PdfUse::Knowledge).unwrap();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].page, 1);
     assert!(pages[0].text.contains("Synthetic steel"));
-    assert!(extract_pdf(&synthetic_pdf(false))
+    assert!(extract_pdf(&synthetic_pdf(false), PdfUse::Knowledge)
         .unwrap_err()
         .contains("OCR"));
-    assert!(extract_pdf(b"%PDF-corrupt").is_err());
+    assert!(extract_pdf(b"%PDF-corrupt", PdfUse::Knowledge).is_err());
 }
 
 #[test]
@@ -1022,7 +1022,7 @@ fn schema_five_migration_deduplicates_full_content_and_preserves_business_and_hi
     for _ in 0..2 {
         let status =
             serde_json::to_value(crate::storage::initialize(root.0.clone()).unwrap()).unwrap();
-        assert_eq!(status["schemaVersion"], 17);
+        assert_eq!(status["schemaVersion"], crate::storage::SCHEMA_VERSION);
     }
     let connection = open_catalog(root.0.clone()).unwrap();
     assert_eq!(content_count(&connection), 3);

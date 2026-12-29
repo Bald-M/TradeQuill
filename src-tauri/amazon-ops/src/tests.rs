@@ -1555,3 +1555,5 @@ mod shortlist_view {
 }
 
 mod tool_contracts;
+
+mod rates;

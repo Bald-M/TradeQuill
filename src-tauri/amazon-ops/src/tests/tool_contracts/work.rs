@@ -155,6 +155,10 @@ fn permissions_and_expired_leases_are_checked_for_the_entire_registry() {
                 "report_section_submit" => {
                     json!({"candidateId":cid,"section":"cost","analysis":"需核实","evidenceIds":[eid]})
                 }
+                "quote_draft_submit" => {
+                    json!({"originalText":"合成报价","forwarder":"示例","contact":"",
+                    "effectiveFrom":"2026-05-01","channel":"示例","destination":"美西","period":"both","quote":{}})
+                }
                 "task_progress" => json!({}),
                 "task_fail" => json!({"reason":"sourceError","note":"数据源不可用"}),
                 _ => panic!("uncovered submit tool {}", tool.name),
@@ -176,7 +180,7 @@ fn permissions_and_expired_leases_are_checked_for_the_entire_registry() {
         );
         submissions.push((tool.name, args));
     }
-    assert_eq!(submissions.len(), 5);
+    assert_eq!(submissions.len(), 6);
     expire(&db, &lease);
     for (name, args) in submissions {
         reject(&mut db, name, args, "lease_invalid");

@@ -10,6 +10,7 @@ pub mod audit;
 pub mod candidates;
 pub mod evidence;
 pub mod params;
+pub mod rates;
 pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;
@@ -34,7 +35,7 @@ pub const LOGICAL_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_suggestions", "task_id", "ops_tasks", "id"),
 ];
 
-/// schema 17 新增的关联。单独登记，升级前的备份无需包含简化表。
+/// schema 18 新增的关联。单独登记，升级前的备份无需包含简化表。
 pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
     (
         "ops_candidate_checks",
@@ -101,7 +102,23 @@ pub fn migrate_board(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("board.sql"))
 }
 
-/// schema 17：选品简化表的六项打勾、风险标记与人工放行（#67）。在 [`migrate_board`] 之后执行。
+/// schema 17：物流报价原件、待确认记录及本机负责人。
+pub fn migrate_rates(transaction: &Transaction<'_>) -> Result<(), String> {
+    transaction
+        .execute_batch(include_str!("rates/schema.sql"))
+        .map_err(db_error)?;
+    let id = new_id();
+    if transaction
+        .execute(include_str!("rates/policy.sql"), [&id])
+        .map_err(db_error)?
+        == 1
+    {
+        audit::created(transaction, &Actor::Platform, "ops_params", &id, 1)?;
+    }
+    Ok(())
+}
+
+/// schema 18：选品简化表的六项打勾、风险标记与人工放行（#67）。在 [`migrate_rates`] 之后执行。
 pub fn migrate_shortlist(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("shortlist.sql"))
 }

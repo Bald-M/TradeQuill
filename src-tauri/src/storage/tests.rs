@@ -87,7 +87,7 @@ fn logical_relations_cover_all_physical_keys_and_shortlist_links() {
         .map(|(child, column, parent, key)| format!("{child}.{column} -> {parent}.{key}"))
         .collect();
     logical.sort_unstable();
-    // schema 17 的关联只在业务写事务与备份校验中维护。既有物理外键仍须逐一覆盖。
+    // schema 18 的关联只在业务写事务与备份校验中维护。既有物理外键仍须逐一覆盖。
     let mut expected = physical;
     expected.extend([
         "ops_candidate_checks.candidate_id -> ops_candidates.id".to_owned(),
@@ -101,7 +101,7 @@ fn logical_relations_cover_all_physical_keys_and_shortlist_links() {
 }
 
 #[test]
-fn shortlist_orphans_block_backup_only_from_schema_seventeen() {
+fn shortlist_orphans_block_backup_only_from_schema_eighteen() {
     let root = TempData::new();
     let db = open(root.0.clone()).unwrap();
     db.execute_batch(
@@ -121,8 +121,8 @@ fn shortlist_orphans_block_backup_only_from_schema_seventeen() {
         .unwrap();
     let error = relations::check(&db, SCHEMA_VERSION).unwrap_err();
     assert_eq!(error.to_string(), "数据库存在无效的关联记录。");
-    undo_schema_17(&db);
-    relations::check(&db, 16).unwrap();
+    undo_schema_18(&db);
+    relations::check(&db, 17).unwrap();
 }
 
 #[test]
@@ -712,7 +712,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 13);
+        assert_eq!(count(ops), 16);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -770,18 +770,27 @@ fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
     }
 }
 
+fn insert_rate_source(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO ops_rate_sources(uid, name, tool, content, sha256, updated_by, updated_at)
+         VALUES ('source','sample.txt','text',x'616263','ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad','human:local','2026-12-01T00:00:00Z');",
+    )
+    .unwrap();
+}
+
 #[test]
-fn schema_sixteen_upgrade_adds_shortlist_tables_atomically_and_keeps_tasks() {
+fn schema_seventeen_upgrade_adds_shortlist_atomically_and_keeps_tasks_and_rates() {
     let root = TempData::new();
     initialize(root.0.clone()).unwrap();
     let connection = configured_connection(&root.0.join(DATABASE)).unwrap();
-    undo_schema_17(&connection);
+    undo_schema_18(&connection);
+    insert_rate_source(&connection);
     connection
         .execute_batch(
             "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
              VALUES('kept','selection','x','{}','screening','human:local','t');
              CREATE TABLE ops_rule_overrides(blocker TEXT);
-             PRAGMA user_version = 16;",
+             PRAGMA user_version = 17;",
         )
         .unwrap();
     assert!(initialize(root.0.clone()).is_err());
@@ -793,7 +802,7 @@ fn schema_sixteen_upgrade_adds_shortlist_tables_atomically_and_keeps_tasks() {
         1,
         "only the blocker survives the rollback"
     );
-    assert_eq!(count("PRAGMA user_version"), 16);
+    assert_eq!(count("PRAGMA user_version"), 17);
 
     connection
         .execute_batch("DROP TABLE ops_rule_overrides;")
@@ -802,8 +811,60 @@ fn schema_sixteen_upgrade_adds_shortlist_tables_atomically_and_keeps_tasks() {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
         assert_eq!(count(shortlist), 3);
+        assert_eq!(
+            count("SELECT count(*) FROM ops_rate_sources WHERE content=x'616263'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+            1
+        );
         assert_eq!(count("SELECT count(*) FROM ops_tasks WHERE id = 'kept'"), 1);
     }
+}
+
+#[test]
+fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals() {
+    let root = TempData::new();
+    initialize(root.0.clone()).unwrap();
+    let conn = configured_connection(&root.0.join(DATABASE)).unwrap();
+    undo_schema_17(&conn);
+    conn.execute_batch(
+        "CREATE TABLE ops_rate_entries(blocker TEXT);
+         PRAGMA user_version = 16;",
+    )
+    .unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert!(initialize(root.0.clone()).is_err());
+    assert_eq!(count("PRAGMA user_version"), 16);
+    assert_eq!(
+        count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM sqlite_master WHERE name IN ('ops_rate_sources', 'ops_rate_owner')"),
+        0
+    );
+    conn.execute_batch("DROP TABLE ops_rate_entries;").unwrap();
+    initialize(root.0.clone()).unwrap();
+    insert_rate_source(&conn);
+    for _ in 0..2 {
+        initialize(root.0.clone()).unwrap();
+        assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
+        assert_eq!(
+            count("SELECT count(*) FROM ops_rate_sources WHERE content=x'616263'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+            1
+        );
+    }
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(initialize(root.0.clone()).is_err());
+    assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION + 1);
+    assert_eq!(count("SELECT count(*) FROM ops_rate_sources"), 1);
 }
 
 #[test]

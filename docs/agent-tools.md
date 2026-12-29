@@ -8,23 +8,24 @@
 
 MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用时会再次校验。业务工具和进程内调用共用 [amazon_ops::tools::TOOLS](../src-tauri/amazon-ops/src/tools/mod.rs)，不接受 Agent 编号或权限参数。内置对话入口由 #70 提供。
 
-| 工具              | 主要参数和行为                                                                                                      |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `task_claim`      | 可选 `taskId`。优先领取指派给自己的任务，同优先级按创建顺序。返回输入、当前阶段、说明书、`leaseId` 和 `expiresAt`。 |
-| `rules_get`       | 无参数。返回当地当天的 `screen_rule` 有效版本、不可用键及报告模板。                                                 |
-| `cache_lookup`    | `taskId`、`source`（`asin`、`keyword` 或 `category`）、`value`。精确匹配任务下的美国站证据，可分页。                |
-| `source_query`    | `taskId`、`tool`、`arguments`。按工具与完整参数精确复用缓存，未命中返回 `source_unavailable`。                      |
-| `rules_evaluate`  | `candidateId` 和 `rule`。支持 `market`、`concentration`、`cpc`、`amazonRetail`。返回规则结论、输入出处和参数明细。  |
-| `quote_get`       | `channel`、`shipOn`、`season`（`offPeak` 或 `peak`）。按发货日查已确认的渠道报价及版本。                            |
-| `cost_estimate`   | `candidateId` 和 `shipOn`。平台从已有指标和确认的参数试算，保存结果，返回 `calculationId`。                         |
-| `data_query`      | `scope` 与 `kind`。按范围查询快照、指标、成本、证据、用量和草稿。                                                   |
-| `metrics_summary` | `scope` 与 `metric`。平台计算计数、均值、分布和降序排名，列出出处。                                                 |
+| 工具              | 主要参数和行为                                                                                                       |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `task_claim`      | 可选 `taskId`。优先领取指派给自己的任务，同优先级按创建顺序。返回输入、当前阶段、说明书、`leaseId` 和 `expiresAt`。  |
+| `rules_get`       | 无参数。返回当地当天的 `screen_rule` 有效版本、不可用键及报告模板。                                                  |
+| `cache_lookup`    | `taskId`、`source`（`asin`、`keyword` 或 `category`）、`value`。精确匹配任务下的美国站证据，可分页。                 |
+| `source_query`    | `taskId`、`tool`、`arguments`。按工具与完整参数精确复用缓存，未命中返回 `source_unavailable`。                       |
+| `rules_evaluate`  | `candidateId` 和 `rule`。支持 `market`、`concentration`、`cpc`、`amazonRetail`。返回规则结论、输入出处和参数明细。   |
+| `quote_get`       | `channel`、`shipOn`、`season`（`offPeak` 或 `peak`）。按发货日查已确认的渠道报价及版本。新报价用详情中展示的渠道键。 |
+| `cost_estimate`   | `candidateId` 和 `shipOn`。平台从已有指标和确认的参数试算，保存结果，返回 `calculationId`。                          |
+| `data_query`      | `scope` 与 `kind`。按范围查询快照、指标、成本、证据、用量和草稿。                                                    |
+| `metrics_summary` | `scope` 与 `metric`。平台计算计数、均值、分布和降序排名，列出出处。                                                  |
 
-以上工具两个权限级别均可使用。领取、缓存命中记账和保存试算会写入本地记录。下列五项需要「只读 + 提交」且每次都要带当前身份领取的 `taskId`、`leaseId`。
+以上工具两个权限级别均可使用。领取、缓存命中记账和保存试算会写入本地记录。下列六项需要「只读 + 提交」且每次都要带当前身份领取的 `taskId`、`leaseId`。
 
 | 工具                    | 其他参数和行为                                                                                                                              |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `candidates_submit`     | `items` 中每项必填 `asin` 和 `evidenceId`，可附 `checks` 和 `risks`。初筛时一次提交 1–50 项。整批校验，任何一项失败都不写入。               |
+| `quote_draft_submit`    | 提交货代原文、计费字段和生效日，返回待确认编号与版本。字段与权限见[报价录入](logistics-rates.md#agent-提交)。                               |
 | `price_1688_submit`     | 初筛或待补价时提交 `candidateId`、商品 `evidenceId`、`url`、`priceCny`、`moq`，可选 `tiers`。平台新建采购摘录证据和采购价指标，不访问链接。 |
 | `report_section_submit` | 报告阶段提交 `candidateId`、`section`、`analysis`、`evidenceIds`。产品段还需要 `checks`，成本段需要 `calculationIds`。                      |
 | `task_progress`         | 省略 `to` 时续租，指定时只接受说明书中的下一阶段。返回更新后的说明书与到期时间。进入待评审时结束运行。                                      |
@@ -91,6 +92,6 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 - `candidates_submit` 的每个候选可附 `checks`。提交时须一次给齐 `essential`、`lowPrice`、`niche`、`lightSmall`、`singleFunction`、`imagination` 六个键，每项为 `{"passed":true,"reason":"可解决日常烘焙需求"}`。`risks` 可附最多 32 条 `{"code":"liquid_paste_powder","note":"样品含液体"}` 形式的风险标记，代码取当前 `screen_rule/risk_levels`，同一候选不能重复代码。理由和说明为 1–300 字且不含数字。相同标记重试不重复生成判定单，冲突时返回 `risk_conflict`。
 - 原始商品证据可含 `titleZh`、`titleEn`、`category`、`notes` 和内嵌的 PNG、JPEG 或 WebP 缩略图 `image`。简化表只显示匹配任务和 ASIN 的商品资料。采购链接来自 `price_1688_submit`，仅供复制。
-- 试算读取已确认的方案和生效参数。临时换渠道、改日销量不会修改方案，也不会生成报告所需的 `calculationId`。微小市场假设和风险判定见[运营本机存储](amazon-ops-storage.md#选品简化表schema-1767)。
+- 试算读取已确认的方案和生效参数。临时换渠道、改日销量不会修改方案，也不会生成报告所需的 `calculationId`。微小市场假设和风险判定见[运营本机存储](amazon-ops-storage.md#选品简化表schema-1867)。
 
 实现范围和客户端验证见 [#64 验收记录](validation/issue64.md)。

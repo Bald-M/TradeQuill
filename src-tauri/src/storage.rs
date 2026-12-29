@@ -21,7 +21,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-const SCHEMA_VERSION: i64 = 17;
+pub(crate) const SCHEMA_VERSION: i64 = 18;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -520,8 +520,13 @@ fn initialize_database(
             version = 16;
         }
         if version == 16 {
-            amazon_ops::migrate_shortlist(&transaction)?;
+            amazon_ops::migrate_rates(&transaction)?;
             transaction.pragma_update(None, "user_version", 17)?;
+            version = 17;
+        }
+        if version == 17 {
+            amazon_ops::migrate_shortlist(&transaction)?;
+            transaction.pragma_update(None, "user_version", 18)?;
         }
         transaction.commit()?;
         Ok(WorkspaceStatus {
@@ -551,9 +556,9 @@ fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// Lets migration tests rebuild a database from before schema 17: the shortlist tables go.
+/// Lets migration tests rebuild a database from before schema 18: the shortlist tables go.
 #[cfg(test)]
-pub(crate) fn undo_schema_17(connection: &Connection) {
+pub(crate) fn undo_schema_18(connection: &Connection) {
     connection
         .execute_batch(
             "DROP TABLE ops_rule_overrides;
@@ -563,8 +568,21 @@ pub(crate) fn undo_schema_17(connection: &Connection) {
         .unwrap();
 }
 
-/// Lets migration tests rebuild a database from before schema 16 (and so before 17): the task
-/// board columns go.
+/// Remove the schema 17 rate library and its initial policy.
+#[cfg(test)]
+fn undo_schema_17(connection: &Connection) {
+    undo_schema_18(connection);
+    connection
+        .execute_batch(
+            "DROP TABLE ops_rate_entries;
+             DROP TABLE ops_rate_sources;
+             DROP TABLE ops_rate_owner;
+             DELETE FROM ops_params WHERE table_name='logistics_policy';",
+        )
+        .unwrap();
+}
+
+/// Lets migration tests rebuild a database from before schema 16: the task board columns go.
 #[cfg(test)]
 pub(crate) fn undo_schema_16(connection: &Connection) {
     undo_schema_17(connection);

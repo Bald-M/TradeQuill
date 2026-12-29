@@ -665,6 +665,62 @@ fn rotation_orders_mixed_safety_prefixes_by_time_and_numeric_suffix_on_mtime_tie
     }
 }
 
+pub(in crate::storage) fn seed_confirmed_rate(directory: &Path) {
+    use amazon_ops::{rates, Actor};
+    struct TestOwner;
+    impl rates::OwnerStore for TestOwner {
+        fn register(&self, _: &str) -> Result<String, String> {
+            Ok("synthetic-reference".into())
+        }
+        fn identity(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("synthetic-reference".into()))
+        }
+    }
+    let mut db = configured_connection(&directory.join(DATABASE)).unwrap();
+    let human = Actor::local_human();
+    rates::bind(&mut db, &human, &TestOwner).unwrap();
+    let draft = serde_json::from_value(serde_json::json!({
+        "effectiveFrom":"2026-04-01","effectiveTo":"2026-06-01",
+        "detail":{"kind":"fulfillment","group":"general","tier":"standard","period":"both",
+            "bands":[{"max_lb":"20","low_usd":"3.90","regular_usd":"4","high_usd":"5"}]}
+    }))
+    .unwrap();
+    let source = rates::Source {
+        name: "sample.txt".into(),
+        tool: "text".into(),
+        content: b"Synthetic 20lb: 3.90, 4, 5".to_vec(),
+        mapping: None,
+    };
+    let revision = rates::submit(&mut db, &human, source, vec![draft])
+        .unwrap()
+        .remove(0);
+    rates::confirm(&mut db, &human, &TestOwner, &revision).unwrap();
+}
+
+#[test]
+fn rate_backup_requires_the_original_and_every_referenced_parameter_version() {
+    let root = tempfile::tempdir().unwrap();
+    super::super::initialize(root.path().into()).unwrap();
+    seed_confirmed_rate(root.path());
+    let mut db = configured_connection(&root.path().join(DATABASE)).unwrap();
+    check_clean(&db, SCHEMA_VERSION).unwrap();
+    for sql in [
+        "DELETE FROM ops_rate_sources",
+        "UPDATE ops_params SET version=2 WHERE table_name='fba_fulfillment_fee' AND param_key LIKE '%/peak_usd'",
+        "UPDATE ops_rate_entries SET param_refs='[{}]'",
+        "UPDATE ops_rate_entries SET param_refs=json_remove(param_refs,'$[1]')",
+        "UPDATE ops_rate_entries SET param_refs=json_set(param_refs,'$[1]',json_extract(param_refs,'$[0]'))",
+        "UPDATE ops_params SET value=json_set(value,'$[0].high_usd','8.99') WHERE table_name='fba_fulfillment_fee'",
+        "UPDATE ops_rate_sources SET content=x'3031'",
+        "DELETE FROM ops_rate_entries",
+    ] {
+        let tx=db.transaction().unwrap();
+        tx.execute_batch(sql).unwrap();
+        let error=check_clean(&tx, SCHEMA_VERSION).unwrap_err().to_string();
+        assert!(error.contains("关联") && !error.contains("ops_rate"),"{error}");
+    }
+}
+
 #[test]
 fn missing_relation_table_has_a_safe_error() {
     let root = tempfile::tempdir().unwrap();
