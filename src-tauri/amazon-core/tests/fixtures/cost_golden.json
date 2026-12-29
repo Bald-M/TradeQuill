@@ -208,6 +208,18 @@
       "handling_cny": "0.40",
       "declared_usd": "1.00",
       "price_usd": "9.60",
+      "selection": {
+        "rank5_monthly_units": "800",
+        "expected": {
+          "target_units": "840",
+          "monthly_profit_usd": "2448.978",
+          "stress_price_usd": "9.12",
+          "stress_units": "588",
+          "stress_unit_profit_usd": "2.07132171",
+          "stress_net_margin": "0.22711861",
+          "stress_monthly_profit_usd": "1217.93716357"
+        }
+      },
       "placement_usd": "0.15",
       "ad_usd": "0.25",
       "loss_per_return_usd": "4",
@@ -240,6 +252,18 @@
       "handling_cny": "1.80",
       "declared_usd": "8",
       "price_usd": "40",
+      "selection": {
+        "rank5_monthly_units": "600",
+        "expected": {
+          "target_units": "630",
+          "monthly_profit_usd": "5970.069",
+          "stress_price_usd": "38",
+          "stress_units": "441",
+          "stress_unit_profit_usd": "4.83712474",
+          "stress_net_margin": "0.12729276",
+          "stress_monthly_profit_usd": "2133.17201134"
+        }
+      },
       "placement_usd": "0.35",
       "ad_usd": "2.50",
       "loss_per_return_usd": "40",

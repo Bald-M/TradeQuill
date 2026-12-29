@@ -2,7 +2,7 @@
 
 2026-12-27，Codex 在浏览器中逐页核对了 Seller Central 美国站公开帮助页。本次覆盖两款非服装、非危险品标准件的配送与仓储，另核对超龄费各档。两款样例各有 18 项结果，均与成本引擎和选品计算的复算结果一致。
 
-[#57](https://github.com/Bald-M/TradeQuill/issues/57) 按公开费率和合成样例验收。**采购、头程报价和经营数据均为虚构。** [#59](https://github.com/Bald-M/TradeQuill/issues/59) 保留两款真实产品的[人工对账要求](#真实产品人工对账)。
+[#57](https://github.com/Bald-M/TradeQuill/issues/57) 按公开费率和合成样例验收。**采购、头程报价和经营数据均为虚构。** [#208](https://github.com/Bald-M/TradeQuill/issues/208) 跟踪两款真实产品的[人工对账要求](#真实产品人工对账)。
 
 [测试数据](../../src-tauri/amazon-core/tests/fixtures/cost_golden.json) 中的 `official` 保存官方例题及费率表对照值，`synthetic` 保存两款试算输入和预期结果。参数按编号查 `parameters`，按 `source` 查 `sources`。本次快照为 v1，日期区间均含开始日、不含结束日。以下金额默认以 USD 计。
 
@@ -96,7 +96,7 @@ cargo test --offline --manifest-path src-tauri/Cargo.toml --locked -p amazon-cor
 
 ## 真实产品人工对账
 
-[技术方案第 10、11 节](../amazon-ops/技术方案.md#10-验证方式)的 M0 人工核对仍待完成。[#59](https://github.com/Bald-M/TradeQuill/issues/59) 关闭前，物流维护人需对至少两款实际产品逐项核对采购利润表、适用货代报价和卖家后台费率。[#60](https://github.com/Bald-M/TradeQuill/issues/60) 另需用脱敏基准核对选品规则。两项均保留原验收要求。
+[技术方案第 10、11 节](../amazon-ops/技术方案.md#10-验证方式)的 M0 人工核对仍待完成。物流维护人需在 [#208](https://github.com/Bald-M/TradeQuill/issues/208) 中对至少两款实际产品逐项核对采购利润表、适用货代报价和卖家后台费率。[#209](https://github.com/Bald-M/TradeQuill/issues/209) 用脱敏基准核对选品规则。公开样例的门禁和压力测试见 [#60](issue60.md)。
 
 每款产品在本机按费用逐行记录，至少覆盖头程、关税、到岸、配送、仓储、完整成本及两种口径的利润。下表可复制到 `local/选品数据/` 下的核对表，每项费用单独一行。
 
