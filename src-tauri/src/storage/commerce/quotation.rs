@@ -91,6 +91,30 @@ pub fn get_quote_document(data_dir: PathBuf, quote_id: i64) -> Result<QuoteDocum
     quote(&open(data_dir)?, quote_id)
 }
 
+// Legacy snapshots can disagree with their indexed columns. Check the source in
+// the write transaction before copying snapshot IDs into a revision or order.
+pub(super) fn check_quote_links(
+    connection: &Connection,
+    id: i64,
+    document: &QuoteDocument,
+) -> Result<(), String> {
+    let linked: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM quote_versions v
+             JOIN quote_records q ON q.id=v.quote_id
+             JOIN quote_series s ON s.id=v.series_id
+             JOIN customers c ON c.id=q.customer_id
+             WHERE v.quote_id=?1 AND s.id=?2 AND c.id=?3)",
+            params![id, document.series_id, document.fields.customer_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if id != document.quote_id || !linked {
+        return Err("报价快照与来源记录不一致，请核对报价、系列和客户。".into());
+    }
+    Ok(())
+}
+
 pub fn save_structured_quote(
     data_dir: PathBuf,
     input: StructuredQuoteInput,
@@ -163,7 +187,11 @@ pub fn save_structured_quote(
                 return Err("该旧报价已补齐，请从对应结构化报价的最新版本继续修订。".into());
             }
         }
-        data.map(decode::<QuoteDocument>).transpose()?
+        let previous = data.map(decode::<QuoteDocument>).transpose()?;
+        if let Some(document) = &previous {
+            check_quote_links(&transaction, id, document)?;
+        }
+        previous
     } else {
         None
     };

@@ -1164,27 +1164,20 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
             .unwrap(),
         5
     );
+    source_db
+        .execute(
+            "INSERT INTO knowledge_import_previews(token,file_name,format,digest,file_bytes,pages_json)
+             VALUES('pending','preview.txt','txt','preview',X'616263','[]')",
+            [],
+        )
+        .unwrap();
     drop(source_db);
-    let mut expected = business_tables(source.path());
-    assert!(!expected.contains_key("knowledge_answers"));
-    assert_eq!(expected["customers"].len(), 1);
-    assert_eq!(expected["knowledge_versions"].len(), 3);
-    assert_eq!(expected["knowledge_contents"].len(), 2);
-    assert_eq!(expected["knowledge_content_pages"].len(), 3);
-    // All schema 5 rows must be identical. Check the new policy and its audit below.
-    expected.insert("knowledge_answers".into(), vec![]);
-    expected.insert("competitor_reports".into(), vec![]);
-    expected.insert("lead_candidates".into(), vec![]);
-    expected.insert("lead_evaluations".into(), vec![]);
-    expected.insert("lead_reviews".into(), vec![]);
-    expected.insert("lead_customer_links".into(), vec![]);
-    expected.insert("lead_briefs".into(), vec![]);
-    expected.insert("competitor_pages".into(), vec![]);
-    expected.insert("chat_sessions".into(), vec![]);
-    expected.insert("chat_messages".into(), vec![]);
-    for table in amazon_ops_tables() {
-        expected.insert(table.into(), vec![]);
-    }
+    let original = business_tables(source.path());
+    assert!(!original.contains_key("knowledge_answers"));
+    assert_eq!(original["customers"].len(), 1);
+    assert_eq!(original["knowledge_versions"].len(), 3);
+    assert_eq!(original["knowledge_contents"].len(), 2);
+    assert_eq!(original["knowledge_content_pages"].len(), 3);
     let original_database = fs::read(source.path().join(DATABASE)).unwrap();
     let snapshot = tempfile::tempdir().unwrap();
     fs::write(snapshot.path().join(DATABASE), &original_database).unwrap();
@@ -1232,7 +1225,35 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
         .unwrap()
         .unwrap()
         .path();
+    // Compare every old field before checking the newly added tables. Schema 19
+    // introduces id columns and sequences that are absent from the schema 5 archive.
+    crate::storage::tests::schema_19::assert_preserved(
+        &snapshot.path().join(DATABASE),
+        &staged.join(DATABASE),
+    );
     let migrated = business_tables(&staged);
+    let added = [
+        "knowledge_answers",
+        "competitor_reports",
+        "lead_candidates",
+        "lead_evaluations",
+        "lead_reviews",
+        "lead_customer_links",
+        "lead_briefs",
+        "competitor_pages",
+        "chat_sessions",
+        "chat_messages",
+    ];
+    assert_eq!(
+        migrated.len(),
+        original.len() + added.len() + amazon_ops_tables().len()
+    );
+    for table in added.into_iter().chain(amazon_ops_tables()) {
+        assert!(!original.contains_key(table));
+        if !matches!(table, "ops_params" | "ops_audit_log") {
+            assert!(migrated[table].is_empty(), "{table}");
+        }
+    }
     let policy = &migrated["ops_params"];
     let audit = &migrated["ops_audit_log"];
     assert_eq!(policy.len(), 1);
@@ -1242,13 +1263,10 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
     assert_eq!(policy[0][3], text("quote_window"));
     assert_eq!(audit[0][2], text("ops_params"));
     assert_eq!(audit[0][3], policy[0][0]);
-    expected.insert("ops_params".into(), policy.clone());
-    expected.insert("ops_audit_log".into(), audit.clone());
-    assert_eq!(migrated, expected);
     let result = runtime
         .confirm_restore(target.path(), &prepared.token)
         .unwrap();
-    assert_eq!(business_tables(target.path()), expected);
+    assert_eq!(business_tables(target.path()), migrated);
     assert!(crate::catalog::answers::list_answers(target.path().into())
         .unwrap()
         .is_empty());
@@ -1264,7 +1282,7 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
             initialize(target.path().into()).unwrap().schema_version,
             SCHEMA_VERSION
         );
-        assert_eq!(business_tables(target.path()), expected);
+        assert_eq!(business_tables(target.path()), migrated);
     }
     let safety = target
         .path()

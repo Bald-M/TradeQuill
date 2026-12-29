@@ -69,8 +69,9 @@ fn legacy_schema2(root: &TempData) -> Connection {
 
 #[test]
 fn logical_relations_cover_all_physical_keys_and_shortlist_links() {
-    let root = TempData::new();
-    let db = open(root.0.clone()).unwrap();
+    // Schema 18 is the last version with physical keys on the business tables.
+    let root = schema_19::legacy_workspace(18);
+    let db = Connection::open(root.0.join(DATABASE)).unwrap();
     let mut query = db
         .prepare(
             r#"SELECT t.name || '.' || f."from" || ' -> ' || f."table" || '.' || f."to"
@@ -1359,6 +1360,7 @@ fn rejects_the_working_database_and_its_symlink_without_writing() {
 }
 
 mod commerce;
+pub(super) mod schema_19;
 
 #[test]
 fn unpadded_dates_are_normalized_and_reminder_does_not_panic() {

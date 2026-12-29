@@ -865,6 +865,7 @@ fn version_content(
         .query_row(
             "SELECT v.format,v.file_name,v.digest,v.content_id FROM knowledge_versions v
          JOIN knowledge_documents d ON d.id=v.document_id AND d.current_version=v.version
+         JOIN knowledge_contents c ON c.id=v.content_id
          WHERE d.id=?1 AND d.deleted=0 AND d.kind='file'",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),

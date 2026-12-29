@@ -777,6 +777,37 @@ fn content_count(connection: &Connection) -> i64 {
 }
 
 #[test]
+fn metadata_revisions_cannot_reuse_missing_originals() {
+    let root = TempData::new();
+    let preview = preview_knowledge_import(
+        root.0.clone(),
+        FileImportInput {
+            file_name: "original.txt".into(),
+            bytes: b"original".to_vec(),
+        },
+    )
+    .unwrap();
+    let mut input = document(None, "");
+    input.kind = "file".into();
+    input.preview_token = Some(preview.token);
+    let saved = save_knowledge(root.0.clone(), input).unwrap();
+    let db = open_catalog(root.0.clone()).unwrap();
+    db.execute("DELETE FROM knowledge_contents", []).unwrap();
+    let mut metadata = document(None, "");
+    metadata.kind = "file".into();
+    metadata.id = Some(saved.id);
+    metadata.expected_version = Some(saved.version);
+    assert!(save_knowledge(root.0.clone(), metadata).is_err());
+    assert_eq!(read_summary(&db, saved.id).unwrap().version, saved.version);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM knowledge_versions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn metadata_revisions_share_large_original_and_pages_at_capacity() {
     let root = TempData::new();
     let text = "合成资料说明\n".repeat(16_000);
@@ -935,16 +966,22 @@ fn deleting_shared_text_and_expiring_previews_preserves_remaining_references() {
     changed.expected_version = Some(1);
     save_knowledge(root.0.clone(), changed).unwrap();
     delete_knowledge(root.0.clone(), a.id).unwrap();
-    let connection = open_catalog(root.0.clone()).unwrap();
+    let mut connection = open_catalog(root.0.clone()).unwrap();
     assert_eq!(content_count(&connection), 2);
     assert_eq!(
         read_pages(&connection, b.id, 1).unwrap()[0].text,
         "shared text"
     );
-    // Contents still referenced by history cannot be removed directly either.
-    assert!(connection
+    // A direct deletion bypasses the application. Backup validation must detect it.
+    crate::storage::check_current_relations(&connection).unwrap();
+    let transaction = connection.transaction().unwrap();
+    transaction
         .execute("DELETE FROM knowledge_contents", [])
-        .is_err());
+        .unwrap();
+    let error = crate::storage::check_current_relations(&transaction).unwrap_err();
+    assert_eq!(error.to_string(), "数据库存在无效的关联记录。");
+    transaction.rollback().unwrap();
+    crate::storage::check_current_relations(&connection).unwrap();
     drop(connection);
     let preview = preview_knowledge_import(
         root.0.clone(),
@@ -1045,15 +1082,7 @@ fn schema_five_migration_deduplicates_full_content_and_preserves_business_and_hi
         check_knowledge_reference(root.0.clone(), 1, 1).unwrap(),
         "old_version"
     );
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        0
-    );
+    crate::storage::check_current_relations(&connection).unwrap();
     let business =
         serde_json::to_value(crate::storage::business_snapshot(root.0.clone()).unwrap()).unwrap();
     assert_eq!(business["customers"][0]["name"], "Legacy Buyer");
