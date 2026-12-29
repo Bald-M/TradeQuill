@@ -448,8 +448,20 @@ fn unavailable_rule_does_not_mask_other_gates_or_a_completed_p2_decision() {
         .unwrap();
     assert_eq!(known.decision, "continueWithConditions");
     assert_eq!(known.status, Some("pass"));
+    assert_eq!(known.decided_reason.as_deref(), Some("补齐说明"));
     assert_ne!(row.rules.risk.status, "pass");
     assert!(shortlist::report_exclusions(&db, &id).is_err());
+
+    // 重新分为 P3 后，旧 P2 的理由只保留在审计中，不能充当当前规则的判定。
+    db.execute("UPDATE ops_params SET value=json_set(value,'$.P2',json('[]'),'$.P3',json_array('liquid_paste_powder')) WHERE param_key='risk_levels'",[]).unwrap();
+    let row = shortlist::view(&db, &id, as_of).unwrap().rows.remove(0);
+    let reclassified = row
+        .risks
+        .iter()
+        .find(|r| r.code == "liquid_paste_powder")
+        .unwrap();
+    assert_eq!(reclassified.level, Some("P3"));
+    assert!(reclassified.decided_reason.is_none());
 }
 
 #[test]

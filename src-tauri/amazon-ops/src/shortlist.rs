@@ -1479,6 +1479,9 @@ pub fn view_with_options(
             let mut risks = risks.remove(&candidate.id).unwrap_or_default();
             for (risk, _) in risks.iter_mut() {
                 risk.level = level_of(&params, &risk.code).ok().map(level_text);
+                if risk.level != Some("P2") {
+                    risk.decided_reason = None;
+                }
             }
             let mut basis = review::ReleaseBasis::default();
             for (risk, _) in &risks {

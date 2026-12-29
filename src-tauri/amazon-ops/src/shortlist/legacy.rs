@@ -22,21 +22,28 @@ pub struct LegacyP2 {
     pub reason: Option<String>,
 }
 
+// 旧版建议参数允许任意 JSON。没有填写文本编号时，归属以人审时选择的候选为准。
+fn matches_assignment(original: Option<&str>, candidate_id: &str) -> bool {
+    original.is_none_or(|id| id.trim().is_empty() || id == candidate_id)
+}
+
 pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<LegacyP2>, String> {
     // 补资料会生成一张待处理的后续单。只取待处理和明确终判的旧单，不重复计算其历史。
     let mut stmt = conn.prepare(
-        "SELECT s.task_id,s.id,s.version,c.id,json_extract(s.params,'$.code'),e.id,
-                s.status,s.final_params,s.reason
+        "SELECT s.task_id,s.id,s.version,c.id,
+                CASE WHEN json_type(s.params,'$.code')='text' THEN nullif(trim(json_extract(s.params,'$.code')),'') END,
+                e.id,s.status,s.final_params,s.reason,
+                CASE WHEN json_type(s.params,'$.candidateId')='text' THEN json_extract(s.params,'$.candidateId') END
          FROM ops_suggestions s
          LEFT JOIN ops_candidates c ON c.task_id=s.task_id AND c.deleted=0
-           AND c.id=coalesce(json_extract(s.params,'$.candidateId'),json_extract(s.final_params,'$.candidateId'))
+           AND c.id=CASE WHEN s.status='modified' THEN json_extract(s.final_params,'$.candidateId')
+                         WHEN json_type(s.params,'$.candidateId')='text' THEN json_extract(s.params,'$.candidateId') END
          LEFT JOIN ops_evidence e ON e.task_id=s.task_id AND e.deleted=0
            AND e.id=json_extract(s.basis,'$.evidence[0]')
          WHERE s.kind=?2 AND s.deleted=0 AND s.task_id IS NOT NULL
            AND (?1 IS NULL OR s.task_id=?1)
            AND (s.status='pending' OR (s.status='modified' AND json_extract(s.final_params,'$.legacyP2')=1
-                AND json_extract(s.final_params,'$.decision')!='needMoreInfo' AND s.decided_by GLOB 'human:?*'
-                AND json_extract(s.final_params,'$.candidateId')=c.id))
+                AND json_extract(s.final_params,'$.decision')!='needMoreInfo' AND s.decided_by GLOB 'human:?*'))
            AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id=s.id)
          ORDER BY s.id"
     ).map_err(db_error)?;
@@ -45,18 +52,24 @@ pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<Legac
             let code: Option<String> = r.get(4)?;
             let modified = r.get::<_, String>(6)? == "modified";
             let final_params: Option<String> = r.get(7)?;
+            let candidate_id: Option<String> = r.get(3)?;
+            let original: Option<String> = r.get(9)?;
+            let confirmed = modified
+                && candidate_id
+                    .as_deref()
+                    .is_some_and(|id| matches_assignment(original.as_deref(), id));
             Ok(LegacyP2 {
                 task_id: r.get(0)?,
                 id: r.get(1)?,
                 version: r.get(2)?,
-                candidate_id: r.get(3)?,
+                candidate_id,
                 label: code
                     .as_deref()
                     .map(review::risk_label)
                     .unwrap_or("未记录分类")
                     .into(),
                 evidence_id: r.get(5)?,
-                decision: if modified {
+                decision: if confirmed {
                     super::p2_decision(final_params.as_deref())
                 } else {
                     None
@@ -113,9 +126,7 @@ pub fn decide_legacy_p2(
             || old.kind != P2_REVIEW_KIND
             || old.status != "pending"
             || old.version != input.version
-            || old.params["candidateId"]
-                .as_str()
-                .is_some_and(|id| id != candidate_id)
+            || !matches_assignment(old.params["candidateId"].as_str(), candidate_id)
         {
             return Err("历史判定单已处理或与候选不符，请刷新后重试。".into());
         }

@@ -199,6 +199,17 @@ fn pending_risk_prevents_automatic_promotion_to_a_report() {
         let sid = pending["legacyP2"][0]["id"].as_str().unwrap();
         assert!(decide(&mut db, &agent(), sid, &cid, Exclude).is_err());
         assert!(decide(&mut db, &human(), sid, "wrong", Exclude).is_err());
+        // 已有归属的旧单不能改指同任务内另一候选。
+        let other = invoke(
+            &mut db,
+            "candidates_submit",
+            with(
+                lease.clone(),
+                json!({"items":[{"asin":"B0TEST0002","evidenceId":eid}]}),
+            ),
+        );
+        let other_id = other["candidateIds"][0].as_str().unwrap();
+        assert!(decide(&mut db, &human(), sid, other_id, Exclude).is_err());
         decide(&mut db, &human(), sid, &cid, NeedMoreInfo).unwrap();
         assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 1);
         assert!(shortlist::report_exclusions(&db, &id).is_err());
@@ -210,21 +221,89 @@ fn pending_risk_prevents_automatic_promotion_to_a_report() {
         decide(&mut db, &human(), &next.id, &cid, final_decision).unwrap();
         assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 0);
         if final_decision == Exclude {
+            let excluded = shortlist::report_exclusions(&db, &id).unwrap();
+            assert!(excluded.contains(&cid));
+            assert!(!excluded.contains(other_id));
+            let view = shortlist::view(&db, &id, date("2026-05-01")).unwrap();
+            let row = view.rows.iter().find(|r| r.id == cid).unwrap();
+            assert_eq!(row.rules.risk.status, "exclude");
+            // 导入库中的终判被错误关联时，不得把另一商品排除或让任务放行。
+            db.execute(
+                "UPDATE ops_suggestions SET final_params=json_set(final_params,'$.candidateId',?1) WHERE id=?2",
+                [other_id, &next.id],
+            ).unwrap();
+            assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 1);
             assert!(shortlist::report_exclusions(&db, &id).is_err());
-            assert_eq!(
-                shortlist::view(&db, &id, date("2026-05-01")).unwrap().rows[0]
-                    .rules
-                    .risk
-                    .status,
-                "exclude"
-            );
             continue;
         }
+        invoke(
+            &mut db,
+            "price_1688_submit",
+            with(
+                lease.clone(),
+                json!({"candidateId":other_id,"evidenceId":eid,
+                "url":"https://detail.1688.com/offer/456.html","priceCny":"8.99","moq":10}),
+            ),
+        );
         invoke(
             &mut db,
             "task_progress",
             with(lease, json!({"to":"shortlisted"})),
         );
+    }
+}
+
+#[test]
+fn legacy_p2_keeps_the_human_assignment_when_original_fields_are_untyped() {
+    for params in [
+        json!({"candidateId":123}),
+        json!({"candidateId":false,"code":42}),
+        json!({"candidateId":"  ","code":true}),
+        json!({"code":[]}),
+    ] {
+        let mut db = db();
+        let id = task(&mut db);
+        let lease = claim(&mut db, &id);
+        let eid = product_evidence(&mut db, &id);
+        let cid = priced(&mut db, &lease, &eid);
+        suggestions::create(
+            &mut db,
+            &agent(),
+            NewSuggestion {
+                task_id: Some(id.clone()),
+                kind: tasks::P2_REVIEW_KIND.into(),
+                params,
+                basis: Basis {
+                    evidence: vec![eid],
+                    calculations: vec![],
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 1);
+        let pending = shortlist::view(&db, &id, date("2026-05-01"))
+            .unwrap()
+            .legacy_p2
+            .remove(0);
+        assert_eq!(pending.candidate_id, None);
+        assert_eq!(pending.label, "未记录分类");
+        shortlist::decide_legacy_p2(
+            &mut db,
+            &human(),
+            shortlist::P2DecisionInput {
+                risk_id: pending.id,
+                version: pending.version,
+                decision: shortlist::P2Decision::Exclude,
+                reason: "人工核对原始依据后排除".into(),
+            },
+            &cid,
+        )
+        .unwrap();
+        let view = shortlist::view(&db, &id, date("2026-05-01")).unwrap();
+        assert_eq!(view.legacy_p2.len(), 1);
+        assert_eq!(view.legacy_p2[0].candidate_id.as_ref(), Some(&cid));
+        assert_eq!(view.rows[0].rules.risk.status, "exclude");
+        assert!(shortlist::report_exclusions(&db, &id).is_err());
     }
 }
 
