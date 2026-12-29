@@ -435,6 +435,29 @@ it("stays after save-and-leave if the write succeeded but the re-read failed", a
   expect(api.decideP2).toHaveBeenCalledOnce();
 });
 
+it("keeps a conflicting legacy decision read-only and offers its source", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue({
+    ...view(),
+    legacyP2: [
+      {
+        id: "conflicting",
+        version: 2,
+        candidateId: null,
+        label: "旧版风险",
+        inconsistent: true,
+        decision: null,
+        reason: null,
+        evidenceId: "e1",
+      },
+    ],
+  });
+  renderGuardedPage();
+  expect(await screen.findByText(/请核对原始数据/)).toBeVisible();
+  expect(screen.getByRole("button", { name: /历史 P2 依据/ })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "去判定历史 P2" })).toBeNull();
+});
+
 it("requires a candidate and a reason before deciding a legacy P2 without a risk row", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);
@@ -447,6 +470,7 @@ it("requires a candidate and a reason before deciding a legacy P2 without a risk
           version: 1,
           candidateId: null,
           label: "旧版风险",
+          inconsistent: false,
           decision: null,
           reason: null,
           evidenceId: "e1",

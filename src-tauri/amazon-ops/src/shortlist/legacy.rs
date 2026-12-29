@@ -15,6 +15,7 @@ pub struct LegacyP2 {
     pub(super) task_id: String,
     pub id: String,
     pub version: i64,
+    pub inconsistent: bool,
     pub candidate_id: Option<String>,
     pub label: String,
     pub evidence_id: Option<String>,
@@ -23,8 +24,8 @@ pub struct LegacyP2 {
 }
 
 // 旧版建议参数允许任意 JSON。没有填写文本编号时，归属以人审时选择的候选为准。
-fn matches_assignment(original: Option<&str>, candidate_id: &str) -> bool {
-    original.is_none_or(|id| id.trim().is_empty() || id == candidate_id)
+fn assignment(original: Option<&str>) -> Option<&str> {
+    original.filter(|id| !id.trim().is_empty())
 }
 
 pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<LegacyP2>, String> {
@@ -33,7 +34,8 @@ pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<Legac
         "SELECT s.task_id,s.id,s.version,c.id,
                 CASE WHEN json_type(s.params,'$.code')='text' THEN nullif(trim(json_extract(s.params,'$.code')),'') END,
                 e.id,s.status,s.final_params,s.reason,
-                CASE WHEN json_type(s.params,'$.candidateId')='text' THEN json_extract(s.params,'$.candidateId') END
+                CASE WHEN json_type(s.params,'$.candidateId')='text' THEN json_extract(s.params,'$.candidateId') END,
+                coalesce(s.decided_by GLOB 'human:?*' AND length(trim(s.reason))>0,0)
          FROM ops_suggestions s
          LEFT JOIN ops_candidates c ON c.task_id=s.task_id AND c.deleted=0
            AND c.id=CASE WHEN s.status='modified' THEN json_extract(s.final_params,'$.candidateId')
@@ -43,7 +45,7 @@ pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<Legac
          WHERE s.kind=?2 AND s.deleted=0 AND s.task_id IS NOT NULL
            AND (?1 IS NULL OR s.task_id=?1)
            AND (s.status='pending' OR (s.status='modified' AND json_extract(s.final_params,'$.legacyP2')=1
-                AND json_extract(s.final_params,'$.decision')!='needMoreInfo' AND s.decided_by GLOB 'human:?*'))
+                AND json_extract(s.final_params,'$.decision') IS NOT 'needMoreInfo'))
            AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id=s.id)
          ORDER BY s.id"
     ).map_err(db_error)?;
@@ -54,27 +56,30 @@ pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<Legac
             let final_params: Option<String> = r.get(7)?;
             let candidate_id: Option<String> = r.get(3)?;
             let original: Option<String> = r.get(9)?;
-            let confirmed = modified
-                && candidate_id
-                    .as_deref()
-                    .is_some_and(|id| matches_assignment(original.as_deref(), id));
+            // 导入库可能存在错链。无法核对的旧单阻断报告，不能提示用户覆盖已有终判。
+            let mismatch = assignment(original.as_deref())
+                .is_some_and(|id| Some(id) != candidate_id.as_deref());
+            let decision =
+                if modified && !mismatch && candidate_id.is_some() && r.get::<_, bool>(10)? {
+                    super::p2_decision(final_params.as_deref())
+                } else {
+                    None
+                };
+            let inconsistent = mismatch || (modified && decision.is_none());
             Ok(LegacyP2 {
                 task_id: r.get(0)?,
                 id: r.get(1)?,
                 version: r.get(2)?,
-                candidate_id,
+                inconsistent,
+                candidate_id: if inconsistent { None } else { candidate_id },
                 label: code
                     .as_deref()
                     .map(review::risk_label)
                     .unwrap_or("未记录分类")
                     .into(),
                 evidence_id: r.get(5)?,
-                decision: if confirmed {
-                    super::p2_decision(final_params.as_deref())
-                } else {
-                    None
-                },
-                reason: r.get(8)?,
+                decision,
+                reason: if inconsistent { None } else { r.get(8)? },
             })
         })
         .map_err(db_error)?;
@@ -126,7 +131,7 @@ pub fn decide_legacy_p2(
             || old.kind != P2_REVIEW_KIND
             || old.status != "pending"
             || old.version != input.version
-            || !matches_assignment(old.params["candidateId"].as_str(), candidate_id)
+            || assignment(old.params["candidateId"].as_str()).is_some_and(|id| id != candidate_id)
         {
             return Err("历史判定单已处理或与候选不符，请刷新后重试。".into());
         }

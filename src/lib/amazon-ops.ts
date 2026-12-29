@@ -340,6 +340,7 @@ export interface ShortlistRow {
 export interface LegacyP2 {
   id: string;
   version: number;
+  inconsistent: boolean;
   candidateId: string | null;
   label: string;
   evidenceId: string | null;

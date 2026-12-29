@@ -136,6 +136,7 @@ export function GateTable({
       {view.legacyP2.map((review) => {
         const candidate = view.rows.find((r) => r.id === review.candidateId);
         const source = review.evidenceId;
+        const canDecide = !review.inconsistent && !review.decision;
         return (
           <div
             key={review.id}
@@ -143,11 +144,17 @@ export function GateTable({
           >
             <div className="flex flex-wrap items-center gap-3">
               <span className="font-medium">历史 P2 · {review.label}</span>
-              <span>
-                {candidate
-                  ? `${candidate.product.titleZh ?? candidate.title} · ${candidate.asin}`
-                  : "尚未关联候选"}
-              </span>
+              {review.inconsistent ? (
+                <span className="text-destructive">
+                  候选归属或判定记录有误，暂时不能进入报告。请核对原始数据。
+                </span>
+              ) : (
+                <span>
+                  {candidate
+                    ? `${candidate.product.titleZh ?? candidate.title} · ${candidate.asin}`
+                    : "尚未关联候选"}
+                </span>
+              )}
               {source && (
                 <NumberButton
                   label="历史 P2 依据"
@@ -162,7 +169,7 @@ export function GateTable({
                   查看依据
                 </NumberButton>
               )}
-              {review.decision ? (
+              {review.decision && (
                 <span
                   className={
                     review.decision === "exclude" ? "text-destructive" : ""
@@ -170,7 +177,8 @@ export function GateTable({
                 >
                   {p2Labels[review.decision]} · {review.reason}
                 </span>
-              ) : (
+              )}
+              {canDecide && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -188,7 +196,7 @@ export function GateTable({
             </div>
             {editing?.kind === "legacy" &&
               editing.reviewId === review.id &&
-              !review.decision && (
+              canDecide && (
                 <fieldset disabled={readOnly}>
                   <P2Form
                     row={candidate}

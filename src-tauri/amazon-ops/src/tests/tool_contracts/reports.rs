@@ -233,6 +233,9 @@ fn pending_risk_prevents_automatic_promotion_to_a_report() {
                 [other_id, &next.id],
             ).unwrap();
             assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 1);
+            let conflict = json!(shortlist::view(&db, &id, date("2026-05-01")).unwrap());
+            assert_eq!(conflict["legacyP2"][0]["inconsistent"], true);
+            assert!(conflict["legacyP2"][0]["candidateId"].is_null());
             assert!(shortlist::report_exclusions(&db, &id).is_err());
             continue;
         }
@@ -286,6 +289,7 @@ fn legacy_p2_keeps_the_human_assignment_when_original_fields_are_untyped() {
             .legacy_p2
             .remove(0);
         assert_eq!(pending.candidate_id, None);
+        assert_eq!(json!(pending)["inconsistent"], false);
         assert_eq!(pending.label, "未记录分类");
         shortlist::decide_legacy_p2(
             &mut db,
