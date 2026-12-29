@@ -172,25 +172,71 @@ export function extractFields(text: string): Partial<FreightFields> {
   const taxText =
     label("是否包税|包税|含税") ?? source.match(/不包税|不含税|包税|含税/)?.[0];
   if (taxText) f.tax = tax(taxText);
-  if (/USD|美元|\$/i.test(source)) f.currency = "USD";
-  else if (/人民币|元|CNY|¥/i.test(source)) f.currency = "CNY";
-  if (/\/\s*(?:m3|方|立方米)/i.test(source)) f.billing = "m3";
-  else if (f.divisor) f.billing = "kg";
-  else if (/不计抛|实重/.test(source)) f.billing = "actual_kg";
-  // 限制连续数字长度，长 OCR 文本也能线性处理，负数或截断金额一律留给人工。
-  const prices = source.matchAll(
-    /(?:(\d{1,28}(?:\.\d{1,28})?)\s*(?:kg|公斤|m3|方)?\s*(?:\+|[-–—~至]\s*\d{1,28}(?:\.\d{1,28})?\s*(?:kg|公斤|m3|方)?)\s*[:=]?\s*)?(?:USD|CNY|[$¥])?\s*(\d{1,28}(?:\.\d{1,28})?)\s*(?:人民币|美元|元|CNY|USD)?\s*\/\s*(?:kg|公斤|m3|立方米|方)/gi,
-  );
-  const bands = [];
-  for (const match of prices) {
-    const prefix = source.slice(Math.max(0, match.index - 2), match.index);
-    if (/[−-]\s?$/.test(prefix)) continue;
-    if (/[.\d]$/.test(prefix) && !match[0].startsWith(" ")) continue;
-    bands.push({ from: match[1] ?? "0", rate: match[2] });
+  const prices = extractPrices(source);
+  if (prices) {
+    f.bands = prices.bands;
+    if (prices.currency) f.currency = prices.currency;
+    if (prices.volume) f.billing = "m3";
   }
-  if (bands.length) f.bands = bands;
-  else if (label("单价")) f.bands = [{ from: "0", rate: label("单价")! }];
+  if (!f.billing && f.divisor) f.billing = "kg";
+  else if (!f.billing && /不计抛|实重/.test(source)) f.billing = "actual_kg";
   return f;
+}
+
+function currencyOf(value?: string): FreightFields["currency"] | undefined {
+  if (!value) return;
+  return /^(?:USD|美元|\$)$/i.test(value) ? "USD" : "CNY";
+}
+
+function amountText(raw: string) {
+  if (/^(?:\d{1,28}|\d{1,3}(?:,\d{3}){1,8})(?:\.\d{1,28})?$/.test(raw))
+    return raw.replace(/,/g, "");
+}
+
+// 从单位向前读取完整价格。币种只取自同一价格或明确的币种标签，歧义留给人工核对。
+function extractPrices(text: string) {
+  const bands: FreightFields["bands"] = [];
+  let currency = currencyOf(
+    /币种\s*[:=]\s*(USD|CNY|美元|人民币|元|[$¥])/i.exec(text)?.[1],
+  );
+  let volume: boolean | undefined;
+  for (const unit of text.matchAll(
+    /\/\s*(kg|公斤|m3|立方米|方)(?![a-z0-9])/gi,
+  )) {
+    const isVolume = !/^(?:kg|公斤)$/i.test(unit[1]);
+    if (volume !== undefined && volume !== isVolume) return;
+    volume = isVolume;
+    // 有界窗口避免在长 OCR 文本中重复回溯。不能从超长数字中间截取尾数。
+    const before = text.slice(Math.max(0, unit.index - 240), unit.index);
+    const price =
+      /(USD|CNY|人民币|美元|[$¥])?\s*(\d[\d,.]{0,63})\s*(人民币|美元|元|CNY|USD)?\s*$/i.exec(
+        before,
+      );
+    if (!price) return;
+    const rate = amountText(price[2]);
+    if (!rate) return;
+    const prefix = before.slice(0, price.index).trimEnd();
+    if (/[.\d−–—~至-]$/.test(prefix)) return;
+    for (const token of [price[1], price[3]]) {
+      const local = currencyOf(token);
+      if (currency && local && currency !== local) return;
+      currency ??= local;
+    }
+    const tier =
+      /(?:^|[^\d.−-])(\d{1,28}(?:\.\d{1,28})?)\s*(?:(?:kg|公斤|m3|方|立方米)?\s*\+|(?:kg|公斤|m3|方|立方米)?\s*[-–—~至]\s*\d{1,28}(?:\.\d{1,28})?\s*(?:kg|公斤|m3|方|立方米))\s*[:=]?$/i.exec(
+        prefix,
+      );
+    const from = tier?.[1] ?? "0";
+    if (bands.some((b) => b.from === from) || bands.length >= 200) return;
+    bands.push({ from, rate });
+  }
+  if (!bands.length) {
+    const raw = /单价\s*[:=]\s*([^\s;、。]+)/.exec(text)?.[1];
+    const rate = raw && amountText(raw);
+    if (!rate) return;
+    bands.push({ from: "0", rate });
+  }
+  return { bands, currency, volume };
 }
 
 export const columnNames = {

@@ -373,6 +373,15 @@ fn external_agents_can_submit_raw_quotes_but_cannot_activate_or_impersonate() {
         with(args.clone(), json!({"actor":"human:local"})),
         "invalid_arguments",
     );
+    reject(
+        &mut db,
+        "quote_draft_submit",
+        with(
+            args.clone(),
+            json!({"quote":["actual_kg","21",[{"from":"21","rate":"9"}],"CNY","0","0","0",16,true]}),
+        ),
+        "invalid_arguments",
+    );
     let result = invoke(&mut db, "quote_draft_submit", args);
     let query = json!({"channel":"示例货代|海运|美西","season":"peak","shipOn":"2026-05-01"});
     reject(&mut db, "quote_get", query.clone(), "quote_unavailable");
@@ -420,7 +429,7 @@ fn freight_updates_only_reprice_products_whose_last_estimate_used_that_route() {
         rates::confirm(db, &human(), &LocalKey, &r).unwrap();
         r.id
     };
-    publish(&mut db, "2026-05-01", "2026-05-10", "20");
+    publish(&mut db, "2026-05-01", "2026-05-09", "20");
     let run = |db: &mut Connection, ship: &str, cid: &str| {
         invoke(
             db,
@@ -444,6 +453,8 @@ fn freight_updates_only_reprice_products_whose_last_estimate_used_that_route() {
     db.execute_batch("UPDATE ops_params SET value=json_set(value,'$.channels',json('[\"sea\"]')) WHERE table_name='selection.costPlan';").unwrap();
     run(&mut db, "2026-05-01", &candidates[1]);
     db.execute_batch("UPDATE ops_params SET value=json_set(value,'$.channels',json('[\"demo|express|sea1\",\"sea\"]')) WHERE table_name='selection.costPlan';").unwrap();
+    // 第一个产品仍在使用快递，但过期当天只能成功计算海运。补齐新价后应能与上次成功的快递价格比较。
+    let incomplete = run(&mut db, "2026-05-09", &candidates[0]);
     let request = ImpactRequest {
         rate_id: publish(&mut db, "2026-05-10", "2026-06-01", "10"),
         ship_on: "2026-05-10".into(),
@@ -451,6 +462,8 @@ fn freight_updates_only_reprice_products_whose_last_estimate_used_that_route() {
     let preview = rates::impact(&mut db, &request).unwrap();
     assert_eq!(preview.items.len(), 1);
     let item = &preview.items[0];
+    assert_ne!(item.previous_id, incomplete);
+    assert_eq!(item.previous_on, "2026-05-01");
     let change = item.change.as_ref().unwrap();
     assert_eq!(change.channel, "demo|express|sea1");
     assert!(change.delta_usd.starts_with('-'));
@@ -462,5 +475,13 @@ fn freight_updates_only_reprice_products_whose_last_estimate_used_that_route() {
     let preview = rates::impact(&mut db, &request).unwrap();
     db.execute_batch("UPDATE ops_params SET value='6.50' WHERE table_name='exchange_rate' AND param_key='USD_CNY';").unwrap();
     assert!(rates::recalculate(&mut db, &human(), &request, &preview.token).is_err());
-    assert_eq!(count(&db, "SELECT count(*) FROM ops_calculations"), 3);
+    assert_eq!(count(&db, "SELECT count(*) FROM ops_calculations"), 4);
+    let preview = rates::impact(&mut db, &request).unwrap();
+    assert_eq!(
+        rates::recalculate(&mut db, &human(), &request, &preview.token)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(rates::impact(&mut db, &request).unwrap().items.is_empty());
 }

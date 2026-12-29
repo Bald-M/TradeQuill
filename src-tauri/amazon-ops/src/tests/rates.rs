@@ -61,6 +61,71 @@ fn submit(conn: &mut Connection, draft: Draft) -> Revision {
 }
 
 #[test]
+fn rate_pages_count_every_record_and_keep_history_and_filters_independent_of_page_boundaries() {
+    use rates::{rate_page, PageQuery};
+    let mut conn = setup();
+    bind(&mut conn, &human(), &OWNER).unwrap();
+    let active = submit(&mut conn, freight("2026-12-01", None));
+    rates::confirm(&mut conn, &human(), &OWNER, &active).unwrap();
+    let old = submit(&mut conn, freight("2026-11-01", None));
+    rates::confirm(&mut conn, &human(), &OWNER, &old).unwrap();
+    let mut drafts = vec![freight("2026-12-17", None); 32];
+    if let Detail::Freight { channel, .. } = &mut drafts[0].detail {
+        *channel = "独立渠道".into();
+    }
+    let items = rates::submit(&mut conn, &agent(), original(), drafts).unwrap();
+    let today = date("2026-12-12");
+    let library = rates::library(&conn, &OWNER, today).unwrap();
+    assert_eq!(
+        (library.total, library.pending_count, library.expiring_count),
+        (34, 32, 1)
+    );
+    assert!(library.entries.len() <= 30);
+    let query = |request| {
+        let query: PageQuery = serde_json::from_value(request).unwrap();
+        rate_page(&conn, today, query)
+    };
+    let first = query(json!({"scope":"pending","page":1})).unwrap();
+    assert_eq!(first.entries.len(), 30);
+    assert_eq!(first.total, 32);
+    assert_eq!(first.entries[0].id, items[31].id);
+    let last = query(json!({"scope":"pending","page":2})).unwrap();
+    assert_eq!(last.entries.len(), 2);
+    assert_eq!(last.entries[1].id, items[0].id);
+    let search = query(json!({"scope":"pending","page":1,"filter":"独立"})).unwrap();
+    assert_eq!(search.total, 1);
+    assert_eq!(search.entries[0].id, items[0].id);
+    assert_eq!(
+        query(json!({"scope":"history","rateId":active.id,"page":1}))
+            .unwrap()
+            .total,
+        2
+    );
+    assert_eq!(
+        query(json!({"scope":"expiring","page":1})).unwrap().total,
+        1
+    );
+    assert_eq!(
+        query(json!({"scope":"freight","page":1,"filter":"已过期"}))
+            .unwrap()
+            .total,
+        1
+    );
+    assert!(query(json!({"scope":"freight","page":0})).is_err());
+}
+
+#[test]
+fn invalid_imported_rate_shapes_do_not_reach_the_desktop() {
+    let mut conn = setup();
+    submit(&mut conn, freight("2026-12-01", None));
+    conn.execute_batch(
+        "UPDATE ops_rate_entries SET detail=json_set(detail,'$.quote.bands',json('[]'))",
+    )
+    .unwrap();
+    assert!(rates::library(&conn, &OWNER, date("2026-12-01")).is_err());
+}
+
+#[test]
 fn only_bound_human_activates_checked_original_and_stale_actions_are_rejected() {
     let mut conn = setup();
     let draft = submit(&mut conn, freight("2026-12-01", None));
@@ -358,4 +423,90 @@ fn the_default_quote_window_is_a_versioned_audited_parameter() {
         lib.entries[0].draft.effective_to.as_deref(),
         Some("2026-06-08")
     );
+}
+
+#[test]
+fn schema16_rates_can_be_retired_only_by_owner_without_losing_published_history() {
+    use rates::LegacyAction;
+    let mut db = db();
+    let mut new_param = |table: &str, key: &str, status: Status| {
+        let mut p = param(None, 1, "1", status);
+        p.table = table.into();
+        p.key = key.into();
+        p.effective_from = "2026-01-01".into();
+        p.effective_to = None;
+        let saved = params::save(&mut db, &human(), p).unwrap();
+        Revision {
+            id: saved.id,
+            version: saved.version,
+        }
+    };
+    let active = new_param(
+        "fba_fulfillment_fee",
+        "general/small/off_peak_usd",
+        Status::Active,
+    );
+    let pending = new_param(
+        "fba_fulfillment_fee",
+        "general/small/peak_usd",
+        Status::Pending,
+    );
+    let other = new_param("exchange_rate", "USD_CNY", Status::Active);
+    let tx = db.transaction().unwrap();
+    migrate_rates(&tx).unwrap();
+    tx.commit().unwrap();
+    bind(&mut db, &human(), &OWNER).unwrap();
+    let lib = |db: &Connection| rates::library(db, &OWNER, date("2026-03-01")).unwrap();
+    assert_eq!(lib(&db).legacy.len(), 2);
+    let new=submit(&mut db,serde_json::from_value(json!({
+        "effectiveFrom":"2026-03-01","effectiveTo":"2026-06-01","detail":{"kind":"fulfillment","period":"both","group":"general","tier":"small",
+            "bands":[{"max_lb":"2","low_usd":"1","regular_usd":"2","high_usd":"3"}]}
+    })).unwrap());
+    assert_eq!(
+        rates::confirm(&mut db, &human(), &OWNER, &new)
+            .unwrap_err()
+            .code,
+        "rate_overlap"
+    );
+    let end = || LegacyAction::End {
+        effective_to: "2026-03-01".into(),
+    };
+    for (actor, key) in [(agent(), &OWNER), (human(), &MEMBER)] {
+        assert!(rates::retire_legacy(&mut db, &actor, key, &active, end()).is_err());
+    }
+    let retire =
+        |db: &mut Connection, r: &Revision, act| rates::retire_legacy(db, &human(), &OWNER, r, act);
+    assert!(retire(&mut db, &other, end()).is_err());
+    assert!(retire(&mut db, &pending, end()).is_err());
+    assert!(retire(
+        &mut db,
+        &active,
+        LegacyAction::End {
+            effective_to: "2026-01-01".into()
+        }
+    )
+    .is_err());
+    retire(&mut db, &active, end()).unwrap();
+    assert!(retire(&mut db, &active, end()).is_err());
+    assert!(rates::confirm(&mut db, &human(), &OWNER, &new).is_err());
+    retire(&mut db, &pending, LegacyAction::Void).unwrap();
+    rates::confirm(&mut db, &human(), &OWNER, &new).unwrap();
+    let library = lib(&db);
+    assert_eq!(library.legacy.len(), 1);
+    assert_eq!(
+        library.legacy[0].effective_to.as_deref(),
+        Some("2026-03-01")
+    );
+    assert_eq!(library.legacy[0].version, 2);
+    let linked = &library.entries[0].params[0];
+    assert!(retire(&mut db, linked, LegacyAction::Void).is_err());
+    let history = params::records(&db).unwrap();
+    assert!(history
+        .iter()
+        .any(|p| p.id == active.id && p.version == 1 && p.effective_to.is_none()));
+    let before = ParamSnapshot::resolve(&history, date("2026-02-28"));
+    let after = ParamSnapshot::resolve(&history, date("2026-03-01"));
+    let k = ParamKey::new("fba_fulfillment_fee", "general/small/off_peak_usd");
+    assert_eq!(before.get(&k).unwrap().id, active.id);
+    assert_eq!(after.get(&k).unwrap().id, linked.id);
 }

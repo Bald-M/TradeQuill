@@ -115,12 +115,37 @@ fn invalid<E>(_: E) -> String {
 
 /// 全部参数的全部版本，供 [`amazon_core::ParamSnapshot::resolve`] 取快照。
 pub fn records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(conn, "ORDER BY id,version")
+}
+
+pub(crate) fn policy_records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(
+        conn,
+        "AND table_name='logistics_policy' ORDER BY id,version",
+    )
+}
+
+/// 仅取未由费率库管理的旧参数，避免打开列表时把已发布的全部价格历史反序列化一遍。
+pub(crate) fn legacy_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(
+        conn,
+        "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly')
+        AND version=(SELECT max(version) FROM ops_params p WHERE p.id=ops_params.id AND p.deleted=0)
+        AND status!='voided'
+        AND id NOT IN (SELECT json_extract(r.value,'$.id') FROM ops_rate_entries e,
+                       json_each(e.param_refs) r WHERE json_type(r.value,'$.id')='text')
+        ORDER BY table_name,param_key,effective_from,id",
+    )
+}
+
+// 查询范围由本模块固定，不接受前端、文件或工具提供的 SQL 片段。
+fn read_records(conn: &Connection, scope: &'static str) -> Result<Vec<ParamRecord>, String> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, version, table_name, param_key, value_kind, value, effective_from,
                 effective_to, status, document, entered_by, confirmed_by, confirmed_at
-             FROM ops_params WHERE deleted = 0 ORDER BY id, version",
-        )
+             FROM ops_params WHERE deleted = 0 {scope}",
+        ))
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;
     let mut out = Vec::new();

@@ -145,6 +145,36 @@ it("never reverses a negative tax label or treats the quote's validity as its tr
   });
 });
 
+it("keeps an entire price token and pairs its units and currency locally", () => {
+  expect(extractFields("￥1,200.00 元/方，报关费 30 美元")).toMatchObject({
+    billing: "m3",
+    currency: "CNY",
+    bands: [{ from: "0", rate: "1200.00" }],
+  });
+  expect(extractFields("9.50 元/kg，报关费 30 美元")).toMatchObject({
+    currency: "CNY",
+    bands: [{ from: "0", rate: "9.50" }],
+  });
+  expect(extractFields("空派，10.02美元/kg，附加费 2 元/箱")).toMatchObject({
+    currency: "USD",
+    bands: [{ from: "0", rate: "10.02" }],
+  });
+  for (const ambiguous of [
+    "10-12元/kg",
+    "单价：10 至 12元/kg",
+    "21kg+ -10元/kg",
+    "12,34元/kg",
+    "1.2.5元/kg",
+    "21kg+ 9元/kg 45kg+ 2美元/kg",
+    "21kg+ 9元/kg 45kg+ 200元/方",
+    "USD 2 人民币/kg",
+    "单价：1,20",
+    "单价：-1",
+    "22元/kg，35元/kg",
+  ])
+    expect(extractFields(ambiguous), ambiguous).not.toHaveProperty("bands");
+});
+
 it("respects the workbook's epoch for numeric dates", () => {
   const headers = ["渠道", "单价", "生效日"];
   const sheet = { headers, rows: [["海运", "1.00", "44895"]], date1904: true };

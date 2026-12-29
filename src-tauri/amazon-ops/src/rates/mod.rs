@@ -1,8 +1,12 @@
 //! 物流费率库。原件和草稿先落库，只有负责人确认事务会发布成本参数。
 mod impact;
+mod legacy;
 mod model;
+mod page;
 pub use impact::*;
+pub use legacy::{retire_legacy, LegacyAction};
 pub use model::*;
+pub use page::{rate_page, PageQuery, RatePage};
 
 use amazon_core::{
     validate_save, ParamRecord, ParamSnapshot, ParamSource, ParamStatus, ParamValue,
@@ -206,6 +210,15 @@ const SELECT_ENTRIES:&str="SELECT e.uid,e.version,e.rate_key,e.status,e.effectiv
 fn read_entry(row: &rusqlite::Row<'_>) -> Result<Entry> {
     let status: String = row.get(3)?;
     let confirmed = status == "confirmed";
+    // 交接或恢复的库可能含有不完整的嵌套 JSON。禁止把缺档位的记录交给详情页。
+    let detail: Detail = serde_json::from_str(&row.get::<_, String>(6)?)?;
+    let (table, value) = match &detail {
+        Detail::Freight { quote, .. } => ("freight_quote", quote),
+        Detail::Fulfillment { bands, .. } => ("fba_fulfillment_fee", bands),
+        Detail::Storage { schedule, .. } => ("storage_monthly", schedule),
+    };
+    amazon_core::cost::validate_rate(table, value)
+        .map_err(|_| invalid("物流费率内容不完整，请核对数据来源或从备份恢复。"))?;
     Ok(Entry {
         id: row.get(0)?,
         version: row.get(1)?,
@@ -214,7 +227,7 @@ fn read_entry(row: &rusqlite::Row<'_>) -> Result<Entry> {
         draft: Draft {
             effective_from: row.get(4)?,
             effective_to: row.get(5)?,
-            detail: serde_json::from_str(&row.get::<_, String>(6)?)?,
+            detail,
         },
         params: serde_json::from_str(&row.get::<_, String>(7)?)?,
         confirmed_by: if confirmed { Some(row.get(8)?) } else { None },
@@ -237,33 +250,22 @@ pub struct Library {
     pub policy: Policy,
     pub access: Access,
     pub entries: Vec<Entry>,
+    pub total: usize,
+    pub pending_count: usize,
+    pub expiring_count: usize,
     pub mappings: Vec<Mapping>,
+    pub legacy: Vec<params::ParamView>,
 }
 
 pub fn library(conn: &Connection, store: &impl OwnerStore, today: NaiveDate) -> Result<Library> {
-    let policy = model::policy(&ParamSnapshot::resolve(&records(conn)?, today))?;
-    let mut stmt = conn.prepare(&format!(
-        "{SELECT_ENTRIES} ORDER BY e.effective_from DESC,e.id DESC"
-    ))?;
-    let mut rows = stmt.query([])?;
-    let mut entries = Vec::new();
-    while let Some(row) = rows.next()? {
-        let mut entry = read_entry(row)?;
-        if entry.status == "confirmed" {
-            let end = date(entry.draft.effective_to.as_deref().unwrap_or_default())?;
-            entry.status = if today < date(&entry.draft.effective_from)? {
-                "upcoming"
-            } else if today >= end {
-                "expired"
-            } else if (end - today).num_days() <= i64::from(policy.remind_days) {
-                "expiring"
-            } else {
-                "active"
-            }
-            .into();
-        }
-        entries.push(entry);
-    }
+    let history = params::policy_records(conn).map_err(|_| storage_error())?;
+    let policy = model::policy(&ParamSnapshot::resolve(&history, today))?;
+    let legacy = params::legacy_rates(conn)
+        .map_err(|_| storage_error())?
+        .into_iter()
+        .map(params::ParamView::from)
+        .collect();
+    let catalog = page::catalog(conn, today, &policy, None)?;
     let mut stmt=conn.prepare("SELECT mapping FROM ops_rate_sources WHERE id IN (
       SELECT max(id) FROM ops_rate_sources WHERE mapping IS NOT NULL GROUP BY json_extract(mapping, '$.forwarder')) ORDER BY id DESC")?;
     let mappings = stmt
@@ -274,8 +276,12 @@ pub fn library(conn: &Connection, store: &impl OwnerStore, today: NaiveDate) -> 
         today: today.to_string(),
         policy,
         access: access(conn, store)?,
-        entries,
+        entries: catalog.page.entries,
+        total: catalog.page.total,
+        pending_count: catalog.pending,
+        expiring_count: catalog.expiring,
         mappings,
+        legacy,
     })
 }
 

@@ -3,7 +3,7 @@ import { CalendarClock, Plus, RefreshCw, Truck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { RatePages } from "./RatePages";
 import {
   useGuardedNavigation,
   useNavigationSaving,
@@ -21,10 +21,16 @@ import { entryName, kinds, statusNames } from "./controls";
 import { RateEditor } from "./RateEditor";
 import { RateHistory, RateSummary } from "./RateHistory";
 import { RateImpact } from "./RateImpact";
+import { LegacyRates, RetireLegacy } from "./LegacyRates";
 
-type Tab = RateKind | "pending" | "impact" | "expiring";
+type Tab = RateKind | "pending" | "impact" | "expiring" | "legacy";
 type View =
   | { page: "list"; rateId?: string }
+  | {
+      page: "legacy";
+      rate: RateLibraryData["legacy"][number];
+      action: "end" | "void";
+    }
   | { page: "detail"; entry: RateEntry }
   | { page: "edit"; kind: RateKind; entry?: RateEntry };
 const sections: Tab[] = [
@@ -39,6 +45,7 @@ const labels = {
   pending: "待确认",
   impact: "变动影响",
   expiring: "即将到期",
+  legacy: "旧版费率",
 };
 const empty = {
   freight: "还没有已确认的头程报价",
@@ -65,121 +72,80 @@ function RateTable({
   disabled: boolean;
   open: (row: RateEntry) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState(30);
-  const matching = rows.filter((r) =>
-    [entryName(r), r.key, r.source.name, statusNames[r.status]]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
-  );
   return (
-    <div className="grid min-w-0 gap-3 text-sm">
-      <div className="flex flex-wrap items-center gap-3">
-        <label htmlFor="rate-filter">筛选</label>
-        <Input
-          id="rate-filter"
-          className="max-w-sm flex-1"
-          value={query}
-          placeholder="渠道、货代、目的地、费组或状态"
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setLimit(30);
-          }}
-        />
-        <span className="text-muted-foreground">共 {matching.length} 条</span>
-      </div>
-      {!matching.length ? (
-        <p>没有匹配记录，请调整筛选。</p>
-      ) : (
-        <div
-          role="region"
-          aria-label="报价与费率明细"
-          tabIndex={0}
-          className="min-w-0 overflow-x-auto rounded-lg border focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <table className="w-full table-fixed text-left text-sm leading-6 tabular-nums">
-            <caption className="sr-only">
-              {pending ? "待确认报价与费率" : "已确认报价与费率"}
-            </caption>
-            <thead className="bg-muted/60">
-              <tr>
-                <th scope="col" className="px-3 py-2 font-medium">
-                  渠道或费率
-                </th>
-                <th scope="col" className="px-3 py-2 font-medium">
-                  计费与时效
-                </th>
-                <th scope="col" className="px-3 py-2 font-medium">
-                  生效期
-                </th>
-                <th scope="col" className="w-28 px-3 py-2 font-medium">
-                  核对与追溯
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {matching.slice(0, limit).map((r) => (
-                <tr
-                  key={r.id}
-                  className="border-t align-top break-words hover:bg-muted/30"
-                >
-                  <th scope="row" className="p-3 font-medium">
-                    {entryName(r)}
-                    <span className="block text-xs font-normal break-all text-muted-foreground">
-                      {r.source.name}
-                    </span>
-                  </th>
-                  <td className="p-3">
-                    <RateSummary detail={r.draft.detail} />
-                  </td>
-                  <td className="p-3">
-                    <time className="inline-block">
-                      {r.draft.effectiveFrom}
-                    </time>{" "}
-                    至{" "}
-                    <time className="inline-block">{r.draft.effectiveTo}</time>
-                  </td>
-                  <td className="p-3">
-                    <div className="grid justify-items-start gap-2">
-                      <Badge
-                        variant={
-                          r.status === "active"
-                            ? "default"
-                            : r.status === "expiring"
-                              ? "secondary"
-                              : "outline"
-                        }
-                      >
-                        {statusNames[r.status]}
-                      </Badge>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={disabled}
-                        onClick={() => open(r)}
-                      >
-                        {pending ? "核对报价" : "查看详情"}
-                      </Button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {matching.length > limit && (
-        <Button
-          type="button"
-          variant="outline"
-          className="justify-self-center"
-          onClick={() => setLimit((n) => n + 30)}
-        >
-          显示更多
-        </Button>
-      )}
+    <div
+      role="region"
+      aria-label="报价与费率明细"
+      tabIndex={0}
+      className="min-w-0 overflow-x-auto rounded-lg border focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <table className="w-full table-fixed text-left text-sm leading-6 tabular-nums">
+        <caption className="sr-only">
+          {pending ? "待确认报价与费率" : "已确认报价与费率"}
+        </caption>
+        <thead className="bg-muted/60">
+          <tr>
+            <th scope="col" className="px-3 py-2 font-medium">
+              渠道或费率
+            </th>
+            <th scope="col" className="px-3 py-2 font-medium">
+              计费与时效
+            </th>
+            <th scope="col" className="px-3 py-2 font-medium">
+              生效期
+            </th>
+            <th scope="col" className="w-28 px-3 py-2 font-medium">
+              核对与追溯
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr
+              key={r.id}
+              className="border-t align-top break-words hover:bg-muted/30"
+            >
+              <th scope="row" className="p-3 font-medium">
+                {entryName(r)}
+                <span className="block text-xs font-normal break-all text-muted-foreground">
+                  {r.source.name}
+                </span>
+              </th>
+              <td className="p-3">
+                <RateSummary detail={r.draft.detail} />
+              </td>
+              <td className="p-3">
+                <time className="inline-block">{r.draft.effectiveFrom}</time> 至{" "}
+                <time className="inline-block">{r.draft.effectiveTo}</time>
+              </td>
+              <td className="p-3">
+                <div className="grid justify-items-start gap-2">
+                  <Badge
+                    variant={
+                      r.status === "active"
+                        ? "default"
+                        : r.status === "expiring"
+                          ? "secondary"
+                          : "outline"
+                    }
+                  >
+                    {statusNames[r.status]}
+                  </Badge>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={disabled}
+                    onClick={() => open(r)}
+                  >
+                    {pending ? "核对报价" : "查看详情"}
+                  </Button>
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -254,10 +220,8 @@ export function RateLibrary() {
     }
   }
 
-  const pending =
-    lib?.entries.filter((e) => e.status === "pending").length ?? 0;
-  const expiring =
-    lib?.entries.filter((e) => e.status === "expiring").length ?? 0;
+  const pending = lib?.pendingCount ?? 0;
+  const expiring = lib?.expiringCount ?? 0;
   const open = (entry: RateEntry) => show({ page: "detail", entry });
   const back = () => guard(() => show({ page: "list" }));
   const blocked = !!error || loading;
@@ -297,23 +261,25 @@ export function RateLibrary() {
               aria-label="费率分区"
               className="flex flex-wrap gap-1"
             >
-              {sections.map((section) => (
-                <Button
-                  key={section}
-                  type="button"
-                  variant={tab === section ? "secondary" : "ghost"}
-                  aria-pressed={tab === section}
-                  disabled={saving || blocked}
-                  onClick={() => guard(() => show({ page: "list" }, section))}
-                >
-                  {labels[section]}
-                  {section === "pending" && (
-                    <Badge variant={pending ? "default" : "outline"}>
-                      {pending}
-                    </Badge>
-                  )}
-                </Button>
-              ))}
+              {sections
+                .concat(lib.legacy.length || tab === "legacy" ? ["legacy"] : [])
+                .map((section) => (
+                  <Button
+                    key={section}
+                    type="button"
+                    variant={tab === section ? "secondary" : "ghost"}
+                    aria-pressed={tab === section}
+                    disabled={saving || blocked}
+                    onClick={() => guard(() => show({ page: "list" }, section))}
+                  >
+                    {labels[section]}
+                    {section === "pending" && (
+                      <Badge variant={pending ? "default" : "outline"}>
+                        {pending}
+                      </Badge>
+                    )}
+                  </Button>
+                ))}
             </div>
             {view.page === "list" && (
               <Button
@@ -420,16 +386,47 @@ export function RateLibrary() {
               )}
             </>
           )}
-          {view.page === "list" && tab !== "impact" && !(blocked && notice) ? (
-            <Listing
-              key={tab}
-              tab={tab}
-              entries={lib.entries}
-              open={open}
+          {view.page === "list" && tab === "legacy" && !(blocked && notice) ? (
+            <LegacyRates
+              lib={lib}
               disabled={blocked || saving}
+              open={(rate, action) => show({ page: "legacy", rate, action })}
             />
+          ) : view.page === "list" &&
+            tab !== "impact" &&
+            tab !== "legacy" &&
+            !(blocked && notice) ? (
+            <RatePages
+              key={tab}
+              lib={lib}
+              scope={tab}
+              disabled={blocked || saving}
+            >
+              {(rows) => (
+                <Listing
+                  tab={tab}
+                  rows={rows}
+                  open={open}
+                  disabled={blocked || saving}
+                />
+              )}
+            </RatePages>
           ) : blocked ? (
             <p className="text-muted-foreground">请在刷新完成后继续操作。</p>
+          ) : view.page === "legacy" ? (
+            <RetireLegacy
+              rate={view.rate}
+              action={view.action}
+              back={back}
+              saved={() =>
+                reload(
+                  "legacy",
+                  view.action === "void"
+                    ? "已作废旧版费率。"
+                    : "已缩短旧版费率生效期。",
+                )
+              }
+            />
           ) : view.page === "edit" ? (
             <RateEditor
               kind={view.kind}
@@ -463,11 +460,20 @@ export function RateLibrary() {
               }
             />
           ) : (
-            <RateImpact
-              entries={lib.entries}
-              today={lib.today}
-              initialId={view.rateId}
-            />
+            <RatePages
+              lib={lib}
+              scope="impact"
+              rateId={view.rateId}
+              disabled={saving}
+            >
+              {(entries) => (
+                <RateImpact
+                  entries={entries}
+                  today={lib.today}
+                  initialId={view.rateId}
+                />
+              )}
+            </RatePages>
           )}
         </>
       )}
@@ -477,20 +483,15 @@ export function RateLibrary() {
 
 function Listing({
   tab,
-  entries,
+  rows,
   open,
   disabled,
 }: {
-  tab: Exclude<Tab, "impact">;
-  entries: RateEntry[];
+  tab: Exclude<Tab, "impact" | "legacy">;
+  rows: RateEntry[];
   disabled: boolean;
   open: (entry: RateEntry) => void;
 }) {
-  const rows = entries.filter((e) =>
-    tab === "pending" || tab === "expiring"
-      ? e.status === tab
-      : e.status !== "pending" && e.draft.detail.kind === tab,
-  );
   return rows.length ? (
     <div className="grid min-w-0 gap-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">

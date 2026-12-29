@@ -112,11 +112,8 @@ fn inspect(name: &str, bytes: &[u8]) -> Response<Inspection> {
     };
     match ext.as_str() {
         "txt" => {
-            view.text = Some(
-                std::str::from_utf8(bytes)
-                    .map_err(|_| fail("请使用 UTF-8 文本。"))?
-                    .to_owned(),
-            )
+            view.text = Some(Source::check_text(bytes)?.to_owned());
+            return Ok(view);
         }
         "xlsx" => {
             view.tool = "xlsx";
@@ -263,6 +260,17 @@ pub(crate) async fn list_ops_rates(app: tauri::AppHandle) -> Response<rates::Lib
 }
 
 #[tauri::command]
+pub(crate) async fn list_ops_rate_page(
+    app: tauri::AppHandle,
+    query: rates::PageQuery,
+) -> Response<rates::RatePage> {
+    task(app, move |db| {
+        rates::rate_page(db, chrono::Local::now().date_naive(), query)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn bind_ops_rate_owner(app: tauri::AppHandle) -> Response<()> {
     task(app, |db| rates::bind(db, &Actor::local_human(), &OWNER)).await
 }
@@ -319,6 +327,18 @@ pub(crate) async fn revise_ops_rate(
 ) -> Response<Revision> {
     task(app, move |db| {
         rates::revise(db, &Actor::local_human(), &revision, draft)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn retire_legacy_ops_rate(
+    app: tauri::AppHandle,
+    revision: Revision,
+    action: rates::LegacyAction,
+) -> Response<()> {
+    task(app, move |db| {
+        rates::retire_legacy(db, &Actor::local_human(), &OWNER, &revision, action)
     })
     .await
 }

@@ -31,6 +31,7 @@ import {
   extractFields,
   FieldError,
   fromSheet,
+  type FreightFields,
 } from "./import";
 
 async function readFile(file: File) {
@@ -68,6 +69,10 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [fileAttempt, setFileAttempt] = useState(0);
+  const auto = useRef<{
+    initial: FreightFields;
+    values: Partial<FreightFields>;
+  } | null>(null);
   const alert = useRef<HTMLParagraphElement>(null);
   const form = forms[index];
   const busy = reading || saving;
@@ -88,10 +93,28 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
     setError(e instanceof FieldError ? e.message : rateError(e, fallback));
     requestAnimationFrame(() => alert.current?.focus());
   }
+  // 手动修改会替换对应字段（包括整组阶梯）。仅撤回仍等于识别结果的字段。
+  function withoutExtraction(current: FreightFields) {
+    const previous = auto.current;
+    if (!previous) return current;
+    const next = { ...current };
+    for (const key of Object.keys(previous.values) as (keyof FreightFields)[]) {
+      if (current[key] === previous.values[key])
+        Object.assign(next, { [key]: previous.initial[key] });
+    }
+    return next;
+  }
+  function clearExtraction() {
+    if (auto.current && form.kind === "freight")
+      change(withoutExtraction(form));
+    auto.current = null;
+  }
   function extract(value: string) {
     if (form.kind !== "freight") return;
     const fields = extractFields(value);
-    change({ ...form, ...fields });
+    const initial = withoutExtraction(form);
+    auto.current = { initial, values: fields };
+    change({ ...initial, ...fields });
     setError("");
     setNote(
       Object.keys(fields).length
@@ -140,6 +163,7 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
     }
   }
   function clearFile() {
+    clearExtraction();
     setFile(null);
     setFileAttempt((a) => a + 1);
     setMapping(null);
@@ -225,8 +249,8 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
                     onFileSelect={(f) => void choose(f)}
                   />
                   <span className="text-muted-foreground">
-                    Excel（.xlsx）、PNG、JPEG、PDF 或 UTF-8 文本，最多 5
-                    MiB。表格读取第一个可见工作表，最多 200 行数据。
+                    Excel（.xlsx）、PNG、JPEG、PDF 最多 5 MiB，UTF-8 文本最多
+                    256 KiB。表格读取第一个可见工作表，最多 200 行数据。
                   </span>
                 </div>
               )}
@@ -273,6 +297,7 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
                     }
                     value={text}
                     onChange={(e) => {
+                      clearExtraction();
                       setText(e.target.value);
                       setNote("");
                     }}

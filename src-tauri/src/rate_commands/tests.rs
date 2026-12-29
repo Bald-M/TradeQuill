@@ -145,3 +145,15 @@ fn copying_a_business_database_does_not_transfer_the_owner_credential() {
     );
     assert!(rates::bind(&mut db, &Actor::local_human(), &other).is_err());
 }
+
+#[test]
+fn text_files_must_have_a_reviewable_original_and_never_fall_back_to_manual() {
+    for data in [
+        vec![b' '; 100],
+        vec![b'A'; 256 * 1024 + 1],
+        b"api_key: synthetic-fixture".to_vec(),
+    ] {
+        assert!(inspect("source.txt", &data).is_err());
+    }
+    assert_eq!(inspect("sample.txt", b"21 kg").unwrap().tool, "text");
+}

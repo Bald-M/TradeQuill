@@ -244,6 +244,20 @@ impl Draft {
 }
 
 impl Source {
+    pub fn check_text(bytes: &[u8]) -> Result<&str> {
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid("请使用 UTF-8 文本。"))?;
+        if text.trim_start_matches('\u{feff}').trim().is_empty()
+            || text.len() > 256 * 1024
+            || text.contains('\0')
+        {
+            return Err(invalid("请选择非空且不超过 256 KiB 的 UTF-8 文本。"));
+        }
+        if crate::tools::contains_credential(text) {
+            return Err(invalid("报价原文中可能含有凭据，请移除后重试。"));
+        }
+        Ok(text)
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty()
             || self.name.chars().count() > 200
@@ -260,12 +274,10 @@ impl Source {
         ) {
             return Err(invalid("不支持的原件来源。"));
         }
-        if crate::tools::contains_credential(&self.name)
-            || (self.tool == "text"
-                && std::str::from_utf8(&self.content).map_or(true, |s| {
-                    s.trim().is_empty() || crate::tools::contains_credential(s)
-                }))
-        {
+        if self.tool == "text" || self.name.to_ascii_lowercase().ends_with(".txt") {
+            Self::check_text(&self.content)?;
+        }
+        if crate::tools::contains_credential(&self.name) {
             return Err(invalid("请提供不含凭据的原件和文件名。"));
         }
         if let Some(m) = &self.mapping {

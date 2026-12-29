@@ -12,6 +12,7 @@ import {
   type RateEntry,
   type RateLibraryData,
 } from "@/lib/logistics-rates";
+import { RatePages } from "./RatePages";
 import { SavedOriginal } from "./Original";
 import { entryName, periodNames, PickField, statusNames } from "./controls";
 
@@ -124,6 +125,17 @@ function Terms({ detail: d }: { detail: Draft["detail"] }) {
   );
 }
 
+// 比较时消去十进制文本中无意义的零，展示和提交保留原文。
+function decimalKey(value: string) {
+  const [integer, fraction = ""] = value.split(".");
+  return integer.replace(/^0+(?=\d)/, "") + "." + fraction.replace(/0+$/, "");
+}
+function billingKey({ quote: { billing } }: Freight) {
+  return typeof billing === "string"
+    ? billing
+    : "kg:" + decimalKey(billing.kg.divisor_cm3);
+}
+
 // 金额按平台返回的原文展示。数值转换仅用于条形宽度，不参与报价比较或成本试算。
 function Trend({ rows, freight }: { rows: RateEntry[]; freight: Freight }) {
   const q = freight.quote;
@@ -133,12 +145,14 @@ function Trend({ rows, freight }: { rows: RateEntry[]; freight: Freight }) {
     if (
       d.kind !== "freight" ||
       d.period !== freight.period ||
-      basis(d) !== basis(freight) ||
+      billingKey(d) !== billingKey(freight) ||
       d.quote.currency !== q.currency ||
       d.quote.tax_included !== q.tax_included
     )
       return [];
-    const band = d.quote.bands.find((b) => b.from === threshold);
+    const band = d.quote.bands.find(
+      (b) => decimalKey(b.from) === decimalKey(threshold),
+    );
     return band ? [{ date: draft.effectiveFrom, rate: band.rate }] : [];
   });
   const max = points.reduce((v, p) => Math.max(v, Number(p.rate)), 0);
@@ -211,14 +225,6 @@ export function RateHistory({
   const [error, setError] = useState("");
   const pending = entry.status === "pending";
   const { draft } = entry;
-  const rows = lib.entries
-    .filter(
-      (e) =>
-        e.status !== "pending" &&
-        e.key === entry.key &&
-        e.draft.detail.kind === draft.detail.kind,
-    )
-    .sort((a, b) => a.draft.effectiveFrom.localeCompare(b.draft.effectiveFrom));
   useUnsavedChanges({ dirty: false, busy, save: async () => false });
   async function confirm() {
     if (busy || !checked) return;
@@ -308,48 +314,69 @@ export function RateHistory({
             查看变动影响
           </Button>
         )}
-        <div className="grid min-w-0 items-start gap-4 xl:grid-cols-2">
-          <section className="min-w-0">
-            <h3 className="mb-3 font-medium">生效期时间轴</h3>
-            {rows.length ? (
-              <ol aria-label="生效期时间轴" className="ml-2 border-l">
-                {rows.map((e) => (
-                  <li key={e.id} className="relative grid gap-1 pb-4 pl-5">
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-2 -left-1.5 size-3 rounded-full border-2 border-background bg-primary"
-                    />
-                    <div>
-                      {e.draft.effectiveFrom} 至 {e.draft.effectiveTo} ·{" "}
-                      {statusNames[e.status]}
-                    </div>
-                    <div className="text-muted-foreground">
-                      <RateSummary detail={e.draft.detail} />
-                    </div>
-                    {e.id === entry.id ? (
-                      <span className="font-medium">当前查看</span>
-                    ) : (
-                      <Button
-                        type="button"
-                        disabled={busy}
-                        className="justify-self-start px-0"
-                        variant="link"
-                        onClick={() => open(e)}
-                      >
-                        查看该期原件
-                      </Button>
-                    )}
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              <p className="text-muted-foreground">还没有已确认的生效期。</p>
-            )}
-          </section>
-          {draft.detail.kind === "freight" && (
-            <Trend rows={rows} freight={draft.detail} />
-          )}
-        </div>
+        <RatePages scope="history" lib={lib} rateId={entry.id} disabled={busy}>
+          {(entries) => {
+            const rows = entries
+              .filter(
+                (e) =>
+                  e.status !== "pending" &&
+                  e.key === entry.key &&
+                  e.draft.detail.kind === draft.detail.kind,
+              )
+              .sort((a, b) =>
+                a.draft.effectiveFrom.localeCompare(b.draft.effectiveFrom),
+              );
+            return (
+              <div className="grid min-w-0 items-start gap-4 xl:grid-cols-2">
+                <section className="min-w-0">
+                  <h3 className="mb-3 font-medium">生效期时间轴</h3>
+                  {rows.length ? (
+                    <ol aria-label="生效期时间轴" className="ml-2 border-l">
+                      {rows.map((e) => (
+                        <li
+                          key={e.id}
+                          className="relative grid gap-1 pb-4 pl-5"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-2 -left-1.5 size-3 rounded-full border-2 border-background bg-primary"
+                          />
+                          <div>
+                            {e.draft.effectiveFrom} 至 {e.draft.effectiveTo} ·{" "}
+                            {statusNames[e.status]}
+                          </div>
+                          <div className="text-muted-foreground">
+                            <RateSummary detail={e.draft.detail} />
+                          </div>
+                          {e.id === entry.id ? (
+                            <span className="font-medium">当前查看</span>
+                          ) : (
+                            <Button
+                              type="button"
+                              disabled={busy}
+                              className="justify-self-start px-0"
+                              variant="link"
+                              onClick={() => open(e)}
+                            >
+                              查看该期原件
+                            </Button>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  ) : (
+                    <p className="text-muted-foreground">
+                      还没有已确认的生效期。
+                    </p>
+                  )}
+                </section>
+                {draft.detail.kind === "freight" && (
+                  <Trend rows={rows} freight={draft.detail} />
+                )}
+              </div>
+            );
+          }}
+        </RatePages>
       </CardContent>
     </Card>
   );

@@ -36,3 +36,28 @@ fn rejects_unusable_tables_before_they_enter_any_shipment_snapshot() {
     });
     assert!(validate_rate("storage_monthly", &bad_month).is_err());
 }
+
+#[test]
+fn rejects_positional_serde_inputs_that_would_not_render_as_records() {
+    let q = json!({"billing":"actual_kg","minimum":"21","bands":[{"from":"21","rate":"12"}],"currency":"CNY",
+        "extra_flat":"0","extra_per_carton":"0","extra_rate":"0","transit_days":16,"tax_included":true});
+    let positional =
+        json!(["actual_kg","21",[{"from":"21","rate":"12"}],"CNY","0","0","0",16,true]);
+    assert!(validate_rate("freight_quote", &positional).is_err());
+    for (field, bad) in [
+        ("billing", json!({"actual_kg":null})),
+        ("billing", json!({"kg":["6000"]})),
+        ("bands", json!([["21", "12"]])),
+    ] {
+        let mut value = q.clone();
+        value[field] = bad;
+        assert!(validate_rate("freight_quote", &value).is_err(), "{field}");
+    }
+    assert!(validate_rate("fba_fulfillment_fee", &json!([["5", "1", "2", "3", null]])).is_err());
+    assert!(validate_rate(
+        "fba_fulfillment_fee",
+        &json!([{"max_lb":"5","low_usd":"1","regular_usd":"2","high_usd":"3","step":["3","1","2"]}])
+    )
+    .is_err());
+    assert!(validate_rate("storage_monthly",&json!({"per_ft3_usd":{"2026-12":"3"},"utilization":[1,"2",3,[]],"assessment_day":5,"aged":[]})).is_err());
+}

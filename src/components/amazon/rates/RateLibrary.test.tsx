@@ -58,6 +58,10 @@ const empty: RateLibraryData = {
   access: "unbound",
   today: "2026-12-12",
   entries: [],
+  total: 0,
+  pendingCount: 0,
+  expiringCount: 0,
+  legacy: [],
   mappings: [],
   policy: { validDays: 14, remindDays: 3 },
 };
@@ -115,7 +119,8 @@ it("protects unsaved input, saves extracted text only as pending and never resub
   await user.click(await screen.findByRole("button", { name: "录入报价" }));
   const source =
     "货代：示例；渠道：快船；目的地：美西；最低计费：10kg；时效：16天；包税；9.50元/kg";
-  await user.type(screen.getByLabelText("报价原文"), source);
+  await user.click(screen.getByLabelText("报价原文"));
+  await user.paste(source);
   await user.click(button("提取报价"));
   expect(screen.getByLabelText("渠道")).toHaveValue("快船");
   await user.click(button("返回费率库"));
@@ -139,6 +144,81 @@ it("protects unsaved input, saves extracted text only as pending and never resub
   expect(
     invoke.mock.calls.filter(([cmd]) => cmd === "submit_ops_rates"),
   ).toHaveLength(1);
+});
+
+it("removes stale auto-filled terms when the source changes but preserves manual corrections", async () => {
+  const quote =
+    "货代：样例；渠道：快船；最低计费：10kg；包税；时效：14天；单价：9.5元/kg";
+  invoke
+    .mockResolvedValueOnce(empty)
+    .mockResolvedValueOnce({ ...original, token: "a", text: quote })
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce({ ...original, token: "b", text: "渠道：空派" })
+    .mockResolvedValueOnce(undefined);
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: "录入报价" }));
+  const upload = (name: string) =>
+    user.upload(screen.getByLabelText("报价文件"), new File(["example"], name));
+  await upload("A.txt");
+  expect(await screen.findByDisplayValue("9.5")).toBeVisible();
+  await user.type(screen.getByLabelText("货代"), "物流");
+  await user.click(button("移除原件"));
+  await upload("B.txt");
+  expect(await screen.findByDisplayValue("空派")).toBeVisible();
+  expect(screen.getByLabelText("货代")).toHaveValue("样例物流");
+  expect(screen.getByLabelText(/^单价/)).toHaveValue("");
+  expect(screen.getByLabelText(/^最低计费/)).toHaveValue("");
+  await user.click(button("移除原件"));
+  const source = screen.getByLabelText("报价原文");
+  await user.click(source);
+  await user.paste(quote);
+  await user.click(button("提取报价"));
+  expect(screen.getByLabelText(/^单价/)).toHaveValue("9.5");
+  await user.clear(source);
+  await user.paste("渠道：海运");
+  await user.click(button("提取报价"));
+  expect(screen.getByLabelText(/^单价/)).toHaveValue("");
+  expect(screen.getByLabelText(/^承诺时效/)).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "包税" })).not.toHaveTextContent(
+    /^包税$/,
+  );
+});
+
+it("allows only owners to explicitly retire earlier parameter revisions", async () => {
+  const legacy = [
+    {
+      id: "old",
+      version: 3,
+      table: "freight_quote",
+      key: "air/peak",
+      status: "active",
+      effectiveFrom: "2026-05-01",
+      effectiveTo: null,
+      document: "历史文件",
+      enteredBy: "human:local",
+      confirmedBy: "human:local",
+      confirmedAt: null,
+      content: { kind: "json", value: { rate: "10" } },
+    },
+  ];
+  invoke
+    .mockResolvedValueOnce({ ...empty, access: "member", legacy })
+    .mockResolvedValueOnce({ ...empty, access: "owner", legacy })
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ ...empty, access: "owner" });
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: /旧版费率/ }));
+  expect(screen.getByText(/air\/peak/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "作废旧版" })).toBeNull();
+  await user.click(button("刷新"));
+  await user.click(await screen.findByRole("button", { name: "作废旧版" }));
+  expect(invoke).toHaveBeenCalledTimes(2);
+  await user.click(button("确认作废"));
+  expect(invoke).toHaveBeenCalledWith("retire_legacy_ops_rate", {
+    revision: { id: "old", version: 3 },
+    action: { kind: "void" },
+  });
+  expect(await screen.findByText(/已作废旧版费率/)).toBeVisible();
 });
 
 it.each(["member", "unavailable"])(
@@ -166,7 +246,7 @@ it("requires the original and explicit review, retains conflicts for correction,
     .mockResolvedValueOnce(original)
     .mockRejectedValueOnce({ code: "rate_overlap", message: "生效期重叠" })
     .mockResolvedValueOnce(null)
-    .mockResolvedValueOnce({ ...lib, entries: [active] });
+    .mockResolvedValueOnce({ ...lib, expiringCount: 1, entries: [active] });
   const user = mount();
   await user.click(await screen.findByRole("button", { name: /待确认/ }));
   await user.click(button("核对报价"));
@@ -315,12 +395,36 @@ it("shows confirmed periods chronologically and graphs only the same tariff basi
       effectiveTo: "2026-12-01",
       detail: {
         ...freight,
-        quote: { ...freight.quote, bands: [{ from: "0", rate: "10.10" }] },
+        quote: {
+          ...freight.quote,
+          billing: { kg: { divisor_cm3: "6000.00" } },
+          bands: [{ from: "0.00", rate: "10.10" }],
+        },
       },
     },
   };
   invoke
-    .mockResolvedValueOnce({ ...empty, entries: [active, older, other, entry] })
+    .mockResolvedValueOnce({
+      ...empty,
+      entries: [
+        {
+          ...active,
+          draft: {
+            ...active.draft,
+            detail: {
+              ...freight,
+              quote: {
+                ...freight.quote,
+                billing: { kg: { divisor_cm3: "6000" } },
+              },
+            },
+          },
+        },
+        older,
+        other,
+        entry,
+      ],
+    })
     .mockResolvedValueOnce(original);
   const user = mount();
   await user.click(
@@ -332,6 +436,39 @@ it("shows confirmed periods chronologically and graphs only the same tariff basi
   const trend = screen.getByRole("figure", { name: "价格走势" });
   expect(trend.textContent).toMatch(/10.10.*9.50/);
   expect(trend).not.toHaveTextContent("USD");
+});
+
+it("loads only the selected page, counts pending items outside it and searches the whole library", async () => {
+  const page = { entries: [active], page: 1, pageSize: 30, total: 31 };
+  const second = {
+    ...active,
+    id: "second",
+    source: { ...active.source, name: "第二页.txt" },
+  };
+  invoke
+    .mockResolvedValueOnce({
+      ...empty,
+      total: 63,
+      pendingCount: 32,
+      expiringCount: 1,
+    })
+    .mockResolvedValueOnce(page)
+    .mockRejectedValueOnce(new Error("failure"))
+    .mockResolvedValueOnce({ ...page, page: 2, entries: [second] })
+    .mockResolvedValueOnce({ ...page, total: 1 });
+  const user = mount();
+  expect(await screen.findByText("报价原文.txt")).toBeVisible();
+  expect(button(/待确认/)).toHaveTextContent("32");
+  await user.click(button("下一页"));
+  await user.click(await screen.findByRole("button", { name: "重试分页" }));
+  expect(await screen.findByText("第二页.txt")).toBeVisible();
+  expect(button("下一页")).toBeDisabled();
+  await user.click(screen.getByLabelText("筛选"));
+  await user.paste("原文");
+  expect(await screen.findByText("报价原文.txt")).toBeVisible();
+  expect(invoke).toHaveBeenLastCalledWith("list_ops_rate_page", {
+    query: { scope: "freight", filter: "原文", page: 1 },
+  });
 });
 
 it("keeps the last filtered list visible but read-only after a refresh failure", async () => {

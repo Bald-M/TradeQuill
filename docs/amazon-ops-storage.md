@@ -53,7 +53,9 @@ schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 
 | `ops_rate_entries` | 头程、配送和仓储明细，使用含开始日、不含结束日的区间。仅 `pending` 可修订。确认事务同时写入 `confirmed`、对应的参数编号与版本、审计记录。到期等时间状态按本机日期读取时判断。 |
 | `ops_rate_owner`   | 只允许一次绑定，保存本库凭据编号与校验引用。随机凭据留在系统钥匙串。                                                                                                          |
 
-迁移只在没有期限参数时新增 `logistics_policy/quote_window` 的建议值与平台审计。未预置货代或 FBA 价格。生效费率写入 `ops_params`，重算追加到 `ops_calculations`。旧的 `save_ops_param` 入口拒绝直接写入这些费率与期限参数。详见[录入、权限和重算规则](logistics-rates.md)。
+迁移只在没有期限参数时新增 `logistics_policy/quote_window` 的建议值与平台审计。未预置货代或 FBA 价格。生效费率写入 `ops_params`，重算追加到 `ops_calculations`。旧的 `save_ops_param` 入口拒绝直接写入这些费率与期限参数。升级前的旧参数由负责人通过 `retire_legacy_ops_rate` 追加缩短或作废的版本。详见[录入、权限和重算规则](logistics-rates.md)。
+
+`list_ops_rates` 返回本机日期、权限、期限、导入模板、旧版参数及总量和状态计数。不超过 30 条时同时返回当前记录。较大库通过 `list_ops_rate_page` 按分区或同键历史查询，`page` 从 1 开始，每页固定 30 条，返回 `entries`、`total`、`page`、`pageSize`。附件内容另按原件编号读取，列表不传文件字节。
 
 ## 备份与回退
 

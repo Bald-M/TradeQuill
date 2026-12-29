@@ -381,7 +381,8 @@ fn schema_five_upgrade_is_atomic_and_repeated_startup_does_not_clear_answers() {
     save_answer(dir.path().to_path_buf(), input(&found, scope(a))).unwrap();
     crate::storage::initialize(dir.path().to_path_buf()).unwrap();
     assert_eq!(list_answers(dir.path().to_path_buf()).unwrap().len(), 1);
-    conn.pragma_update(None, "user_version", 17).unwrap();
+    conn.pragma_update(None, "user_version", crate::storage::SCHEMA_VERSION + 1)
+        .unwrap();
     assert!(crate::storage::initialize(dir.path().to_path_buf())
         .err()
         .unwrap()

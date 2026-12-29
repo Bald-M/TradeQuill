@@ -93,13 +93,45 @@ export type RateEntry = Revision & {
   confirmedAt: string | null;
   confirmedBy: string | null;
 };
+export type LegacyRate = Revision & {
+  table: "freight_quote" | "fba_fulfillment_fee" | "storage_monthly";
+  key: string;
+  content: { kind: "json" | "number"; value: unknown };
+  status: "draft" | "pending" | "active";
+  effectiveFrom: string;
+  effectiveTo: string | null;
+  document: string | null;
+  enteredBy: string;
+  confirmedBy: string | null;
+  confirmedAt: string | null;
+};
+export type LegacyAction =
+  { kind: "end"; effectiveTo: string } | { kind: "void" };
 export type RateLibraryData = {
   today: string;
   policy: { validDays: number; remindDays: number };
   access: "unbound" | "owner" | "member" | "unavailable";
   entries: RateEntry[];
+  total: number;
+  pendingCount: number;
+  expiringCount: number;
+  legacy: LegacyRate[];
   mappings: Mapping[];
 };
+export type RateScope =
+  RateKind | "pending" | "expiring" | "impact" | "history";
+export type RatePage = {
+  page: number;
+  pageSize: number;
+  total: number;
+  entries: RateEntry[];
+};
+export const listRatePage = (query: {
+  scope: RateScope;
+  page: number;
+  filter: string;
+  rateId?: string;
+}) => invoke<RatePage>("list_ops_rate_page", { query });
 export type ImpactRequest = { rateId: string; shipOn: string };
 export type RateImpactData = {
   token: string;
@@ -133,6 +165,11 @@ export type Calculation = {
 
 export const listRates = () => invoke<RateLibraryData>("list_ops_rates");
 export const bindRateOwner = () => invoke<void>("bind_ops_rate_owner");
+export const retireLegacyRate = (
+  { id, version }: Revision,
+  action: LegacyAction,
+) =>
+  invoke<void>("retire_legacy_ops_rate", { revision: { id, version }, action });
 export const previewRateFile = (name: string, base64: string) =>
   invoke<Prepared>("preview_ops_rate_file", { name, base64 });
 export const releaseRateFile = (token: string) =>

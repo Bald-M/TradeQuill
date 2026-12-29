@@ -534,7 +534,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 10);
+        assert_eq!(count(ops), 13);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -601,6 +601,7 @@ fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals
         "DROP TABLE IF EXISTS ops_rate_entries;
          DROP TABLE IF EXISTS ops_rate_sources;
          DROP TABLE IF EXISTS ops_rate_owner;
+         DELETE FROM ops_params WHERE table_name='logistics_policy';
          CREATE TABLE ops_rate_entries(blocker TEXT);
          PRAGMA user_version = 16;",
     )
@@ -608,6 +609,10 @@ fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals
     let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
     assert!(initialize(root.0.clone()).is_err());
     assert_eq!(count("PRAGMA user_version"), 16);
+    assert_eq!(
+        count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+        0
+    );
     assert_eq!(
         count("SELECT count(*) FROM sqlite_master WHERE name IN ('ops_rate_sources', 'ops_rate_owner')"),
         0
@@ -624,6 +629,10 @@ fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
         assert_eq!(
             count("SELECT count(*) FROM ops_rate_sources WHERE content=x'616263'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
             1
         );
     }

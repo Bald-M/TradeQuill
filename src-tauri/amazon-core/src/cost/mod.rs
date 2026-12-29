@@ -18,6 +18,37 @@ use crate::{
 
 /// 与试算共用同一套表结构和分档校验。录入时没有产品、装箱或发货计划。
 pub fn validate_rate(table: &str, value: &serde_json::Value) -> Result<(), &'static str> {
+    // serde 还能按位置把数组读成结构体。原始 JSON 会交给桌面端展示，
+    // 所以先限定所有记录的对象形状，再用引擎核对字段、精度和取值。
+    let records = |v: &serde_json::Value| {
+        v.as_array()
+            .is_some_and(|rows| rows.iter().all(serde_json::Value::is_object))
+    };
+    let shape = match table {
+        "freight_quote" => {
+            value.is_object()
+                && records(&value["bands"])
+                && (value["billing"].is_string() || value["billing"]["kg"].is_object())
+        }
+        "fba_fulfillment_fee" => {
+            records(value)
+                && value.as_array().is_some_and(|bands| {
+                    bands
+                        .iter()
+                        .all(|b| b["step"].is_null() || b["step"].is_object())
+                })
+        }
+        "storage_monthly" => {
+            value.is_object()
+                && value["utilization"].is_object()
+                && records(&value["utilization"]["bands"])
+                && records(&value["aged"])
+        }
+        _ => return Err("不支持的物流费率表。"),
+    };
+    if !shape {
+        return Err("请按指定字段填写费率与档位。");
+    }
     match table {
         "freight_quote" => freight::validate_quote(value),
         "fba_fulfillment_fee" => fba::validate_delivery(value),
