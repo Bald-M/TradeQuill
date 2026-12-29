@@ -132,3 +132,4 @@ TradeQuill 是本地优先的外贸桌面应用（Tauri 2 + React 19 + Rust + SQ
   - 带时刻的字段（`*_at`）存 UTC ISO 8601。各模块的 UTC 文本格式不一样：有的以 `Z` 结尾（如 `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`、RFC 3339 毫秒加 `Z`），有的以 `+00:00` 结尾（`to_rfc3339()`）。跨模块按文本比较或排序时间不可靠，要先解析成时间再比。
   - 例外：`follow_up_tasks.due_at` 存用户输入的本地时间 `YYYY-MM-DDTHH:MM`，不带时区，也不换算成 UTC。
   - 只有日期、没有时刻的字段（如 `*_on`、`local_date`、生效期 `effective_from`/`effective_to`、参数快照日期 `as_of`）存本地日期 `YYYY-MM-DD`，不做时区换算。
+- **新增表间关联必须登记进逻辑关联清单**。按关联首次出现的 schema 版本在 [`src-tauri/src/storage/relations.rs`](src-tauri/src/storage/relations.rs) 登记 `子表.字段 → 父表.字段`，键名变更时兼容旧备份。写入和删除时在业务事务内维护关联，见 [ADR 0001](docs/adr/0001-sqlite-keys-and-relations.md)。

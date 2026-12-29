@@ -4,15 +4,15 @@
 
 “加载数据库文件”（#75）与完整恢复共用读写门、恢复前安全备份、日志化替换和启动恢复管线。单独加载数据库仍把附件替换为空目录；完整备份恢复则保留归档中的附件。
 
-规格最初以 schema 4 为基线；当前 `SCHEMA_VERSION` 为 6。schema 5 的知识内容复用结构见 [内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见 [问答草稿规格](knowledge-answers.md)；备份仍完整复制同一个数据库。第 9 节的设计决定已于 2026-11-30 确认。
+规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 20，备份格式版本仍为 1。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
 
 ## 1. 现状
 
 - 应用数据目录由 Tauri 按 `com.tradequill.desktop` 决定（macOS `~/Library/Application Support/com.tradequill.desktop/`，Windows `%APPDATA%/com.tradequill.desktop/`），内含 `tradequill.sqlite3` 和 `attachments/`。
 - 所有业务数据在一个 SQLite 文件中：客户、询盘、报价、样品、跟进、提醒去重、产品、供应商、报价版本、订单与成本，以及知识资料。资料原件（`knowledge_contents.file_bytes`）、解析文本（`knowledge_content_pages`）和历史版本引用（`knowledge_versions.content_id`）都存于 SQLite，去重后的资料内容与待确认预览合计上限 500 MiB。
 - `attachments/` 在启动时创建，尚无独立业务附件录入界面；完整备份与恢复保留并替换其中的全部文件。
-- 数据库使用默认回滚日志模式（未启用 WAL），每个 IPC 命令单独打开连接、执行后关闭，没有常驻连接；`busy_timeout` 为 5 秒，`foreign_keys` 开启，资料连接开启 `secure_delete`。
-- 迁移在一个 `IMMEDIATE` 事务中按 `PRAGMA user_version` 逐级执行，高于当前支持版本时拒绝打开。
+- 业务库连接的 `busy_timeout` 为 5 秒，资料连接开启 `secure_delete`。连接在事务开始前设置 `foreign_keys=OFF`，避免重建旧表时触发旧库的级联删除。当前表间关联由 Rust 维护。
+- 迁移在一个 `IMMEDIATE` 事务中按 `PRAGMA user_version` 逐级执行。已有工作区在升级前自动备份（第 3.4 节），高于当前支持版本时拒绝打开。
 - 主题偏好存于 WebView localStorage 的 `tradequill-theme`，不经过 Rust。
 - 文件选择沿用报价 PDF 导出的方式：由 Rust 端调用 `tauri-plugin-dialog` 打开系统对话框，前端拿不到也不传入任意路径。
 
@@ -26,7 +26,7 @@
 | 已删除资料残留                                | 不纳入   | 快照用 `VACUUM INTO` 重建，不复制空闲页                                                   |
 | 主题偏好（localStorage）                      | 不纳入   | 界面偏好，不是业务数据；恢复后保持本机当前主题                                            |
 | `-journal`/`-wal`/`-shm`、暂存目录、安全备份  | 不纳入   | 见第 3、5 节；安全备份目录不进入新的备份，避免备份套备份                                  |
-| 亚马逊运营本机表（`ops_*`，schema 12）        | 纳入     | 团队同步（#71）上线前本机是唯一一份；上线后再改为不纳入                                   |
+| 亚马逊运营本机表（`ops_*`，schema 12 起）     | 纳入     | 团队同步（#71）上线前本机是唯一一份；上线后再改为不纳入                                   |
 | 以后的亚马逊运营团队缓存与离线待发队列        | 不纳入   | 团队数据以服务器为权威来源，恢复后重新同步；该模块实现时再在本表登记具体表名              |
 | 钥匙串中的模型、数据源、团队账号密钥          | 不纳入   | 密钥只存系统钥匙串；恢复到新电脑后需在本机重新录入                                        |
 | `agent-access.sqlite3`、`agent-settings.json` | 不纳入   | 本机 Agent 接入状态（身份、审计、端口）；令牌只在本机钥匙串，恢复到新电脑后重新登记 Agent |
@@ -39,12 +39,12 @@
 
 备份期间**不允许写入**。Rust 端增加一个进程内读写门（`RwLock`）：所有读写业务数据的命令进入时取共享锁，备份和恢复取独占锁。取得独占锁时，已经在执行的命令先完成；之后到达的写命令立即返回“正在备份/恢复，请稍后重试”，不排队等待，避免 5 秒 `busy_timeout` 后出现含义不清的数据库错误。只读命令同样拒绝，前端在备份期间显示进度并禁用编辑入口。
 
-快照步骤：
+手动创建备份时，快照按以下步骤生成。
 
 1. 取独占锁，打开一条连接，确认没有遗留的热日志（打开并读取一次，让 SQLite 自行回滚；之后同目录不应存在 `tradequill.sqlite3-journal`）。
 2. 执行 `VACUUM INTO '<数据目录>/.backup-staging/<id>/data/tradequill.sqlite3'`，得到一致、紧凑、不含空闲页的副本。
-3. 在副本上执行 `DELETE FROM knowledge_import_previews` 和 `VACUUM`，再执行 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`，任何一项不是干净结果就中止并报错。
-4. 读取副本的 `user_version` 和 `app_metadata.product`，连同记录计数写入清单。
+3. 读取副本的 `user_version`。从 schema 3 起，在副本上执行 `DELETE FROM knowledge_import_previews` 和 `VACUUM`。随后由 [`check_clean`](../src-tauri/src/storage/backup.rs) 检查 `PRAGMA integrity_check` 是否返回 `ok`，并按该版本的[逻辑关联清单](../src-tauri/src/storage/relations.rs)查找孤儿数据。非空关联字段找不到对应父记录时中止备份。
+4. 把副本的版本、`app_metadata` 中的 `product` 值和记录计数写入清单。
 5. 释放独占锁。打包和写出目标文件在锁外进行，只读取暂存副本和 `attachments/` 的拷贝。
 
 `attachments/` 在第 2 步同一把锁内逐个复制到暂存目录并计算 SHA-256；跳过符号链接和非普通文件，遇到时中止并报告，不跟随链接读取目录外的文件。
@@ -67,8 +67,8 @@ attachments/<相对路径>
   "formatVersion": 1,
   "product": "TradeQuill",
   "appVersion": "0.1.0",
-  "schemaVersion": 6,
-  "createdAt": "2026-11-29T08:00:00.000Z",
+  "schemaVersion": 20,
+  "createdAt": "2026-12-29T08:00:00.000Z",
   "sourcePlatform": "macos",
   "counts": { "customers": 0, "orders": 0, "knowledgeDocuments": 0 },
   "files": [{ "path": "data/tradequill.sqlite3", "size": 0, "sha256": "<hex>" }]
@@ -88,6 +88,14 @@ attachments/<相对路径>
 
 另提供“校验备份文件”：选择一个 `.tqbackup`，执行第 4.2 节的全部检查但不恢复，用于确认存放的备份仍可用。
 
+### 3.4 升级前的安全备份
+
+启动时，[`initialize_database`](../src-tauri/src/storage.rs) 在 `IMMEDIATE` 事务中读取已有工作区的版本。若 `0 < user_version < SCHEMA_VERSION`，应用在首次写入前通过独立连接生成快照，将数据库和附件自动备份到 `<数据目录>/safety-backups/升级前-YYYYMMDD-HHmmss.tqbackup`。归档保留升级前的 schema 版本。创建或校验失败就停止升级，检查磁盘空间和目录权限后可重试。新建库、版本未变的库和恢复或加载时的暂存副本均不生成升级前备份。
+
+升级前和恢复前（含手动加载）的安全备份**合计保留最近 3 份**。迁移结束后，[`finish_upgrade_backup`](../src-tauri/src/storage/backup.rs) 在确认失败的迁移已回滚、原库版本和完整性均正常时，只删除本次生成的归档，避免反复重试挤掉旧备份。升级成功或无法确认回滚时，保留新归档并按上述规则轮换。
+
+独立的 [Agent 接入库](../src-tauri/src/agents/store.rs) 从版本 1 升至 2 前，另在 `agent-access-backups/` 创建并校验本机 SQLite 快照。该快照不进入 `.tqbackup`，不参与上述轮换。恢复业务备份不会替换本机 Agent 身份或审计记录。
+
 ## 4. 恢复
 
 ### 4.1 恢复目标
@@ -102,9 +110,9 @@ attachments/<相对路径>
 2. `manifest.json` 存在且可解析，`format` 为 `tradequill-backup`，`product` 为 `TradeQuill`。
 3. `formatVersion` 高于当前支持值时拒绝：“备份由更新版本的 TradeQuill 创建，请升级应用后再恢复”。
 4. 条目集合与 `files` 完全一致，每个条目的大小与 SHA-256 匹配。
-5. 数据库能打开，`PRAGMA integrity_check` 为 `ok`，`PRAGMA foreign_key_check` 无结果，`app_metadata.product` 为 `TradeQuill`，且 `user_version` 与清单 `schemaVersion` 一致。
-6. `user_version` 高于当前 `SCHEMA_VERSION` 时拒绝（同第 3 条文案），不降级；`user_version` 为 0 或缺少 `app_metadata` 时视为无效备份。
-7. `user_version` 低于当前版本时，在暂存副本上执行与启动相同的迁移；迁移失败则拒绝，现有数据不受影响。
+5. 只读打开暂存数据库。`user_version` 必须大于 0 且与清单 `schemaVersion` 一致。高于当前 `SCHEMA_VERSION` 时拒绝并提示升级应用。
+6. 按备份原版本执行第 3.1 节的完整性和逻辑关联检查，拒绝孤儿数据。核对 `app_metadata` 中的 `product` 为 `TradeQuill`，客户、订单和资料数量与清单一致。
+7. 低版本库只在暂存副本上逐级迁移。再按当前版本复查完整性和逻辑关联，迁移或检查失败均拒绝恢复，现有数据不受影响。
 
 校验通过后显示确认页：备份创建时间、来源平台、schema 版本（低版本注明“将升级到 schema N”）、客户/订单/资料数量，以及当前数据的同类数量。
 
@@ -112,7 +120,7 @@ attachments/<相对路径>
 
 - 确认页明确写出“当前全部客户、交易与资料将被备份内容替换”，主按钮为“替换为此备份”，默认焦点在“取消”。
 - 用户确认后，先按第 3 节流程为当前数据创建**恢复前安全备份**，写入 `<数据目录>/safety-backups/恢复前-YYYYMMDD-HHmmss.tqbackup`，并完成校验。安全备份失败则终止恢复。
-- `safety-backups/` 保留最近 3 份，更早的在新的安全备份校验通过后删除。设置页显示该目录，并可直接用“恢复”选择其中的文件。
+- `safety-backups/` 按第 3.4 节的规则轮换。设置页显示该目录，并可直接用“恢复”选择其中的文件。
 - 从 `safety-backups/` 选择较早的备份时，先完成暂存校验，再创建恢复前安全备份；旧归档可能按最近 3 份的规则轮换删除，本次恢复继续使用已校验的暂存副本。该目录之外的来源归档只读、不修改。
 
 ### 4.4 替换与回滚
@@ -122,7 +130,7 @@ attachments/<相对路径>
 1. 写恢复日志 `<数据目录>/restore-journal.json`（`{ "id", "state": "swapping", "previous": ".restore-previous/<id>" }`）并 `fsync`。
 2. 把当前 `tradequill.sqlite3` 和 `attachments/` 改名移入 `.restore-previous/<id>/`。
 3. 把暂存目录中的数据库和 `attachments/` 改名移到正式位置。暂存目录与数据目录在同一卷，改名是原子操作。
-4. 用正常启动流程打开新数据库并执行 `integrity_check`。
+4. 用正常启动流程打开新数据库，再按当前版本执行 `PRAGMA integrity_check` 和逻辑关联检查。
 5. 把日志改为 `"state": "committed"` 并 `fsync`，然后删除 `.restore-previous/<id>/`、暂存目录和日志。
 
 第 2–4 步任一步失败：把 `.restore-previous/<id>/` 中的内容移回原位，删除日志，向用户报告“恢复失败，已保留原有数据”，并给出安全备份文件名。
@@ -151,9 +159,10 @@ attachments/<相对路径>
 ```text
 tradequill.sqlite3
 attachments/
-agent-access.sqlite3   本机 Agent 身份与审计，不进入备份
-agent-settings.json    本机 MCP 端口设置，不进入备份
-safety-backups/        恢复前安全备份，不进入新备份
+agent-access.sqlite3   本机 Agent 身份与审计，不进入业务备份
+agent-access-backups/  Agent 接入库升级前的本机快照，不进入业务备份
+agent-settings.json    本机 MCP 端口设置，不进入业务备份
+safety-backups/        业务库升级、恢复和手动加载前的安全备份，不进入新备份
 .backup-staging/       创建备份时的暂存，结束即删
 .restore-staging/      恢复校验与迁移暂存，结束即删
 .restore-previous/     替换期间的原数据，提交后删除
