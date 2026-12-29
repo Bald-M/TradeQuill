@@ -129,7 +129,7 @@ export function GateTable({
         />
       </div>
       <p className="text-xs text-muted-foreground">
-        阈值以计划发货日为准。P2
+        表中按计划发货日试算，进入报告时按当天的风险规则复核。P2
         风险须逐条判定，待判定和补资料期间不能进入报告。
       </p>
       <div

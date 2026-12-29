@@ -36,7 +36,7 @@ fn claim_result(
     Ok(json!({
         "taskId": task.id, "input": untrusted(&task.input), "stage": task.status,
         "leaseId": run.id, "expiresAt": expiry(heartbeat)?.to_rfc3339_opts(SecondsFormat::Millis,true),
-        "playbook": playbook::for_stage(tx, task.status, caller)?,
+        "playbook": playbook::for_stage(tx, task, caller)?,
     }))
 }
 
@@ -176,6 +176,33 @@ pub(super) fn report_exclusions(tx: &Transaction<'_>, task_id: &str) -> Result<B
             "请先在选品简化表中核对风险，处理待判定的 P2 或补充可用候选。",
         )
     })
+}
+
+/// 原先被风险排除的候选可跳过采购价。之后若放行，持租约者仅能补缺失的首笔价，
+/// 不允许改写已进入试算或报告的采购依据。任务说明书和实际写入共用此检查。
+pub(super) fn late_prices(tx: &Transaction<'_>, task: &Task) -> Result<BTreeSet<String>> {
+    if !matches!(task.status, Stage::Shortlisted | Stage::Reporting) {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT c.id FROM ops_candidates c WHERE c.task_id=?1 AND c.deleted=0
+         AND EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.candidate_id=c.id AND r.deleted=0)
+         AND NOT EXISTS (SELECT 1 FROM ops_metrics m WHERE m.candidate_id=c.id
+                         AND m.name='purchase_price')",
+    )?;
+    let mut ids = stmt
+        .query_map([&task.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    if !ids.is_empty() {
+        let Some(review) = crate::shortlist::risk_reviews(tx, Some(&task.id))
+            .map_err(|_| ToolError::unavailable())?
+            .remove(&task.id)
+        else {
+            return Ok(BTreeSet::new());
+        };
+        ids.retain(|id| review.allows_pricing(id));
+    }
+    Ok(ids)
 }
 
 // 先在事务中试推进，再检验该阶段的前置条件。失败时连同状态和审计一起回滚。

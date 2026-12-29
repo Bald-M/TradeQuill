@@ -360,6 +360,7 @@ pub struct OverrideInput {
     pub reason: String,
     pub review_key: String,
     pub owner_confirmed: bool,
+    pub accessory_confirmed: bool,
 }
 
 /// 人对一条当前标红（排除或需人工判断）的门槛手动放行，必须写理由。门槛按 `as_of` 的
@@ -413,7 +414,11 @@ pub fn override_with_options(
             if row.risks.iter().any(|r| r.level == Some("P0")) && !input.owner_confirmed {
                 return Err("P0 风险须由负责人明确确认。".into());
             }
-            json!({ "risks": ids, "ownerConfirmed": input.owner_confirmed })
+            if row.risks.iter().any(|r| r.level == Some("P1")) && !input.accessory_confirmed {
+                return Err("P1 仅可放行已核实不带电的低认证配件。".into());
+            }
+            json!({ "risks": ids, "ownerConfirmed": input.owner_confirmed,
+                "accessoryConfirmed": input.accessory_confirmed })
         } else {
             if !matches!(cell.status, "exclude" | "review") {
                 return Err("该门槛当前没有标红，不需要放行。".into());
@@ -1195,8 +1200,10 @@ fn evaluate_rules(
         },
     );
 
+    // 规则换版可能移除个别代码。已知项仍按原判定计算，未知项单独留待核对。
     let flags: Vec<RiskFlag> = risks
         .iter()
+        .filter(|(risk, _)| risk.level.is_some())
         .map(|(risk, p2)| RiskFlag {
             code: risk.code.clone(),
             decision: match (risk.level, p2) {
@@ -1206,7 +1213,7 @@ fn evaluate_rules(
             },
         })
         .collect();
-    let risk = evaluated(
+    let mut risk = evaluated(
         risk_screen(&flags, params),
         |r| r.status,
         |r| {
@@ -1245,6 +1252,14 @@ fn evaluate_rules(
                 .collect()
         },
     );
+
+    for (unknown, _) in risks.iter().filter(|(r, _)| r.level.is_none()) {
+        if risk.status == "pass" {
+            risk.status = "pending";
+        }
+        risk.reasons
+            .push(format!("{} 缺少有效的风险分级", unknown.label));
+    }
 
     let finance = match tier {
         Some(MarketTier::Micro) => RuleCell::bare(
@@ -1405,21 +1420,18 @@ pub fn view_with_options(
     let mut risks = by_candidate(
         conn,
         task_id,
-        "SELECT r.candidate_id, r.id, r.code, r.note, r.evidence_id, r.suggestion_id,
-                r.updated_by, r.updated_at, s.version, s.status, s.final_params, s.reason,
-                r.version
-         FROM ops_candidate_risks r JOIN ops_candidates p ON p.id = r.candidate_id
-         LEFT JOIN ops_suggestions s ON s.id = r.suggestion_id AND s.deleted = 0
-             AND s.task_id=p.task_id AND s.kind='selection.p2Review'
-         WHERE p.task_id = ?1 AND r.deleted = 0 ORDER BY r.code",
+        &format!(
+            "SELECT r.candidate_id, r.id, r.code, r.note, r.evidence_id, r.suggestion_id,
+                    r.updated_by, r.updated_at, s.final_params, s.reason, r.version
+             FROM ops_candidate_risks r JOIN ops_candidates c ON c.id = r.candidate_id
+             {}
+             WHERE c.task_id = ?1 AND r.deleted = 0 ORDER BY r.code",
+            review::DECISION_JOIN
+        ),
         |r| {
             let code: String = r.get(2)?;
-            let status: Option<String> = r.get(9)?;
-            let final_params: Option<String> = r.get(10)?;
-            let p2 = match status.as_deref() {
-                Some("modified") => p2_decision(final_params.as_deref()).map(RiskDecision::from),
-                _ => None,
-            };
+            let final_params: Option<String> = r.get(8)?;
+            let p2 = p2_decision(final_params.as_deref()).map(RiskDecision::from);
             Ok((
                 r.get::<_, String>(0)?,
                 (
@@ -1433,8 +1445,8 @@ pub fn view_with_options(
                         note: r.get(3)?,
                         evidence_id: r.get(4)?,
                         suggestion_id: r.get(5)?,
-                        decided_reason: r.get(11)?,
-                        version: r.get(12)?,
+                        decided_reason: r.get(9)?,
+                        version: r.get(10)?,
                         updated_by: r.get(6)?,
                         updated_at: r.get(7)?,
                     },
@@ -1486,7 +1498,11 @@ pub fn view_with_options(
             }
             .preview(&mut channels, &mut rules);
             if let Value::Array(items) = &rules.risk.details {
-                for ((risk, _), item) in risks.iter_mut().zip(items) {
+                for ((risk, _), item) in risks
+                    .iter_mut()
+                    .filter(|(risk, _)| risk.level.is_some())
+                    .zip(items)
+                {
                     risk.decision = match item["decision"].as_str() {
                         Some("release") => "release",
                         Some("exclude") => "exclude",

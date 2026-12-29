@@ -34,6 +34,7 @@ impl ReleaseBasis {
         released["reviewKey"] == self.key(candidate, params)
             && self.0.iter().all(|(id, (level, _))| {
                 (*level != "P0" || released["ownerConfirmed"] == true)
+                    && (*level != "P1" || released["accessoryConfirmed"] == true)
                     && released["risks"]
                         .as_array()
                         .is_some_and(|ids| ids.iter().any(|rid| rid == id.as_str()))
@@ -47,6 +48,24 @@ pub(crate) struct RiskReview {
     excluded: BTreeSet<String>,
 }
 
+impl RiskReview {
+    pub(crate) fn allows_pricing(&self, candidate_id: &str) -> bool {
+        self.pending == 0 && !self.excluded.contains(candidate_id)
+    }
+}
+
+/// 简化表、看板和报告只采信确属这条风险的人审结果。导入库中同一任务的两张判定单
+/// 可能有相同的风险代码，核对编号存在还不够，必须同时核对候选、原始证据和最终参数。
+pub(super) const DECISION_JOIN: &str = "
+    LEFT JOIN ops_suggestions s ON s.id=r.suggestion_id AND s.task_id=c.task_id
+      AND s.kind='selection.p2Review' AND s.deleted=0 AND s.status='modified'
+      AND s.decided_by GLOB 'human:?*' AND length(trim(s.reason))>0
+      AND json_extract(s.params,'$.candidateId')=r.candidate_id
+      AND json_extract(s.params,'$.code')=r.code
+      AND json_extract(s.final_params,'$.candidateId')=r.candidate_id
+      AND json_extract(s.final_params,'$.code')=r.code
+      AND EXISTS (SELECT 1 FROM json_each(s.basis,'$.evidence') b WHERE b.value=r.evidence_id)";
+
 pub(crate) fn risk_reviews(
     conn: &Connection,
     task_id: Option<&str>,
@@ -54,11 +73,10 @@ pub(crate) fn risk_reviews(
     let mut reviews = BTreeMap::<String, RiskReview>::new();
     // 兼容早于简化表、未关联风险行的待判定建议。
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT c.task_id,r.code,s.final_params,c.id,r.id,r.version,o.released
          FROM ops_candidate_risks r JOIN ops_candidates c ON c.id=r.candidate_id AND c.deleted=0
-         LEFT JOIN ops_suggestions s ON s.id=r.suggestion_id AND s.task_id=c.task_id
-            AND s.kind=?2 AND s.deleted=0 AND s.status='modified'
+         {DECISION_JOIN}
          LEFT JOIN ops_rule_overrides o ON o.candidate_id=c.id AND o.rule='risk' AND o.deleted=0
          WHERE r.deleted=0 AND (?1 IS NULL OR c.task_id=?1)
          UNION ALL
@@ -66,7 +84,7 @@ pub(crate) fn risk_reviews(
          WHERE s.kind=?2 AND s.deleted=0 AND s.status='pending' AND s.task_id IS NOT NULL
            AND (?1 IS NULL OR s.task_id=?1)
            AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id=s.id)",
-        )
+        ))
         .map_err(db_error)?;
     let mut rows = stmt
         .query(params![task_id, P2_REVIEW_KIND])

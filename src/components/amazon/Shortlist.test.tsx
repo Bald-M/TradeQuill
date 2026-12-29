@@ -339,7 +339,7 @@ it("requires a reason to release a red gate", async () => {
     "2026-12-14",
     { channel: null, dailySales: null },
     "reviewed-source",
-    false,
+    { ownerConfirmed: false, accessoryConfirmed: false },
   );
   expect(api.getShortlist).toHaveBeenCalledTimes(2);
 });
@@ -668,40 +668,46 @@ it("recalculates with a positive daily target and prevents acting on stale resul
   expect(screen.getByRole("button", { name: "放行" })).toBeDisabled();
 });
 
-it("requires explicit owner confirmation before releasing a P0 exclusion", async () => {
-  const user = userEvent.setup();
-  const data = row();
-  data.rules.cpc = cell();
-  data.rules.concentration = cell();
-  data.rules.risk = cell({ status: "exclude" });
-  data.risks = [
-    {
-      ...data.risks[0],
-      code: "baby",
-      label: "母婴",
-      level: "P0",
-      status: "exclude",
-    },
-  ];
-  vi.mocked(api.listBoard).mockResolvedValue([task]);
-  vi.mocked(api.getShortlist).mockResolvedValue(view({ rows: [data] }));
-  render(<Shortlist />);
-  await user.click(await screen.findByRole("button", { name: "放行" }));
-  await user.type(screen.getByLabelText(/放行理由/), "已复核");
-  await user.click(screen.getByRole("button", { name: "确认放行" }));
-  expect(api.overrideRule).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("checkbox", { name: /负责人/ }));
-  await user.click(screen.getByRole("button", { name: "确认放行" }));
-  expect(api.overrideRule).toHaveBeenCalledWith(
-    "c1",
-    "risk",
-    "已复核",
-    "2026-12-14",
-    expect.any(Object),
-    "reviewed-source",
-    true,
-  );
-});
+it.each([
+  ["P0", "baby", "母婴", /负责人/],
+  ["P1", "electronics", "电子产品", /不带电.*低认证/],
+] as const)(
+  "requires explicit eligibility before releasing a %s exclusion",
+  async (level, code, label, confirmation) => {
+    const user = userEvent.setup();
+    const data = row();
+    data.rules.cpc = cell();
+    data.rules.concentration = cell();
+    data.rules.risk = cell({ status: "exclude" });
+    data.risks = [
+      {
+        ...data.risks[0],
+        code,
+        label,
+        level,
+        status: "exclude",
+      },
+    ];
+    vi.mocked(api.listBoard).mockResolvedValue([task]);
+    vi.mocked(api.getShortlist).mockResolvedValue(view({ rows: [data] }));
+    render(<Shortlist />);
+    await user.click(await screen.findByRole("button", { name: "放行" }));
+    await user.type(screen.getByLabelText(/放行理由/), "已复核");
+    await user.click(screen.getByRole("button", { name: "确认放行" }));
+    expect(api.overrideRule).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("checkbox", { name: confirmation }));
+    await user.click(screen.getByRole("button", { name: "确认放行" }));
+    expect(api.overrideRule).toHaveBeenCalledWith(
+      "c1",
+      "risk",
+      "已复核",
+      "2026-12-14",
+      expect.any(Object),
+      "reviewed-source",
+      { ownerConfirmed: level === "P0", accessoryConfirmed: level === "P1" },
+    );
+  },
+);
 
 it("preserves the newest calculation when an older daily sales request finishes last", async () => {
   const user = userEvent.setup();

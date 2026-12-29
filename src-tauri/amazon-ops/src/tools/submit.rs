@@ -335,7 +335,9 @@ pub(crate) fn valid_offer(url: &str) -> bool {
 impl Input for Price {
     fn run(self, tx: &Transaction<'_>, caller: &Caller) -> Result<Value> {
         let (task, _) = work::check(tx, caller, &self.task_id, &self.lease_id)?;
-        if !matches!(task.status, Stage::Screening | Stage::Pricing) {
+        if !matches!(task.status, Stage::Screening | Stage::Pricing)
+            && !work::late_prices(tx, &task)?.contains(&self.candidate_id)
+        {
             return Err(stage_invalid());
         }
         let asin = linked(tx, &task.id, &self.candidate_id, &self.evidence_id)?;

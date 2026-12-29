@@ -222,6 +222,7 @@ fn write_everything(conn: &mut Connection) {
             .review_key
             .clone(),
         owner_confirmed: true,
+        accessory_confirmed: true,
     };
     shortlist::override_rule(conn, &human(), release, date("2026-06-01")).unwrap();
     let p2: String = conn
@@ -1142,6 +1143,7 @@ mod shortlist_view {
                 .review_key
                 .clone(),
             owner_confirmed: true,
+            accessory_confirmed: true,
             candidate_id: candidate_id.into(),
             rule: rule.into(),
             reason: reason.into(),
@@ -1469,6 +1471,7 @@ mod shortlist_view {
             review_key: rules.get(rule).review_key.clone(),
             reason: "已核对条件".into(),
             owner_confirmed: false,
+            accessory_confirmed: false,
         };
         assert!(
             shortlist::override_rule(&mut conn, &human(), input("risk"), date(AS_OF))

@@ -425,6 +425,31 @@ fn unavailable_rule_does_not_mask_other_gates_or_a_completed_p2_decision() {
     assert_eq!(v.rows[0].rules.market.status, "pass");
     assert_eq!(v.rows[0].rules.cpc.status, "unavailable");
     assert_eq!(v.rows[0].risks[0].decision, "continueWithConditions");
+    // 同一候选另有一个已被新版本移出分级表的代码，不应抹去已知 P2 的终判。
+    let cid = v.rows[0].id.clone();
+    shortlist::flag_risk(
+        &mut db,
+        &agent(),
+        shortlist::NewRisk {
+            candidate_id: cid,
+            evidence_id: evidence,
+            code: "head_concentration".into(),
+            note: None,
+        },
+        as_of,
+    )
+    .unwrap();
+    db.execute("UPDATE ops_params SET value=json_set(value,'$.P3',json('[]')) WHERE param_key='risk_levels'",[]).unwrap();
+    let row = shortlist::view(&db, &id, as_of).unwrap().rows.remove(0);
+    let known = row
+        .risks
+        .iter()
+        .find(|r| r.code == "liquid_paste_powder")
+        .unwrap();
+    assert_eq!(known.decision, "continueWithConditions");
+    assert_eq!(known.status, Some("pass"));
+    assert_ne!(row.rules.risk.status, "pass");
+    assert!(shortlist::report_exclusions(&db, &id).is_err());
 }
 
 #[test]
@@ -479,6 +504,7 @@ fn risk_release_cannot_outlive_its_rule_or_a_later_risk_in_the_reporting_path() 
             reason: "复核适用年龄".into(),
             review_key: key,
             owner_confirmed: true,
+            accessory_confirmed: false,
         },
         as_of,
     )
@@ -499,4 +525,200 @@ fn risk_release_cannot_outlive_its_rule_or_a_later_risk_in_the_reporting_path() 
     assert!(shortlist::report_exclusions(&db, &id).is_err());
     let row = shortlist::view(&db, &id, as_of).unwrap().rows.remove(0);
     assert!(row.rules.risk.override_.unwrap().stale);
+}
+
+#[test]
+fn only_an_eligible_candidate_missing_its_first_price_can_be_priced_after_shortlisting() {
+    for stage in ["shortlisted", "reporting"] {
+        let mut db = db();
+        let id = task(&mut db);
+        let lease = claim(&mut db, &id);
+        activate_rules(&mut db);
+        let eid = product_evidence(&mut db, &id);
+        let first = priced(&mut db, &lease, &eid);
+        let added = invoke(
+            &mut db,
+            "candidates_submit",
+            with(
+                lease.clone(),
+                json!({"items":[{
+                    "asin":"B0TEST0002", "evidenceId":eid, "risks":[{"code":"baby","note":"核对适用年龄"}]
+                }]}),
+            ),
+        );
+        let second = added["candidateIds"][0].as_str().unwrap();
+        for to in ["shortlisted", "reporting"] {
+            invoke(
+                &mut db,
+                "task_progress",
+                with(lease.clone(), json!({"to":to})),
+            );
+            if to == stage {
+                break;
+            }
+        }
+        let price = |candidate: &str| {
+            with(
+                lease.clone(),
+                json!({"candidateId":candidate,
+            "evidenceId":eid, "url":"https://detail.1688.com/offer/234.html","priceCny":"6.99","moq":10}),
+            )
+        };
+        reject(&mut db, "price_1688_submit", price(second), "stage_invalid");
+        let day = date("2026-05-01");
+        let row = shortlist::view(&db, &id, day)
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|r| r.id == second)
+            .unwrap();
+        shortlist::override_rule(
+            &mut db,
+            &human(),
+            shortlist::OverrideInput {
+                candidate_id: second.into(),
+                rule: "risk".into(),
+                reason: "负责人确认".into(),
+                review_key: row.rules.risk.review_key,
+                owner_confirmed: true,
+                accessory_confirmed: false,
+            },
+            day,
+        )
+        .unwrap();
+        let renewal = invoke(&mut db, "task_progress", lease.clone());
+        assert!(renewal["playbook"]["allowedTools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("price_1688_submit")));
+        reject(&mut db, "price_1688_submit", price(&first), "stage_invalid");
+        invoke(&mut db, "price_1688_submit", price(second));
+        reject(&mut db, "price_1688_submit", price(second), "stage_invalid");
+        assert_eq!(
+            candidates::metric(&db, second, "purchase_price")
+                .unwrap()
+                .unwrap()
+                .value,
+            "6.99"
+        );
+        let renewal = invoke(&mut db, "task_progress", lease.clone());
+        assert!(!renewal["playbook"]["allowedTools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("price_1688_submit")));
+        if stage == "shortlisted" {
+            invoke(
+                &mut db,
+                "task_progress",
+                with(lease, json!({"to":"reporting"})),
+            );
+        }
+    }
+}
+
+#[test]
+fn p1_release_requires_explicit_eligibility_and_records_it() {
+    let (mut db, id, cid) = ready();
+    let evidence_id = product_evidence(&mut db, &id);
+    let day = date("2026-05-01");
+    shortlist::flag_risk(
+        &mut db,
+        &agent(),
+        shortlist::NewRisk {
+            candidate_id: cid.clone(),
+            evidence_id,
+            code: "electronics".into(),
+            note: None,
+        },
+        day,
+    )
+    .unwrap();
+    let key = shortlist::view(&db, &id, day)
+        .unwrap()
+        .rows
+        .remove(0)
+        .rules
+        .risk
+        .review_key;
+    let input = |accessory_confirmed| shortlist::OverrideInput {
+        candidate_id: cid.clone(),
+        rule: "risk".into(),
+        reason: "已核对样品".into(),
+        review_key: key.clone(),
+        owner_confirmed: false,
+        accessory_confirmed,
+    };
+    assert!(
+        shortlist::override_rule(&mut db, &human(), input(false), day)
+            .unwrap_err()
+            .contains("不带电")
+    );
+    let allowed = shortlist::override_rule(&mut db, &human(), input(true), day).unwrap();
+    assert_eq!(allowed.released["accessoryConfirmed"], true);
+    assert!(shortlist::report_exclusions(&db, &id).unwrap().is_empty());
+    assert_eq!(db.query_row("SELECT count(*) FROM ops_audit_log WHERE entity='ops_rule_overrides' AND json_extract(detail,'$.released.accessoryConfirmed')=1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    db.execute(
+        "UPDATE ops_rule_overrides SET released=json_remove(released,'$.accessoryConfirmed')",
+        [],
+    )
+    .unwrap();
+    assert!(shortlist::report_exclusions(&db, &id).is_err());
+}
+
+#[test]
+fn unrelated_or_damaged_p2_decisions_never_clear_a_candidate() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    activate_rules(&mut db);
+    let eid = product_evidence(&mut db, &id);
+    invoke(
+        &mut db,
+        "candidates_submit",
+        with(
+            lease,
+            json!({"items":[
+                {"asin":"B0TEST0001","evidenceId":eid,"risks":[{"code":"liquid_paste_powder","note":"待查"}]},
+                {"asin":"B0TEST0002","evidenceId":eid,"risks":[{"code":"liquid_paste_powder","note":"待查"}]}
+            ]}),
+        ),
+    );
+    let day = date("2026-05-01");
+    let rows = shortlist::view(&db, &id, day).unwrap().rows;
+    for (i, row) in rows.iter().enumerate() {
+        let risk = &row.risks[0];
+        shortlist::decide_p2(
+            &mut db,
+            &human(),
+            shortlist::P2DecisionInput {
+                risk_id: risk.id.clone(),
+                version: risk.version,
+                decision: if i == 0 {
+                    shortlist::P2Decision::Exclude
+                } else {
+                    shortlist::P2Decision::ContinueWithConditions
+                },
+                reason: "核实样品".into(),
+            },
+            day,
+        )
+        .unwrap();
+    }
+    assert!(shortlist::report_exclusions(&db, &id)
+        .unwrap()
+        .contains(&rows[0].id));
+    for mutation in [
+        "UPDATE ops_candidate_risks SET suggestion_id=(SELECT suggestion_id FROM ops_candidate_risks ORDER BY candidate_id DESC LIMIT 1)",
+        "UPDATE ops_suggestions SET final_params=json_set(final_params,'$.code','ppe')",
+        "UPDATE ops_suggestions SET basis=json_set(basis,'$.evidence',json('[]'))",
+        "UPDATE ops_suggestions SET decided_by='agent:untrusted'",
+    ]{
+        db.execute_batch("SAVEPOINT wrong").unwrap();
+        db.execute(mutation,[]).unwrap();
+        assert!(shortlist::report_exclusions(&db,&id).is_err(),"{mutation}");
+        assert!(tasks::board(&db).unwrap()[0].p2_pending>0);
+        let view=shortlist::view(&db,&id,day).unwrap();
+        assert!(view.rows.iter().any(|r|r.risks[0].decision=="undecided" && r.risks[0].decided_reason.is_none()));
+        db.execute_batch("ROLLBACK TO wrong; RELEASE wrong").unwrap();
+    }
 }

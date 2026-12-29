@@ -532,6 +532,7 @@ function Legend() {
         <span className="text-destructive">红字</span> =
         排除或需人工判断（按参数表阈值）
       </span>
+      <span>第三方销量为估算值</span>
       <span>✓ / ✗ = Agent 打勾，点开看理由</span>
       <span>
         <span className="rounded bg-warning px-1 text-warning-foreground">

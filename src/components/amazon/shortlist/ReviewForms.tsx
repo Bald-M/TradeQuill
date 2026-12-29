@@ -35,6 +35,9 @@ export function OverrideForm({
   const id = useId();
   const [rule, setRule] = useState<RuleKey>(rules[0]);
   const [ownerConfirmed, setOwnerConfirmed] = useState(false);
+  const [accessoryConfirmed, setAccessoryConfirmed] = useState(false);
+  const needsAccessory =
+    rule === "risk" && row.risks.some((r) => r.level === "P1");
   const needsOwner = rule === "risk" && row.risks.some((r) => r.level === "P0");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -49,6 +52,10 @@ export function OverrideForm({
       setError("P0 风险须由负责人确认放行。");
       return false;
     }
+    if (needsAccessory && !accessoryConfirmed) {
+      setError("P1 仅可放行不带电的低认证配件。");
+      return false;
+    }
     setBusy(true);
     setError("");
     try {
@@ -59,7 +66,10 @@ export function OverrideForm({
         asOf,
         options,
         row.rules[rule].reviewKey,
-        needsOwner && ownerConfirmed,
+        {
+          ownerConfirmed: needsOwner && ownerConfirmed,
+          accessoryConfirmed: needsAccessory && accessoryConfirmed,
+        },
       );
     } catch (failure) {
       setError(errorText(failure));
@@ -69,7 +79,7 @@ export function OverrideForm({
     return onSaved();
   };
   useUnsavedChanges({
-    dirty: reason.trim() !== "" || ownerConfirmed,
+    dirty: reason.trim() !== "" || ownerConfirmed || accessoryConfirmed,
     busy,
     save,
     discard: onClose,
@@ -121,6 +131,16 @@ export function OverrideForm({
               onChange={(event) => setOwnerConfirmed(event.target.checked)}
             />
             我是负责人，确认复核并放行上述 P0 风险
+          </label>
+        )}
+        {needsAccessory && (
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox
+              checked={accessoryConfirmed}
+              disabled={busy}
+              onChange={(event) => setAccessoryConfirmed(event.target.checked)}
+            />
+            已核实上述 P1 项均为不带电的低认证配件
           </label>
         )}
         <label htmlFor={`${id}-reason`} className="text-sm font-medium">

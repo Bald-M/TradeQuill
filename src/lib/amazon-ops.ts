@@ -385,10 +385,10 @@ export function overrideRule(
   asOf: string,
   options: ShortlistOptions,
   reviewKey: string,
-  ownerConfirmed: boolean,
+  confirmed: { ownerConfirmed: boolean; accessoryConfirmed: boolean },
 ): Promise<RuleOverride> {
   return invoke<RuleOverride>("override_ops_rule", {
-    input: { candidateId, rule, reason, reviewKey, ownerConfirmed },
+    input: { candidateId, rule, reason, reviewKey, ...confirmed },
     options,
     asOf,
   });
