@@ -564,6 +564,13 @@ fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+#[cfg(test)]
+pub(crate) fn check_current_relations(
+    connection: &Connection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    relations::check(connection, SCHEMA_VERSION)
+}
+
 /// Lets migration tests rebuild a database from before schema 18: the shortlist tables go.
 #[cfg(test)]
 pub(crate) fn undo_schema_18(connection: &Connection) {

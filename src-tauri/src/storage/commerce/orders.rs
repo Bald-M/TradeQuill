@@ -134,6 +134,7 @@ pub fn create_order(data_dir: PathBuf, quote_id: i64, ordered_on: String) -> Res
         return Ok(id);
     }
     let quote = quote(&transaction, quote_id)?;
+    check_quote_links(&transaction, quote_id, &quote)?;
     let active: Option<i64> = transaction
         .query_row(
             "SELECT id FROM orders WHERE series_id=?1 AND status!='cancelled'",
@@ -197,14 +198,30 @@ pub struct OrderUpdate {
 }
 
 fn mutable_order(connection: &Connection, id: i64, expected: i64) -> Result<Order, String> {
-    let order: Record<Order> = record(connection, "SELECT data FROM orders WHERE id=?1", id)?;
-    if order.data.version != expected {
+    let (data, source, series, customer): (String, i64, i64, i64) = connection
+        .query_row(
+            "SELECT data,source_quote_id,series_id,customer_id FROM orders WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .ok_or("记录不存在，请刷新后重试。")?;
+    let order: Order = decode(data)?;
+    if order.version != expected {
         return Err("订单已被更新，请刷新后重试，当前输入已保留。".into());
     }
-    if order.data.status == "cancelled" {
+    if order.status == "cancelled" {
         return Err("已取消订单仅供查阅，不能更改。".into());
     }
-    Ok(order.data)
+    if order.source_quote_id != source
+        || order.quote.quote_id != source
+        || order.quote.series_id != series
+        || order.quote.fields.customer_id != customer
+    {
+        return Err("订单快照与来源记录不一致，请核对订单和报价。".into());
+    }
+    Ok(order)
 }
 
 fn persist_order(
@@ -213,6 +230,7 @@ fn persist_order(
     order: &mut Order,
     action: &str,
 ) -> Result<(), String> {
+    check_quote_links(connection, order.source_quote_id, &order.quote)?;
     order.version += 1;
     order.profit = profit(order)?;
     update_one(connection.execute("UPDATE orders SET source_quote_id=?1,ordered_on=?2,status=?3,version=?4,data=?5 WHERE id=?6 AND version=?7",params![order.source_quote_id,order.ordered_on,order.status,order.version,encode(order)?,id,order.version-1]).map_err(|error| error.to_string())?)?;
@@ -244,7 +262,10 @@ pub fn update_order(data_dir: PathBuf, input: OrderUpdate) -> Result<(), String>
     order.notes = optional(input.notes, "订单备注", 2000)?;
     if input.source_quote_id != order.source_quote_id {
         let quote = quote(&transaction, input.source_quote_id)?;
-        if quote.series_id != order.quote.series_id || quote.revision <= order.quote.revision {
+        if quote.fields.customer_id != order.quote.fields.customer_id
+            || quote.series_id != order.quote.series_id
+            || quote.revision <= order.quote.revision
+        {
             return Err("草稿只能承接同一报价的较新修订。".into());
         }
         if quote.fields.currency != order.quote.fields.currency && !order.costs.is_empty() {

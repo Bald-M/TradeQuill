@@ -280,6 +280,106 @@ fn former_business_keys_stay_unique_and_required() {
 }
 
 #[test]
+fn inconsistent_quote_snapshots_cannot_create_order_links() {
+    use crate::storage::commerce::create_order;
+
+    for key in ["customerId", "seriesId", "quoteId"] {
+        let root = legacy_workspace(15);
+        let db = Connection::open(root.0.join(DATABASE)).unwrap();
+        db.execute_batch(
+            "DELETE FROM order_history; DELETE FROM order_quote_sources; DELETE FROM orders;",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE quote_versions SET data=json_set(data, ?1, 999999) WHERE quote_id=82",
+            [format!("$.{key}")],
+        )
+        .unwrap();
+        assert!(
+            create_order(root.0.clone(), 82, "2026-09-09".into()).is_err(),
+            "{key}"
+        );
+        for table in ["orders", "order_quote_sources", "order_history"] {
+            assert!(
+                !db.prepare(&format!("SELECT 1 FROM {table}"))
+                    .unwrap()
+                    .exists([])
+                    .unwrap(),
+                "{table}"
+            );
+        }
+        relations::check(&db, SCHEMA_VERSION).unwrap();
+    }
+}
+
+#[test]
+fn a_draft_cannot_adopt_another_customers_revision_in_the_same_series() {
+    use crate::storage::commerce::{update_order, OrderUpdate};
+
+    let root = legacy_workspace(15);
+    let db = Connection::open(root.0.join(DATABASE)).unwrap();
+    db.execute_batch(
+        "INSERT INTO customers(id,name) VALUES(12,'Other buyer');
+         INSERT INTO quote_records(id,customer_id,quoted_on,content,amount_minor,currency)
+         VALUES(85,12,'2026-09-09','QT-000081-R2',1575,'USD');
+         INSERT INTO quote_versions(quote_id,series_id,revision,request_key,data)
+         SELECT 85,81,2,'other',json_set(data,'$.quoteId',85,'$.customerId',12,'$.revision',2)
+         FROM quote_versions WHERE quote_id=82;",
+    )
+    .unwrap();
+    let update = OrderUpdate {
+        id: 83,
+        expected_version: 1,
+        ordered_on: "2026-09-09".into(),
+        delivery_on: None,
+        notes: String::new(),
+        source_quote_id: 85,
+        reason: "New revision".into(),
+    };
+    assert!(update_order(root.0.clone(), update).is_err());
+    assert!(!db
+        .prepare("SELECT 1 FROM order_quote_sources WHERE quote_id=85")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert!(db
+        .prepare("SELECT 1 FROM orders WHERE id=83 AND source_quote_id=82 AND version=1")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn inconsistent_order_snapshots_cannot_replace_the_source_or_append_history() {
+    use crate::storage::commerce::{transition_order, OrderTransition};
+
+    let root = legacy_workspace(18);
+    let db = Connection::open(root.0.join(DATABASE)).unwrap();
+    db.execute(
+        "UPDATE orders SET data=json_set(data, '$.sourceQuoteId', 999999) WHERE id=83",
+        [],
+    )
+    .unwrap();
+    let input = OrderTransition {
+        id: 83,
+        expected_version: 1,
+        status: "confirmed".into(),
+        reason: "Confirm".into(),
+    };
+    assert!(transition_order(root.0.clone(), input).is_err());
+    assert!(db
+        .prepare(
+            "SELECT 1 FROM orders WHERE id=83 AND version=1 AND status='draft'
+         AND source_quote_id=82 AND json_extract(data, '$.sourceQuoteId')=999999
+         AND (SELECT count(*) FROM order_history)=1",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap());
+    relations::check(&db, SCHEMA_VERSION).unwrap();
+}
+
+#[test]
 fn migrated_quotes_orders_and_lead_reviews_still_use_their_business_keys() {
     use crate::leads::evaluation::{list_reviews, save_review, Priority, ReviewInput};
     use crate::storage::commerce::{

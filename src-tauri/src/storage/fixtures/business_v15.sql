@@ -30,7 +30,7 @@ INSERT INTO order_quote_sources(quote_id,order_id) VALUES(82,83);
 INSERT INTO order_history(id,order_id,action,data) SELECT 84,id,'Draft',data FROM orders WHERE id=83;
 
 INSERT INTO knowledge_documents(id,title,product_id,tags_json,source,kind,status,visibility,current_version)
-VALUES(91,'Legacy manual',71,'[]','fixture','file','confirmed','private',2);
+VALUES(91,'Legacy manual',71,'[]','fixture','file','confirmed','internal',2);
 INSERT INTO knowledge_contents(id,fingerprint,file_bytes) VALUES(93,'sparse',X'6100FF62');
 INSERT INTO knowledge_versions(document_id,version,format,file_name,digest,content_id)
 VALUES(91,1,'txt','old.txt','digest',93),(91,2,'txt','new.txt','digest',93);

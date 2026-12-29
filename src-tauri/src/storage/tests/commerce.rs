@@ -272,6 +272,30 @@ fn catalog_validates_duplicates_archives_and_preserves_independent_suppliers() {
 }
 
 #[test]
+fn a_revision_cannot_follow_a_snapshot_into_another_series() {
+    let root = seeded();
+    let first = setup_quote(&root, "first");
+    let other = setup_quote(&root, "other");
+    let quote = get_quote_document(root.0.clone(), first).unwrap();
+    let db = open(root.0.clone()).unwrap();
+    db.execute(
+        "UPDATE quote_versions SET data=json_set(data,'$.seriesId',
+            (SELECT series_id FROM quote_versions WHERE quote_id=?1)) WHERE quote_id=?2",
+        params![other, first],
+    )
+    .unwrap();
+    let mut input = quotation(quote.fields.lines[0].product_id, "revision");
+    input.previous_quote_id = Some(first);
+    assert!(save_structured_quote(root.0.clone(), input).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM quote_versions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn quote_revisions_keep_snapshots_and_legacy_records_without_fabrication() {
     let root = seeded();
     let p = save_product(
@@ -903,15 +927,7 @@ fn catalog_schema_three_upgrades_with_shared_ids_knowledge_and_transaction_snaps
             .unwrap(),
         b"hello"
     );
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        0
-    );
+    check_current_relations(&connection).unwrap();
     assert_eq!(
         connection
             .query_row("SELECT count(*) FROM products", [], |r| r.get::<_, i64>(0))

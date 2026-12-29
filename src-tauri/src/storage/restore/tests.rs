@@ -1164,6 +1164,13 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
             .unwrap(),
         5
     );
+    source_db
+        .execute(
+            "INSERT INTO knowledge_import_previews(token,file_name,format,digest,file_bytes,pages_json)
+             VALUES('pending','preview.txt','txt','preview',X'616263','[]')",
+            [],
+        )
+        .unwrap();
     drop(source_db);
     let original = business_tables(source.path());
     assert!(!original.contains_key("knowledge_answers"));
@@ -1221,7 +1228,7 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
     // Compare every old field before checking the newly added tables. Schema 19
     // introduces id columns and sequences that are absent from the schema 5 archive.
     crate::storage::tests::schema_19::assert_preserved(
-        &source.path().join(DATABASE),
+        &snapshot.path().join(DATABASE),
         &staged.join(DATABASE),
     );
     let migrated = business_tables(&staged);
