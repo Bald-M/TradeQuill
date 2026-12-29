@@ -134,25 +134,50 @@ pub(crate) struct CalculationSource {
     calculated_at: String,
 }
 
+fn calculation_source(db: &rusqlite::Connection, id: &str) -> Result<CalculationSource, String> {
+    let c = params::get_calculation(db, id)?;
+    Ok(CalculationSource {
+        id: c.id,
+        kind: c.kind,
+        as_of: c.as_of,
+        param_refs: c.param_refs,
+        calculated_by: c.calculated_by,
+        calculated_at: c.calculated_at,
+    })
+}
+
 #[tauri::command]
-pub(crate) async fn get_ops_calculation(
+pub(crate) async fn get_ops_calculation_source(
     app: tauri::AppHandle,
     calculation_id: String,
 ) -> Result<CalculationSource, OpsError> {
     check_id(&calculation_id)?;
-    ops_task(app, move |conn| {
-        let c = params::get_calculation(conn, &calculation_id)?;
-        Ok(CalculationSource {
-            id: c.id,
-            kind: c.kind,
-            as_of: c.as_of,
-            param_refs: c.param_refs,
-            calculated_by: c.calculated_by,
-            calculated_at: c.calculated_at,
-        })
-    })
-    .await
-    .map_err(failure("OPS_CALCULATION_UNAVAILABLE"))
+    ops_task(app, move |conn| calculation_source(conn, &calculation_id))
+        .await
+        .map_err(failure("OPS_CALCULATION_UNAVAILABLE"))
+}
+
+// 物流费率库要对照原试算与重算的输入、明细和矩阵。其他计算只提供出处摘要。
+fn calculation_details(
+    db: &rusqlite::Connection,
+    id: &str,
+) -> Result<params::CalculationRecord, String> {
+    let record = params::get_calculation(db, id)?;
+    if record.kind != "cost.estimate" {
+        return Err("找不到该成本试算记录。".into());
+    }
+    Ok(record)
+}
+
+#[tauri::command]
+pub(crate) async fn get_ops_calculation(
+    app: tauri::AppHandle,
+    calculation_id: String,
+) -> Result<params::CalculationRecord, OpsError> {
+    check_id(&calculation_id)?;
+    ops_task(app, move |conn| calculation_details(conn, &calculation_id))
+        .await
+        .map_err(failure("OPS_CALCULATION_UNAVAILABLE"))
 }
 
 #[tauri::command]
@@ -304,6 +329,43 @@ mod tests {
     fn only_valid_record_identifiers_are_accepted() {
         assert!(check_id(&uuid::Uuid::now_v7().to_string()).is_ok());
         assert_eq!(check_id("invalid").unwrap_err().code, "OPS_INVALID_ID");
+    }
+
+    #[test]
+    fn rate_impact_can_read_cost_inputs_and_results_but_not_unrelated_calculations() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        amazon_ops::migrate(&tx).unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        tx.execute(
+            r#"INSERT INTO ops_calculations
+                (id, kind, input, as_of, param_refs, output, breakdown, updated_by, updated_at)
+               VALUES (?1, 'cost.estimate', '{"candidateId":"sample"}', '2026-12-29',
+                 '[{"version":3}]', '{"rows":[{"channel":"air"}]}', '[{"item":"头程"}]',
+                 'platform','2026-12-29T00:00:00Z')"#,
+            [&id],
+        )
+        .unwrap();
+        let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
+        assert_eq!(detail["input"]["candidateId"], "sample");
+        assert_eq!(detail["paramRefs"][0]["version"], 3);
+        assert_eq!(detail["output"]["rows"][0]["channel"], "air");
+        assert_eq!(detail["breakdown"][0]["item"], "头程");
+
+        let source = serde_json::json!(calculation_source(&tx, &id).unwrap());
+        assert_eq!(source["paramRefs"], detail["paramRefs"]);
+        assert_eq!(source["asOf"], "2026-12-29");
+        for field in ["input", "output", "breakdown", "taskId"] {
+            assert!(source.get(field).is_none(), "摘要不应包含 {field}");
+        }
+
+        tx.execute("UPDATE ops_calculations SET kind='selection.screen'", [])
+            .unwrap();
+        assert!(calculation_details(&tx, &id).is_err());
+        assert_eq!(
+            calculation_source(&tx, &id).unwrap().kind,
+            "selection.screen"
+        );
     }
 
     #[test]

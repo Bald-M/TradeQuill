@@ -16,6 +16,9 @@ import {
 } from "@/components/ui/unsaved-changes";
 import { Shortlist } from "./Shortlist";
 
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
 vi.mock("@/lib/amazon-ops", async (original) => ({
   ...(await original<typeof import("@/lib/amazon-ops")>()),
   listBoard: vi.fn(),
@@ -25,7 +28,6 @@ vi.mock("@/lib/amazon-ops", async (original) => ({
   revokeOverride: vi.fn(),
   decideP2: vi.fn(),
   getEvidence: vi.fn(),
-  getCalculation: vi.fn(),
 }));
 
 const task: BoardCard = {
@@ -266,6 +268,36 @@ it("refreshes the candidate count and available tasks without losing the current
   await user.click(refresh);
   expect(await screen.findByText(/还没有带候选产品的选品任务/)).toBeVisible();
   expect(screen.queryByText("B0TEST0001")).not.toBeInTheDocument();
+});
+
+it("reads only the calculation source and parameter versions for a computed metric", async () => {
+  const user = userEvent.setup();
+  const candidate = row();
+  candidate.metrics.price = {
+    ...candidate.metrics.price,
+    evidenceId: null,
+    calculationId: "calc1",
+  };
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view({ rows: [candidate] }));
+  invoke.mockResolvedValueOnce({
+    id: "calc1",
+    kind: "selection.screen",
+    asOf: "2026-12-14",
+    paramRefs: [param],
+    calculatedBy: "platform",
+    calculatedAt: "2026-12-14T08:00:00.000Z",
+  });
+  render(<Shortlist />);
+  await user.click(
+    await screen.findByRole("button", { name: /硅胶烘焙垫 售价 7\.99 USD/ }),
+  );
+  expect(
+    await screen.findByText(/平台计算（selection\.screen/),
+  ).toHaveTextContent("screen_rule/cpc_price_multiple 第 1 版");
+  expect(invoke).toHaveBeenCalledWith("get_ops_calculation_source", {
+    calculationId: "calc1",
+  });
 });
 
 it("shows cost columns as not calculated and opens the provenance of a number", async () => {

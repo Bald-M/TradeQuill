@@ -1631,6 +1631,7 @@ pub fn run() {
             amazon_ops_commands::list_ops_task_runs,
             amazon_ops_commands::list_ops_candidates,
             amazon_ops_commands::get_ops_evidence,
+            amazon_ops_commands::get_ops_calculation_source,
             amazon_ops_commands::get_ops_calculation,
             rate_commands::list_ops_rates,
             rate_commands::list_ops_rate_page,

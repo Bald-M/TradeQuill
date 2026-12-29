@@ -368,7 +368,7 @@ export interface Evidence {
   quotaUsed: number;
 }
 
-export interface CalculationRecord {
+export interface CalculationSource {
   id: string;
   kind: string;
   asOf: string;
@@ -431,8 +431,10 @@ export function getEvidence(evidenceId: string): Promise<Evidence> {
   return invoke<Evidence>("get_ops_evidence", { evidenceId });
 }
 
-export function getCalculation(
+export function getCalculationSource(
   calculationId: string,
-): Promise<CalculationRecord> {
-  return invoke<CalculationRecord>("get_ops_calculation", { calculationId });
+): Promise<CalculationSource> {
+  return invoke<CalculationSource>("get_ops_calculation_source", {
+    calculationId,
+  });
 }

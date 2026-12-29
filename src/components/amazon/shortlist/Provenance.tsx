@@ -4,10 +4,10 @@ import { Button } from "@/components/ui/button";
 import {
   actorLabel,
   errorText,
-  getCalculation,
+  getCalculationSource,
   getEvidence,
   type Evidence,
-  type CalculationRecord,
+  type CalculationSource,
   type LineView,
   type Metric,
   type P2Decision,
@@ -25,7 +25,7 @@ type Source =
   | { kind: "loading" }
   | { kind: "failed"; message: string }
   | { kind: "evidence"; evidence: Evidence }
-  | { kind: "calculation"; calculation: CalculationRecord };
+  | { kind: "calculation"; calculation: CalculationSource };
 
 export function Provenance({
   focus,
@@ -250,7 +250,7 @@ function SourceDetail({
       ? getEvidence(evidenceId).then(
           (evidence) => ({ kind: "evidence", evidence }) as Source,
         )
-      : getCalculation(calculationId!).then(
+      : getCalculationSource(calculationId!).then(
           (calculation) => ({ kind: "calculation", calculation }) as Source,
         );
     fetch

@@ -61,7 +61,7 @@ schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 
 
 ## 选品简化表（schema 18，#67）
 
-schema 18 在同一迁移事务中新增三张表。每张表都有 SQLite 自增主键 `local_id`、唯一业务编号 `id`、版本、更新人、更新时间和软删除标记。写入时在事务内校验关联并记审计。备份与恢复从版本 17 开始检查下列五处逻辑关联，旧库升级前的备份仍按原版本校验。
+schema 18 在同一迁移事务中新增三张表。每张表都有 SQLite 自增主键 `local_id`、唯一业务编号 `id`、版本、更新人、更新时间和软删除标记。写入时在事务内校验关联并记审计。备份与恢复从版本 18 开始检查下列五处逻辑关联，旧库升级前的备份仍按原版本校验。
 
 - `ops_candidate_checks` 关联候选产品，每个候选每项一行。`candidates_submit` 可提交带理由的完整六项，未提交的项显示缺失，重复提交相同内容不重写。
 - `ops_candidate_risks` 关联候选、同任务证据和可选的判定单。按标记日的 `screen_rule/risk_levels` 识别 P2，在同一事务生成 `selection.p2Review` 建议。风险后来变为 P2 时可在首次判定时建单。读取时同时核对任务、候选、风险代码、原始证据、处理人和最终判定归属。同一候选的其他代码失去分级时，保留已知风险的判定。
@@ -73,7 +73,7 @@ schema 18 在同一迁移事务中新增三张表。每张表都有 SQLite 自�
 
 - 由 `amazon-core` 按发货日生效的 `screen_rule`、`selection.costPlan` 和费率参数计算。生效区间含起始日、不含结束日。两季分别显示头程、FBA 配送费、月仓储费、关税、到岸成本、毛利率、ROI、压款和采购价上限。缺输入或费率时保留「未计算」和原因，报价过期单独标黄。美元与人民币换算沿用计算时的汇率版本。
 - 微小市场按计划发货日所在季节计算。负责人还需按 `US/<ASIN>` 确认 `selection.microPlan`，字段为十进制字符串 `netSalesUsd`、`adCostUsd`、`returnRate`、`lossPerReturnUsd`、`paybackDays` 和 `investmentCny`。并列显示工作流与盈亏平衡口径，缺少假设时保持待处理。
-- `get_ops_evidence(evidenceId)` 和 `get_ops_calculation(calculationId)` 只返回查验来源所需的字段。界面不接收原始响应和请求参数。照片只显示本地内嵌缩略图，采购链接只提供经校验的 1688 商品地址。
+- 简化表使用 `get_ops_evidence(evidenceId)` 和 `get_ops_calculation_source(calculationId)` 读取出处摘要，不接收原始响应、请求参数或整份试算。物流费率库的 `get_ops_calculation(calculationId)` 只允许读取 `cost.estimate` 的完整试算，供核对输入、引用参数、计算明细和结果矩阵。照片只显示本地内嵌缩略图，采购链接只提供经校验的 1688 商品地址。
 - 简化表读取的 `ops_metrics` 指标名（Agent 按此写入；`price` 和 `core_keyword_cpc` 的单位须为 `USD` 或留空，其他单位视为数据有误；界面显示写入时记录的单位）：`purchase_price`、`monthly_units`、`price`、`weight`、`length` / `width` / `height`、`top100_monthly_units`、`rank5_monthly_units`、`listing_top3_units` / `listing_top100_units`、`brand_top3_units` / `brand_top100_units`、`seller_top3_units` / `seller_top100_units`、`core_keyword_cpc`、`amazon_retail_top5`、`amazon_basics_in_head`（0/1）、`vc_in_head`。
 
 ### 人工操作

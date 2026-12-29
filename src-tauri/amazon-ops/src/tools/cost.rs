@@ -161,9 +161,14 @@ pub(crate) fn plan_for(
     let key = ParamKey::new("selection.costPlan", format!("US/{asin}"));
     let (config, reference) = snapshot.json(&key).map_err(|_| bad_plan())?;
     let plan: Plan = serde_json::from_value(config.clone()).map_err(|_| bad_plan())?;
+    // 简化表只试算所选渠道，须在缩小范围前校验整份方案，和多渠道重算保持一致。
+    let mut seen = std::collections::BTreeSet::new();
     if plan.channels.is_empty()
         || plan.channels.len() > 16
-        || plan.channels.iter().any(|k| !text_ok(k, 128))
+        || plan
+            .channels
+            .iter()
+            .any(|k| !text_ok(k, 128) || !seen.insert(k))
     {
         return Err(bad_plan());
     }
