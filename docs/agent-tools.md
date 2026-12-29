@@ -24,7 +24,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 | 工具                    | 其他参数和行为                                                                                                                              |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `candidates_submit`     | `items` 中每项为 `asin` 和 `evidenceId`。初筛时一次提交 1–50 项。整批校验，任何一项失败都不写入。                                           |
+| `candidates_submit`     | `items` 中每项必填 `asin` 和 `evidenceId`，可附 `checks` 和 `risks`。初筛时一次提交 1–50 项。整批校验，任何一项失败都不写入。                                           |
 | `price_1688_submit`     | 初筛或待补价时提交 `candidateId`、商品 `evidenceId`、`url`、`priceCny`、`moq`，可选 `tiers`。平台新建采购摘录证据和采购价指标，不访问链接。 |
 | `report_section_submit` | 报告阶段提交 `candidateId`、`section`、`analysis`、`evidenceIds`。产品段还需要 `checks`，成本段需要 `calculationIds`。                      |
 | `task_progress`         | 省略 `to` 时续租，指定时只接受说明书中的下一阶段。返回更新后的说明书与到期时间。进入待评审时结束运行。                                      |
@@ -36,7 +36,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 1. `task_claim` 从待领取进入 `screening`。通过 `rules_get` 查筛选标准，查缓存后按证据编号提交候选。平台从证据提取数值。仅任务指定的 Agent 编号或可唯一识别的名称能接手已指派任务。
 2. 需要补价时进入 `pricing`，所有候选已有采购价时也可直接进入 `shortlisted`。采购页链接采用 `https://detail.1688.com/offer/123.html` 形式。`priceCny` 是起订量对应的正十进制文本，`moq` 是正整数。`tiers` 最多 20 项，每项包含 `minQuantity` 和 `priceCny`，件数从起订量以上依次递增。
-3. 在 `shortlisted` 核对指标、规则和试算，进入 `reporting`。缺候选、缺采购价或有待处理的 P2 风险时，工具会阻止相应的推进。
+3. 在 `shortlisted` 核对指标、规则和试算，进入 `reporting`。未判定和待补资料的 P2 都会阻止进入报告。未放行的 P0/P1、P2 判为排除的候选不能写入报告。所有候选都被排除时也不能推进。
 4. 为每个候选提交 `product`、`cost`、`competition`、`lifecycle`、`ip`、`reviews` 六段草稿。每段附 1–20 条关联证据，最多引用 20 份本候选的有效试算。成本段必须引用至少一份，其他段可选。正文和理由只写分析，数值由平台根据引用提供。产品段的 `checks` 按 `rules_get` 模板填写，每项为 `{"passed":true,"reason":"…"}`。
 5. 交到 `reviewing` 前，平台重新检查每个候选本轮最新的六段和依据。重跑后旧稿保留，不能用来补齐新一轮。判断留、砍、待定和执行后续业务操作由人负责。
 
@@ -86,5 +86,11 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 - `metrics_summary` 按 `metrics` 中的指标名查询，例如 `{"scope":{"category":"100:200:300"},"metric":"price"}`。单次汇总上限 2000 条，拒绝混合单位。计数与均值覆盖完整范围，分布和排名分页，等值并列。无数据时计数为零、均值为 `null`。每个排名项包含指标及关联的证据或计算出处。
 - `cost_estimate` 使用商品克重、三边厘米数、美元售价和人民币采购价。`shipOn` 是 `YYYY-MM-DD` 格式的计划发货日。负责人以 `US/<ASIN>` 为键在 `selection.costPlan` 中确认渠道、类目、包装、装箱、卖家和销售假设。参见[合成参数示例](../src-tauri/amazon-ops/src/tests/fixtures/agent_cost.json)，其中费率和假设仅供测试。
 - 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。成本段未附试算编号，或引用的试算没有可用结果时，提交和交审都会返回 `calculation_missing`。试算不存在、归属不符或输入证据失效时返回 `evidence_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
+
+## 向选品简化表提供资料
+
+- `candidates_submit` 的每个候选可附 `checks`。提交时须一次给齐 `essential`、`lowPrice`、`niche`、`lightSmall`、`singleFunction`、`imagination` 六个键，每项为 `{"passed":true,"reason":"可解决日常烘焙需求"}`。`risks` 可附最多 32 条 `{"code":"liquid_paste_powder","note":"样品含液体"}` 形式的风险标记，代码取当前 `screen_rule/risk_levels`，同一候选不能重复代码。理由和说明为 1–300 字且不含数字。相同标记重试不重复生成判定单，冲突时返回 `risk_conflict`。
+- 原始商品证据可含 `titleZh`、`titleEn`、`category`、`notes` 和内嵌的 PNG、JPEG 或 WebP 缩略图 `image`。简化表只显示匹配任务和 ASIN 的商品资料。采购链接来自 `price_1688_submit`，仅供复制。
+- 试算读取已确认的方案和生效参数。临时换渠道、改日销量不会修改方案，也不会生成报告所需的 `calculationId`。微小市场假设和风险判定见[运营本机存储](amazon-ops-storage.md#选品简化表schema-1767)。
 
 实现范围和客户端验证见 [#64 验收记录](validation/issue64.md)。
