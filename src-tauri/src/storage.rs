@@ -21,7 +21,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 18;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -527,6 +527,12 @@ fn initialize_database(
         if version == 17 {
             amazon_ops::migrate_shortlist(&transaction)?;
             transaction.pragma_update(None, "user_version", 18)?;
+            version = 18;
+        }
+        if version == 18 {
+            transaction.execute_batch(include_str!("storage/schema_19.sql"))?;
+            relations::check(&transaction, 19)?;
+            transaction.pragma_update(None, "user_version", 19)?;
         }
         transaction.commit()?;
         Ok(WorkspaceStatus {
@@ -552,7 +558,9 @@ fn initialize_database(
 fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
+    // Some SQLite builds enable foreign keys by default. DROP TABLE must not
+    // cascade while rebuilding legacy tables, and this pragma is a no-op in a transaction.
+    connection.pragma_update(None, "foreign_keys", "OFF")?;
     Ok(connection)
 }
 
