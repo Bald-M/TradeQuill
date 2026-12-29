@@ -91,7 +91,7 @@ pub(in crate::storage) fn legacy_schema_five_data() -> tempfile::TempDir {
 
 pub(in crate::storage) fn synthetic_data() -> tempfile::TempDir {
     let root = legacy_schema_four_data();
-    super::super::initialize_database(root.path()).unwrap();
+    super::super::initialize_database(root.path(), DatabaseLocation::Staging).unwrap();
     use crate::storage::commerce::*;
     let product = Product {
         code: "SYN-01".into(),
@@ -643,6 +643,123 @@ fn verifies_and_migrates_schema_two_through_five_only_in_a_private_copy() {
 }
 
 #[test]
+fn rotation_orders_mixed_safety_prefixes_by_time_and_numeric_suffix_on_mtime_ties() {
+    let root = tempfile::tempdir().unwrap();
+    let names = [
+        "恢复前-20261201-120000.tqbackup",
+        "恢复前-20261201-120000-2.tqbackup",
+        "升级前-20261201-120001.tqbackup",
+        "恢复前-20261201-120002.tqbackup",
+    ];
+    let modified = std::time::SystemTime::now();
+    for name in names {
+        File::create(root.path().join(name))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    prune_safety_backups(root.path(), &root.path().join(names[3]));
+    assert!(!root.path().join(names[0]).exists());
+    for name in &names[1..] {
+        assert!(root.path().join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn missing_relation_table_has_a_safe_error() {
+    let root = tempfile::tempdir().unwrap();
+    super::super::initialize(root.path().into()).unwrap();
+    let db = configured_connection(&root.path().join(DATABASE)).unwrap();
+    db.execute_batch("DROP TABLE ops_task_runs").unwrap();
+    let error = check_clean(&db, SCHEMA_VERSION).unwrap_err().to_string();
+    assert!(
+        error.contains("关联") && !error.contains("ops_task_runs"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ops_orphan_without_a_physical_constraint_blocks_backup_import_and_replacement() {
+    use crate::storage::{initialize, restore, tests::gate_serial};
+    let _serial = gate_serial();
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    initialize(source.path().into()).unwrap();
+    initialize(target.path().into()).unwrap();
+    let original = fs::read(target.path().join(DATABASE)).unwrap();
+    let forge_orphan = |directory: &Path| {
+        // 模拟移除物理外键后的表，确保旧的 foreign_key_check 不能替代逻辑检查。
+        let db = configured_connection(&directory.join(DATABASE)).unwrap();
+        db.execute_batch(
+            "ALTER TABLE ops_task_runs RENAME TO old_runs;
+             CREATE TABLE ops_task_runs AS SELECT * FROM old_runs;
+             DROP TABLE old_runs;
+             INSERT INTO ops_task_runs(id,task_id,runner,started_at,outcome,updated_by,updated_at)
+             VALUES('run','missing','fixture','t','running','fixture','t');",
+        )
+        .unwrap();
+    };
+    let invalid = "数据库存在无效的关联记录。";
+    let source_file = source.path().join(DATABASE);
+    let error = restore::import_with(target.path().into(), &source_file, &|step| {
+        if step == restore::Step::MovedIn {
+            forge_orphan(target.path());
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        error.contains(invalid) && error.contains("已保留原有数据"),
+        "{error}"
+    );
+    assert_eq!(fs::read(target.path().join(DATABASE)).unwrap(), original);
+
+    forge_orphan(source.path());
+    let archive = output.path().join("invalid.tqbackup");
+    assert_eq!(create_backup(source.path(), &archive).unwrap_err(), invalid);
+    assert!(!archive.exists());
+    database_archive(
+        &archive,
+        &fs::read(&source_file).unwrap(),
+        SCHEMA_VERSION,
+        Counts {
+            customers: 0,
+            orders: 0,
+            knowledge_documents: 0,
+        },
+        |_| {},
+    );
+    assert_eq!(verify_backup(target.path(), &archive).unwrap_err(), invalid);
+    let error = restore::import_database(target.path().into(), &source_file).unwrap_err();
+    assert!(error.contains(invalid), "{error}");
+    assert_eq!(fs::read(target.path().join(DATABASE)).unwrap(), original);
+}
+
+#[test]
+fn legacy_page_must_match_both_document_and_version_before_migration() {
+    let source = legacy_schema_four_data();
+    let db = configured_connection(&source.path().join(DATABASE)).unwrap();
+    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    // Both values exist independently, but version 2 belongs only to the first document.
+    db.execute_batch(
+        "INSERT INTO knowledge_documents(id,title,tags_json,source,kind,status,visibility,current_version)
+         VALUES(2,'Other','[]','test','file','confirmed','private',1);
+         INSERT INTO knowledge_versions(document_id,version,format,file_name,digest,file_bytes)
+         VALUES(2,1,'txt','test.txt','fixture',X'41');
+         UPDATE knowledge_pages SET document_id=2 WHERE version=2;",
+    ).unwrap();
+    drop(db);
+    let target = tempfile::tempdir().unwrap();
+    let _serial = crate::storage::tests::gate_serial();
+    let error =
+        crate::storage::import_database(target.path().into(), &source.path().join(DATABASE))
+            .unwrap_err();
+    assert!(error.contains("数据库存在无效的关联记录。"), "{error}");
+    assert!(!target.path().join(SAFETY_BACKUPS).exists());
+}
+
+#[test]
 fn refuses_database_and_manifest_failures_without_changing_current_data() {
     let _serial = crate::storage::tests::gate_serial();
     let target = synthetic_data();
@@ -666,7 +783,7 @@ fn refuses_database_and_manifest_failures_without_changing_current_data() {
     ] {
         let source = tempfile::tempdir().unwrap();
         if case != "migration" {
-            super::super::initialize_database(source.path()).unwrap();
+            super::super::initialize_database(source.path(), DatabaseLocation::Staging).unwrap();
         }
         let db = Connection::open(source.path().join(DATABASE)).unwrap();
         // Deliberately forge an invalid source; production connections always enforce relations.
@@ -730,6 +847,9 @@ fn refuses_database_and_manifest_failures_without_changing_current_data() {
         );
         let archive_bytes = fs::read(&archive).unwrap();
         let error = verify_backup(target.path(), &archive).expect_err(case);
+        if case == "foreign-key" {
+            assert_eq!(error, "数据库存在无效的关联记录。");
+        }
         if case.starts_with("future-") {
             assert!(error.contains("升级应用"), "{case}: {error}");
         }

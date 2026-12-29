@@ -254,11 +254,17 @@ pub fn rename_session(connection: &Connection, id: i64, title: &str) -> Result<S
 }
 
 /// Deleting a session removes its messages with it.
-pub fn delete_session(connection: &Connection, id: i64) -> Result<(), String> {
-    connection
+pub fn delete_session(connection: &mut Connection, id: i64) -> Result<(), String> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    transaction
+        .execute("DELETE FROM chat_messages WHERE session_id = ?1", [id])
+        .map_err(db_error)?;
+    transaction
         .execute("DELETE FROM chat_sessions WHERE id = ?1", [id])
         .map_err(db_error)?;
-    Ok(())
+    transaction.commit().map_err(db_error)
 }
 
 /// Changes the model used for later messages; earlier messages keep their own record.

@@ -1,7 +1,10 @@
 //! `.tqbackup` snapshots, portable archive validation and private restore staging.
-//! Normal backups and pre-replacement safety backups share one format and writer.
+//! Manual, pre-replacement and pre-upgrade backups share one format and writer.
 
-use super::{configured_connection, unique_id, StagingDir, ATTACHMENTS, DATABASE, SCHEMA_VERSION};
+use super::{
+    configured_connection, unique_id, DatabaseLocation, StagingDir, ATTACHMENTS, DATABASE,
+    SCHEMA_VERSION,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +23,8 @@ pub(super) mod tests;
 
 pub(super) const BACKUP_STAGING: &str = ".backup-staging";
 pub(super) const SAFETY_BACKUPS: &str = "safety-backups";
-const SAFETY_PREFIX: &str = "恢复前-";
+const RESTORE_PREFIX: &str = "恢复前-";
+const UPGRADE_PREFIX: &str = "升级前-";
 const SAFETY_KEEP: usize = 3;
 const FORMAT: &str = "tradequill-backup";
 const FORMAT_VERSION: u32 = 1;
@@ -164,7 +168,6 @@ fn owned_directory(directory: &Path) -> AnyResult<()> {
 fn validate_database(staging: &Path, manifest: &Manifest) -> AnyResult<()> {
     let database =
         Connection::open_with_flags(staging.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    check_clean(&database)?;
     let version: i64 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err("备份由更新版本的 TradeQuill 创建，请升级应用后再恢复。".into());
@@ -172,6 +175,7 @@ fn validate_database(staging: &Path, manifest: &Manifest) -> AnyResult<()> {
     if version <= 0 || version != manifest.schema_version {
         return Err("备份数据库版本与清单不一致或无效。".into());
     }
+    check_clean(&database, version)?;
     let product: String = database.query_row(
         "SELECT value FROM app_metadata WHERE key='product'",
         [],
@@ -180,6 +184,19 @@ fn validate_database(staging: &Path, manifest: &Manifest) -> AnyResult<()> {
     if product != "TradeQuill" {
         return Err("不是 TradeQuill 备份数据库。".into());
     }
+    if counts(&database, version)? != manifest.counts {
+        return Err("备份记录数量与清单不一致。".into());
+    }
+    drop(database);
+    super::initialize_database(staging, DatabaseLocation::Staging)?;
+    check_clean(
+        &configured_connection(&staging.join(DATABASE))?,
+        SCHEMA_VERSION,
+    )?;
+    Ok(())
+}
+
+fn counts(database: &Connection, version: i64) -> rusqlite::Result<Counts> {
     let count = |table: &str, introduced: i64| -> rusqlite::Result<i64> {
         if version < introduced {
             return Ok(0);
@@ -188,31 +205,57 @@ fn validate_database(staging: &Path, manifest: &Manifest) -> AnyResult<()> {
             row.get(0)
         })
     };
-    let actual = Counts {
+    Ok(Counts {
         customers: count("customers", 2)?,
         orders: count("orders", 4)?,
         knowledge_documents: count("knowledge_documents", 3)?,
-    };
-    if actual != manifest.counts {
-        return Err("备份记录数量与清单不一致。".into());
-    }
-    drop(database);
-    super::initialize_database(staging)?;
-    check_clean(&configured_connection(&staging.join(DATABASE))?)?;
-    Ok(())
+    })
 }
 
-/// Writes and verifies `safety-backups/恢复前-<time>.tqbackup` for the current data, then keeps
-/// only the newest three. The caller must hold the exclusive data gate.
+/// Before replacement, the caller holds the exclusive data gate.
 pub(super) fn write_safety_backup(data_dir: &Path) -> Result<PathBuf, String> {
-    let staging = snapshot_directory(data_dir).map_err(|error| error.to_string())?;
-    let manifest = snapshot(data_dir, &staging.0).map_err(|error| error.to_string())?;
+    let target = write_safety_archive(data_dir, RESTORE_PREFIX)?;
+    prune_safety_backups(&data_dir.join(SAFETY_BACKUPS), &target);
+    Ok(target)
+}
+
+/// Before migration, the caller holds the workspace's IMMEDIATE transaction.
+pub(super) fn write_upgrade_backup(data_dir: &Path) -> Result<PathBuf, String> {
+    write_safety_archive(data_dir, UPGRADE_PREFIX)
+}
+
+/// A snapshot of a database that cannot migrate would also fail restore validation.
+/// Do not let repeated failures rotate out known-good archives. Only discard this
+/// attempt's snapshot after confirming that the original database is intact.
+pub(super) fn finish_upgrade_backup(
+    data_dir: &Path,
+    archive: &Path,
+    previous_version: i64,
+    committed: bool,
+) {
+    if !committed && confirmed_rollback(data_dir, previous_version) {
+        let _ = fs::remove_file(archive);
+    } else {
+        prune_safety_backups(&data_dir.join(SAFETY_BACKUPS), archive);
+    }
+}
+
+fn confirmed_rollback(data_dir: &Path, previous_version: i64) -> bool {
+    let Ok(db) =
+        Connection::open_with_flags(data_dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
+    matches!(version, Ok(v) if v == previous_version) && check_clean(&db, previous_version).is_ok()
+}
+
+fn write_safety_archive(data_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
     let directory = data_dir.join(SAFETY_BACKUPS);
     owned_directory(&directory).map_err(|error| error.to_string())?;
-    let stem = format!(
-        "{SAFETY_PREFIX}{}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
-    );
+    let staging = snapshot_directory(data_dir).map_err(|error| error.to_string())?;
+    let manifest = snapshot(data_dir, &staging.0).map_err(|error| error.to_string())?;
+    let stem = format!("{prefix}{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     let mut target = directory.join(format!("{stem}.tqbackup"));
     let mut suffix = 2;
     while target.exists() {
@@ -220,7 +263,6 @@ pub(super) fn write_safety_backup(data_dir: &Path) -> Result<PathBuf, String> {
         suffix += 1;
     }
     write_archive(&staging.0, &manifest, &target)?;
-    prune_safety_backups(&directory);
     Ok(target)
 }
 
@@ -245,25 +287,18 @@ fn snapshot(data_dir: &Path, staging: &Path) -> AnyResult<Manifest> {
     drop(live);
 
     let database = configured_connection(&copy)?;
-    database.execute_batch("DELETE FROM knowledge_import_previews; VACUUM;")?;
-    check_clean(&database)?;
     let schema_version: i64 =
         database.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if schema_version >= 3 {
+        database.execute_batch("DELETE FROM knowledge_import_previews; VACUUM;")?;
+    }
+    check_clean(&database, schema_version)?;
     let product: String = database.query_row(
         "SELECT value FROM app_metadata WHERE key = 'product'",
         [],
         |row| row.get(0),
     )?;
-    let count = |table: &str| -> rusqlite::Result<i64> {
-        database.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-    };
-    let counts = Counts {
-        customers: count("customers")?,
-        orders: count("orders")?,
-        knowledge_documents: count("knowledge_documents")?,
-    };
+    let counts = counts(&database, schema_version)?;
     drop(database);
 
     let mut paths = vec![format!("data/{DATABASE}")];
@@ -300,20 +335,12 @@ fn snapshot(data_dir: &Path, staging: &Path) -> AnyResult<Manifest> {
     })
 }
 
-pub(super) fn check_clean(database: &Connection) -> AnyResult<()> {
+pub(super) fn check_clean(database: &Connection, version: i64) -> AnyResult<()> {
     let integrity: String = database.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" {
         return Err("数据库完整性检查未通过。".into());
     }
-    let violations = database
-        .prepare("PRAGMA foreign_key_check")?
-        .query([])?
-        .next()?
-        .is_some();
-    if violations {
-        return Err("数据库存在无效的关联记录。".into());
-    }
-    Ok(())
+    super::relations::check(database, version)
 }
 
 /// Copies regular files only; links and special files abort instead of being followed.
@@ -632,25 +659,35 @@ fn valid_file_path(path: &str) -> AnyResult<()> {
 }
 
 /// Keeps the newest safety backups; failures here never undo the backup that was just written.
-fn prune_safety_backups(directory: &Path) {
+fn prune_safety_backups(directory: &Path, newest: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     let mut backups: Vec<_> = entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with(SAFETY_PREFIX) && name.ends_with(".tqbackup")
-        })
-        .map(|entry| {
-            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
-            // Same-second names get a "-2" suffix, so longer names are newer on a timestamp tie.
+        .filter_map(|entry| {
+            if entry.path() == newest || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
             let name = entry.file_name();
-            (modified, name.len(), name, entry.path())
+            let stem = name.to_str()?.strip_suffix(".tqbackup")?;
+            let stamp = stem
+                .strip_prefix(RESTORE_PREFIX)
+                .or_else(|| stem.strip_prefix(UPGRADE_PREFIX))?;
+            // Compare the timestamp without the purpose prefix, then the same-second suffix.
+            let time =
+                chrono::NaiveDateTime::parse_from_str(stamp.get(..15)?, "%Y%m%d-%H%M%S").ok()?;
+            let sequence: u32 = match stamp.get(15..)? {
+                "" => 1,
+                rest => rest.strip_prefix('-')?.parse().ok()?,
+            };
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            Some((modified, time, sequence, entry.path()))
         })
         .collect();
     backups.sort_by(|left, right| right.cmp(left));
-    for (_, _, _, path) in backups.into_iter().skip(SAFETY_KEEP) {
+    // Always preserve the archive just written, even on coarse or skewed file timestamps.
+    for (_, _, _, path) in backups.into_iter().skip(SAFETY_KEEP - 1) {
         let _ = fs::remove_file(path);
     }
 }
