@@ -1,10 +1,7 @@
 //! 简化表只做试算，不因浏览、改日期或刷新而追加计算记录。
 //! 只允许覆盖已确认方案中的渠道与日销，商品数值取自同一任务的有效证据。
 use super::{d, lines, LineView, Metric, RuleCell, Rules};
-use crate::tools::{
-    cost::{money, plan_for, COST_METRICS},
-    text_ok,
-};
+use crate::tools::cost::{money, plan_for, valid_channel, COST_METRICS};
 use amazon_core::{
     convert_money,
     cost::{cost_matrix, Cost, Season},
@@ -24,11 +21,7 @@ pub struct Options {
 
 impl Options {
     pub(super) fn validate(&self) -> Result<Selection<'_>, String> {
-        if self
-            .channel
-            .as_deref()
-            .is_some_and(|s| !text_ok(s, 128) || s.trim() != s)
-        {
+        if self.channel.as_deref().is_some_and(|s| !valid_channel(s)) {
             return Err("请选择有效的头程渠道。".into());
         }
         let daily_sales = self

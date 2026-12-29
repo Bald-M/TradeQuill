@@ -719,7 +719,7 @@ fn latest_by_id(
 
 // ---------- 读取与门槛判断 ----------
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParamRefView {
     pub id: String,

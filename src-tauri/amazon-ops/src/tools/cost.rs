@@ -154,6 +154,10 @@ pub(crate) const COST_METRICS: [(&str, &str, &str); 6] = [
     ("purchase_price", "CNY", "1688"),
 ];
 
+pub(crate) fn valid_channel(key: &str) -> bool {
+    text_ok(key, 128) && key.trim() == key
+}
+
 pub(crate) fn plan_for(
     snapshot: &ParamSnapshot,
     asin: &str,
@@ -168,7 +172,7 @@ pub(crate) fn plan_for(
         || plan
             .channels
             .iter()
-            .any(|k| !text_ok(k, 128) || !seen.insert(k))
+            .any(|k| !valid_channel(k) || !seen.insert(k))
     {
         return Err(bad_plan());
     }

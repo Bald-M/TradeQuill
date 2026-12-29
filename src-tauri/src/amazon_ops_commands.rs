@@ -129,7 +129,7 @@ pub(crate) struct CalculationSource {
     id: String,
     kind: String,
     as_of: String,
-    param_refs: serde_json::Value,
+    param_refs: Vec<shortlist::ParamRefView>,
     calculated_by: String,
     calculated_at: String,
 }
@@ -140,7 +140,8 @@ fn calculation_source(db: &rusqlite::Connection, id: &str) -> Result<Calculation
         id: c.id,
         kind: c.kind,
         as_of: c.as_of,
-        param_refs: c.param_refs,
+        param_refs: serde_json::from_value(c.param_refs)
+            .map_err(|_| "计算记录的参数引用格式无效，请核对来源后重试。".to_string())?,
         calculated_by: c.calculated_by,
         calculated_at: c.calculated_at,
     })
@@ -341,7 +342,9 @@ mod tests {
             r#"INSERT INTO ops_calculations
                 (id, kind, input, as_of, param_refs, output, breakdown, updated_by, updated_at)
                VALUES (?1, 'cost.estimate', '{"candidateId":"sample"}', '2026-12-29',
-                 '[{"version":3}]', '{"rows":[{"channel":"air"}]}', '[{"item":"头程"}]',
+                 '[{"id":"p1","table":"freight_quote","key":"air/peak","version":3,
+                    "effectiveFrom":"2026-01-01","effectiveTo":null,"extra":"internal"}]',
+                 '{"rows":[{"channel":"air"}]}', '[{"item":"头程"}]',
                  'platform','2026-12-29T00:00:00Z')"#,
             [&id],
         )
@@ -353,7 +356,13 @@ mod tests {
         assert_eq!(detail["breakdown"][0]["item"], "头程");
 
         let source = serde_json::json!(calculation_source(&tx, &id).unwrap());
-        assert_eq!(source["paramRefs"], detail["paramRefs"]);
+        assert_eq!(
+            source["paramRefs"],
+            serde_json::json!([{
+                "id":"p1", "table":"freight_quote", "key":"air/peak", "version":3,
+                "effectiveFrom":"2026-01-01", "effectiveTo":null
+            }])
+        );
         assert_eq!(source["asOf"], "2026-12-29");
         for field in ["input", "output", "breakdown", "taskId"] {
             assert!(source.get(field).is_none(), "摘要不应包含 {field}");
@@ -366,6 +375,11 @@ mod tests {
             calculation_source(&tx, &id).unwrap().kind,
             "selection.screen"
         );
+        for malformed in ["{}", "[null]", r#"[{"version":3}]"#] {
+            tx.execute("UPDATE ops_calculations SET param_refs=?1", [malformed])
+                .unwrap();
+            assert!(calculation_source(&tx, &id).is_err());
+        }
     }
 
     #[test]

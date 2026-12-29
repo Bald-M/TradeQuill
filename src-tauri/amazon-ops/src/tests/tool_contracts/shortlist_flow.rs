@@ -65,26 +65,28 @@ fn shortlist_uses_the_same_cost_plan_and_both_seasonal_rates_without_writing_on_
 }
 
 #[test]
-fn duplicated_channels_cannot_be_hidden_by_previewing_only_the_first_one() {
+fn invalid_channels_cannot_be_hidden_by_previewing_only_the_first_one() {
     let (mut db, task, candidate) = ready();
-    db.execute(
-        "UPDATE ops_params SET value=json_set(value,'$.channels',json_array('air','air'))
-         WHERE table_name='selection.costPlan' AND param_key='US/B0TEST0001'",
-        [],
-    )
-    .unwrap();
+    for second in ["air", " sea", "sea "] {
+        db.execute(
+            "UPDATE ops_params SET value=json_set(value,'$.channels',json_array('air',?1))
+             WHERE table_name='selection.costPlan' AND param_key='US/B0TEST0001'",
+            [second],
+        )
+        .unwrap();
 
-    let view = read(&db, &task, "2026-05-01");
-    assert_eq!(view["channels"], json!([]));
-    for season in ["offPeak", "peak"] {
-        assert_eq!(view["rows"][0]["cost"][season]["status"], "unavailable");
+        let view = read(&db, &task, "2026-05-01");
+        assert_eq!(view["channels"], json!([]));
+        for season in ["offPeak", "peak"] {
+            assert_eq!(view["rows"][0]["cost"][season]["status"], "unavailable");
+        }
+        reject(
+            &mut db,
+            "cost_estimate",
+            json!({"candidateId":candidate, "shipOn":"2026-05-01"}),
+            "cost_plan_unavailable",
+        );
     }
-    reject(
-        &mut db,
-        "cost_estimate",
-        json!({"candidateId":candidate, "shipOn":"2026-05-01"}),
-        "cost_plan_unavailable",
-    );
 }
 
 #[test]
