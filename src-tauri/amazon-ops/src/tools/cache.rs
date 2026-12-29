@@ -75,7 +75,7 @@ fn lifetime(tx: &Transaction<'_>) -> Result<(Duration, Value)> {
     ))
 }
 
-pub(super) fn verified(tx: &Transaction<'_>, task_id: &str, id: &str) -> Result<Evidence> {
+pub(crate) fn verified(tx: &rusqlite::Connection, task_id: &str, id: &str) -> Result<Evidence> {
     let row = evidence::get(tx, id).map_err(|_| evidence_missing())?;
     if row.task_id.as_deref() != Some(task_id)
         || super::contains_credential(&row.response)

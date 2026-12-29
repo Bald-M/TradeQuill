@@ -1,6 +1,6 @@
 # 亚马逊运营本机存储
 
-需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
+需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库和简化表通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
@@ -26,7 +26,7 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
 - 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
 - 运营表不引用客户、询盘、报价、样品、订单等个人业务表。
-- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、导入核对物流报价、预览影响与重算；证据、指标、计算记录、用量和审计只由 Rust 端写入。
+- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算。证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
 ## 选品任务看板（schema 16，#66）
 
@@ -39,7 +39,7 @@ schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 
 - [本机选品工具](agent-tools.md)在同一事务中校验运行记录、权限与任务状态，推进到待评审或报告异常。领取返回运行记录编号，`ops_task_runs.updated_at` 记录续租时间。暂停、改派、重跑等操作会结束旧租约。留、砍、待定等评审结论由人决定。
 - #64 复用现有表，未增加迁移。每次缓存命中会写入 `ops_usage` 并关联原证据。采购摘录保留在 `ops_evidence`，成本试算及当时的指标和参数版本保留在 `ops_calculations`。报告各段以 `selection.reportSection` 建议保存，按进入报告阶段时的任务版本区分轮次。
 - 新建任务一律进入待领取，选品任务的标题由平台按「来源：值」生成。选品任务的 `input` 为 `{ "source": "category" | "keyword" | "asin", "value": "…" }`，ASIN 须为 10 位字母或数字并转为大写。
-- 看板卡片的「P2 待判定」统计该任务下 `kind = 'selection.p2Review'` 且未处理的建议，由 #60 / #67 写入。
+- 看板卡片和报告工具按当天生效的风险分级检查。未判定、待补资料、无法确定级别的风险和未关联到风险的旧待判定单都会阻止进入报告。查看其他计划发货日的试算不会改变当天的检查依据。
 - 新建前的次数预估读参数表 `selection.quotaEstimate`，键为 `category` / `keyword` / `asin`，取当天已生效的版本；缺失、过期或冲突时不估算并显示原因。参数由负责人维护，平台不内置默认值。
 - 每次状态或挂起变化都在同一事务里写审计，记录前后内容。团队实时推送、谁在看哪一条由 #71 实现；本单只在操作后和点「刷新」时重新读取本机数据。
 
@@ -59,6 +59,30 @@ schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 
 
 `list_ops_rates` 返回本机日期、权限、期限、导入模板、旧版参数及总量和状态计数。不超过 30 条时同时返回当前记录。较大库通过 `list_ops_rate_page` 按分区或同键历史查询，`page` 从 1 开始，每页固定 30 条，返回 `entries`、`total`、`page`、`pageSize`。附件内容另按原件编号读取，列表不传文件字节。
 
+## 选品简化表（schema 18，#67）
+
+schema 18 在同一迁移事务中新增三张表。每张表都有 SQLite 自增主键 `local_id`、唯一业务编号 `id`、版本、更新人、更新时间和软删除标记。写入时在事务内校验关联并记审计。备份与恢复从版本 18 开始检查下列五处逻辑关联，旧库升级前的备份仍按原版本校验。
+
+- `ops_candidate_checks` 关联候选产品，每个候选每项一行。`candidates_submit` 可提交带理由的完整六项，未提交的项显示缺失，重复提交相同内容不重写。
+- `ops_candidate_risks` 关联候选、同任务证据和可选的判定单。按标记日的 `screen_rule/risk_levels` 识别 P2，在同一事务生成 `selection.p2Review` 建议。风险后来变为 P2 时可在首次判定时建单。读取时同时核对任务、候选、风险代码、原始证据、处理人和最终判定归属。同一候选的其他代码失去分级时，保留已知风险的判定。
+- `ops_rule_overrides` 关联候选。只能放行当前需人工判断或排除的门槛，每条门槛最多一条有效记录。写入时重新核对 `reviewKey`，保存依据、理由与操作人。一般门槛按发货日期、指标版本、明细和规则版本识别变动。风险放行只覆盖当时的 P0/P1 集合、分级及版本，P0 另需负责人勾选确认，P1 只允许经人工确认不带电且认证要求低的配件。两项条件分别写入放行记录和审计。#71 之前是本机用户声明，尚无团队身份校验。依据变化后显示失效，须先撤销再重新判断。撤销保留审计。
+
+### 试算与来源
+
+`get_ops_shortlist(taskId, asOf, options)` 在一个读取事务内返回所选任务的候选、可用渠道和门槛明细。`asOf` 是 `YYYY-MM-DD` 格式的计划发货日。`options.channel` 与 `options.dailySales` 可留空，默认用各产品已确认方案的首个渠道和目标日销。日销为正十进制字符串，整数最多 9 位，小数最多 3 位。指定渠道不可用时保留原因。切换参数仅重新试算，不修改原方案或写入报告计算记录。
+
+- 由 `amazon-core` 按发货日生效的 `screen_rule`、`selection.costPlan` 和费率参数计算。生效区间含起始日、不含结束日。两季分别显示头程、FBA 配送费、月仓储费、关税、到岸成本、毛利率、ROI、压款和采购价上限。缺输入或费率时保留「未计算」和原因，报价过期单独标黄。美元与人民币换算沿用计算时的汇率版本。
+- 微小市场按计划发货日所在季节计算。负责人还需按 `US/<ASIN>` 确认 `selection.microPlan`，字段为十进制字符串 `netSalesUsd`、`adCostUsd`、`returnRate`、`lossPerReturnUsd`、`paybackDays` 和 `investmentCny`。并列显示工作流与盈亏平衡口径，缺少假设时保持待处理。
+- 简化表使用 `get_ops_evidence(evidenceId)` 和 `get_ops_calculation_source(calculationId)` 读取出处摘要，不接收原始响应、请求参数或整份试算。物流费率库的 `get_ops_calculation(calculationId)` 只允许读取 `cost.estimate` 的完整试算，供核对输入、引用参数、计算明细和结果矩阵。照片只显示本地内嵌缩略图，采购链接只提供经校验的 1688 商品地址。
+- 简化表读取的 `ops_metrics` 指标名（Agent 按此写入；`price` 和 `core_keyword_cpc` 的单位须为 `USD` 或留空，其他单位视为数据有误；界面显示写入时记录的单位）：`purchase_price`、`monthly_units`、`price`、`weight`、`length` / `width` / `height`、`top100_monthly_units`、`rank5_monthly_units`、`listing_top3_units` / `listing_top100_units`、`brand_top3_units` / `brand_top100_units`、`seller_top3_units` / `seller_top100_units`、`core_keyword_cpc`、`amazon_retail_top5`、`amazon_basics_in_head`（0/1）、`vc_in_head`。
+
+### 人工操作
+
+- `decide_ops_p2(input, asOf)` 只接受当前计划发货日仍属 P2 的风险，按风险版本校验。排除、有条件继续、补资料均须填写理由。补资料后可再判，前一张单保留历史。最终判定不可覆盖。通用 `decide_ops_suggestion` 拒绝处理这类建议。未放行的 P0/P1 和判为排除的 P2 候选留在表内，不能写入报告，全部排除时无法推进。
+- 升级前已有的独立 P2 单没有关联的风险行。简化表单独列出历史单与依据。`decide_ops_p2` 仅对这类旧单接受 `legacyCandidateId`，已有候选的不能改指其他商品。缺少编号、编号为空白或非文本时，须人工选择同任务的候选。导入库中已指定的候选不存在、终判归属冲突或缺少人审依据时，只提示核对原始数据，阻止进入报告。补资料保留历史并生成后续待判定单，排除和有条件继续为终判。关联风险行的单据不可借此入口绕过分级和版本检查。
+- `override_ops_rule(input, asOf, options)` 依据同一组试算参数核验后放行。`revoke_ops_override(input)` 按放行编号和版本撤销。以上写操作均以本机用户身份执行。简化表 IPC 失败时返回 `{ code, message }`，保留上次可读结果，恢复后再允许提交。
+- 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
+
 ## 备份与回退
 
-在 #71 团队同步上线之前，本机是这些数据唯一的一份，因此随数据库纳入完整备份；「加载数据库文件」和恢复也会整体替换它们。旧版本应用会拒绝打开更高的 schema（12、16、17），回退需恢复升级前的完整备份。
+升级前应用为已有旧库自动生成安全备份。在 #71 团队同步上线之前，运营数据随本机数据库纳入完整备份。「加载数据库文件」和恢复也会整体替换它们。旧版本应用会拒绝打开更高的 schema（12、16、17、18），回退需恢复升级前的完整备份。

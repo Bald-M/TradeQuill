@@ -68,7 +68,7 @@ fn legacy_schema2(root: &TempData) -> Connection {
 }
 
 #[test]
-fn logical_relations_match_all_physical_foreign_keys() {
+fn logical_relations_cover_all_physical_keys_and_shortlist_links() {
     let root = TempData::new();
     let db = open(root.0.clone()).unwrap();
     let mut query = db
@@ -87,7 +87,42 @@ fn logical_relations_match_all_physical_foreign_keys() {
         .map(|(child, column, parent, key)| format!("{child}.{column} -> {parent}.{key}"))
         .collect();
     logical.sort_unstable();
-    assert_eq!(logical, physical);
+    // schema 18 的关联只在业务写事务与备份校验中维护。既有物理外键仍须逐一覆盖。
+    let mut expected = physical;
+    expected.extend([
+        "ops_candidate_checks.candidate_id -> ops_candidates.id".to_owned(),
+        "ops_candidate_risks.candidate_id -> ops_candidates.id".to_owned(),
+        "ops_candidate_risks.evidence_id -> ops_evidence.id".to_owned(),
+        "ops_candidate_risks.suggestion_id -> ops_suggestions.id".to_owned(),
+        "ops_rule_overrides.candidate_id -> ops_candidates.id".to_owned(),
+    ]);
+    expected.sort_unstable();
+    assert_eq!(logical, expected);
+}
+
+#[test]
+fn shortlist_orphans_block_backup_only_from_schema_eighteen() {
+    let root = TempData::new();
+    let db = open(root.0.clone()).unwrap();
+    db.execute_batch(
+        "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+             VALUES('t','selection','x','{}','screening','human:local','now');
+         INSERT INTO ops_candidates(id,task_id,marketplace,asin,title,updated_by,updated_at)
+             VALUES('c','t','US','B0TEST0001','test','agent:a','now');
+         INSERT INTO ops_evidence(id,task_id,source,tool,arguments,response,response_hash,
+                                  fetched_at,device,requested_by,quota_used,updated_by,updated_at)
+             VALUES('e','t','test','test','{}','{}','h','now','test','agent:a',0,'agent:a','now');
+         INSERT INTO ops_candidate_risks(id,candidate_id,code,evidence_id,updated_by,updated_at)
+             VALUES('r','c','baby','e','agent:a','now');",
+    )
+    .unwrap();
+    relations::check(&db, SCHEMA_VERSION).unwrap();
+    db.execute("UPDATE ops_candidate_risks SET suggestion_id='missing'", [])
+        .unwrap();
+    let error = relations::check(&db, SCHEMA_VERSION).unwrap_err();
+    assert_eq!(error.to_string(), "数据库存在无效的关联记录。");
+    undo_schema_18(&db);
+    relations::check(&db, 17).unwrap();
 }
 
 #[test]
@@ -677,7 +712,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 13);
+        assert_eq!(count(ops), 16);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -735,17 +770,67 @@ fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
     }
 }
 
+fn insert_rate_source(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO ops_rate_sources(uid, name, tool, content, sha256, updated_by, updated_at)
+         VALUES ('source','sample.txt','text',x'616263','ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad','human:local','2026-12-01T00:00:00Z');",
+    )
+    .unwrap();
+}
+
+#[test]
+fn schema_seventeen_upgrade_adds_shortlist_atomically_and_keeps_tasks_and_rates() {
+    let root = TempData::new();
+    initialize(root.0.clone()).unwrap();
+    let connection = configured_connection(&root.0.join(DATABASE)).unwrap();
+    undo_schema_18(&connection);
+    insert_rate_source(&connection);
+    connection
+        .execute_batch(
+            "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+             VALUES('kept','selection','x','{}','screening','human:local','t');
+             CREATE TABLE ops_rule_overrides(blocker TEXT);
+             PRAGMA user_version = 17;",
+        )
+        .unwrap();
+    assert!(initialize(root.0.clone()).is_err());
+    let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let shortlist = "SELECT count(*) FROM sqlite_master WHERE type='table'
+        AND name IN ('ops_candidate_checks','ops_candidate_risks','ops_rule_overrides')";
+    assert_eq!(
+        count(shortlist),
+        1,
+        "only the blocker survives the rollback"
+    );
+    assert_eq!(count("PRAGMA user_version"), 17);
+
+    connection
+        .execute_batch("DROP TABLE ops_rule_overrides;")
+        .unwrap();
+    for _ in 0..2 {
+        initialize(root.0.clone()).unwrap();
+        assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
+        assert_eq!(count(shortlist), 3);
+        assert_eq!(
+            count("SELECT count(*) FROM ops_rate_sources WHERE content=x'616263'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
+            1
+        );
+        assert_eq!(count("SELECT count(*) FROM ops_tasks WHERE id = 'kept'"), 1);
+    }
+}
+
 #[test]
 fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals() {
     let root = TempData::new();
     initialize(root.0.clone()).unwrap();
     let conn = configured_connection(&root.0.join(DATABASE)).unwrap();
+    undo_schema_17(&conn);
     conn.execute_batch(
-        "DROP TABLE IF EXISTS ops_rate_entries;
-         DROP TABLE IF EXISTS ops_rate_sources;
-         DROP TABLE IF EXISTS ops_rate_owner;
-         DELETE FROM ops_params WHERE table_name='logistics_policy';
-         CREATE TABLE ops_rate_entries(blocker TEXT);
+        "CREATE TABLE ops_rate_entries(blocker TEXT);
          PRAGMA user_version = 16;",
     )
     .unwrap();
@@ -762,11 +847,7 @@ fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals
     );
     conn.execute_batch("DROP TABLE ops_rate_entries;").unwrap();
     initialize(root.0.clone()).unwrap();
-    conn.execute_batch(
-        "INSERT INTO ops_rate_sources(uid, name, tool, content, sha256, updated_by, updated_at)
-         VALUES ('source','sample.txt','text',x'616263','ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad','human:local','2026-12-01T00:00:00Z');",
-    )
-    .unwrap();
+    insert_rate_source(&conn);
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);

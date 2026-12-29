@@ -1,0 +1,367 @@
+import { useEffect, useRef, useState } from "react";
+import { Dialog } from "radix-ui";
+import { Button } from "@/components/ui/button";
+import {
+  actorLabel,
+  errorText,
+  getCalculationSource,
+  getEvidence,
+  type Evidence,
+  type CalculationSource,
+  type LineView,
+  type Metric,
+  type P2Decision,
+  type RuleCell,
+} from "@/lib/amazon-ops";
+import {
+  statusLabels,
+  p2Labels,
+  shortTime,
+  type Focus,
+  seasonText,
+} from "./common";
+
+type Source =
+  | { kind: "loading" }
+  | { kind: "failed"; message: string }
+  | { kind: "evidence"; evidence: Evidence }
+  | { kind: "calculation"; calculation: CalculationSource };
+
+export function Provenance({
+  focus,
+  onClose,
+}: {
+  focus: Focus;
+  onClose: () => void;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-foreground/20" />
+        <Dialog.Content
+          aria-describedby={undefined}
+          className="fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[min(40rem,90vw)] -translate-x-1/2 -translate-y-1/2 space-y-3 overflow-y-auto rounded-xl border bg-card px-5 pb-5 text-sm leading-6 wrap-anywhere text-card-foreground shadow-lg"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            heading.current?.focus();
+          }}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+        >
+          <div className="sticky top-0 flex items-center justify-between gap-3 border-b bg-card py-3">
+            <Dialog.Title
+              ref={heading}
+              tabIndex={-1}
+              className="text-base font-semibold outline-none"
+            >
+              出处：{focus.label}
+            </Dialog.Title>
+            <Dialog.Close asChild>
+              <Button size="sm" variant="ghost">
+                关闭
+              </Button>
+            </Dialog.Close>
+          </div>
+          {focus.kind === "evidence" && (
+            <SourceDetail evidenceId={focus.evidenceId} />
+          )}
+          {focus.kind === "metric" && <MetricSource metric={focus.metric} />}
+          {focus.kind === "check" && (
+            <>
+              <p>
+                {focus.check.passed ? "✓ 符合" : "✗ 不符合"}：
+                {focus.check.reason}
+              </p>
+              <p className="text-muted-foreground">
+                判断：{actorLabel(focus.check.updatedBy)} ·{" "}
+                {shortTime(focus.check.updatedAt)}
+              </p>
+            </>
+          )}
+          {focus.kind === "risk" && (
+            <>
+              <p>
+                {focus.risk.level ?? "未分级"} · {focus.risk.code}
+                {focus.risk.note && `；备注：${focus.risk.note}`}
+              </p>
+              {focus.risk.decidedReason && (
+                <p>
+                  判定：
+                  {p2Labels[focus.risk.decision as P2Decision] ??
+                    focus.risk.decision}
+                  ，理由：
+                  {focus.risk.decidedReason}
+                </p>
+              )}
+              <p className="text-muted-foreground">
+                最近更新：{actorLabel(focus.risk.updatedBy)} ·{" "}
+                {shortTime(focus.risk.updatedAt)}
+              </p>
+              <SourceDetail evidenceId={focus.risk.evidenceId} />
+              <Breakdown lines={focus.cell.lines} />
+            </>
+          )}
+          {focus.kind === "rule" && (
+            <>
+              <RuleDetail cell={focus.cell} />
+              <InputSources inputs={focus.inputs} />
+            </>
+          )}
+          {focus.kind === "cost" && (
+            <>
+              <p>
+                计划发货日 {focus.asOf} ·{" "}
+                {focus.row.cost.channel ?? "未选择渠道"} · 平台按生效参数试算
+              </p>
+              {focus.side.message && (
+                <p
+                  className={
+                    focus.side.status === "expired"
+                      ? "rounded bg-warning p-2 text-warning-foreground"
+                      : "text-muted-foreground"
+                  }
+                >
+                  {focus.side.message}
+                </p>
+              )}
+              {focus.field && focus.side.values && (
+                <p className="font-medium tabular-nums">
+                  {exactValue(focus.side.values[focus.field], focus.field)}
+                </p>
+              )}
+              {focus.field === "storage" && focus.side.values && (
+                <div>
+                  <p className="font-medium">整批逐月仓储费</p>
+                  {focus.side.values.months.map((month) => (
+                    <p key={month.month}>
+                      {month.month} · {seasonText(month.total)}
+                    </p>
+                  ))}
+                </div>
+              )}
+              <InputSources
+                inputs={[
+                  "weight",
+                  "length",
+                  "width",
+                  "height",
+                  "price",
+                  "purchase_price",
+                ]
+                  .map((name) => focus.row.metrics[name])
+                  .filter(Boolean)}
+              />
+              <Breakdown lines={focus.side.lines} />
+            </>
+          )}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function exactValue(
+  value:
+    | string
+    | {
+        amount: string;
+        currency: string;
+        equivalent?: { amount: string; currency: string } | null;
+      },
+  field: string,
+) {
+  if (typeof value === "string")
+    return field === "sizeTier" ? value : `原始比率 ${value}`;
+  return `${value.amount} ${value.currency}${value.equivalent ? ` · ${value.equivalent.amount} ${value.equivalent.currency}` : ""}`;
+}
+
+function InputSources({ inputs }: { inputs: Metric[] }) {
+  if (!inputs.length) return null;
+  // 同一条证据可同时提供重量与三边等多个数值。只取一次出处，逐项保留写入信息。
+  const groups = new Map<string, Metric[]>();
+  for (const metric of inputs) {
+    const id = metric.evidenceId ?? metric.calculationId ?? metric.id;
+    const group = groups.get(id) ?? [];
+    group.push(metric);
+    groups.set(id, group);
+  }
+  return (
+    <div className="space-y-3">
+      <p className="font-medium">输入数据</p>
+      {[...groups].map(([id, group]) => (
+        <div key={id} className="border-l-2 pl-3">
+          {group.map((metric) => (
+            <p key={metric.id}>
+              <span className="font-mono text-xs">{metric.name}</span> ·{" "}
+              {metric.value} {metric.unit} · {actorLabel(metric.updatedBy)} ·{" "}
+              {shortTime(metric.updatedAt)}
+            </p>
+          ))}
+          <SourceDetail
+            evidenceId={group[0].evidenceId}
+            calculationId={group[0].calculationId}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function MetricSource({ metric }: { metric: Metric }) {
+  return (
+    <>
+      <p>
+        数值：{metric.value}
+        {metric.unit && ` ${metric.unit}`}；写入：
+        {actorLabel(metric.updatedBy)} · {shortTime(metric.updatedAt)}
+      </p>
+      <SourceDetail
+        evidenceId={metric.evidenceId}
+        calculationId={metric.calculationId}
+      />
+    </>
+  );
+}
+
+function SourceDetail({
+  evidenceId = null,
+  calculationId = null,
+}: {
+  evidenceId?: string | null;
+  calculationId?: string | null;
+}) {
+  const [source, setSource] = useState<Source | null>(null);
+  const [attempt, retry] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    if (!evidenceId && !calculationId) {
+      setSource(null);
+      return;
+    }
+    setSource({ kind: "loading" });
+    const fetch = evidenceId
+      ? getEvidence(evidenceId).then(
+          (evidence) => ({ kind: "evidence", evidence }) as Source,
+        )
+      : getCalculationSource(calculationId!).then(
+          (calculation) => ({ kind: "calculation", calculation }) as Source,
+        );
+    fetch
+      .then((next) => active && setSource(next))
+      .catch(
+        (error) =>
+          active && setSource({ kind: "failed", message: errorText(error) }),
+      );
+    return () => {
+      active = false;
+    };
+  }, [evidenceId, calculationId, attempt]);
+
+  if (source?.kind === "loading")
+    return (
+      <p role="status" className="text-muted-foreground">
+        正在读取出处…
+      </p>
+    );
+  if (source?.kind === "failed")
+    return (
+      <p role="alert" className="text-destructive">
+        读取出处失败：{source.message}{" "}
+        <Button variant="outline" size="sm" onClick={() => retry(attempt + 1)}>
+          重试
+        </Button>
+      </p>
+    );
+  if (source?.kind === "evidence")
+    return (
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+        <dt className="text-muted-foreground">来源</dt>
+        <dd>
+          {source.evidence.source} · {source.evidence.tool}
+        </dd>
+        <dt className="text-muted-foreground">取数时间</dt>
+        <dd>{shortTime(source.evidence.fetchedAt)}</dd>
+        <dt className="text-muted-foreground">执行</dt>
+        <dd>
+          {actorLabel(source.evidence.requestedBy)} · 电脑{" "}
+          {source.evidence.device} · 消耗 {source.evidence.quotaUsed} 次
+        </dd>
+      </dl>
+    );
+  if (source?.kind === "calculation")
+    return (
+      <p>
+        平台计算（{source.calculation.kind}，{source.calculation.asOf}）·{" "}
+        {actorLabel(source.calculation.calculatedBy)} ·{" "}
+        {shortTime(source.calculation.calculatedAt)} ·
+        {source.calculation.paramRefs.map(paramText).join("；") || "未引用参数"}
+      </p>
+    );
+  return !evidenceId && !calculationId ? (
+    <p className="text-muted-foreground">没有关联的证据或计算记录。</p>
+  ) : null;
+}
+
+function paramText(param: LineView["params"][number]) {
+  return `${param.table}/${param.key} 第 ${param.version} 版（${param.effectiveFrom} 起${param.effectiveTo ? `，至 ${param.effectiveTo} 前` : ""}）`;
+}
+
+function RuleDetail({ cell }: { cell: RuleCell }) {
+  return (
+    <div className="space-y-2">
+      <p>
+        结论：{statusLabels[cell.status]}
+        {cell.override &&
+          (cell.override.stale
+            ? `（放行已失效：${cell.override.reason}）`
+            : `（已放行：${cell.override.reason}）`)}
+        {cell.reasons.length > 0 && `；${cell.reasons.join("；")}`}
+      </p>
+      {cell.missing.length > 0 && <p>缺少指标：{cell.missing.join("、")}</p>}
+      <Breakdown lines={cell.lines} />
+    </div>
+  );
+}
+
+function Breakdown({ lines }: { lines: LineView[] }) {
+  const versions = [
+    ...new Map(
+      lines
+        .flatMap((line) => line.params)
+        .map((p) => [`${p.id}:${p.version}`, p]),
+    ).values(),
+  ];
+  if (!lines.length) return null;
+  return (
+    <div className="space-y-2">
+      <details open={lines.length <= 12}>
+        <summary className="cursor-pointer font-medium">
+          平台计算明细（{lines.length} 项）
+        </summary>
+        <ul className="list-disc pl-5">
+          {lines.map((line, index) => (
+            <li key={index}>
+              {line.item}：{line.value}
+              {line.unit && ` ${line.unit}`}
+            </li>
+          ))}
+        </ul>
+      </details>
+      {versions.length > 0 && (
+        <div className="space-y-1 text-muted-foreground">
+          <p className="font-medium text-foreground">计算规则与参数版本</p>
+          {versions.map((p) => (
+            <p key={p.id + ":" + p.version}>{paramText(p)}</p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

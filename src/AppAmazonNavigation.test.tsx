@@ -123,6 +123,7 @@ it.each(
     ({ id }) =>
       id !== "ops-overview" &&
       id !== "ops-board" &&
+      id !== "ops-shortlist" &&
       id !== "ops-agents" &&
       id !== "ops-rates",
   ),

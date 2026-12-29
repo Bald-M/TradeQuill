@@ -8,6 +8,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 const LEASE: Duration = Duration::minutes(15);
 
@@ -35,7 +36,7 @@ fn claim_result(
     Ok(json!({
         "taskId": task.id, "input": untrusted(&task.input), "stage": task.status,
         "leaseId": run.id, "expiresAt": expiry(heartbeat)?.to_rfc3339_opts(SecondsFormat::Millis,true),
-        "playbook": playbook::for_stage(tx, task.status, caller)?,
+        "playbook": playbook::for_stage(tx, task, caller)?,
     }))
 }
 
@@ -168,16 +169,54 @@ enum Next {
     Reviewing,
 }
 
-// 先在事务中试推进，再检验该阶段的前置条件。失败时连同状态和审计一起回滚。
-fn check_transition(tx: &Transaction<'_>, task: &Task) -> Result<()> {
+pub(super) fn report_exclusions(tx: &Transaction<'_>, task_id: &str) -> Result<BTreeSet<String>> {
+    crate::shortlist::report_exclusions(tx, task_id).map_err(|_| {
+        ToolError::new(
+            "human_review_required",
+            "请先在选品简化表中核对风险，处理待判定的 P2 或补充可用候选。",
+        )
+    })
+}
+
+/// 原先被风险排除的候选可跳过采购价。之后若放行，持租约者仅能补缺失的首笔价，
+/// 不允许改写已进入试算或报告的采购依据。任务说明书和实际写入共用此检查。
+pub(super) fn late_prices(tx: &Transaction<'_>, task: &Task) -> Result<BTreeSet<String>> {
+    if !matches!(task.status, Stage::Shortlisted | Stage::Reporting) {
+        return Ok(BTreeSet::new());
+    }
     let mut stmt = tx.prepare(
-        "SELECT m.evidence_id FROM ops_candidates c
+        "SELECT c.id FROM ops_candidates c WHERE c.task_id=?1 AND c.deleted=0
+         AND EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.candidate_id=c.id AND r.deleted=0)
+         AND NOT EXISTS (SELECT 1 FROM ops_metrics m WHERE m.candidate_id=c.id
+                         AND m.name='purchase_price')",
+    )?;
+    let mut ids = stmt
+        .query_map([&task.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    if !ids.is_empty() {
+        let Some(review) = crate::shortlist::risk_reviews(tx, Some(&task.id))
+            .map_err(|_| ToolError::unavailable())?
+            .remove(&task.id)
+        else {
+            return Ok(BTreeSet::new());
+        };
+        ids.retain(|id| review.allows_pricing(id));
+    }
+    Ok(ids)
+}
+
+// 先在事务中试推进，再检验该阶段的前置条件。失败时连同状态和审计一起回滚。
+fn check_transition(tx: &Transaction<'_>, task: &Task, excluded: &BTreeSet<String>) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT c.id,m.evidence_id FROM ops_candidates c
          LEFT JOIN ops_metrics m ON m.candidate_id=c.id AND m.deleted=0
            AND m.name='purchase_price' AND m.unit='CNY'
          WHERE c.task_id=?1 AND c.deleted=0",
     )?;
     let prices = stmt
-        .query_map([&task.id], |r| r.get::<_, Option<String>>(0))?
+        .query_map([&task.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if prices.is_empty() {
         return Err(ToolError::new(
@@ -188,20 +227,11 @@ fn check_transition(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     if task.status == Stage::Pricing {
         return Ok(());
     }
-    let pending: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM ops_suggestions WHERE task_id=?1
-          AND kind=?2 AND deleted=0 AND status='pending')",
-        params![task.id, tasks::P2_REVIEW_KIND],
-        |r| r.get(0),
-    )?;
-    if pending {
-        return Err(ToolError::new(
-            "human_review_required",
-            "仍有 P2 风险待人处理。",
-        ));
-    }
     let missing = || ToolError::new("price_missing", "仍有候选缺少带依据的采购价，请先补价。");
-    for price in prices {
+    for (candidate, price) in prices {
+        if excluded.contains(&candidate) {
+            continue;
+        }
         let id = price.ok_or_else(missing)?;
         if super::cache::verified(tx, &task.id, &id)?.source != "1688" {
             return Err(missing());
@@ -221,11 +251,16 @@ impl Input for Progress {
                 Next::Reporting => Stage::Reporting,
                 Next::Reviewing => Stage::Reviewing,
             };
+            let excluded = if stage == Stage::Pricing {
+                BTreeSet::new()
+            } else {
+                report_exclusions(tx, &task.id)?
+            };
             task = tasks::advance_in(tx, &actor, &task.id, task.version, stage)
                 .map_err(|_| ToolError::new("stage_invalid", "不能跳过选品步骤。"))?;
-            check_transition(tx, &task)?;
+            check_transition(tx, &task, &excluded)?;
             if stage == Stage::Reviewing {
-                super::report::require_complete(tx, &task)?;
+                super::report::require_complete(tx, &task, &excluded)?;
                 tasks::end_run(tx, &run, &actor, None)?;
                 return Ok(json!({"taskId":task.id,"stage":stage,"leaseId":null}));
             }

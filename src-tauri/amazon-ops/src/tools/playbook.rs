@@ -2,7 +2,10 @@
 //! 权限与阶段上限仍由工具层强制执行。
 
 use super::{report, text_ok, Caller, Input, Result, ToolError, TOOLS};
-use crate::{params, tasks::Stage};
+use crate::{
+    params,
+    tasks::{Stage, Task},
+};
 use amazon_core::{selection::SCREEN_RULE_TABLE, ParamKey, ParamSnapshot, ParamValue};
 use chrono::Local;
 use rusqlite::Transaction;
@@ -74,10 +77,12 @@ struct Instructions {
     output_requirements: String,
 }
 
-pub(super) fn for_stage(tx: &Transaction<'_>, stage: Stage, caller: &Caller) -> Result<Value> {
+pub(super) fn for_stage(tx: &Transaction<'_>, task: &Task, caller: &Caller) -> Result<Value> {
+    let stage = task.status;
+    let late_prices = super::work::late_prices(tx, task)?;
     let (goal, steps): (_, &[&str]) = match stage {
         Stage::Screening => (
-            "按规则初筛，核对来源并提交候选。无数据时报告异常，不得直连卖家精灵。",
+            "按规则初筛，核对来源并提交候选、六项判断和风险。无数据时报告异常，不得直连卖家精灵。",
             &[
                 "rules_get",
                 "cache_lookup",
@@ -101,7 +106,7 @@ pub(super) fn for_stage(tx: &Transaction<'_>, stage: Stage, caller: &Caller) -> 
             ],
         ),
         Stage::Reporting => (
-            "按模板为每个候选提交六段有依据的文字分析，交人评审。",
+            "按模板为未被风险排除的候选提交六段有依据的文字分析，交人评审。",
             &[
                 "rules_get",
                 "data_query",
@@ -118,7 +123,9 @@ pub(super) fn for_stage(tx: &Transaction<'_>, stage: Stage, caller: &Caller) -> 
         .filter(|tool| match tool.name {
             "task_claim" => false,
             "candidates_submit" => stage == Stage::Screening,
-            "price_1688_submit" => matches!(stage, Stage::Screening | Stage::Pricing),
+            "price_1688_submit" => {
+                matches!(stage, Stage::Screening | Stage::Pricing) || !late_prices.is_empty()
+            }
             "report_section_submit" => stage == Stage::Reporting,
             _ => true,
         })
@@ -162,6 +169,12 @@ pub(super) fn for_stage(tx: &Transaction<'_>, stage: Stage, caller: &Caller) -> 
         guide["steps"] = json!(instructions.steps);
         guide["quotaBudget"] = json!(instructions.quota_budget);
         guide["outputRequirements"] = json!(instructions.output_requirements);
+    }
+    if caller.can_submit && !late_prices.is_empty() {
+        guide["missingPriceCandidateIds"] = json!(late_prices);
+        guide["priceInstruction"] = json!(
+            "请先用 price_1688_submit 为已解禁且缺价的候选补录首笔采购价，已有采购价不能改写。"
+        );
     }
     Ok(guide)
 }

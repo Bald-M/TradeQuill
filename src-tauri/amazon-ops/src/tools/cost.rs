@@ -79,8 +79,8 @@ impl Input for Quote {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Plan {
-    channels: Vec<String>,
+pub(crate) struct Plan {
+    pub(crate) channels: Vec<String>,
     fee_group: String,
     category: String,
     boxing_cny: String,
@@ -144,13 +144,45 @@ fn dimensions([length, width, height]: [Decimal; 3]) -> Dimensions {
     }
 }
 
+// 桌面简化表和 Agent 试算共享输入顺序、单位、来源与经人确认的装箱方案。
+pub(crate) const COST_METRICS: [(&str, &str, &str); 6] = [
+    ("weight", "g", "sellersprite"),
+    ("length", "cm", "sellersprite"),
+    ("width", "cm", "sellersprite"),
+    ("height", "cm", "sellersprite"),
+    ("price", "USD", "sellersprite"),
+    ("purchase_price", "CNY", "1688"),
+];
+
+pub(crate) fn valid_channel(key: &str) -> bool {
+    text_ok(key, 128) && key.trim() == key
+}
+
+pub(crate) fn plan_for(
+    snapshot: &ParamSnapshot,
+    asin: &str,
+) -> Result<(Plan, amazon_core::ParamRef)> {
+    let key = ParamKey::new("selection.costPlan", format!("US/{asin}"));
+    let (config, reference) = snapshot.json(&key).map_err(|_| bad_plan())?;
+    let plan: Plan = serde_json::from_value(config.clone()).map_err(|_| bad_plan())?;
+    // 简化表只试算所选渠道，须在缩小范围前校验整份方案，和多渠道重算保持一致。
+    let mut seen = std::collections::BTreeSet::new();
+    if plan.channels.is_empty()
+        || plan.channels.len() > 16
+        || plan
+            .channels
+            .iter()
+            .any(|k| !valid_channel(k) || !seen.insert(k))
+    {
+        return Err(bad_plan());
+    }
+    Ok((plan, reference))
+}
+
 impl Plan {
-    fn build(self, ship_on: NaiveDate, raw: [Decimal; 6]) -> Result<CostInput> {
+    pub(crate) fn build(self, ship_on: NaiveDate, raw: [Decimal; 6]) -> Result<CostInput> {
         let [weight, length, width, height, price, purchase] = raw;
-        if self.cartons.len() > 100
-            || self.channels.len() > 16
-            || self.channels.iter().any(|k| !text_ok(k, 128))
-        {
+        if self.cartons.len() > 100 {
             return Err(bad_plan());
         }
         let cartons = self
@@ -226,7 +258,7 @@ fn calculation_error(error: &CoreError) -> ToolError {
     }
 }
 
-fn money(m: Money) -> Value {
+pub(crate) fn money(m: Money) -> Value {
     json!({"amount":m.amount.normalize().to_string(),"currency":m.currency.to_string()})
 }
 
@@ -301,21 +333,15 @@ pub(crate) fn estimate(
         inputs.push(&m.data);
         Ok(m.value)
     };
-    let raw = [
-        get("weight", "g", "sellersprite")?,
-        get("length", "cm", "sellersprite")?,
-        get("width", "cm", "sellersprite")?,
-        get("height", "cm", "sellersprite")?,
-        get("price", "USD", "sellersprite")?,
-        get("purchase_price", "CNY", "1688")?,
-    ];
+    let mut raw = [Decimal::ZERO; 6];
+    for (slot, (name, unit, source)) in raw.iter_mut().zip(COST_METRICS) {
+        *slot = get(name, unit, source)?;
+    }
     let (task_id,asin):(String,String) = tx.query_row(
             "SELECT task_id,asin FROM ops_candidates WHERE id=?1 AND marketplace='US' AND deleted=0",
             [candidate_id],|r|Ok((r.get(0)?,r.get(1)?)),
         ).optional()?.ok_or_else(evidence_missing)?;
-    let key = ParamKey::new("selection.costPlan", format!("US/{asin}"));
-    let (config, reference) = snapshot.json(&key).map_err(|_| bad_plan())?;
-    let plan: Plan = serde_json::from_value(config.clone()).map_err(|_| bad_plan())?;
+    let (plan, reference) = plan_for(snapshot, &asin)?;
     let input = plan.build(ship_on, raw)?;
     let Calculation {
         result,

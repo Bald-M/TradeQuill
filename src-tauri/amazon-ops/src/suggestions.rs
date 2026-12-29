@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::tasks::P2_REVIEW_KIND;
 use crate::{audit, db_error, expect_current, json_error, new_id, now, required, write, Actor};
 
 /// 依据至少包含一条证据或计算记录。
@@ -180,6 +181,20 @@ pub fn decide(
     actor: &Actor,
     input: DecisionInput,
 ) -> Result<Suggestion, String> {
+    write(conn, |tx| {
+        if get(tx, &input.id)?.kind == P2_REVIEW_KIND {
+            return Err("P2 风险请在选品简化表里判定。".into());
+        }
+        decide_in(tx, actor, input)
+    })
+}
+
+/// 在调用方的事务里处理一条建议。
+pub(crate) fn decide_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: DecisionInput,
+) -> Result<Suggestion, String> {
     actor.require_human("处理建议")?;
     let reason = required(&input.reason, "理由")?;
     let (status, final_params) = match input.decision {
@@ -187,29 +202,27 @@ pub fn decide(
         Decision::Modify { params } => ("modified", Some(params.to_string())),
         Decision::Reject => ("rejected", None),
     };
-    write(conn, |tx| {
-        let before = get(tx, &input.id)?;
-        let changed = tx
-            .execute(
-                "UPDATE ops_suggestions SET status = ?3, final_params = ?4, decided_by = ?5,
-                    decided_at = ?6, reason = ?7, version = version + 1, updated_by = ?5,
-                    updated_at = ?6
-                 WHERE id = ?1 AND version = ?2 AND status = 'pending' AND deleted = 0",
-                params![
-                    input.id,
-                    input.version,
-                    status,
-                    final_params,
-                    actor.to_string(),
-                    now(),
-                    reason
-                ],
-            )
-            .map_err(db_error)?;
-        expect_current(changed)?;
-        let after = get(tx, &input.id)?;
-        let entity = ("ops_suggestions", after.id.as_str(), after.version);
-        audit::updated(tx, actor, entity, &before, &after)?;
-        Ok(after)
-    })
+    let before = get(tx, &input.id)?;
+    let changed = tx
+        .execute(
+            "UPDATE ops_suggestions SET status = ?3, final_params = ?4, decided_by = ?5,
+                decided_at = ?6, reason = ?7, version = version + 1, updated_by = ?5,
+                updated_at = ?6
+             WHERE id = ?1 AND version = ?2 AND status = 'pending' AND deleted = 0",
+            params![
+                input.id,
+                input.version,
+                status,
+                final_params,
+                actor.to_string(),
+                now(),
+                reason
+            ],
+        )
+        .map_err(db_error)?;
+    expect_current(changed)?;
+    let after = get(tx, &input.id)?;
+    let entity = ("ops_suggestions", after.id.as_str(), after.version);
+    audit::updated(tx, actor, entity, &before, &after)?;
+    Ok(after)
 }

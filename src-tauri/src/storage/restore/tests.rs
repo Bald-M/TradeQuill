@@ -207,10 +207,12 @@ fn orphan_originals_remain_until_explicit_cleanup_and_active_recovery_is_protect
     );
 }
 
-const fn amazon_ops_tables() -> [&'static str; 13] {
+const fn amazon_ops_tables() -> [&'static str; 16] {
     [
         "ops_audit_log",
         "ops_calculations",
+        "ops_candidate_checks",
+        "ops_candidate_risks",
         "ops_candidates",
         "ops_evidence",
         "ops_metrics",
@@ -218,6 +220,7 @@ const fn amazon_ops_tables() -> [&'static str; 13] {
         "ops_rate_entries",
         "ops_rate_sources",
         "ops_rate_owner",
+        "ops_rule_overrides",
         "ops_suggestions",
         "ops_task_runs",
         "ops_tasks",
@@ -347,7 +350,7 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     let expected = business_tables(data.path());
     assert_eq!(
         expected.len(),
-        46,
+        49,
         "all tables except transient previews, including SQLite sequence and residue fixture"
     );
     assert_eq!(expected["competitor_reports"].len(), 1);

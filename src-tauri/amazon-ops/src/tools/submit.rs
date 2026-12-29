@@ -2,7 +2,7 @@
 //! 1688 是手工摘录的例外，原始链接与价阶单独留证，不当作已核准的报价。
 
 use super::{
-    asin, cache, evidence_missing, invalid, text_ok, work, Caller, Input, Result, ToolError,
+    asin, cache, evidence_missing, invalid, report, text_ok, work, Caller, Input, Result, ToolError,
 };
 use crate::{
     candidates::{self, MetricInput, NewCandidate, Provenance},
@@ -31,6 +31,18 @@ struct Product {
     asin: String,
     /// cache_lookup 返回的本任务 asin_list 或 asin_detail 证据。
     evidence_id: String,
+    /// 可选。按报告模板提交完整六项及理由，不能自填评分。
+    checks: Option<BTreeMap<String, report::Check>>,
+    /// 仅提交风险代码和文字依据。级别与处理结果由平台和人决定。
+    #[serde(default)]
+    risks: Vec<Risk>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Risk {
+    code: String,
+    note: String,
 }
 
 fn stage_invalid() -> ToolError {
@@ -96,7 +108,7 @@ fn value_for(name: &str, unit: &str, raw: &RawValue) -> Result<Decimal> {
     Ok(value)
 }
 
-type Fields<'a> = BTreeMap<String, &'a RawValue>;
+pub(crate) type Fields<'a> = BTreeMap<String, &'a RawValue>;
 
 fn content<'a>(json: &'a str, key: &str) -> Result<&'a str> {
     if !json.starts_with('{') {
@@ -106,12 +118,12 @@ fn content<'a>(json: &'a str, key: &str) -> Result<&'a str> {
     Ok(fields.get(key).map_or(json, |v| v.get()))
 }
 
-fn text(fields: &Fields<'_>, key: &str) -> Option<String> {
+pub(crate) fn text(fields: &Fields<'_>, key: &str) -> Option<String> {
     serde_json::from_str(fields.get(key)?.get()).ok()
 }
 
 // 详情只归属于请求中指定的商品。不能把源站返回的其他商品误当作查询目标。
-fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fields<'a>> {
+pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fields<'a>> {
     let args = &row.arguments;
     let requested = match row.tool.as_str() {
         "asin_list" => true,
@@ -197,6 +209,65 @@ impl Input for Candidates {
             if count == 0 {
                 return Err(evidence_missing());
             }
+            if let Some(checks) = submission.checks {
+                if !report::valid_checks(&checks) {
+                    return Err(invalid("请按模板填写完整六项判断和不含数字的理由。"));
+                }
+                for (code, check) in checks {
+                    crate::shortlist::set_check_in(
+                        tx,
+                        &actor,
+                        &id,
+                        &code,
+                        check.passed,
+                        &check.reason,
+                    )?;
+                }
+            }
+            if submission.risks.len() > 32 {
+                return Err(invalid("每个候选一次最多提交 32 项风险。"));
+            }
+            let mut flags = BTreeSet::new();
+            for risk in submission.risks {
+                if !text_ok(&risk.code, 80)
+                    || !text_ok(&risk.note, 300)
+                    || risk.note.chars().any(char::is_numeric)
+                    || !flags.insert(risk.code.clone())
+                {
+                    return Err(invalid("风险代码须唯一，备注须为不含数字的文字。"));
+                }
+                // 重试只接受依据完全相同的标记，不允许用新证据覆盖已有人工判定。
+                let existing: Option<(String,Option<String>)> = tx.query_row(
+                    "SELECT evidence_id, note FROM ops_candidate_risks WHERE candidate_id=?1 AND code=?2 AND deleted=0",
+                    params![id, risk.code], |r|Ok((r.get(0)?,r.get(1)?))
+                ).optional()?;
+                if let Some((source, note)) = existing {
+                    if source == row.id && note.as_deref() == Some(risk.note.trim()) {
+                        continue;
+                    }
+                    return Err(ToolError::new(
+                        "risk_conflict",
+                        "该风险已有不同的依据，请人核对。",
+                    ));
+                }
+                crate::shortlist::flag_risk_in(
+                    tx,
+                    &actor,
+                    crate::shortlist::NewRisk {
+                        candidate_id: id.clone(),
+                        code: risk.code,
+                        note: Some(risk.note),
+                        evidence_id: row.id.clone(),
+                    },
+                    chrono::Local::now().date_naive(),
+                )
+                .map_err(|_| {
+                    ToolError::new(
+                        "risk_unavailable",
+                        "请核对风险代码和当天生效的风险分级参数。",
+                    )
+                })?;
+            }
             ids.push(id);
         }
         Ok(json!({"candidateIds":ids}))
@@ -255,23 +326,24 @@ fn price(text: &str) -> Result<Decimal> {
     Ok(amount)
 }
 
+pub(crate) fn valid_offer(url: &str) -> bool {
+    url.strip_prefix("https://detail.1688.com/offer/")
+        .and_then(|s| s.strip_suffix(".html"))
+        .is_some_and(|id| (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Input for Price {
     fn run(self, tx: &Transaction<'_>, caller: &Caller) -> Result<Value> {
         let (task, _) = work::check(tx, caller, &self.task_id, &self.lease_id)?;
-        if !matches!(task.status, Stage::Screening | Stage::Pricing) {
+        if !matches!(task.status, Stage::Screening | Stage::Pricing)
+            && !work::late_prices(tx, &task)?.contains(&self.candidate_id)
+        {
             return Err(stage_invalid());
         }
         let asin = linked(tx, &task.id, &self.candidate_id, &self.evidence_id)?;
         let origin = cache::verified(tx, &task.id, &self.evidence_id)?;
         product(&origin, &asin)?;
-        if !self
-            .url
-            .strip_prefix("https://detail.1688.com/offer/")
-            .and_then(|s| s.strip_suffix(".html"))
-            .is_some_and(|id| {
-                (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
-            })
-        {
+        if !valid_offer(&self.url) {
             return Err(invalid("url 应为不含查询参数的 1688 商品详情页。"));
         }
         if self.moq == 0 || self.tiers.len() > 20 {

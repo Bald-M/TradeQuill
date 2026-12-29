@@ -310,6 +310,32 @@ it("previews updated cost by shipping day, retries a stale preview, then stores 
   });
   expect(await screen.findByText(/已重算 1/)).toBeVisible();
   expect(screen.queryByRole("button", { name: /一键重算/ })).toBeNull();
+
+  invoke.mockResolvedValueOnce({
+    id: "new-calc",
+    kind: "cost.estimate",
+    asOf: empty.today,
+    input: { candidateId: "candidate1" },
+    paramRefs: [{ id: "p1", version: 3 }],
+    breakdown: [{ item: "示例头程" }],
+    output: { rows: [{ channel: "示例空运" }] },
+    calculatedBy: "platform",
+    calculatedAt: "2026-12-01T00:00:00Z",
+  });
+  await user.click(button("查看新试算"));
+  expect(invoke).toHaveBeenCalledWith("get_ops_calculation", {
+    calculationId: "new-calc",
+  });
+  for (const [label, text] of [
+    ["输入与证据", "candidate1"],
+    ["引用参数", '"version": 3'],
+    ["计算明细", "示例头程"],
+    ["完整矩阵", "示例空运"],
+  ]) {
+    const summary = await screen.findByText(label);
+    await user.click(summary);
+    expect(summary.closest("details")).toHaveTextContent(text);
+  }
 });
 
 it("uses a named Excel template after a column move and keeps the original out of the submit payload", async () => {

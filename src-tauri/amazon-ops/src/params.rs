@@ -232,7 +232,7 @@ pub fn save(conn: &mut Connection, actor: &Actor, input: ParamInput) -> Result<P
     };
     let confirmed = input.status == Status::Active;
     let input_id_given = input.id.is_some();
-    let mut record = ParamRecord {
+    let record = ParamRecord {
         id: input.id.unwrap_or_else(new_id),
         version: input.version,
         key: ParamKey::new(
@@ -247,43 +247,49 @@ pub fn save(conn: &mut Connection, actor: &Actor, input: ParamInput) -> Result<P
             document: input.document,
             entered_by: actor.to_string(),
             confirmed_by: confirmed.then(|| actor.to_string()),
-            confirmed_at: confirmed.then(|| {
-                let at = Utc::now().naive_utc();
-                // 与存储精度（毫秒）一致，保存后和重新读取时返回同一个值。
-                at.with_nanosecond(at.nanosecond() / 1_000_000 * 1_000_000)
-                    .unwrap_or(at)
-            }),
+            confirmed_at: confirmed.then(confirmed_now),
         },
     };
-    write(conn, |tx| {
-        let existing = records(tx)?;
-        let previous = existing
-            .iter()
-            .filter(|other| other.id == record.id)
-            .max_by_key(|other| other.version);
-        match previous {
-            // 前端或 Agent 自带的编号必须是已有参数，新参数一律由平台生成 UUIDv7。
-            None if input_id_given => return Err("参数不存在，请刷新后重试。".into()),
-            // 已生效参数的新版本会让旧版本退出计算，等同作废，只能由人操作。
-            Some(previous) if previous.status == ParamStatus::Active => {
-                actor.require_human("修改已生效的参数")?;
-            }
-            _ => {}
+    write(conn, |tx| insert_version(tx, actor, record, input_id_given))
+}
+
+/// 确认时间，与存储精度（毫秒）一致，保存后和重新读取时返回同一个值。
+pub(crate) fn confirmed_now() -> NaiveDateTime {
+    let at = Utc::now().naive_utc();
+    at.with_nanosecond(at.nanosecond() / 1_000_000 * 1_000_000)
+        .unwrap_or(at)
+}
+
+/// 在调用方的事务里校验并写入一个参数版本。`input_id_given` 表示编号来自调用方而不是平台新生成。
+pub(crate) fn insert_version(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    mut record: ParamRecord,
+    input_id_given: bool,
+) -> Result<ParamView, String> {
+    let existing = records(tx)?;
+    let previous = existing
+        .iter()
+        .filter(|other| other.id == record.id)
+        .max_by_key(|other| other.version);
+    match previous {
+        // 前端或 Agent 自带的编号必须是已有参数，新参数一律由平台生成 UUIDv7。
+        None if input_id_given => return Err("参数不存在，请刷新后重试。".into()),
+        // 已生效参数的新版本会让旧版本退出计算，等同作废，只能由人操作。
+        Some(previous) if previous.status == ParamStatus::Active => {
+            actor.require_human("修改已生效的参数")?;
         }
-        validate_save(&existing, &record).map_err(|error| error.to_string())?;
-        // 只改状态（如确认草稿）时，录入人仍是原来的人。
-        if let Some(previous) = existing
-            .iter()
-            .filter(|other| other.id == record.id)
-            .max_by_key(|other| other.version)
-        {
-            if previous.value == record.value {
-                record.source.entered_by = previous.source.entered_by.clone();
-            }
+        _ => {}
+    }
+    validate_save(&existing, &record).map_err(|error| error.to_string())?;
+    // 只改状态（如确认草稿）时，录入人仍是原来的人。
+    if let Some(previous) = previous {
+        if previous.value == record.value {
+            record.source.entered_by = previous.source.entered_by.clone();
         }
-        insert(tx, actor, &record)?;
-        Ok(ParamView::from(record))
-    })
+    }
+    insert(tx, actor, &record)?;
+    Ok(ParamView::from(record))
 }
 
 /// 调用方已在同一个写事务里执行 validate_save。

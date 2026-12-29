@@ -1,6 +1,6 @@
 //! 亚马逊运营模块的本机存储（技术方案第 5.1 节，#62）。
 //!
-//! - 主键为 UUIDv7；每行带 `version`、`updated_by`、`updated_at`、`deleted`。
+//! - 业务编号为 UUIDv7，简化表另用本地自增主键。每行带 `version`、`updated_by`、`updated_at`、`deleted`。
 //! - 每次写入都在同一事务里追加一条审计，写入失败则审计一并回滚。
 //! - 只读写 `ops_` 表，不引用客户、询盘、报价等个人业务表。
 //!
@@ -11,6 +11,7 @@ pub mod candidates;
 pub mod evidence;
 pub mod params;
 pub mod rates;
+pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;
 pub mod tools;
@@ -32,6 +33,30 @@ pub const LOGICAL_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_metrics", "evidence_id", "ops_evidence", "id"),
     ("ops_metrics", "calculation_id", "ops_calculations", "id"),
     ("ops_suggestions", "task_id", "ops_tasks", "id"),
+];
+
+/// schema 18 新增的关联。单独登记，升级前的备份无需包含简化表。
+pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    (
+        "ops_candidate_checks",
+        "candidate_id",
+        "ops_candidates",
+        "id",
+    ),
+    (
+        "ops_candidate_risks",
+        "candidate_id",
+        "ops_candidates",
+        "id",
+    ),
+    ("ops_candidate_risks", "evidence_id", "ops_evidence", "id"),
+    (
+        "ops_candidate_risks",
+        "suggestion_id",
+        "ops_suggestions",
+        "id",
+    ),
+    ("ops_rule_overrides", "candidate_id", "ops_candidates", "id"),
 ];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
@@ -91,6 +116,11 @@ pub fn migrate_rates(transaction: &Transaction<'_>) -> Result<(), String> {
         audit::created(transaction, &Actor::Platform, "ops_params", &id, 1)?;
     }
     Ok(())
+}
+
+/// schema 18：选品简化表的六项打勾、风险标记与人工放行（#67）。在 [`migrate_rates`] 之后执行。
+pub fn migrate_shortlist(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("shortlist.sql"))
 }
 
 fn new_id() -> String {
