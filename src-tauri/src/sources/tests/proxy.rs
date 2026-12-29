@@ -119,14 +119,23 @@ impl Fixture {
         }
     }
 
-    fn run(&mut self, tool: &str, mut args: Value) -> Result<Value, ToolError> {
+    fn run(&mut self, tool: &str, args: Value) -> Result<Value, ToolError> {
+        self.run_with(tool, args, &stored())
+    }
+
+    fn run_with(
+        &mut self,
+        tool: &str,
+        mut args: Value,
+        keys: &dyn SecretStore,
+    ) -> Result<Value, ToolError> {
         args["marketplace"] = json!("US");
         let request = json!({"tool":tool,"taskId":self.task,"leaseId":self.lease,"arguments":args});
         let proxy = query::Proxy {
             dir: self.dir.path(),
             caller: &self.caller,
             token_hash: "version",
-            store: &stored(),
+            store: keys,
             endpoint: &self.endpoint,
         };
         tokio::task::block_in_place(|| {
@@ -262,4 +271,223 @@ async fn no_requests_for_a_disabled_agent_or_a_credential_pasted_as_a_keyword() 
         "permission_denied"
     );
     assert_eq!(f.counts.requests.load(Ordering::SeqCst), 0);
+}
+
+fn set_limit(f: &mut Fixture, table: &str, key: &str, content: amazon_ops::params::Content) {
+    use amazon_ops::params::{self, ParamInput, Status};
+    params::save(
+        &mut f.db,
+        &Actor::local_human(),
+        ParamInput {
+            id: None,
+            version: 1,
+            table: table.into(),
+            key: key.into(),
+            content,
+            effective_from: "2020-01-01".into(),
+            effective_to: None,
+            status: Status::Active,
+            document: None,
+        },
+    )
+    .unwrap();
+}
+
+fn task_budget(f: &mut Fixture, limit: u32) {
+    set_limit(
+        f,
+        "selection.playbook",
+        "screening",
+        amazon_ops::params::Content::Json(
+            json!({"goal":"测试","steps":["查缓存"],"quotaBudget":limit,"outputRequirements":"记录"}),
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_uncached_request_checks_the_effective_estimate_before_any_http() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(2, 20).await;
+    set_limit(
+        &mut f,
+        tasks::QUOTA_ESTIMATE_TABLE,
+        "keyword",
+        amazon_ops::params::Content::Number("15".into()),
+    );
+    assert_eq!(
+        f.run("asin_list", json!({"keyword":"test"}))
+            .unwrap_err()
+            .code,
+        "quota_exhausted"
+    );
+    assert_eq!(f.counts.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        tasks::get(&f.db, &f.task).unwrap().exception,
+        Some(tasks::ExceptionKind::QuotaExhausted)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_limit_counts_imported_charges_plus_uncertain_local_calls() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(10, 20).await;
+    task_budget(&mut f, 2);
+    amazon_ops::evidence::record_usage(
+        &mut f.db,
+        &Actor::Agent("other".into()),
+        amazon_ops::evidence::NewUsage {
+            task_id: Some(f.task.clone()),
+            evidence_id: None,
+            source: "sellersprite".into(),
+            tool: "asin_detail".into(),
+            quota_used: 1,
+            cached: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f.run("asin_list", json!({"keyword":"rejected"}))
+            .unwrap_err()
+            .code,
+        "source_rejected"
+    );
+    assert_eq!(
+        f.run("asin_list", json!({"keyword":"new"}))
+            .unwrap_err()
+            .code,
+        "quota_exhausted"
+    );
+    assert_eq!(f.calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_call_in_both_ledgers_is_charged_only_once() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(10, 20).await;
+    task_budget(&mut f, 2);
+    for keyword in ["one", "two"] {
+        assert_eq!(
+            f.run("asin_list", json!({"keyword":keyword})).unwrap()["quotaUsed"],
+            1
+        );
+    }
+    assert_eq!(
+        f.run("asin_list", json!({"keyword":"three"}))
+            .unwrap_err()
+            .code,
+        "quota_exhausted"
+    );
+    assert_eq!(f.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_access_while_the_keychain_is_open_sends_no_http() {
+    struct Revoke(std::path::PathBuf);
+    impl SecretStore for Revoke {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            budget::disable(&store::open(&self.0)?).unwrap();
+            Ok(Some(KEY.into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(10, 20).await;
+    let keys = Revoke(f.dir.path().to_path_buf());
+    assert_eq!(
+        f.run_with("asin_list", json!({"keyword":"test"}), &keys)
+            .unwrap_err()
+            .code,
+        "source_disabled"
+    );
+    assert_eq!(f.counts.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_estimate_neither_blocks_free_cache_hits_nor_reserves_the_whole_task() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(2, 20).await;
+    let args = json!({"asin":"B0TEST0001"});
+    f.run("asin_detail", args.clone()).unwrap();
+    set_limit(
+        &mut f,
+        tasks::QUOTA_ESTIMATE_TABLE,
+        "keyword",
+        amazon_ops::params::Content::Number("2".into()),
+    );
+    // 第二个任务先复用上一个任务的证据，再按整单预估检查第一笔联网请求。
+    f.task = tasks::create(
+        &mut f.db,
+        &Actor::local_human(),
+        tasks::NewTask {
+            module: tasks::Module::Selection,
+            title: String::new(),
+            input: json!({"source":"keyword","value":"test2"}),
+            assignee: None,
+            agent: None,
+        },
+    )
+    .unwrap()
+    .id;
+    f.lease = TOOLS
+        .iter()
+        .find(|t| t.name == "task_claim")
+        .unwrap()
+        .call(&mut f.db, &f.caller, json!({"taskId":f.task}))
+        .unwrap()["leaseId"]
+        .clone();
+    assert_eq!(f.run("asin_detail", args).unwrap()["cached"], true);
+    assert_eq!(
+        f.run("asin_list", json!({"keyword":"new"}))
+            .unwrap_err()
+            .code,
+        "quota_exhausted"
+    );
+    assert_eq!(f.calls(), 1);
+
+    let mut f = Fixture::create(2, 20).await;
+    set_limit(
+        &mut f,
+        tasks::QUOTA_ESTIMATE_TABLE,
+        "keyword",
+        amazon_ops::params::Content::Number("2".into()),
+    );
+    for keyword in ["one", "two"] {
+        f.run("asin_list", json!({"keyword":keyword})).unwrap();
+    }
+    assert_eq!(budget::usage(&f.local, Utc::now()).unwrap().used, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_workspace_does_not_erase_a_confirmed_local_charge() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(10, 20).await;
+    task_budget(&mut f, 2);
+    f.run("asin_list", json!({"keyword":"first"})).unwrap();
+    // 模拟交接回来的旧业务库，里面只有另一台电脑的扣次。
+    f.db.execute("DELETE FROM ops_usage", []).unwrap();
+    amazon_ops::evidence::record_usage(
+        &mut f.db,
+        &Actor::Agent("other".into()),
+        amazon_ops::evidence::NewUsage {
+            task_id: Some(f.task.clone()),
+            evidence_id: None,
+            source: "sellersprite".into(),
+            tool: "asin_detail".into(),
+            quota_used: 1,
+            cached: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f.run("asin_list", json!({"keyword":"second"}))
+            .unwrap_err()
+            .code,
+        "quota_exhausted"
+    );
+    assert_eq!(f.calls(), 1);
 }

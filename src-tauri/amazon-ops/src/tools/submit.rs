@@ -156,7 +156,7 @@ pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fie
 }
 
 // 只从同一精准类目的完整首页计算。缺项、乱序或混用销量口径时不生成市场指标。
-fn market_sample(row: &evidence::Evidence) -> Option<(Decimal, Decimal)> {
+fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decimal, Decimal)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Sample {
@@ -183,7 +183,12 @@ fn market_sample(row: &evidence::Evidence) -> Option<(Decimal, Decimal)> {
     if row.tool != "asin_list"
         || args.get("keyword").is_some()
         || args["categoryIdExact"] != true
-        || !category.contains(':')
+        || !cache::category_path(category)
+        || (task_input["source"] == "category"
+            && task_input["value"]
+                .as_str()
+                .is_some_and(cache::category_path)
+            && task_input["value"] != category)
         || args["orderField"] != "total_units"
         || args["desc"] != true
         || args["bestSellingVariant"] != true
@@ -256,7 +261,7 @@ impl Input for Candidates {
                 return Err(evidence_missing());
             }
             let mut metrics = super::package::measurements(&item);
-            if let Some((total, fifth)) = market_sample(&row) {
+            if let Some((total, fifth)) = market_sample(&row, &task.input) {
                 metrics.push(("top100_monthly_units", "件", total));
                 metrics.push(("rank5_monthly_units", "件", fifth));
             }
@@ -472,6 +477,7 @@ impl Input for Price {
                 device: "local".into(),
                 quota_used: 0,
             },
+            None,
         )?;
         let metric = candidates::set_metric_in(
             tx,

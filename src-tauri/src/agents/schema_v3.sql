@@ -17,6 +17,7 @@ CREATE TABLE source_policy (
 CREATE TABLE source_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id TEXT NOT NULL,
+    usage_hash TEXT NOT NULL UNIQUE,
     task_hash TEXT NOT NULL,
     query_hash TEXT NOT NULL,
     tool TEXT NOT NULL,

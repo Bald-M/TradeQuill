@@ -363,3 +363,77 @@ fn a_supplied_expired_lease_is_rejected_even_when_a_new_query_has_just_filled_th
         .unwrap();
     assert_eq!(summary, (1, 1));
 }
+
+#[test]
+fn late_receipts_belong_to_the_original_lease_even_after_the_same_agent_reclaims() {
+    for rejected_body in [true, false] {
+        let mut db = db();
+        let id = task(&mut db);
+        let lease = claim(&mut db, &id);
+        let query = with(
+            lease.clone(),
+            json!({"tool":"asin_list","arguments":{"marketplace":"US","keyword":"kit"}}),
+        );
+        let tool = TOOLS.iter().find(|t| t.name == "source_query").unwrap();
+        let mut next = Value::Null;
+        let err = tool
+            .call_with_source(&mut db, &reader(), query, |conn, req| {
+                action(conn, &id, Action::Pause);
+                action(conn, &id, Action::Resume);
+                next = claim(conn, &id);
+                if rejected_body {
+                    req.record_rejected(conn, &reader(), 1)?;
+                    return Err(ToolError::new("invalid_response", "拒绝正文"));
+                }
+                Ok(crate::tools::SourceReply {
+                    raw: r#"{"items":[]}"#.into(),
+                    device: "test".into(),
+                    units: 1,
+                })
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            if rejected_body {
+                "invalid_response"
+            } else {
+                "lease_invalid"
+            }
+        );
+        action(&mut db, &id, Action::Pause);
+        let run = |lease: &Value| tasks::get_run(&db, lease["leaseId"].as_str().unwrap()).unwrap();
+        let before = run(&lease);
+        assert_eq!((before.quota_used, run(&next).quota_used), (1, 0));
+        assert_eq!(before.outcome, "failed");
+        assert!(before.ended_at.is_some());
+        let charged_to: String = db
+            .query_row("SELECT run_id FROM ops_usage WHERE quota_used=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(charged_to, before.id);
+    }
+}
+
+#[test]
+fn a_network_miss_rejects_short_nodes_and_urls_or_multiline_search_terms() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    for arguments in [
+        json!({"marketplace":"US","categoryId":"123"}),
+        json!({"marketplace":"US","categoryId":"123::456"}),
+        json!({"marketplace":"US","keyword":"https://example.org/test"}),
+        json!({"marketplace":"US","keyword":"desk\nchair"}),
+    ] {
+        reject(
+            &mut db,
+            "source_query",
+            with(
+                lease.clone(),
+                json!({"tool":"asin_list","arguments":arguments}),
+            ),
+            "invalid_arguments",
+        );
+    }
+}

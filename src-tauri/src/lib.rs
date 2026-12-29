@@ -1463,6 +1463,7 @@ async fn source_usage(
 ) -> Result<sources::budget::Usage, amazon_ops::tools::ToolError> {
     let dir = app_data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _settings = sources::access::settings_lock(&dir)?;
         let mut db = agents::store::open(&dir)?;
         let tx = db.transaction()?;
         sources::budget::usage(&tx, chrono::Utc::now())
@@ -1478,13 +1479,7 @@ async fn save_source_policy(
 ) -> Result<sources::budget::Usage, amazon_ops::tools::ToolError> {
     let dir = app_data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        if input.enabled && !sources::status(&source_keys()).credential_stored {
-            return Err(amazon_ops::tools::ToolError::new(
-                "source_credential_missing",
-                "请先保存卖家精灵授权，再启用联网。",
-            ));
-        }
-        sources::budget::save(&mut agents::store::open(&dir)?, input)
+        sources::access::save_policy(&dir, &source_keys(), input)
     })
     .await
     .map_err(|_| amazon_ops::tools::ToolError::unavailable())?
@@ -1492,14 +1487,17 @@ async fn save_source_policy(
 
 #[tauri::command]
 async fn source_status(app: tauri::AppHandle) -> Result<sources::SourceStatus, String> {
-    settings_blocking(&app, |_| Ok(sources::status(&source_keys()))).await
+    settings_blocking(&app, |dir| {
+        let _settings = sources::access::settings_lock(&dir).map_err(|e| e.message.to_string())?;
+        Ok(sources::status(&source_keys()))
+    })
+    .await
 }
 
 #[tauri::command]
 async fn set_source_credential(app: tauri::AppHandle, key: String) -> Result<(), String> {
     settings_blocking(&app, move |dir| {
-        sources::budget::disable(&agents::store::open(&dir)?).map_err(|e| e.message.to_string())?;
-        sources::set_credential(&source_keys(), &key)
+        sources::access::update_credential(&dir, &source_keys(), Some(&key))
     })
     .await
 }
@@ -1507,8 +1505,7 @@ async fn set_source_credential(app: tauri::AppHandle, key: String) -> Result<(),
 #[tauri::command]
 async fn clear_source_credential(app: tauri::AppHandle) -> Result<(), String> {
     settings_blocking(&app, |dir| {
-        sources::budget::disable(&agents::store::open(&dir)?).map_err(|e| e.message.to_string())?;
-        sources::clear_credential(&source_keys())
+        sources::access::update_credential(&dir, &source_keys(), None)
     })
     .await
 }

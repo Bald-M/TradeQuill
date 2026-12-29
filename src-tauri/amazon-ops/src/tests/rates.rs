@@ -447,6 +447,7 @@ fn upgrade_schema16<const N: usize>(rows: [(&str, &str, &str); N]) -> (Connectio
     migrate_rates(&tx).unwrap();
     migrate_shortlist(&tx).unwrap();
     migrate_uids(&tx).unwrap();
+    migrate_usage_runs(&tx).unwrap();
     tx.commit().unwrap();
     (db, revisions)
 }

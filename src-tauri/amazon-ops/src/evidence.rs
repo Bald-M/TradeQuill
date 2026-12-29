@@ -44,15 +44,22 @@ pub struct Evidence {
     pub quota_used: i64,
 }
 
+/// 发出请求前由平台分配，本机预留与业务账本共用同一次调用的编号。
+pub(crate) struct Charge<'a> {
+    pub run_id: &'a str,
+    pub usage_id: &'a str,
+}
+
 /// 保存一次真实调用的证据，并在同一事务里记账。
 pub fn record(conn: &mut Connection, actor: &Actor, input: NewEvidence) -> Result<String, String> {
-    write(conn, |tx| record_in(tx, actor, input))
+    write(conn, |tx| record_in(tx, actor, input, None))
 }
 
 pub(crate) fn record_in(
     tx: &Transaction<'_>,
     actor: &Actor,
     input: NewEvidence,
+    charge: Option<Charge<'_>>,
 ) -> Result<String, String> {
     crate::require_reference(tx, "ops_tasks", input.task_id.as_deref())?;
     let id = new_id();
@@ -90,6 +97,7 @@ pub(crate) fn record_in(
             quota_used: input.quota_used,
             cached: false,
         },
+        charge,
     )?;
     Ok(id.clone())
 }
@@ -99,22 +107,33 @@ pub fn record_usage(
     actor: &Actor,
     input: NewUsage,
 ) -> Result<String, String> {
-    write(conn, |tx| insert_usage(tx, actor, input))
+    write(conn, |tx| insert_usage(tx, actor, input, None))
 }
 
 pub(crate) fn insert_usage(
     tx: &Transaction<'_>,
     actor: &Actor,
     input: NewUsage,
+    charge: Option<Charge<'_>>,
 ) -> Result<String, String> {
     crate::require_reference(tx, "ops_tasks", input.task_id.as_deref())?;
     crate::require_reference(tx, "ops_evidence", input.evidence_id.as_deref())?;
-    let id = new_id();
+    let (id, run_id) = match charge {
+        Some(charge) => {
+            let run = crate::tasks::get_run(tx, charge.run_id)?;
+            if run.runner != actor.to_string() || input.task_id.as_ref() != Some(&run.task_id) {
+                return Err("调用与运行不匹配。".into());
+            }
+            crate::tasks::account_late_usage(tx, actor, &run, input.quota_used)?;
+            (charge.usage_id.to_owned(), Some(charge.run_id))
+        }
+        None => (new_id(), None),
+    };
     tx.execute(
         "INSERT INTO ops_usage
             (uid, task_id, evidence_id, source, tool, used_by, quota_used, cached,
-             updated_by, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9)",
+             updated_by, updated_at, run_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10)",
         params![
             id,
             input.task_id,
@@ -124,7 +143,8 @@ pub(crate) fn insert_usage(
             actor.to_string(),
             input.quota_used,
             input.cached,
-            now()
+            now(),
+            run_id
         ],
     )
     .map_err(db_error)?;

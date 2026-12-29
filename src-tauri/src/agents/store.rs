@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 const DATABASE: &str = "agent-access.sqlite3";
-const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 const UPDATED_BY: &str = "local-user";
 
 fn now() -> String {

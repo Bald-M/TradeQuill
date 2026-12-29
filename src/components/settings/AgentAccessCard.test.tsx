@@ -519,3 +519,26 @@ it("requires positive daily and monthly caps before opting in and keeps a failed
   });
   expect(await screen.findByText(/本月已用 0 · 剩余 9/)).toBeVisible();
 });
+
+it("keeps keyboard focus and prevents a second submit while saving source limits", async () => {
+  let rejectSave!: (reason: unknown) => void;
+  vi.mocked(agents.saveSourcePolicy).mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectSave = reject;
+      }),
+  );
+  const user = userEvent.setup();
+  render(<AgentAccessCard />);
+  await user.type(await screen.findByLabelText("每日上限"), "3");
+  const save = screen.getByRole("button", { name: "保存查询设置" });
+  save.focus();
+  await user.keyboard("{Enter}");
+  expect(save).toHaveAttribute("aria-disabled", "true");
+  expect(save).not.toBeDisabled();
+  await user.keyboard("{Enter}");
+  expect(agents.saveSourcePolicy).toHaveBeenCalledTimes(1);
+  await act(async () => rejectSave({ message: "保存失败，请重试" }));
+  expect(await screen.findByText("保存失败，请重试")).toBeVisible();
+  expect(save).toHaveFocus();
+});

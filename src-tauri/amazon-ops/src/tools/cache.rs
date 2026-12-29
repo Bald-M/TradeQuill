@@ -10,10 +10,12 @@ use crate::{
 use amazon_core::{ParamKey, ParamSnapshot};
 use chrono::{Duration, Local, Utc};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 // 读证据和提交报告共用归属规则。评论、趋势等原文可能没有产生任何数值指标。
 pub(super) const RELATED: &str = "e.task_id=c.task_id AND (
@@ -106,6 +108,7 @@ fn hit(tx: &Transaction<'_>, caller: &Caller, task_id: &str, id: &str) -> Result
             quota_used: 0,
             cached: true,
         },
+        None,
     )?;
     result["usageId"] = json!(usage);
     result["cached"] = json!(true);
@@ -389,6 +392,7 @@ pub struct SourceRequest {
     pub arguments: Value,
     pub estimate: u32,
     pub budget: Option<u32>,
+    pub usage_id: String,
     lease_id: String,
 }
 
@@ -398,9 +402,16 @@ pub struct SourceReply {
     pub units: u32,
 }
 
+/// 只在平台内部核对两本账。恢复旧备份不会退回本机额度，已有的扣次也不重复算。
+pub struct SourceBudget {
+    pub needed: u32,
+    pub used: i64,
+    pub booked: HashSet<String>,
+}
+
 impl SourceRequest {
     /// 等候排队、系统钥匙串或服务初始化后，发请求前重新校验。
-    pub fn check(&self, db: &mut Connection, caller: &Caller) -> Result<()> {
+    pub fn check(&self, db: &mut Connection, caller: &Caller) -> Result<SourceBudget> {
         let tx = db.transaction()?;
         let (task, _) = super::work::check(&tx, caller, &self.task_id, &self.lease_id)?;
         let budget = super::playbook::for_stage(&tx, &task, caller)?["quotaBudget"]
@@ -412,27 +423,70 @@ impl SourceRequest {
                 "任务预算已变更，请重新读取说明书。",
             ));
         }
-        if let Some(limit) = budget {
-            let used: i64 = tx.query_row(
-                "SELECT coalesce(sum(quota_used),0) FROM ops_usage
-                WHERE task_id=?1 AND source='sellersprite' AND deleted=0",
-                [&self.task_id],
-                |r| r.get(0),
-            )?;
-            if used.saturating_add(i64::from(self.estimate)) > i64::from(limit) {
-                return Err(ToolError::new(
-                    "quota_exhausted",
-                    "任务预算不足，请负责人核对说明书后继续。",
-                ));
+        let mut booked = HashSet::new();
+        let mut used = 0i64;
+        let mut needed = self.estimate;
+        let mut stmt = tx.prepare(
+            "SELECT uid,quota_used FROM ops_usage
+             WHERE task_id=?1 AND source='sellersprite' AND deleted=0 AND cached=0",
+        )?;
+        let mut rows = stmt.query([&self.task_id])?;
+        // 纯缓存任务无需预算。首次联网核对整单预估，只为本次请求预留实际可能消耗的次数。
+        if let Some(first) = rows.next()? {
+            if budget.is_some() {
+                let mut account = |row: &rusqlite::Row<'_>| -> Result<()> {
+                    let uid: String = row.get(0)?;
+                    booked.insert(format!("{:x}", Sha256::digest(uid.as_bytes())));
+                    used = used.saturating_add(row.get::<_, i64>(1)?);
+                    Ok(())
+                };
+                account(first)?;
+                while let Some(row) = rows.next()? {
+                    account(row)?;
+                }
+            }
+        } else {
+            let input: crate::tasks::SelectionInput =
+                serde_json::from_value(task.input).map_err(|_| invalid("选品任务参数无效。"))?;
+            if let crate::tasks::QuotaEstimate::Ready { units, .. } =
+                crate::tasks::estimate_quota(&tx, input.source, Local::now().date_naive())?
+            {
+                let estimate = units
+                    .parse::<Decimal>()
+                    .ok()
+                    .filter(|v| !v.is_sign_negative())
+                    .and_then(|v| v.ceil().to_u32())
+                    .ok_or_else(|| {
+                        ToolError::new("invalid_budget", "请核对选品任务的预估次数。")
+                    })?;
+                needed = needed.max(estimate);
             }
         }
-        Ok(())
+        if budget.is_some_and(|limit| used.saturating_add(i64::from(needed)) > i64::from(limit)) {
+            return Err(ToolError::new(
+                "quota_exhausted",
+                "任务预算不足，请负责人核对说明书后继续。",
+            ));
+        }
+        Ok(SourceBudget {
+            needed,
+            used,
+            booked,
+        })
+    }
+
+    fn charge(&self) -> evidence::Charge<'_> {
+        evidence::Charge {
+            run_id: &self.lease_id,
+            usage_id: &self.usage_id,
+        }
     }
 
     /// 收到明确计费但正文不可信时只记账，不保存正文或伪造证据。
     pub fn record_rejected(&self, db: &mut Connection, caller: &Caller, units: u32) -> Result<()> {
-        evidence::record_usage(
-            db,
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        evidence::insert_usage(
+            &tx,
             &caller.actor(),
             NewUsage {
                 task_id: Some(self.task_id.clone()),
@@ -442,7 +496,9 @@ impl SourceRequest {
                 quota_used: units,
                 cached: false,
             },
+            Some(self.charge()),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -462,6 +518,13 @@ impl SourceRequest {
         tx.commit()?;
         Ok(())
     }
+}
+
+pub(super) fn category_path(value: &str) -> bool {
+    value.contains(':')
+        && value
+            .split(':')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(super) fn query(
@@ -491,18 +554,27 @@ pub(super) fn query(
         .as_u64()
         .map(|n| n as u32);
     let args = &q.arguments;
-    if args.category_id.as_ref().is_some_and(|id| {
-        !id.split(':')
-            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
-    }) || args
-        .asin
-        .iter()
-        .chain(args.asins.iter().flatten())
-        .any(|id| !id.starts_with('B'))
+    if args
+        .keyword
+        .as_ref()
+        .is_some_and(|kw| kw.contains("://") || kw.chars().any(char::is_control))
+    {
+        return Err(invalid("请填写单行关键词，不能包含网址。"));
+    }
+    if args
+        .category_id
+        .as_ref()
+        .is_some_and(|id| !category_path(id))
+        || args
+            .asin
+            .iter()
+            .chain(args.asins.iter().flatten())
+            .any(|id| !id.starts_with('B'))
     {
         return Err(invalid("请使用完整数字类目路径或 B 开头的美国站 ASIN。"));
     }
     let req = SourceRequest {
+        usage_id: crate::new_id(),
         task_id: task.id,
         lease_id: lease.clone(),
         tool,
@@ -541,21 +613,17 @@ pub(super) fn query(
             task_id: Some(q.task_id.clone()),
             source: "sellersprite".into(),
             tool: req.tool.into(),
-            arguments: req.arguments,
+            arguments: req.arguments.clone(),
             response: reply.raw,
             device: reply.device,
             quota_used: reply.units,
         },
+        Some(req.charge()),
     )?;
     let mut result = view(&verified(&tx, &q.task_id, &id)?);
-    let usage: String = tx.query_row(
-        "SELECT uid FROM ops_usage WHERE evidence_id=?1",
-        [id],
-        |r| r.get(0),
-    )?;
     tx.commit()?;
     valid?;
-    result["usageId"] = json!(usage);
+    result["usageId"] = json!(req.usage_id);
     result["cached"] = json!(false);
     result["quotaUsed"] = json!(reply.units);
     result["policy"] = policy;

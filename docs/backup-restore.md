@@ -4,7 +4,7 @@
 
 “加载数据库文件”（#75）与完整恢复共用读写门、恢复前安全备份、日志化替换和启动恢复管线。单独加载数据库仍把附件替换为空目录；完整备份恢复则保留归档中的附件。
 
-规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 20，备份格式版本仍为 1。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
+规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 21，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
 
 ## 1. 现状
 

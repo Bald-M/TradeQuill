@@ -1,6 +1,7 @@
 //! SellerSprite data source: credential in the OS keychain, connection test
 //! that only lists tools (never calls one).
 
+pub mod access;
 pub mod budget;
 pub mod query;
 

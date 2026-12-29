@@ -60,8 +60,9 @@ export function SourceBudget({
     }
   }, []);
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    // 钥匙串写入失败时联网也已关闭，操作结束后立即同步最新策略。
+    if (!busy) void refresh();
+  }, [busy, refresh]);
   useEffect(() => {
     if (saving) return;
     const timer = window.setInterval(() => {
@@ -264,7 +265,8 @@ export function SourceBudget({
         <div className="flex flex-wrap gap-2">
           <Button
             type="submit"
-            disabled={!dirty || changed || busy || saving || !!failure}
+            aria-disabled={saving}
+            disabled={!dirty || changed || busy || !!failure}
           >
             {saving ? "正在保存…" : "保存查询设置"}
           </Button>

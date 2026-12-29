@@ -816,17 +816,48 @@ fn finish_run_in(
     Ok(after)
 }
 
-/// 用本次运行的账本结算，不接受 Agent 自报次数。
+/// 在途扣次在原运行结束后才到达时，只补记原运行，不能续租或改变结束原因。
+pub(crate) fn account_late_usage(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    run: &TaskRun,
+    units: u32,
+) -> Result<(), String> {
+    if run.ended_at.is_none() || units == 0 {
+        return Ok(());
+    }
+    let changed=tx.execute(
+        "UPDATE ops_task_runs SET quota_used=quota_used+?2, version=version+1,
+            updated_by=?3,updated_at=?4 WHERE uid=?1 AND version=?5 AND deleted=0 AND ended_at IS NOT NULL",
+        params![run.id,units,actor.to_string(),now(),run.version],
+    ).map_err(db_error)?;
+    expect_current(changed)?;
+    let after = get_run(tx, &run.id)?;
+    audit::updated(
+        tx,
+        actor,
+        ("ops_task_runs", &run.id, after.version),
+        run,
+        &after,
+    )
+}
+
+/// 用本次运行的账本结算，不接受 Agent 自报次数。仅未绑定运行的旧账按时间匹配。
 pub(crate) fn end_run(
     tx: &Transaction<'_>,
     run: &TaskRun,
     actor: &Actor,
     error: Option<&str>,
 ) -> Result<(), String> {
-    let used: u32 = tx.query_row(
-        "SELECT coalesce(sum(quota_used),0) FROM ops_usage
-         WHERE deleted = 0 AND task_id = ?1 AND used_by = ?2 AND julianday(updated_at) >= julianday(?3)",
-        params![run.task_id, run.runner, run.started_at], |r| r.get(0)).map_err(db_error)?;
+    let used: u32 = tx
+        .query_row(
+            "SELECT coalesce(sum(quota_used),0) FROM ops_usage
+         WHERE deleted = 0 AND task_id = ?1 AND used_by = ?2
+         AND (run_id=?4 OR (run_id IS NULL AND julianday(updated_at) >= julianday(?3)))",
+            params![run.task_id, run.runner, run.started_at, run.id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
     finish_run_in(tx, actor, &run.id, used, error.map(str::to_owned))?;
     Ok(())
 }

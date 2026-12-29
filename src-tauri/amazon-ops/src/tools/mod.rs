@@ -3,7 +3,7 @@
 
 mod cache;
 pub(crate) use cache::verified;
-pub use cache::{SourceReply, SourceRequest};
+pub use cache::{SourceBudget, SourceReply, SourceRequest};
 pub(crate) mod cost;
 pub(crate) use cost::{estimate, Trial};
 mod package;

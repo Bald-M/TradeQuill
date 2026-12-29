@@ -159,9 +159,15 @@ impl Proxy<'_> {
             token_hash: self.token_hash,
             query,
         };
-        let revision = attempt.check(&local, Utc::now())?.revision;
+        let revision = attempt
+            .check(&local, Utc::now(), &query.check(db, self.caller)?)?
+            .revision;
+        let recheck = |db: &mut Connection| {
+            attempt.recheck(&local, revision, Utc::now(), &query.check(db, self.caller)?)
+        };
         if let Some(delay) = budget::wait_for_slot(&local, Utc::now())? {
             std::thread::sleep(delay);
+            recheck(db)?;
         }
         let key = self
             .store
@@ -191,14 +197,16 @@ impl Proxy<'_> {
             config,
         );
         let rt = Handle::current();
+        // 钥匙串可能弹窗等待，此间 Agent、联网授权和任务租约都可能已失效。
+        recheck(db)?;
         let client = rt
             .block_on(async { timeout(TEST_TIMEOUT, ().serve(transport)).await })
             .map_err(|_| unavailable())?
             .map_err(|_| unavailable())?;
         let args = query.arguments.as_object().ok_or_else(invalid)?.clone();
         let request = CallToolRequestParams::new(query.tool).with_arguments(args);
-        query.check(db, self.caller)?;
-        let reservation = attempt.reserve(&mut local, revision, Utc::now())?;
+        let budget = query.check(db, self.caller)?;
+        let reservation = attempt.reserve(&mut local, revision, Utc::now(), &budget)?;
         let reply = rt.block_on(async {
             let reply = timeout(TEST_TIMEOUT, client.call_tool(request)).await;
             let _ = timeout(std::time::Duration::from_secs(2), client.cancel()).await;

@@ -392,6 +392,7 @@ fn mixed_missing_or_truncated_category_rows_do_not_supply_market_totals() {
         })
         .collect::<Vec<_>>();
     for case in [
+        "other_task_category",
         "mixed",
         "duplicate",
         "scope",
@@ -402,6 +403,7 @@ fn mixed_missing_or_truncated_category_rows_do_not_supply_market_totals() {
     ] {
         let mut response = json!({"dataMode":"NEAR_30_DAYS","items":rows,"page":{"cursor":0,"size":100,"truncated":false}});
         match case {
+            "other_task_category" => (),
             "mixed" => response["items"][5]["nodeIdPath"] = json!("123:999"),
             "duplicate" => response["items"][5]["asin"] = json!("B0TEST0004"),
             "scope" => response["items"][5]["monthlySalesScope"] = json!("parent"),
@@ -414,7 +416,14 @@ fn mixed_missing_or_truncated_category_rows_do_not_supply_market_totals() {
             _ => unreachable!(),
         }
         let mut db = db();
-        let task = category(&mut db, "123:456");
+        let task = category(
+            &mut db,
+            if case == "other_task_category" {
+                "123:789"
+            } else {
+                "123:456"
+            },
+        );
         let lease = claim(&mut db, &task);
         let eid=evidence::record(&mut db,&agent(),NewEvidence{
             task_id:Some(task),source:"sellersprite".into(),tool:"asin_list".into(),

@@ -1,6 +1,6 @@
 //! 本机限额独立于可恢复的业务库。预留在联网前提交，避免并发、进程重启或恢复旧备份透支。
 use crate::agents::{store, AgentStatus};
-use amazon_ops::tools::{SourceRequest, ToolError};
+use amazon_ops::tools::{SourceBudget, SourceRequest, ToolError};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -181,7 +181,12 @@ impl Attempt<'_> {
         digest(&format!("{}:{}", self.query.tool, self.query.arguments))
     }
 
-    pub fn check(&self, db: &Connection, now: DateTime<Utc>) -> Result<Policy> {
+    pub fn check(
+        &self,
+        db: &Connection,
+        now: DateTime<Utc>,
+        budget: &SourceBudget,
+    ) -> Result<Policy> {
         authorize(db, self.agent, self.token_hash)?;
         let settings = policy(db)?;
         if !settings.enabled {
@@ -191,17 +196,30 @@ impl Attempt<'_> {
             ));
         }
         let date = day(now);
-        let (daily, monthly, task): (i64, i64, i64) = db.query_row(
+        let (daily, monthly): (i64, i64) = db.query_row(
             "SELECT coalesce(sum(CASE WHEN local_date=?1 THEN units END),0),
-                    coalesce(sum(CASE WHEN substr(local_date,1,7)=?2 THEN units END),0),
-                    coalesce(sum(CASE WHEN task_hash=?3 THEN units END),0)
-             FROM (SELECT local_date,task_hash,coalesce(charged_units,estimated_units) units
-                   FROM source_requests WHERE local_date>=?2 OR task_hash=?3)",
-            params![date, &date[..7], digest(&self.query.task_id)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    coalesce(sum(units),0)
+             FROM (SELECT local_date,coalesce(charged_units,estimated_units) units
+                   FROM source_requests WHERE local_date>=?2 AND substr(local_date,1,7)=?2)",
+            params![date, &date[..7]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let mut task = budget.used;
+        if self.query.budget.is_some() {
+            // 导入的业务库可能含异机用量，也可能比本机账本旧。按调用编号去重，再加未核实预留。
+            let mut stmt = db.prepare(
+                "SELECT usage_hash,coalesce(charged_units,estimated_units) FROM source_requests
+                 WHERE task_hash=?1",
+            )?;
+            let mut rows = stmt.query([digest(&self.query.task_id)])?;
+            while let Some(row) = rows.next()? {
+                if !budget.booked.contains(&row.get::<_, String>(0)?) {
+                    task = task.saturating_add(row.get::<_, i64>(1)?);
+                }
+            }
+        }
         let over = |used: i64, limit: u32| {
-            used.saturating_add(i64::from(self.query.estimate)) > i64::from(limit)
+            used.saturating_add(i64::from(budget.needed)) > i64::from(limit)
         };
         if over(daily, settings.daily_limit)
             || over(monthly, settings.monthly_limit)
@@ -215,19 +233,31 @@ impl Attempt<'_> {
         Ok(settings)
     }
 
-    pub fn reserve(
+    pub fn recheck(
         &self,
-        db: &mut Connection,
+        db: &Connection,
         revision: u32,
         now: DateTime<Utc>,
-    ) -> Result<Reservation> {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if self.check(&tx, now)?.revision != revision {
+        budget: &SourceBudget,
+    ) -> Result<()> {
+        if self.check(db, now, budget)?.revision != revision {
             return Err(ToolError::new(
                 "policy_changed",
                 "联网设置已变更，请重新核对。",
             ));
         }
+        Ok(())
+    }
+
+    pub fn reserve(
+        &self,
+        db: &mut Connection,
+        revision: u32,
+        now: DateTime<Utc>,
+        budget: &SourceBudget,
+    ) -> Result<Reservation> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.recheck(&tx, revision, now, budget)?;
         let key = self.fingerprint();
         // 请求中断后不能立即盲重试。保留未核实的预算，先让调用方确认消耗。
         let pending = tx
@@ -252,9 +282,9 @@ impl Attempt<'_> {
             r.get(0)
         })?;
         tx.execute(
-            "INSERT INTO source_requests(agent_id,task_hash,query_hash,tool,started_at,local_date,estimated_units)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![self.agent, digest(&self.query.task_id), key, self.query.tool, stamp(now), day(now), self.query.estimate],
+            "INSERT INTO source_requests(agent_id,task_hash,query_hash,tool,started_at,local_date,estimated_units,usage_hash)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![self.agent, digest(&self.query.task_id), key, self.query.tool, stamp(now), day(now), self.query.estimate,digest(&self.query.usage_id)],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -361,8 +391,8 @@ mod tests {
     }
     fn seed(db: &Connection, agent: &str, at: DateTime<Utc>, units: Option<u32>) {
         db.execute(
-            "INSERT INTO source_requests(agent_id,task_hash,query_hash,tool,started_at,local_date,estimated_units,charged_units)
-             VALUES(?1,'fixture','fixture','asin_review_list',?2,?3,5,?4)",
+            "INSERT INTO source_requests(agent_id,task_hash,query_hash,tool,started_at,local_date,estimated_units,charged_units,usage_hash)
+             VALUES(?1,'fixture','fixture','asin_review_list',?2,?3,5,?4,hex(randomblob(32)))",
             params![agent, stamp(at), day(at), units],
         ).unwrap();
     }

@@ -634,6 +634,10 @@ impl McpHandler {
         let dir = self.dir.clone();
         let data = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            let _query_lock = tool
+                .uses_source()
+                .then(|| crate::sources::access::query_lock(&dir))
+                .transpose()?;
             let auth = if tool.uses_source() {
                 let local = store::open(&dir)?;
                 crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;

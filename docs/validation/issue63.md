@@ -16,27 +16,27 @@
 
 ## 桌面窗口
 
-[双平台运行](https://github.com/Bald-M/TradeQuill/actions/runs/52538532107)通过独立验收分支的[原生入口](https://github.com/Bald-M/TradeQuill/blob/07fcf7ef2eede33733236ecc87fda86c487cf911/src-tauri/tests/issue63.rs)启动 Tauri 应用，用[窗口脚本](https://github.com/Bald-M/TradeQuill/blob/07fcf7ef2eede33733236ecc87fda86c487cf911/src-tauri/src/qa63.js)操作页面。测试专用标识、端口、临时目录和钥匙串服务与日常应用隔离。临时驱动未进入发布代码。用模拟授权、模拟扣次和回执验证显示，不访问卖家精灵。失败状态通过临时隐藏验收库的请求表触发。
+[双平台运行](https://github.com/Bald-M/TradeQuill/actions/runs/52541497295)通过独立验收分支的[原生入口](https://github.com/Bald-M/TradeQuill/blob/4ccb7883d7927ba6a4b4433991b7159a4551b0ee/src-tauri/tests/issue63.rs)启动 Tauri 应用，用[窗口脚本](https://github.com/Bald-M/TradeQuill/blob/4ccb7883d7927ba6a4b4433991b7159a4551b0ee/src-tauri/src/qa63.js)操作页面。测试专用标识、端口、临时目录和钥匙串服务与日常应用隔离。临时驱动未进入发布代码。用模拟授权、模拟扣次和回执验证显示，不访问卖家精灵。临时隐藏验收库的请求表以验证读取失败，用仅存在于验收库的触发器模拟保存失败。
 
 | 平台                        | 核对范围                                                                                                                                     |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS 15.2 arm64，WKWebView | 本机 1280 × 820 和 900 × 600 视口均通过。另有 [macOS 作业](https://github.com/Bald-M/TradeQuill/actions/runs/52538532107/job/162549989421)。 |
-| Windows x64，WebView2       | [Windows 作业](https://github.com/Bald-M/TradeQuill/actions/runs/52538532107/job/162549988651)运行同一原生窗口流程。                         |
+| macOS 15.2 arm64，WKWebView | 本机 1280 × 820 和 900 × 600 视口均通过。另有 [macOS 作业](https://github.com/Bald-M/TradeQuill/actions/runs/52541497295/job/162560219108)。 |
+| Windows x64，WebView2       | [Windows 作业](https://github.com/Bald-M/TradeQuill/actions/runs/52541497295/job/162560219759)运行同一原生窗口流程。                         |
 
 以下为 macOS 本机窗口截图，均为测试数据。尺寸按网页可用视口记录，原生窗口还包含标题栏。
 
-| 场景                                                                                    | 结果                                                                                                             |
-| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| [浅色](issue63/light.png) · [深色](issue63/dark.png)                                    | 日限额已达，月预算、回执余额与 Agent 用量分别显示。                                                              |
-| [最小窗口浅色](issue63/small-light.png) · [最小窗口深色](issue63/small-dark.png)        | 900 × 600 可滚动，无页面横向溢出。                                                                               |
-| [加载](issue63/loading.png) · [空状态](issue63/empty.png) · [失败](issue63/failure.png) | 首次加载不显示假数据，无授权时不能勾选联网。刷新失败标明旧值，重进页面后可点击重试读取。                         |
-| [权限](issue63/permissions.png) · [未保存提示](issue63/keyboard.png)                    | 默认只读，可切换权限。名称过长保留弹窗，Esc 关闭后焦点回到打开按钮。离开编辑页时默认聚焦继续编辑，Esc 保留草稿。 |
-| 授权与保存                                                                              | 空上限不能启用。保存后重新读取，正确显示用量。清除授权后退回仅缓存，隐藏账号余额并保留已用次数。                 |
+| 场景                                                                                    | 结果                                                                                                                 |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| [浅色](issue63/light.png) · [深色](issue63/dark.png)                                    | 日限额已达，月预算、回执余额与 Agent 用量分别显示。                                                                  |
+| [最小窗口浅色](issue63/small-light.png) · [最小窗口深色](issue63/small-dark.png)        | 900 × 600 可滚动，无页面横向溢出。                                                                                   |
+| [加载](issue63/loading.png) · [空状态](issue63/empty.png) · [失败](issue63/failure.png) | 首次加载不显示假数据，无授权时不能勾选联网。刷新失败标明旧值，重进页面后可点击重试读取。                             |
+| [权限](issue63/permissions.png) · [未保存提示](issue63/keyboard.png)                    | 默认只读，可切换权限。名称过长保留弹窗，Esc 关闭后焦点回到打开按钮。离开编辑页时默认聚焦继续编辑，Esc 保留草稿。     |
+| 授权与保存                                                                              | 空上限不能启用。保存失败时保留焦点和输入，重试成功后正确显示用量。清除授权后退回仅缓存，隐藏账号余额并保留已用次数。 |
 
 ## 回归与复测
 
 - 本机工具链为 Node 22.22.2、pnpm 11.19.0 和 Rust 1.98.0。按锁文件安装后运行 `pnpm format:check`、`pnpm typecheck`、`pnpm test`、`pnpm build`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`pnpm check:rust`、`cargo test --manifest-path src-tauri/Cargo.toml --locked` 和 `pnpm tauri build --no-bundle`。
-- `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops tool_contracts` 覆盖工具参数、租约、按参数复用、跨任务证据、超限暂停、市场样本完整性与计量单位。
-- `cargo test --manifest-path src-tauri/Cargo.toml --locked -p tradequill --lib sources::` 以回环 HTTP、双库和内存凭据验证分段计费、评论预留、错误回执、缓存、月限额、滚动限流和重启保留预留。接入库升级测试还覆盖旧版本快照、事务回滚、重启和拒绝降级。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops tool_contracts` 覆盖工具参数、租约、按参数复用、跨任务证据、超限暂停、市场样本与任务类目一致性、计量单位及暂停后重新领取时的扣次归属。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked -p tradequill --lib sources::` 以回环 HTTP、双库和内存凭据验证分段计费、评论预留、错误回执、缓存、整单预估、日月限额、滚动限流、跨进程锁、撤权后零请求、旧业务库与本机预留的去重。业务库和接入库的升级测试还覆盖旧版本快照、事务回滚、重启和拒绝降级。
 - 复核真实任务时，先确认数据范围、供应商额度和模型授权。用独立测试身份和空库准备生效的规则、说明书和成本方案，限制可调用的源工具及预算。按[工具说明](../agent-tools.md)运行，核对任务运行记录、原始证据、零扣次命中和待审段落。默认测试套件不访问外部数据源或模型。
 - 未验证团队共享限流和同步（#71）、安装包、安装、签名或 Windows 上的真实计费。历史合成类目四项规则和外部客户端验收见 [#64](issue64.md) 与 [#76](issue76.md)。

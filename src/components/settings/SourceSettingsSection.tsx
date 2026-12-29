@@ -63,6 +63,7 @@ export function SourceSettingsSection() {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (busy || editingBudget || !key.trim()) return;
     void write(
       () => setSourceCredential(key),
       "卖家精灵授权已保存到系统钥匙串。",

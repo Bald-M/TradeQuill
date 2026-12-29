@@ -103,6 +103,7 @@ const RELATIONS: &[(i64, &[Relation])] = &[
         &[("ops_rate_entries", "source_uid", "ops_rate_sources", "uid")],
     ),
     (18, amazon_ops::SHORTLIST_RELATIONS),
+    (21, &[("ops_usage", "run_id", "ops_task_runs", "uid")]),
 ];
 
 pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {
