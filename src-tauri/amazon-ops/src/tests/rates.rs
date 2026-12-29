@@ -17,11 +17,7 @@ const OWNER: Device = Device("owner");
 const MEMBER: Device = Device("member");
 
 fn setup() -> Connection {
-    let mut conn = db();
-    let tx = conn.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
-    conn
+    test_database(true)
 }
 
 fn date(s: &str) -> chrono::NaiveDate {
@@ -417,7 +413,7 @@ fn local_quotes_reject_accidental_credentials_in_text_or_import_fields() {
 #[test]
 fn the_default_quote_window_is_a_versioned_audited_parameter() {
     let mut db = setup();
-    assert_eq!(count(&db,"SELECT count(*) FROM ops_params p JOIN ops_audit_log a ON p.id=a.entity_id AND p.version=a.entity_version WHERE p.table_name='logistics_policy' AND a.entity='ops_params' AND a.updated_by='platform' AND a.action='create'"),1);
+    assert_eq!(count(&db,"SELECT count(*) FROM ops_params p JOIN ops_audit_log a ON p.uid=a.entity_id AND p.version=a.entity_version WHERE p.table_name='logistics_policy' AND a.entity='ops_params' AND a.updated_by='platform' AND a.action='create'"),1);
     db.execute("UPDATE ops_params SET value='{ \"validDays\":7, \"remindDays\":2 }' WHERE table_name='logistics_policy'",[]).unwrap();
     submit(&mut db, freight("2026-06-01", None));
     let lib = rates::library(&db, &OWNER, date("2026-06-06")).unwrap();
@@ -428,18 +424,37 @@ fn the_default_quote_window_is_a_versioned_audited_parameter() {
     );
 }
 
+// Legacy rates predate the source library. Insert them using schema 16's text key,
+// then take the same migration path as a real workspace.
+fn upgrade_schema16<const N: usize>(rows: [(&str, &str, &str); N]) -> (Connection, [Revision; N]) {
+    let mut db = Connection::open_in_memory().unwrap();
+    let tx = db.transaction().unwrap();
+    migrate(&tx).unwrap();
+    migrate_board(&tx).unwrap();
+    let revisions = rows.map(|(table, key, status)| {
+        let id = new_id();
+        tx.execute(
+            "INSERT INTO ops_params(id,version,table_name,param_key,value_kind,value,effective_from,
+                status,entered_by,confirmed_by,confirmed_at,updated_by,updated_at)
+             VALUES (?1,1,?2,?3,'number','1','2026-01-01',?4,'human:local',
+                CASE WHEN ?4='active' THEN 'human:local' END,
+                CASE WHEN ?4='active' THEN '2026-01-01T00:00:00' END,
+                'human:local','2026-01-01T00:00:00Z')",
+            [&id, table, key, status],
+        ).unwrap();
+        Revision { id, version: 1 }
+    });
+    migrate_rates(&tx).unwrap();
+    migrate_shortlist(&tx).unwrap();
+    migrate_uids(&tx).unwrap();
+    tx.commit().unwrap();
+    (db, revisions)
+}
+
 #[test]
 fn overlapping_legacy_freight_blocks_the_other_season_until_ended() {
-    let mut db = db();
-    let mut p = param(None, 1, "1", Status::Active);
-    p.table = "freight_quote".into();
-    p.key = "示例货代|快船|ont8/off_peak".into();
-    p.effective_from = "2026-01-01".into();
-    p.effective_to = None;
-    let saved = params::save(&mut db, &human(), p).unwrap();
-    let tx = db.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
+    let (mut db, [saved]) =
+        upgrade_schema16([("freight_quote", "示例货代|快船|ont8/off_peak", "active")]);
     bind(&mut db, &human(), &OWNER).unwrap();
     let mut draft = freight("2026-03-01", None);
     if let Detail::Freight { period, .. } = &mut draft.detail {
@@ -456,10 +471,7 @@ fn overlapping_legacy_freight_blocks_the_other_season_until_ended() {
         &mut db,
         &human(),
         &OWNER,
-        &Revision {
-            id: saved.id,
-            version: saved.version,
-        },
+        &saved,
         rates::LegacyAction::End {
             effective_to: "2026-03-01".into(),
         },
@@ -471,33 +483,15 @@ fn overlapping_legacy_freight_blocks_the_other_season_until_ended() {
 #[test]
 fn schema16_rates_can_be_retired_only_by_owner_without_losing_published_history() {
     use rates::LegacyAction;
-    let mut db = db();
-    let mut new_param = |table: &str, key: &str, status: Status| {
-        let mut p = param(None, 1, "1", status);
-        p.table = table.into();
-        p.key = key.into();
-        p.effective_from = "2026-01-01".into();
-        p.effective_to = None;
-        let saved = params::save(&mut db, &human(), p).unwrap();
-        Revision {
-            id: saved.id,
-            version: saved.version,
-        }
-    };
-    let active = new_param(
-        "fba_fulfillment_fee",
-        "general/small/off_peak_usd",
-        Status::Active,
-    );
-    let pending = new_param(
-        "fba_fulfillment_fee",
-        "general/small/peak_usd",
-        Status::Pending,
-    );
-    let other = new_param("exchange_rate", "USD_CNY", Status::Active);
-    let tx = db.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
+    let (mut db, [active, pending, other]) = upgrade_schema16([
+        (
+            "fba_fulfillment_fee",
+            "general/small/off_peak_usd",
+            "active",
+        ),
+        ("fba_fulfillment_fee", "general/small/peak_usd", "pending"),
+        ("exchange_rate", "USD_CNY", "active"),
+    ]);
     bind(&mut db, &human(), &OWNER).unwrap();
     let lib = |db: &Connection| rates::library(db, &OWNER, date("2026-03-01")).unwrap();
     assert_eq!(lib(&db).legacy.len(), 2);

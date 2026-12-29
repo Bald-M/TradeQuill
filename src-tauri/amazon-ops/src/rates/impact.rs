@@ -250,12 +250,12 @@ fn preview(tx: &Transaction<'_>, request: &ImpactRequest) -> Result<(Preview, Ve
         SELECT max(rowid) AS last_id FROM ops_calculations
         WHERE kind='cost.estimate' AND deleted=0 GROUP BY task_id,json_extract(input,'$.candidateId')
       )
-      SELECT c.id,c.as_of,c.param_refs,c.output,p.id,p.asin,p.title,c.task_id,c.rowid
+      SELECT c.uid,c.as_of,c.param_refs,c.output,p.uid,p.asin,p.title,c.task_id,c.rowid
       FROM latest JOIN ops_calculations c ON c.rowid=latest.last_id
-      JOIN ops_candidates p ON p.id=json_extract(c.input,'$.candidateId') AND p.task_id=c.task_id
+      JOIN ops_candidates p ON p.uid=json_extract(c.input,'$.candidateId') AND p.task_id=c.task_id
       WHERE p.deleted=0 ORDER BY c.rowid DESC")?;
     let mut prior = tx.prepare(
-        "SELECT id,as_of,param_refs,output FROM ops_calculations
+        "SELECT uid,as_of,param_refs,output FROM ops_calculations
       WHERE kind='cost.estimate' AND deleted=0 AND task_id=?1
         AND json_extract(input,'$.candidateId')=?2 AND rowid<?3 ORDER BY rowid DESC",
     )?;

@@ -329,7 +329,7 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+        "INSERT INTO ops_tasks(uid,module,title,input,status,updated_by,updated_at)
          VALUES('qa-task','selection','qa','{}','todo','human:local','2026-12-05T00:00:00Z')",
         [],
     )
@@ -1259,10 +1259,10 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
     assert_eq!(policy.len(), 1);
     assert_eq!(audit.len(), 1);
     let text = |s: &str| rusqlite::types::Value::Text(s.to_owned());
-    assert_eq!(policy[0][2], text("logistics_policy"));
-    assert_eq!(policy[0][3], text("quote_window"));
-    assert_eq!(audit[0][2], text("ops_params"));
-    assert_eq!(audit[0][3], policy[0][0]);
+    assert_eq!(policy[0][3], text("logistics_policy"));
+    assert_eq!(policy[0][4], text("quote_window"));
+    assert_eq!(audit[0][3], text("ops_params"));
+    assert_eq!(audit[0][4], policy[0][1]);
     let result = runtime
         .confirm_restore(target.path(), &prepared.token)
         .unwrap();

@@ -1,4 +1,5 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,7 +22,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 19;
+pub(crate) const SCHEMA_VERSION: i64 = 20;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -230,6 +231,10 @@ pub struct ReminderSummary {
 
 /// Business commands hold this shared; replacing the data holds it exclusively (backup spec 3.1).
 static DATA_GATE: RwLock<()> = RwLock::new(());
+// Independent test workspaces still share DATA_GATE. Serialize restore and MCP scenarios,
+// keeping the concurrent clients within a single scenario free to race.
+#[cfg(test)]
+pub(crate) static TEST_DATA_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static EXCLUSIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -336,6 +341,8 @@ fn initialize_database(
         fs::create_dir_all(&attachments_path)?;
         let database_path = data_dir.join(DATABASE);
         let mut connection = configured_connection(&database_path)?;
+        // Closing the last writer can checkpoint a newer database even after ROLLBACK.
+        connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         // Migrations that delete data (schema 14 drops stored search results) zero the
         // freed pages, so the removed content cannot be read back from the file.
         connection.pragma_update(None, "secure_delete", "ON")?;
@@ -344,6 +351,9 @@ fn initialize_database(
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err("数据由更新版本的 TradeQuill 创建，请升级应用后再打开。".into());
+        }
+        if version < 0 {
+            return Err("数据库版本无效，请检查数据文件。".into());
         }
         // Reserve the writer before reading the version. VACUUM INTO reads on a separate
         // connection before our first write, so concurrent starts cannot race the snapshot.
@@ -530,19 +540,20 @@ fn initialize_database(
             version = 18;
         }
         if version == 18 {
-            // SQLite can include the entire failing DDL statement in the error.
             transaction
                 .execute_batch(include_str!("storage/schema_19.sql"))
-                .map_err(|error| match error.sqlite_error_code() {
-                    Some(rusqlite::ErrorCode::DiskFull) => {
-                        "升级业务数据的磁盘空间不足，请释放空间后重试。"
-                    }
-                    _ => "业务数据升级失败。请保留原数据库和备份，若重试仍失败，请联系维护者。",
-                })?;
+                .map_err(rebuild_error)?;
             relations::check(&transaction, 19)?;
             transaction.pragma_update(None, "user_version", 19)?;
+            version = 19;
+        }
+        if version == 19 {
+            amazon_ops::migrate_uids(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, amazon_ops::UID_SCHEMA)?;
+            transaction.pragma_update(None, "user_version", amazon_ops::UID_SCHEMA)?;
         }
         transaction.commit()?;
+        connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Ok(WorkspaceStatus {
             database_path: database_path.to_string_lossy().into_owned(),
             attachments_path: attachments_path.to_string_lossy().into_owned(),
@@ -563,6 +574,14 @@ fn initialize_database(
     result.map_err(|error| format!("无法打开本地工作区：{error}"))
 }
 
+// SQLite can include the entire failing DDL statement in the error.
+fn rebuild_error(error: rusqlite::Error) -> &'static str {
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DiskFull) => "升级业务数据的磁盘空间不足，请释放空间后重试。",
+        _ => "业务数据升级失败。请保留原数据库和备份，若重试仍失败，请联系维护者。",
+    }
+}
+
 fn configured_connection(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -579,44 +598,13 @@ pub(crate) fn check_current_relations(
     relations::check(connection, SCHEMA_VERSION)
 }
 
-/// Lets migration tests rebuild a database from before schema 18: the shortlist tables go.
-#[cfg(test)]
-pub(crate) fn undo_schema_18(connection: &Connection) {
-    connection
-        .execute_batch(
-            "DROP TABLE ops_rule_overrides;
-             DROP TABLE ops_candidate_risks;
-             DROP TABLE ops_candidate_checks;",
-        )
-        .unwrap();
-}
-
-/// Remove the schema 17 rate library and its initial policy.
-#[cfg(test)]
-fn undo_schema_17(connection: &Connection) {
-    undo_schema_18(connection);
-    connection
-        .execute_batch(
-            "DROP TABLE ops_rate_entries;
-             DROP TABLE ops_rate_sources;
-             DROP TABLE ops_rate_owner;
-             DELETE FROM ops_params WHERE table_name='logistics_policy';",
-        )
-        .unwrap();
-}
-
-/// Lets migration tests rebuild a database from before schema 16: the task board columns go.
+/// Pre-board fixtures need the original UUID columns, including the old composite key.
 #[cfg(test)]
 pub(crate) fn undo_schema_16(connection: &Connection) {
-    undo_schema_17(connection);
-    connection
-        .execute_batch(
-            "ALTER TABLE ops_tasks DROP COLUMN agent;
-             ALTER TABLE ops_tasks DROP COLUMN hold;
-             ALTER TABLE ops_tasks DROP COLUMN hold_reason;
-             ALTER TABLE ops_tasks DROP COLUMN hold_note;",
-        )
-        .unwrap();
+    clear_ops_tables(connection);
+    let tx = connection.unchecked_transaction().unwrap();
+    amazon_ops::migrate(&tx).unwrap();
+    tx.commit().unwrap();
 }
 
 /// Lets migration tests rebuild a database from before schema 15 (and so before 16): the chat
@@ -662,6 +650,11 @@ pub(crate) fn undo_schema_14(connection: &Connection) {
 #[cfg(test)]
 pub(crate) fn drop_ops_tables(connection: &Connection) {
     undo_schema_14(connection);
+    clear_ops_tables(connection);
+}
+
+#[cfg(test)]
+fn clear_ops_tables(connection: &Connection) {
     let drops: String = connection
         .query_row(
             "SELECT group_concat('DROP TABLE ' || name || ';', '') FROM sqlite_master

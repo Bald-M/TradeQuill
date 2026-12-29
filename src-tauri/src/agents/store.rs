@@ -2,11 +2,12 @@
 
 use super::*;
 use chrono::Utc;
+use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DATABASE: &str = "agent-access.sqlite3";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const UPDATED_BY: &str = "local-user";
 
 fn now() -> String {
@@ -28,6 +29,29 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
         Connection::open(dir.join(DATABASE)).map_err(|_| "无法打开接入记录文件。".to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(db_error)?;
+    // A rejected database may have committed changes that exist only in its WAL.
+    conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(db_error)?;
+    let mut snapshot = None;
+    if let Err(error) = migrate(&mut conn, dir, &mut snapshot) {
+        // Only discard this attempt's copy after SQLite has rolled back to a healthy v1.
+        if let Some(path) = snapshot {
+            if conn.is_autocommit() && valid_v1(&conn).unwrap_or(false) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        return Err(error);
+    }
+    conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .map_err(db_error)?;
+    Ok(conn)
+}
+
+fn migrate(
+    conn: &mut Connection,
+    dir: &Path,
+    snapshot: &mut Option<PathBuf>,
+) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
@@ -37,50 +61,61 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
     if version > SCHEMA_VERSION {
         return Err("接入记录文件来自更新版本的 TradeQuill，无法降级打开。".into());
     }
-    if version == 0 {
-        tx.execute_batch(
-            "CREATE TABLE ops_agents (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                client TEXT NOT NULL CHECK (client IN ('claude-code','codex','dsh')),
-                platform TEXT NOT NULL CHECK (platform IN ('macos','windows')),
-                permission TEXT NOT NULL CHECK (permission IN ('read','read-submit')),
-                status TEXT NOT NULL CHECK (status IN ('active','disabled')),
-                token_ref TEXT NOT NULL,
-                token_hash TEXT NOT NULL,
-                last_call_at TEXT,
-                version INTEGER NOT NULL DEFAULT 1,
-                updated_by TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                deleted INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE ops_audit_log (
-                id TEXT PRIMARY KEY,
-                at TEXT NOT NULL,
-                agent_id TEXT,
-                tool TEXT NOT NULL,
-                result TEXT NOT NULL CHECK (result IN ('ok','denied','error')),
-                reason TEXT,
-                duration_ms INTEGER NOT NULL
-            );
-            CREATE INDEX ops_audit_log_at ON ops_audit_log(at);
-            CREATE TRIGGER ops_audit_log_no_update BEFORE UPDATE ON ops_audit_log
-            BEGIN SELECT RAISE(ABORT, 'append-only'); END;
-            CREATE TRIGGER ops_audit_log_no_delete BEFORE DELETE ON ops_audit_log
-            BEGIN SELECT RAISE(ABORT, 'append-only'); END;
-            PRAGMA user_version = 1;",
-        )
-        .map_err(db_error)?;
+    if version < 0 {
+        return Err("接入记录文件版本无效，请检查数据文件。".into());
     }
-    tx.commit().map_err(db_error)?;
-    Ok(conn)
+    if version == 0 {
+        tx.execute_batch(include_str!("schema_v1.sql"))
+            .map_err(db_error)?;
+    } else if version == 1 {
+        // The IMMEDIATE transaction reserves the writer before the separate snapshot reads.
+        *snapshot = Some(backup_v1(dir).map_err(|_| {
+            "无法备份 Agent 接入记录，未执行升级。请检查磁盘空间和目录权限后重试。"
+        })?);
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("schema_v2.sql"))
+            .map_err(db_error)?;
+        tx.pragma_update(None, "user_version", 2)
+            .map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)
+}
+
+fn valid_v1(db: &Connection) -> rusqlite::Result<bool> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    Ok(version == 1 && integrity == "ok")
+}
+
+/// This file is local to the device. Never include it in a portable business backup.
+fn backup_v1(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let directory = dir.join("agent-access-backups");
+    crate::storage::backup::owned_directory(&directory)?;
+    let snapshot = tempfile::Builder::new()
+        .prefix("agent-access-v1-")
+        .suffix(".sqlite3")
+        .tempfile_in(&directory)?;
+    let readonly = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let source = Connection::open_with_flags(dir.join(DATABASE), readonly)?;
+    source.execute(
+        "VACUUM INTO ?1",
+        [snapshot.path().to_str().ok_or("invalid path")?],
+    )?;
+    let copy = Connection::open_with_flags(snapshot.path(), readonly)?;
+    if !valid_v1(&copy)? {
+        return Err("invalid snapshot".into());
+    }
+    drop(copy);
+    snapshot.as_file().sync_all()?;
+    let (_, path) = snapshot.keep()?;
+    Ok(path)
 }
 
 pub fn insert_agent(conn: &Connection, row: &NewAgentRow) -> Result<(), String> {
     let at = now();
     conn.execute(
-        "INSERT INTO ops_agents (id, name, client, platform, permission, status, token_ref,
+        "INSERT INTO ops_agents (uid, name, client, platform, permission, status, token_ref,
             token_hash, updated_by, updated_at, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?8, ?9, ?9)",
         params![
@@ -102,8 +137,8 @@ pub fn insert_agent(conn: &Connection, row: &NewAgentRow) -> Result<(), String> 
 pub fn list_agents(conn: &Connection) -> Result<Vec<AgentRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, client, platform, permission, status, last_call_at, created_at
-             FROM ops_agents WHERE deleted = 0 ORDER BY created_at, id",
+            "SELECT uid, name, client, platform, permission, status, last_call_at, created_at
+             FROM ops_agents WHERE deleted = 0 ORDER BY created_at, uid",
         )
         .map_err(db_error)?;
     let rows = stmt
@@ -156,8 +191,8 @@ fn hashes_with_status(
 ) -> Result<Vec<(String, String)>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, token_hash FROM ops_agents
-             WHERE status = ?1 AND deleted = 0 ORDER BY created_at, id",
+            "SELECT uid, token_hash FROM ops_agents
+             WHERE status = ?1 AND deleted = 0 ORDER BY created_at, uid",
         )
         .map_err(db_error)?;
     let rows = stmt
@@ -173,7 +208,7 @@ fn hashes_with_status(
 pub fn agent_auth(conn: &Connection, id: &str) -> Result<Option<(AgentStatus, String)>, String> {
     let row = conn
         .query_row(
-            "SELECT status, token_hash FROM ops_agents WHERE id = ?1 AND deleted = 0",
+            "SELECT status, token_hash FROM ops_agents WHERE uid = ?1 AND deleted = 0",
             [id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
@@ -201,7 +236,7 @@ pub fn set_status(conn: &Connection, id: &str, status: AgentStatus) -> Result<()
     let changed = conn
         .execute(
             "UPDATE ops_agents SET status = ?2, version = version + 1, updated_by = ?3,
-                updated_at = ?4 WHERE id = ?1 AND deleted = 0",
+                updated_at = ?4 WHERE uid = ?1 AND deleted = 0",
             params![id, status.as_str(), UPDATED_BY, now()],
         )
         .map_err(db_error)?;
@@ -212,7 +247,7 @@ pub fn set_token_hash(conn: &Connection, id: &str, hash: &str) -> Result<(), Str
     let changed = conn
         .execute(
             "UPDATE ops_agents SET token_hash = ?2, version = version + 1, updated_by = ?3,
-                updated_at = ?4 WHERE id = ?1 AND deleted = 0",
+                updated_at = ?4 WHERE uid = ?1 AND deleted = 0",
             params![id, hash, UPDATED_BY, now()],
         )
         .map_err(db_error)?;
@@ -222,7 +257,7 @@ pub fn set_token_hash(conn: &Connection, id: &str, hash: &str) -> Result<(), Str
 /// Local run state only: does not bump `version`.
 pub fn touch_last_call(conn: &Connection, id: &str) -> Result<(), String> {
     conn.execute(
-        "UPDATE ops_agents SET last_call_at = ?2 WHERE id = ?1",
+        "UPDATE ops_agents SET last_call_at = ?2 WHERE uid = ?1",
         params![id, now()],
     )
     .map_err(db_error)?;
@@ -231,7 +266,7 @@ pub fn touch_last_call(conn: &Connection, id: &str) -> Result<(), String> {
 
 pub fn append_audit(conn: &Connection, entry: &AuditEntry) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO ops_audit_log (id, at, agent_id, tool, result, reason, duration_ms)
+        "INSERT INTO ops_audit_log (uid, at, agent_id, tool, result, reason, duration_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             new_id(),
@@ -251,8 +286,8 @@ pub fn recent_audit(conn: &Connection, limit: u32) -> Result<Vec<AuditRecord>, S
     let mut stmt = conn
         .prepare(
             "SELECT l.at, a.name, l.tool, l.result, l.reason, l.duration_ms
-             FROM ops_audit_log l LEFT JOIN ops_agents a ON a.id = l.agent_id
-             ORDER BY l.at DESC, l.id DESC LIMIT ?1",
+             FROM ops_audit_log l LEFT JOIN ops_agents a ON a.uid = l.agent_id
+             ORDER BY l.at DESC, l.uid DESC LIMIT ?1",
         )
         .map_err(db_error)?;
     let rows = stmt

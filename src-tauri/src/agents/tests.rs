@@ -1,3 +1,5 @@
+mod migration;
+
 use super::store::{self, append_audit};
 use super::*;
 use rusqlite::Connection;
@@ -15,7 +17,7 @@ fn row(id: &str) -> NewAgentRow {
 }
 
 fn version(conn: &Connection, id: &str) -> i64 {
-    conn.query_row("SELECT version FROM ops_agents WHERE id = ?1", [id], |r| {
+    conn.query_row("SELECT version FROM ops_agents WHERE uid = ?1", [id], |r| {
         r.get(0)
     })
     .unwrap()
@@ -35,16 +37,20 @@ fn store_creates_and_reopens_keeping_rows() {
     let v: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 1);
+    assert_eq!(v, 2);
 }
 
 #[test]
 fn store_refuses_newer_schema() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store::open(dir.path()).unwrap();
-    conn.pragma_update(None, "user_version", 2).unwrap();
+    conn.pragma_update(None, "user_version", 3).unwrap();
     drop(conn);
+    let path = dir.path().join("agent-access.sqlite3");
+    let before = std::fs::read(&path).unwrap();
     let err = store::open(dir.path()).unwrap_err();
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     assert!(err.contains("无法降级"), "{err}");
 }
 
@@ -64,10 +70,17 @@ fn audit_is_append_only() {
         },
     )
     .unwrap();
-    assert!(conn
-        .execute("UPDATE ops_audit_log SET tool='x'", [])
-        .is_err());
-    assert!(conn.execute("DELETE FROM ops_audit_log", []).is_err());
+    for sql in [
+        "UPDATE ops_audit_log SET tool='x'",
+        "DELETE FROM ops_audit_log",
+        "INSERT OR REPLACE INTO ops_audit_log
+            SELECT NULL,uid,at,agent_id,'x',result,reason,duration_ms FROM ops_audit_log",
+        "INSERT OR REPLACE INTO ops_audit_log
+            SELECT id,'other',at,agent_id,'x',result,reason,duration_ms FROM ops_audit_log",
+    ] {
+        let error = conn.execute(sql, []).unwrap_err().to_string();
+        assert!(error.contains("append-only"), "{sql}: {error}");
+    }
     let rows = store::recent_audit(&conn, 10).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tool, "tools/list");
@@ -189,7 +202,7 @@ fn create_returns_token_once_and_stores_only_hash() {
     assert_eq!(token.len(), 46);
     let stored: String = conn
         .query_row(
-            "SELECT token_hash FROM ops_agents WHERE id = ?1",
+            "SELECT token_hash FROM ops_agents WHERE uid = ?1",
             [&created.agent.id],
             |r| r.get(0),
         )
@@ -510,6 +523,7 @@ async fn whoami_end_to_end() {
 
 #[tokio::test]
 async fn mcp_ops_tools_enforce_the_authenticated_permission_and_audit_denials() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let (runtime, port) = running(dir.path()).await;
     let reader = register(dir.path(), &runtime, "只读", Client::Codex);
@@ -566,6 +580,7 @@ async fn mcp_ops_tools_enforce_the_authenticated_permission_and_audit_denials() 
 
 #[tokio::test]
 async fn claimed_task_is_locked_and_only_the_current_lease_can_report_an_exception() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
     use amazon_ops::{tasks, Actor};
     let dir = tempfile::tempdir().unwrap();
     let (runtime, port) = running(dir.path()).await;
@@ -949,7 +964,7 @@ async fn a_live_session_cannot_switch_identity_or_keep_revoked_submit_permission
     rpc.initialize().await;
     assert!(rpc.tools().await.iter().any(|t| t["name"] == "task_fail"));
     conn.execute(
-        "UPDATE ops_agents SET permission='read' WHERE id=?1",
+        "UPDATE ops_agents SET permission='read' WHERE uid=?1",
         [&writer.agent.id],
     )
     .unwrap();

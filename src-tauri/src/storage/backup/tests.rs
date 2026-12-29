@@ -745,13 +745,10 @@ fn ops_orphan_without_a_physical_constraint_blocks_backup_import_and_replacement
     initialize(target.path().into()).unwrap();
     let original = fs::read(target.path().join(DATABASE)).unwrap();
     let forge_orphan = |directory: &Path| {
-        // 模拟移除物理外键后的表，确保旧的 foreign_key_check 不能替代逻辑检查。
+        // 直接写入孤儿行，验证交接前后均会检查逻辑关联。
         let db = configured_connection(&directory.join(DATABASE)).unwrap();
         db.execute_batch(
-            "ALTER TABLE ops_task_runs RENAME TO old_runs;
-             CREATE TABLE ops_task_runs AS SELECT * FROM old_runs;
-             DROP TABLE old_runs;
-             INSERT INTO ops_task_runs(id,task_id,runner,started_at,outcome,updated_by,updated_at)
+            "INSERT INTO ops_task_runs(uid,task_id,runner,started_at,outcome,updated_by,updated_at)
              VALUES('run','missing','fixture','t','running','fixture','t');",
         )
         .unwrap();

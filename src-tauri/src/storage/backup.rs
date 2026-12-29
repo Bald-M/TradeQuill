@@ -152,7 +152,7 @@ pub(crate) fn verify_and_extract(
 }
 
 /// Accept an existing real directory, never a symlink/reparse point masquerading as staging.
-fn owned_directory(directory: &Path) -> AnyResult<()> {
+pub(crate) fn owned_directory(directory: &Path) -> AnyResult<()> {
     match fs::create_dir(directory) {
         Ok(()) => Ok(()),
         Err(error)

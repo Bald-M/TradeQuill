@@ -39,7 +39,7 @@ fn cache_uses_the_effective_lifetime_exact_query_and_automatic_zero_cost_usage()
         with(args.clone(), json!({"quotaUsed":99})),
         "invalid_arguments",
     );
-    db.execute("UPDATE ops_evidence SET fetched_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days') WHERE id=?1",[&evidence_id]).unwrap();
+    db.execute("UPDATE ops_evidence SET fetched_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days') WHERE uid=?1",[&evidence_id]).unwrap();
     let mut limit = param(None, 1, "1", Status::Active);
     limit.table = "selection.cache".into();
     limit.key = "days".into();
@@ -71,7 +71,7 @@ fn suspect_credentials_or_tampered_responses_never_reach_agents_or_business_logs
         assert!(!format!("{:?}", audit::list(&db).unwrap()).contains(note));
     }
     db.execute(
-        "UPDATE ops_evidence SET response='corrupted' WHERE id=?1",
+        "UPDATE ops_evidence SET response='corrupted' WHERE uid=?1",
         [&eid],
     )
     .unwrap();

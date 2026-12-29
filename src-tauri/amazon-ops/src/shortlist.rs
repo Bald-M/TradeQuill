@@ -112,7 +112,7 @@ fn check_row(r: &Row<'_>) -> rusqlite::Result<Check> {
     })
 }
 
-const CHECK_COLUMNS: &str = "id, code, passed, reason, version, updated_by, updated_at";
+const CHECK_COLUMNS: &str = "uid, code, passed, reason, version, updated_by, updated_at";
 
 fn review_reason(reason: &str, label: &str) -> Result<String, String> {
     let reason = required(reason, label)?;
@@ -169,7 +169,7 @@ pub(crate) fn set_check_in(
     }
     tx.execute(
         "INSERT INTO ops_candidate_checks
-                (id, candidate_id, code, passed, reason, updated_by, updated_at)
+                (uid, candidate_id, code, passed, reason, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (candidate_id, code) DO UPDATE SET
                 passed = excluded.passed, reason = excluded.reason, version = version + 1,
@@ -205,8 +205,8 @@ pub struct NewRisk {
 
 fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
     conn.query_row(
-        "SELECT c.task_id FROM ops_candidates c JOIN ops_tasks t ON t.id = c.task_id
-         WHERE c.id = ?1 AND c.deleted = 0 AND t.deleted = 0 AND t.module = 'selection'",
+        "SELECT c.task_id FROM ops_candidates c JOIN ops_tasks t ON t.uid = c.task_id
+         WHERE c.uid = ?1 AND c.deleted = 0 AND t.deleted = 0 AND t.module = 'selection'",
         [candidate_id],
         |r| r.get(0),
     )
@@ -250,7 +250,7 @@ pub(crate) fn flag_risk_in(
     let task_id = candidate_task(tx, &input.candidate_id)?;
     let evidence_task: Option<Option<String>> = tx
         .query_row(
-            "SELECT task_id FROM ops_evidence WHERE id = ?1 AND deleted = 0",
+            "SELECT task_id FROM ops_evidence WHERE uid = ?1 AND deleted = 0",
             [&input.evidence_id],
             |r| r.get(0),
         )
@@ -292,7 +292,7 @@ pub(crate) fn flag_risk_in(
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_candidate_risks
-                (id, candidate_id, code, note, evidence_id, suggestion_id, updated_by, updated_at)
+                (uid, candidate_id, code, note, evidence_id, suggestion_id, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             id,
@@ -352,7 +352,7 @@ fn override_row(r: &Row<'_>) -> rusqlite::Result<(String, Override, bool)> {
 }
 
 const OVERRIDE_COLUMNS: &str =
-    "candidate_id, id, rule, reason, released, version, updated_by, updated_at, deleted";
+    "candidate_id, uid, rule, reason, released, version, updated_by, updated_at, deleted";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -432,7 +432,7 @@ pub fn override_with_options(
         let id = new_id();
         tx.execute(
             "INSERT INTO ops_rule_overrides
-                (id, candidate_id, rule, reason, released, updated_by, updated_at)
+                (uid, candidate_id, rule, reason, released, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id,
@@ -459,7 +459,7 @@ pub fn override_with_options(
 
 fn read_override(tx: &Transaction<'_>, id: &str) -> Result<(String, Override, bool), String> {
     tx.query_row(
-        &format!("SELECT {OVERRIDE_COLUMNS} FROM ops_rule_overrides WHERE id = ?1"),
+        &format!("SELECT {OVERRIDE_COLUMNS} FROM ops_rule_overrides WHERE uid = ?1"),
         [id],
         override_row,
     )
@@ -492,7 +492,7 @@ pub fn revoke_override(
             .execute(
                 "UPDATE ops_rule_overrides SET deleted = 1, version = version + 1,
                     updated_by = ?3, updated_at = ?4
-                 WHERE id = ?1 AND version = ?2 AND deleted = 0",
+                 WHERE uid = ?1 AND version = ?2 AND deleted = 0",
                 params![input.id, input.version, actor.to_string(), now()],
             )
             .map_err(db_error)?;
@@ -611,7 +611,7 @@ pub fn decide_p2(
         tx.execute(
             "UPDATE ops_candidate_risks SET suggestion_id = ?2, version = version + 1,
                 updated_by = ?3, updated_at = ?4
-             WHERE id = ?1 AND version = ?5 AND deleted = 0",
+             WHERE uid = ?1 AND version = ?5 AND deleted = 0",
             params![
                 input.risk_id,
                 decided.id,
@@ -645,9 +645,9 @@ struct RiskRecord {
 
 fn read_risk(tx: &Transaction<'_>, id: &str) -> Result<RiskRecord, String> {
     tx.query_row(
-        "SELECT id, candidate_id, code, note, evidence_id, suggestion_id, version, updated_by,
+        "SELECT uid, candidate_id, code, note, evidence_id, suggestion_id, version, updated_by,
                 updated_at
-         FROM ops_candidate_risks WHERE id = ?1 AND deleted = 0",
+         FROM ops_candidate_risks WHERE uid = ?1 AND deleted = 0",
         [id],
         |r| {
             Ok(RiskRecord {
@@ -1383,7 +1383,7 @@ pub fn view_with_options(
         task_id,
         &format!(
             "SELECT c.candidate_id, {} FROM ops_candidate_checks c
-         JOIN ops_candidates p ON p.id = c.candidate_id
+         JOIN ops_candidates p ON p.uid = c.candidate_id
          WHERE p.task_id = ?1 AND c.deleted = 0 ORDER BY c.code",
             CHECK_COLUMNS
                 .split(", ")
@@ -1410,7 +1410,7 @@ pub fn view_with_options(
         conn,
         task_id,
         &format!(
-            "SELECT {} FROM ops_rule_overrides o JOIN ops_candidates p ON p.id = o.candidate_id
+            "SELECT {} FROM ops_rule_overrides o JOIN ops_candidates p ON p.uid = o.candidate_id
          WHERE p.task_id = ?1 AND o.deleted = 0 ORDER BY o.rule",
             OVERRIDE_COLUMNS
                 .split(", ")
@@ -1424,9 +1424,9 @@ pub fn view_with_options(
         conn,
         task_id,
         &format!(
-            "SELECT r.candidate_id, r.id, r.code, r.note, r.evidence_id, r.suggestion_id,
+            "SELECT r.candidate_id, r.uid, r.code, r.note, r.evidence_id, r.suggestion_id,
                     r.updated_by, r.updated_at, s.final_params, s.reason, r.version
-             FROM ops_candidate_risks r JOIN ops_candidates c ON c.id = r.candidate_id
+             FROM ops_candidate_risks r JOIN ops_candidates c ON c.uid = r.candidate_id
              {}
              WHERE c.task_id = ?1 AND r.deleted = 0 ORDER BY r.code",
             review::DECISION_JOIN

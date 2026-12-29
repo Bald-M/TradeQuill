@@ -249,10 +249,7 @@ impl crate::rates::OwnerStore for LocalKey {
 #[test]
 fn updated_rates_rank_real_estimates_recheck_preview_and_append_new_calculations() {
     use crate::rates::{self, ImpactRequest};
-    let mut db = db();
-    let tx = db.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
+    let mut db = test_database(true);
     rates::bind(&mut db, &human(), &LocalKey).unwrap();
     cost_parameters(&mut db);
     // 两份旧估算都引用同一配送档，但属于相邻的两个版本。消除跨月费用对本例差值的影响。
@@ -341,10 +338,7 @@ fn updated_rates_rank_real_estimates_recheck_preview_and_append_new_calculations
 
 #[test]
 fn external_agents_can_submit_raw_quotes_but_cannot_activate_or_impersonate() {
-    let mut db = db();
-    let tx = db.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
+    let mut db = test_database(true);
     let task_id = task(&mut db);
     let lease = claim(&mut db, &task_id);
     let args = json!({
@@ -406,10 +400,7 @@ fn external_agents_can_submit_raw_quotes_but_cannot_activate_or_impersonate() {
 #[test]
 fn shared_delivery_rates_compare_the_last_success_for_each_channel_independently() {
     use crate::rates::{self, ImpactRequest};
-    let mut db = db();
-    let tx = db.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
+    let mut db = test_database(true);
     rates::bind(&mut db, &human(), &LocalKey).unwrap();
     cost_parameters(&mut db);
     let id = task(&mut db);
@@ -487,10 +478,7 @@ fn shared_delivery_rates_compare_the_last_success_for_each_channel_independently
 #[test]
 fn freight_updates_only_reprice_products_whose_last_estimate_used_that_route() {
     use crate::rates::{self, ImpactRequest, Source};
-    let mut db = db();
-    let tx = db.transaction().unwrap();
-    migrate_rates(&tx).unwrap();
-    tx.commit().unwrap();
+    let mut db = test_database(true);
     rates::bind(&mut db, &human(), &LocalKey).unwrap();
     cost_parameters(&mut db);
     db.execute_batch("UPDATE ops_params SET value=json_set(value,'$.channels',json('[\"demo|express|sea1\",\"sea\"]')) WHERE table_name='selection.costPlan';").unwrap();

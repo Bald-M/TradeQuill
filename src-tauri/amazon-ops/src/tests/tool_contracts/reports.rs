@@ -106,11 +106,11 @@ fn incomplete_unsupported_or_unsourced_report_cannot_reach_review() {
         [calc["output"].to_string()],
     )
     .unwrap();
-    db.execute("UPDATE ops_evidence SET deleted=1 WHERE id=?1", [&eid])
+    db.execute("UPDATE ops_evidence SET deleted=1 WHERE uid=?1", [&eid])
         .unwrap();
     reject(&mut db, "task_progress", review.clone(), "evidence_missing");
     assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Reporting);
-    db.execute("UPDATE ops_evidence SET deleted=0 WHERE id=?1", [&eid])
+    db.execute("UPDATE ops_evidence SET deleted=0 WHERE uid=?1", [&eid])
         .unwrap();
     let result = invoke(&mut db, "task_progress", review);
     assert_eq!(result["stage"], "reviewing");
@@ -229,7 +229,7 @@ fn pending_risk_prevents_automatic_promotion_to_a_report() {
             assert_eq!(row.rules.risk.status, "exclude");
             // 导入库中的终判被错误关联时，不得把另一商品排除或让任务放行。
             db.execute(
-                "UPDATE ops_suggestions SET final_params=json_set(final_params,'$.candidateId',?1) WHERE id=?2",
+                "UPDATE ops_suggestions SET final_params=json_set(final_params,'$.candidateId',?1) WHERE uid=?2",
                 [other_id, &next.id],
             ).unwrap();
             assert_eq!(tasks::board(&db).unwrap()[0].p2_pending, 1);

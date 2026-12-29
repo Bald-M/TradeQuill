@@ -29,7 +29,7 @@ fn append(
 ) -> Result<(), String> {
     tx.execute(
         "INSERT INTO ops_audit_log
-            (id, action, entity, entity_id, entity_version, detail, updated_by, updated_at)
+            (uid, action, entity, entity_id, entity_version, detail, updated_by, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             new_id(),
@@ -84,7 +84,7 @@ pub(crate) fn updated<T: Serialize>(
 pub fn list(conn: &Connection) -> Result<Vec<AuditEntry>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, updated_at, updated_by, action, entity, entity_id, entity_version, detail
+            "SELECT uid, updated_at, updated_by, action, entity, entity_id, entity_version, detail
              FROM ops_audit_log ORDER BY rowid DESC LIMIT ?1",
         )
         .map_err(db_error)?;

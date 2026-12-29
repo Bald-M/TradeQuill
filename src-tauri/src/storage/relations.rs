@@ -92,6 +92,10 @@ const RELATIONS: &[(i64, &[Relation])] = &[
         15,
         &[("chat_messages", "session_id", "chat_sessions", "id")],
     ),
+    (
+        17,
+        &[("ops_rate_entries", "source_uid", "ops_rate_sources", "uid")],
+    ),
     (18, amazon_ops::SHORTLIST_RELATIONS),
 ];
 
@@ -99,7 +103,13 @@ pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {
     RELATIONS
         .iter()
         .filter(move |(since, _)| *since <= version)
-        .flat_map(|(_, group)| group.iter().copied())
+        .flat_map(move |(since, group)| {
+            group.iter().map(move |&(child, column, parent, key)| {
+                // 费率库自 schema 17 起一直使用 uid。只有选品与简化表的父键改过名。
+                let legacy = version < amazon_ops::UID_SCHEMA && matches!(*since, 12 | 18);
+                (child, column, parent, if legacy { "id" } else { key })
+            })
+        })
 }
 
 pub(super) fn check(database: &Connection, version: i64) -> Result<(), Box<dyn std::error::Error>> {
@@ -128,7 +138,7 @@ pub(super) fn check(database: &Connection, version: i64) -> Result<(), Box<dyn s
         )?;
     }
     if version >= 17 {
-        amazon_ops::rates::check_integrity(database)
+        amazon_ops::rates::check_integrity(database, version)
             .map_err(|_| "物流费率关联或原件完整性检查失败，请核对数据库或备份。")?;
     }
     Ok(())

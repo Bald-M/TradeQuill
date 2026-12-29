@@ -84,13 +84,14 @@ fn logical_relations_cover_all_physical_keys_and_shortlist_links() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    let mut logical: Vec<_> = relations::for_version(SCHEMA_VERSION)
+    let mut logical: Vec<_> = relations::for_version(18)
         .map(|(child, column, parent, key)| format!("{child}.{column} -> {parent}.{key}"))
         .collect();
     logical.sort_unstable();
     // schema 18 的关联只在业务写事务与备份校验中维护。既有物理外键仍须逐一覆盖。
     let mut expected = physical;
     expected.extend([
+        "ops_rate_entries.source_uid -> ops_rate_sources.uid".to_owned(),
         "ops_candidate_checks.candidate_id -> ops_candidates.id".to_owned(),
         "ops_candidate_risks.candidate_id -> ops_candidates.id".to_owned(),
         "ops_candidate_risks.evidence_id -> ops_evidence.id".to_owned(),
@@ -106,14 +107,14 @@ fn shortlist_orphans_block_backup_only_from_schema_eighteen() {
     let root = TempData::new();
     let db = open(root.0.clone()).unwrap();
     db.execute_batch(
-        "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+        "INSERT INTO ops_tasks(uid,module,title,input,status,updated_by,updated_at)
              VALUES('t','selection','x','{}','screening','human:local','now');
-         INSERT INTO ops_candidates(id,task_id,marketplace,asin,title,updated_by,updated_at)
+         INSERT INTO ops_candidates(uid,task_id,marketplace,asin,title,updated_by,updated_at)
              VALUES('c','t','US','B0TEST0001','test','agent:a','now');
-         INSERT INTO ops_evidence(id,task_id,source,tool,arguments,response,response_hash,
+         INSERT INTO ops_evidence(uid,task_id,source,tool,arguments,response,response_hash,
                                   fetched_at,device,requested_by,quota_used,updated_by,updated_at)
              VALUES('e','t','test','test','{}','{}','h','now','test','agent:a',0,'agent:a','now');
-         INSERT INTO ops_candidate_risks(id,candidate_id,code,evidence_id,updated_by,updated_at)
+         INSERT INTO ops_candidate_risks(uid,candidate_id,code,evidence_id,updated_by,updated_at)
              VALUES('r','c','baby','e','agent:a','now');",
     )
     .unwrap();
@@ -122,8 +123,9 @@ fn shortlist_orphans_block_backup_only_from_schema_eighteen() {
         .unwrap();
     let error = relations::check(&db, SCHEMA_VERSION).unwrap_err();
     assert_eq!(error.to_string(), "数据库存在无效的关联记录。");
-    undo_schema_18(&db);
-    relations::check(&db, 17).unwrap();
+    let legacy = schema_19::legacy_workspace(17);
+    let old = Connection::open(legacy.0.join(DATABASE)).unwrap();
+    relations::check(&old, 17).unwrap();
 }
 
 #[test]
@@ -718,7 +720,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
         // Written on the first pass, still there after the second start.
         connection
             .execute(
-                "INSERT OR IGNORE INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+                "INSERT OR IGNORE INTO ops_tasks(uid,module,title,input,status,updated_by,updated_at)
                  VALUES('t','selection','x','{}','s','u','t')",
                 [],
             )
@@ -729,10 +731,8 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
 
 #[test]
 fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
-    let root = TempData::new();
-    initialize(root.0.clone()).unwrap();
+    let root = schema_19::legacy_workspace(15);
     let connection = configured_connection(&root.0.join(DATABASE)).unwrap();
-    undo_schema_16(&connection);
     connection
         .execute_batch(
             "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
@@ -746,16 +746,15 @@ fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
     let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
     let board_columns =
         "SELECT count(*) FROM pragma_table_info('ops_tasks') WHERE name IN ('agent','hold','hold_reason')";
-    let status = |id: &str| -> String {
-        connection
-            .query_row("SELECT status FROM ops_tasks WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
-            .unwrap()
+    let status = |sql: &str, id: &str| -> String {
+        connection.query_row(sql, [id], |row| row.get(0)).unwrap()
     };
     assert_eq!(count(board_columns), 0, "the failed upgrade rolls back");
     assert_eq!(count("PRAGMA user_version"), 15);
-    assert_eq!(status("legacy"), "待领取");
+    assert_eq!(
+        status("SELECT status FROM ops_tasks WHERE id = ?1", "legacy"),
+        "待领取"
+    );
 
     connection
         .execute_batch("ALTER TABLE ops_tasks DROP COLUMN hold_note;")
@@ -764,10 +763,9 @@ fn schema_fifteen_upgrade_adds_board_columns_atomically_and_keeps_tasks() {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
         assert_eq!(count(board_columns), 3);
-        assert_eq!(
-            (status("legacy"), status("known")),
-            ("pending".into(), "screening".into())
-        );
+        let sql = "SELECT status FROM ops_tasks WHERE uid = ?1";
+        assert_eq!(status(sql, "legacy"), "pending");
+        assert_eq!(status(sql, "known"), "screening");
     }
 }
 
@@ -781,10 +779,8 @@ fn insert_rate_source(conn: &Connection) {
 
 #[test]
 fn schema_seventeen_upgrade_adds_shortlist_atomically_and_keeps_tasks_and_rates() {
-    let root = TempData::new();
-    initialize(root.0.clone()).unwrap();
+    let root = schema_19::legacy_workspace(17);
     let connection = configured_connection(&root.0.join(DATABASE)).unwrap();
-    undo_schema_18(&connection);
     insert_rate_source(&connection);
     connection
         .execute_batch(
@@ -820,16 +816,17 @@ fn schema_seventeen_upgrade_adds_shortlist_atomically_and_keeps_tasks_and_rates(
             count("SELECT count(*) FROM ops_params WHERE table_name='logistics_policy'"),
             1
         );
-        assert_eq!(count("SELECT count(*) FROM ops_tasks WHERE id = 'kept'"), 1);
+        assert_eq!(
+            count("SELECT count(*) FROM ops_tasks WHERE uid = 'kept'"),
+            1
+        );
     }
 }
 
 #[test]
 fn schema_sixteen_rate_library_upgrade_is_atomic_and_restart_preserves_originals() {
-    let root = TempData::new();
-    initialize(root.0.clone()).unwrap();
+    let root = schema_19::legacy_workspace(16);
     let conn = configured_connection(&root.0.join(DATABASE)).unwrap();
-    undo_schema_17(&conn);
     conn.execute_batch(
         "CREATE TABLE ops_rate_entries(blocker TEXT);
          PRAGMA user_version = 16;",
@@ -946,9 +943,8 @@ fn backup_customer_names(backup: &Path) -> Vec<String> {
 }
 
 /// Loads share the process-wide data gate, so tests that take it run one at a time.
-pub(super) fn gate_serial() -> std::sync::MutexGuard<'static, ()> {
-    static GATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GATE_TESTS.lock().unwrap_or_else(|error| error.into_inner())
+pub(super) fn gate_serial() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_DATA_GATE.blocking_lock()
 }
 
 fn local_target() -> TempData {
@@ -1361,6 +1357,7 @@ fn rejects_the_working_database_and_its_symlink_without_writing() {
 
 mod commerce;
 pub(super) mod schema_19;
+mod schema_20;
 
 #[test]
 fn unpadded_dates_are_normalized_and_reminder_does_not_panic() {

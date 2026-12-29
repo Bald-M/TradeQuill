@@ -52,7 +52,7 @@ fn business_tables_have_autoincrement_ids_and_only_indexed_logical_links() {
 
 /// Build the old tables with their real keys, without opening a current workspace first.
 pub(super) fn legacy_workspace(version: i64) -> TempData {
-    assert!(matches!(version, 2 | 5 | 15..=18));
+    assert!(matches!(version, 2 | 5 | 15..=19));
     let root = TempData::new();
     fs::create_dir_all(&root.0).unwrap();
     let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
@@ -89,6 +89,9 @@ pub(super) fn legacy_workspace(version: i64) -> TempData {
     }
     if version >= 18 {
         amazon_ops::migrate_shortlist(&tx).unwrap();
+    }
+    if version == 19 {
+        tx.execute_batch(include_str!("../schema_19.sql")).unwrap();
     }
     tx.pragma_update(None, "user_version", version).unwrap();
     tx.commit().unwrap();
@@ -158,17 +161,14 @@ pub(in crate::storage) fn assert_preserved(before: &Path, after: &Path) {
     let db = Connection::open(after).unwrap();
     db.execute("ATTACH DATABASE ?1 AS old", [before.to_str().unwrap()])
         .unwrap();
-    // Earlier steps legitimately change ops data. The 18 → 19 step must not.
-    let version: i64 = db
-        .query_row("PRAGMA old.user_version", [], |r| r.get(0))
-        .unwrap();
+    // Schema 20 migrates ops separately. Its original UUID fields are checked in schema_20.
     let tables = db
         .prepare(
             "SELECT name FROM old.sqlite_schema WHERE type='table'
-             AND name NOT GLOB 'sqlite_*' AND (?1=18 OR name NOT GLOB 'ops_*')",
+             AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'ops_*'",
         )
         .unwrap()
-        .query_map([version], |r| r.get::<_, String>(0))
+        .query_map([], |r| r.get::<_, String>(0))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
@@ -197,17 +197,6 @@ pub(in crate::storage) fn assert_preserved(before: &Path, after: &Path) {
         };
         assert_eq!(rows("old"), rows("main"), "{table}");
     }
-    if version == 18 {
-        let changed = db
-            .prepare(
-                "SELECT type,name,sql FROM old.sqlite_schema WHERE tbl_name GLOB 'ops_*'
-             EXCEPT SELECT type,name,sql FROM main.sqlite_schema",
-            )
-            .unwrap()
-            .exists([])
-            .unwrap();
-        assert!(!changed, "changed an ops table or index");
-    }
     for sql in [
         "SELECT name,seq FROM old.sqlite_sequence WHERE name NOT GLOB 'ops_*'
          EXCEPT SELECT name,seq FROM main.sqlite_sequence",
@@ -220,6 +209,28 @@ pub(in crate::storage) fn assert_preserved(before: &Path, after: &Path) {
             .unwrap();
         assert_eq!(missing, None, "{sql}");
     }
+}
+
+#[test]
+fn business_rebuild_leaves_the_legacy_ops_schema_untouched() {
+    let root = legacy_workspace(18);
+    let path = root.0.join(DATABASE);
+    let original = root.0.join("original.sqlite3");
+    fs::copy(&path, &original).unwrap();
+    let mut db = configured_connection(&path).unwrap();
+    db.execute("ATTACH DATABASE ?1 AS old", [original.to_str().unwrap()])
+        .unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(include_str!("../schema_19.sql")).unwrap();
+    let changed = tx
+        .prepare(
+            "SELECT type,name,sql FROM old.sqlite_schema WHERE tbl_name GLOB 'ops_*'
+         EXCEPT SELECT type,name,sql FROM main.sqlite_schema",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(!changed, "changed an ops table or index");
 }
 
 #[test]

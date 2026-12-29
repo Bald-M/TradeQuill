@@ -115,38 +115,54 @@ fn invalid<E>(_: E) -> String {
 
 /// 全部参数的全部版本，供 [`amazon_core::ParamSnapshot::resolve`] 取快照。
 pub fn records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
-    read_records(conn, "ORDER BY id,version")
+    read_records(conn, "uid", "ORDER BY uid,version")
 }
+
+const POLICY_SCOPE: &str = "AND table_name='logistics_policy' ORDER BY 1,version";
 
 pub(crate) fn policy_records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
-    read_records(
-        conn,
-        "AND table_name='logistics_policy' ORDER BY id,version",
-    )
+    read_records(conn, "uid", POLICY_SCOPE)
 }
 
-pub(crate) fn published_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
-    read_records(conn, "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly') AND document LIKE 'ops-rate:%'")
+/// 升级前的只读快照仍按原来的参数编号校验报价。标识符仅由本机版本决定。
+pub(crate) fn rate_integrity_records(
+    conn: &Connection,
+    schema: i64,
+) -> Result<(Vec<ParamRecord>, Vec<ParamRecord>), String> {
+    let key = if schema < crate::UID_SCHEMA {
+        "id"
+    } else {
+        "uid"
+    };
+    let policy = read_records(conn, key, POLICY_SCOPE)?;
+    let rates = read_records(conn, key,
+        "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly') AND document LIKE 'ops-rate:%'")?;
+    Ok((policy, rates))
 }
 
 /// 仅取未由费率库管理的旧参数，避免打开列表时把已发布的全部价格历史反序列化一遍。
 pub(crate) fn legacy_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
     read_records(
         conn,
+        "uid",
         "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly')
-        AND version=(SELECT max(version) FROM ops_params p WHERE p.id=ops_params.id AND p.deleted=0)
+        AND version=(SELECT max(version) FROM ops_params p WHERE p.uid=ops_params.uid AND p.deleted=0)
         AND status!='voided' AND (document IS NULL OR document NOT LIKE 'ops-rate:%')
-        AND id NOT IN (SELECT json_extract(r.value,'$.id') FROM ops_rate_entries e,
+        AND uid NOT IN (SELECT json_extract(r.value,'$.id') FROM ops_rate_entries e,
                        json_each(e.param_refs) r WHERE json_type(r.value,'$.id')='text')
-        ORDER BY table_name,param_key,effective_from,id",
+        ORDER BY table_name,param_key,effective_from,uid",
     )
 }
 
 // 查询范围由本模块固定，不接受前端、文件或工具提供的 SQL 片段。
-fn read_records(conn: &Connection, scope: &'static str) -> Result<Vec<ParamRecord>, String> {
+fn read_records(
+    conn: &Connection,
+    key: &'static str,
+    scope: &'static str,
+) -> Result<Vec<ParamRecord>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id, version, table_name, param_key, value_kind, value, effective_from,
+            "SELECT {key}, version, table_name, param_key, value_kind, value, effective_from,
                 effective_to, status, document, entered_by, confirmed_by, confirmed_at
              FROM ops_params WHERE deleted = 0 {scope}",
         ))
@@ -304,7 +320,7 @@ pub(crate) fn insert(
     };
     tx.execute(
         "INSERT INTO ops_params
-                (id, version, table_name, param_key, value_kind, value, effective_from,
+                (uid, version, table_name, param_key, value_kind, value, effective_from,
                  effective_to, status, document, entered_by, confirmed_by, confirmed_at,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -417,10 +433,10 @@ pub(crate) fn record_calculation_in<T: Serialize>(
                 // 与 ParamSnapshot::resolve 一致：只认每个参数的最新版本。之后被作废或
                 // 替换的旧版本仍标为 active，不能再进入新的计算记录。
                 "SELECT EXISTS (SELECT 1 FROM ops_params p
-                        WHERE id = ?1 AND version = ?2 AND deleted = 0 AND status = 'active'
+                        WHERE uid = ?1 AND version = ?2 AND deleted = 0 AND status = 'active'
                           AND effective_from <= ?3 AND (effective_to IS NULL OR ?3 < effective_to)
                           AND version = (SELECT max(version) FROM ops_params
-                                         WHERE id = p.id AND deleted = 0))",
+                                         WHERE uid = p.uid AND deleted = 0))",
                 params![param_id, version, breakdown.as_of.to_string()],
                 |r| r.get(0),
             )
@@ -434,7 +450,7 @@ pub(crate) fn record_calculation_in<T: Serialize>(
     crate::require_reference(tx, "ops_tasks", task_id.as_deref())?;
     tx.execute(
         "INSERT INTO ops_calculations
-                (id, task_id, kind, input, as_of, param_refs, output, breakdown,
+                (uid, task_id, kind, input, as_of, param_refs, output, breakdown,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
@@ -458,9 +474,9 @@ pub(crate) fn record_calculation_in<T: Serialize>(
 pub fn get_calculation(conn: &Connection, id: &str) -> Result<CalculationRecord, String> {
     let (mut record, [input, refs, output, breakdown]) = conn
         .query_row(
-            "SELECT id, task_id, kind, as_of, updated_by, updated_at, input, param_refs, output,
+            "SELECT uid, task_id, kind, as_of, updated_by, updated_at, input, param_refs, output,
                 breakdown
-             FROM ops_calculations WHERE id = ?1 AND deleted = 0",
+             FROM ops_calculations WHERE uid = ?1 AND deleted = 0",
             [id],
             |r| {
                 Ok((

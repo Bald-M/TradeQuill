@@ -157,13 +157,13 @@ fn purchase_quotes_keep_the_exact_tiers_the_source_and_a_typed_price_metric() {
     assert_eq!(purchase.evidence_id.as_ref(), Some(&evidence.id));
     assert_eq!((&*purchase.value, &*purchase.unit), ("8.25", "CNY"));
     db.execute(
-        "UPDATE ops_evidence SET response='altered' WHERE id=?1",
+        "UPDATE ops_evidence SET response='altered' WHERE uid=?1",
         [&evidence.id],
     )
     .unwrap();
     reject(&mut db, "task_progress", next.clone(), "evidence_missing");
     db.execute(
-        "UPDATE ops_evidence SET response=?1 WHERE id=?2",
+        "UPDATE ops_evidence SET response=?1 WHERE uid=?2",
         [&evidence.response, &evidence.id],
     )
     .unwrap();

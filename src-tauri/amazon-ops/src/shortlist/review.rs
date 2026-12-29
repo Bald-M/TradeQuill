@@ -55,7 +55,7 @@ impl RiskReview {
 /// 简化表、看板和报告只采信确属这条风险的人审结果。导入库中同一任务的两张判定单
 /// 可能有相同的风险代码，核对编号存在还不够，必须同时核对候选、原始证据和最终参数。
 pub(super) const DECISION_JOIN: &str = "
-    LEFT JOIN ops_suggestions s ON s.id=r.suggestion_id AND s.task_id=c.task_id
+    LEFT JOIN ops_suggestions s ON s.uid=r.suggestion_id AND s.task_id=c.task_id
       AND s.kind='selection.p2Review' AND s.deleted=0 AND s.status='modified'
       AND s.decided_by GLOB 'human:?*' AND length(trim(s.reason))>0
       AND json_extract(s.params,'$.candidateId')=r.candidate_id
@@ -81,10 +81,10 @@ pub(crate) fn risk_reviews(
     }
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT c.task_id,r.code,s.final_params,c.id,r.id,r.version,o.released
-         FROM ops_candidate_risks r JOIN ops_candidates c ON c.id=r.candidate_id AND c.deleted=0
+            "SELECT c.task_id,r.code,s.final_params,c.uid,r.uid,r.version,o.released
+         FROM ops_candidate_risks r JOIN ops_candidates c ON c.uid=r.candidate_id AND c.deleted=0
          {DECISION_JOIN}
-         LEFT JOIN ops_rule_overrides o ON o.candidate_id=c.id AND o.rule='risk' AND o.deleted=0
+         LEFT JOIN ops_rule_overrides o ON o.candidate_id=c.uid AND o.rule='risk' AND o.deleted=0
          WHERE r.deleted=0 AND (?1 IS NULL OR c.task_id=?1)",
         ))
         .map_err(db_error)?;
