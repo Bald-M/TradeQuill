@@ -92,6 +92,7 @@ const RELATIONS: &[(i64, &[Relation])] = &[
         15,
         &[("chat_messages", "session_id", "chat_sessions", "id")],
     ),
+    (17, amazon_ops::SHORTLIST_RELATIONS),
 ];
 
 pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {

@@ -968,7 +968,7 @@ fn suggestions_need_basis_and_a_human_decision() {
 #[test]
 fn ops_tables_reference_only_ops_tables() {
     let tables = ops_tables(&db());
-    for &(child, _, parent, _) in LOGICAL_RELATIONS {
+    for &(child, _, parent, _) in LOGICAL_RELATIONS.iter().chain(SHORTLIST_RELATIONS) {
         for table in [child, parent] {
             assert!(
                 table.starts_with("ops_") && tables.iter().any(|name| name == table),

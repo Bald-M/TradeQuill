@@ -68,7 +68,7 @@ fn legacy_schema2(root: &TempData) -> Connection {
 }
 
 #[test]
-fn logical_relations_match_all_physical_foreign_keys() {
+fn logical_relations_cover_all_physical_keys_and_shortlist_links() {
     let root = TempData::new();
     let db = open(root.0.clone()).unwrap();
     let mut query = db
@@ -87,7 +87,42 @@ fn logical_relations_match_all_physical_foreign_keys() {
         .map(|(child, column, parent, key)| format!("{child}.{column} -> {parent}.{key}"))
         .collect();
     logical.sort_unstable();
-    assert_eq!(logical, physical);
+    // schema 17 的关联只在业务写事务与备份校验中维护。既有物理外键仍须逐一覆盖。
+    let mut expected = physical;
+    expected.extend([
+        "ops_candidate_checks.candidate_id -> ops_candidates.id".to_owned(),
+        "ops_candidate_risks.candidate_id -> ops_candidates.id".to_owned(),
+        "ops_candidate_risks.evidence_id -> ops_evidence.id".to_owned(),
+        "ops_candidate_risks.suggestion_id -> ops_suggestions.id".to_owned(),
+        "ops_rule_overrides.candidate_id -> ops_candidates.id".to_owned(),
+    ]);
+    expected.sort_unstable();
+    assert_eq!(logical, expected);
+}
+
+#[test]
+fn shortlist_orphans_block_backup_only_from_schema_seventeen() {
+    let root = TempData::new();
+    let db = open(root.0.clone()).unwrap();
+    db.execute_batch(
+        "INSERT INTO ops_tasks(id,module,title,input,status,updated_by,updated_at)
+             VALUES('t','selection','x','{}','screening','human:local','now');
+         INSERT INTO ops_candidates(id,task_id,marketplace,asin,title,updated_by,updated_at)
+             VALUES('c','t','US','B0TEST0001','test','agent:a','now');
+         INSERT INTO ops_evidence(id,task_id,source,tool,arguments,response,response_hash,
+                                  fetched_at,device,requested_by,quota_used,updated_by,updated_at)
+             VALUES('e','t','test','test','{}','{}','h','now','test','agent:a',0,'agent:a','now');
+         INSERT INTO ops_candidate_risks(id,candidate_id,code,evidence_id,updated_by,updated_at)
+             VALUES('r','c','baby','e','agent:a','now');",
+    )
+    .unwrap();
+    relations::check(&db, SCHEMA_VERSION).unwrap();
+    db.execute("UPDATE ops_candidate_risks SET suggestion_id='missing'", [])
+        .unwrap();
+    let error = relations::check(&db, SCHEMA_VERSION).unwrap_err();
+    assert_eq!(error.to_string(), "数据库存在无效的关联记录。");
+    undo_schema_17(&db);
+    relations::check(&db, 16).unwrap();
 }
 
 #[test]

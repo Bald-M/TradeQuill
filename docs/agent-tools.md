@@ -24,7 +24,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 | 工具                    | 其他参数和行为                                                                                                                              |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `candidates_submit`     | `items` 中每项必填 `asin` 和 `evidenceId`，可附 `checks` 和 `risks`。初筛时一次提交 1–50 项。整批校验，任何一项失败都不写入。                                           |
+| `candidates_submit`     | `items` 中每项必填 `asin` 和 `evidenceId`，可附 `checks` 和 `risks`。初筛时一次提交 1–50 项。整批校验，任何一项失败都不写入。               |
 | `price_1688_submit`     | 初筛或待补价时提交 `candidateId`、商品 `evidenceId`、`url`、`priceCny`、`moq`，可选 `tiers`。平台新建采购摘录证据和采购价指标，不访问链接。 |
 | `report_section_submit` | 报告阶段提交 `candidateId`、`section`、`analysis`、`evidenceIds`。产品段还需要 `checks`，成本段需要 `calculationIds`。                      |
 | `task_progress`         | 省略 `to` 时续租，指定时只接受说明书中的下一阶段。返回更新后的说明书与到期时间。进入待评审时结束运行。                                      |

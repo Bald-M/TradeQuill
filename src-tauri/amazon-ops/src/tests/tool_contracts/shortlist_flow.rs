@@ -493,7 +493,8 @@ fn risk_release_cannot_outlive_its_rule_or_a_later_risk_in_the_reporting_path() 
     assert!(shortlist::report_exclusions(&db, &id).is_err());
     let row = shortlist::view(&db, &id, as_of).unwrap().rows.remove(0);
     assert!(row.rules.risk.override_.unwrap().stale);
-    db.execute_batch("ROLLBACK TO prior; RELEASE prior").unwrap();
+    db.execute_batch("ROLLBACK TO prior; RELEASE prior")
+        .unwrap();
     flag(&mut db, "electronics");
     assert!(shortlist::report_exclusions(&db, &id).is_err());
     let row = shortlist::view(&db, &id, as_of).unwrap().rows.remove(0);

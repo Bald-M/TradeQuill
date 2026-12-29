@@ -34,6 +34,30 @@ pub const LOGICAL_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_suggestions", "task_id", "ops_tasks", "id"),
 ];
 
+/// schema 17 新增的关联。单独登记，升级前的备份无需包含简化表。
+pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    (
+        "ops_candidate_checks",
+        "candidate_id",
+        "ops_candidates",
+        "id",
+    ),
+    (
+        "ops_candidate_risks",
+        "candidate_id",
+        "ops_candidates",
+        "id",
+    ),
+    ("ops_candidate_risks", "evidence_id", "ops_evidence", "id"),
+    (
+        "ops_candidate_risks",
+        "suggestion_id",
+        "ops_suggestions",
+        "id",
+    ),
+    ("ops_rule_overrides", "candidate_id", "ops_candidates", "id"),
+];
+
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
