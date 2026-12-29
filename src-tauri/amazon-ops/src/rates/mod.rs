@@ -419,7 +419,7 @@ pub fn confirm(
                 "SELECT EXISTS(SELECT 1 FROM ops_params p
              WHERE deleted=0 AND table_name='freight_quote' AND status='active'
              AND param_key IN (?1||'/off_peak',?1||'/peak')
-             AND version=(SELECT max(version) FROM ops_params WHERE id=p.id AND deleted=0)
+             AND version=(SELECT max(version) FROM ops_params WHERE uid=p.uid AND deleted=0)
              AND effective_from<?2 AND (effective_to IS NULL OR effective_to>?3))",
                 params![valid.key, valid.to.to_string(), valid.from.to_string()],
                 |r| r.get::<_, bool>(0),

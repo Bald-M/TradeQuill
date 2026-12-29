@@ -110,7 +110,7 @@ fn validate_basis(
     for id in &basis.calculations {
         let (input, output): (String, String) = tx
             .query_row(
-                "SELECT input, output FROM ops_calculations WHERE id=?1 AND task_id=?2
+                "SELECT input, output FROM ops_calculations WHERE uid=?1 AND task_id=?2
                    AND kind='cost.estimate'
                    AND deleted=0 AND json_extract(input,'$.candidateId')=?3",
                 params![id, task_id, candidate_id],
@@ -151,14 +151,14 @@ pub(super) fn require_complete(
     let mut query = tx.prepare(
         "WITH latest AS (
             SELECT json_extract(params,'$.candidateId') candidate_id,
-                   json_extract(params,'$.section') section, max(id) draft_id
+                   json_extract(params,'$.section') section, max(uid) draft_id
             FROM ops_suggestions
             WHERE task_id=?1 AND kind='selection.reportSection' AND deleted=0
               AND json_extract(params,'$.reportVersion')=?2
             GROUP BY candidate_id,section
          )
-         SELECT c.id, l.section, l.draft_id FROM ops_candidates c
-         LEFT JOIN latest l ON l.candidate_id=c.id
+         SELECT c.uid, l.section, l.draft_id FROM ops_candidates c
+         LEFT JOIN latest l ON l.candidate_id=c.uid
          WHERE c.task_id=?1 AND c.deleted=0",
     )?;
     let mut rows = query.query(params![task.id, version])?;
@@ -235,12 +235,12 @@ impl Input for Section {
         // 只对该段落的最新稿去重。修改后再改回原文，要留下新的修订。
         let previous: Option<String> = tx
             .query_row(
-                "SELECT id FROM ops_suggestions
+                "SELECT uid FROM ops_suggestions
                  WHERE task_id=?1 AND kind=?2 AND deleted=0
                    AND json_extract(params,'$.candidateId')=?3
                    AND json_extract(params,'$.reportVersion')=?4
                    AND json_extract(params,'$.section')=?5
-                 ORDER BY id DESC LIMIT 1",
+                 ORDER BY uid DESC LIMIT 1",
                 params![
                     input.task_id,
                     input.kind,

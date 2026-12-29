@@ -1,10 +1,10 @@
 //! 亚马逊运营模块的本机存储（技术方案第 5.1 节，#62）。
 //!
-//! - 业务编号为 UUIDv7，简化表另用本地自增主键。每行带 `version`、`updated_by`、`updated_at`、`deleted`。
+//! - 本地自增主键为 id，跨表引用和对外业务编号为 UUIDv7（uid）。每行带 `version`、`updated_by`、`updated_at`、`deleted`。
 //! - 每次写入都在同一事务里追加一条审计，写入失败则审计一并回滚。
 //! - 只读写 `ops_` 表，不引用客户、询盘、报价等个人业务表。
 //!
-//! 数据库由应用的存储层打开（外键已启用）并在迁移事务里调用 [`migrate`]。
+//! 数据库由应用的存储层打开，在同一个事务内逐级迁移并校验逻辑关联。
 
 pub mod audit;
 pub mod candidates;
@@ -21,18 +21,21 @@ use std::fmt;
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
+/// schema 20 把运营业务编号从 id 改为 uid。旧备份按其原版本校验。
+pub const UID_SCHEMA: i64 = 20;
+
 /// schema 12 起的逻辑关联，依次为子表、关联字段、父表、被引用字段。
 pub const LOGICAL_RELATIONS: &[(&str, &str, &str, &str)] = &[
-    ("ops_task_runs", "task_id", "ops_tasks", "id"),
-    ("ops_evidence", "task_id", "ops_tasks", "id"),
-    ("ops_usage", "task_id", "ops_tasks", "id"),
-    ("ops_usage", "evidence_id", "ops_evidence", "id"),
-    ("ops_calculations", "task_id", "ops_tasks", "id"),
-    ("ops_candidates", "task_id", "ops_tasks", "id"),
-    ("ops_metrics", "candidate_id", "ops_candidates", "id"),
-    ("ops_metrics", "evidence_id", "ops_evidence", "id"),
-    ("ops_metrics", "calculation_id", "ops_calculations", "id"),
-    ("ops_suggestions", "task_id", "ops_tasks", "id"),
+    ("ops_task_runs", "task_id", "ops_tasks", "uid"),
+    ("ops_evidence", "task_id", "ops_tasks", "uid"),
+    ("ops_usage", "task_id", "ops_tasks", "uid"),
+    ("ops_usage", "evidence_id", "ops_evidence", "uid"),
+    ("ops_calculations", "task_id", "ops_tasks", "uid"),
+    ("ops_candidates", "task_id", "ops_tasks", "uid"),
+    ("ops_metrics", "candidate_id", "ops_candidates", "uid"),
+    ("ops_metrics", "evidence_id", "ops_evidence", "uid"),
+    ("ops_metrics", "calculation_id", "ops_calculations", "uid"),
+    ("ops_suggestions", "task_id", "ops_tasks", "uid"),
 ];
 
 /// schema 18 新增的关联。单独登记，升级前的备份无需包含简化表。
@@ -41,22 +44,27 @@ pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
         "ops_candidate_checks",
         "candidate_id",
         "ops_candidates",
-        "id",
+        "uid",
     ),
     (
         "ops_candidate_risks",
         "candidate_id",
         "ops_candidates",
-        "id",
+        "uid",
     ),
-    ("ops_candidate_risks", "evidence_id", "ops_evidence", "id"),
+    ("ops_candidate_risks", "evidence_id", "ops_evidence", "uid"),
     (
         "ops_candidate_risks",
         "suggestion_id",
         "ops_suggestions",
-        "id",
+        "uid",
     ),
-    ("ops_rule_overrides", "candidate_id", "ops_candidates", "id"),
+    (
+        "ops_rule_overrides",
+        "candidate_id",
+        "ops_candidates",
+        "uid",
+    ),
 ];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
@@ -113,7 +121,12 @@ pub fn migrate_rates(transaction: &Transaction<'_>) -> Result<(), String> {
         .map_err(db_error)?
         == 1
     {
-        audit::created(transaction, &Actor::Platform, "ops_params", &id, 1)?;
+        // 升级到 17 时审计表仍使用原来的文本 id。
+        transaction.execute(
+            "INSERT INTO ops_audit_log (id,action,entity,entity_id,entity_version,updated_by,updated_at)
+             VALUES (?1,'create','ops_params',?2,1,'platform',?3)",
+            [new_id(), id, now()],
+        ).map_err(db_error)?;
     }
     Ok(())
 }
@@ -121,6 +134,11 @@ pub fn migrate_rates(transaction: &Transaction<'_>) -> Result<(), String> {
 /// schema 18：选品简化表的六项打勾、风险标记与人工放行（#67）。在 [`migrate_rates`] 之后执行。
 pub fn migrate_shortlist(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("shortlist.sql"))
+}
+
+/// schema 20：分离本机主键和业务编号，原有引用值保持不变。
+pub fn migrate_uids(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("schema_20.sql"))
 }
 
 fn new_id() -> String {
@@ -149,7 +167,7 @@ fn require_reference(
     let Some(id) = id else { return Ok(()) };
     let exists: bool = tx
         .query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1)"),
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE uid = ?1)"),
             [id],
             |row| row.get(0),
         )

@@ -60,7 +60,7 @@ pub(crate) fn record_in(
     let hash = format!("{:x}", Sha256::digest(input.response.as_bytes()));
     tx.execute(
         "INSERT INTO ops_evidence
-                (id, task_id, source, tool, arguments, response, response_hash, fetched_at,
+                (uid, task_id, source, tool, arguments, response, response_hash, fetched_at,
                  device, requested_by, quota_used, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?10, ?8)",
         params![
@@ -112,7 +112,7 @@ pub(crate) fn insert_usage(
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_usage
-            (id, task_id, evidence_id, source, tool, used_by, quota_used, cached,
+            (uid, task_id, evidence_id, source, tool, used_by, quota_used, cached,
              updated_by, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9)",
         params![
@@ -135,9 +135,9 @@ pub(crate) fn insert_usage(
 pub fn get(conn: &Connection, id: &str) -> Result<Evidence, String> {
     let (mut evidence, arguments) = conn
         .query_row(
-            "SELECT id, task_id, source, tool, arguments, response, response_hash, fetched_at,
+            "SELECT uid, task_id, source, tool, arguments, response, response_hash, fetched_at,
                 device, requested_by, quota_used
-             FROM ops_evidence WHERE id = ?1 AND deleted = 0",
+             FROM ops_evidence WHERE uid = ?1 AND deleted = 0",
             [id],
             |r| {
                 Ok((

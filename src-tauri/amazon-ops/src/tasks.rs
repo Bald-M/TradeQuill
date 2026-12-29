@@ -363,10 +363,10 @@ pub enum QuotaEstimate {
     Unavailable { reason: String },
 }
 
-const TASK_COLUMNS: &str = "id, module, title, input, status, hold, hold_reason, hold_note, \
+const TASK_COLUMNS: &str = "uid, module, title, input, status, hold, hold_reason, hold_note, \
      assignee, agent, version, updated_by, updated_at";
 const RUN_COLUMNS: &str =
-    "id, task_id, runner, started_at, ended_at, outcome, quota_used, error, version";
+    "uid, task_id, runner, started_at, ended_at, outcome, quota_used, error, version";
 
 fn unreadable(column: usize) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(column, "ops_tasks".into(), rusqlite::types::Type::Text)
@@ -421,7 +421,7 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<TaskRun> {
 
 pub fn get(conn: &Connection, id: &str) -> Result<Task, String> {
     conn.query_row(
-        &format!("SELECT {TASK_COLUMNS} FROM ops_tasks WHERE id = ?1 AND deleted = 0"),
+        &format!("SELECT {TASK_COLUMNS} FROM ops_tasks WHERE uid = ?1 AND deleted = 0"),
         [id],
         task_row,
     )
@@ -434,7 +434,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Task, String> {
 pub fn list(conn: &Connection) -> Result<Vec<Task>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {TASK_COLUMNS} FROM ops_tasks WHERE deleted = 0 ORDER BY id"
+            "SELECT {TASK_COLUMNS} FROM ops_tasks WHERE deleted = 0 ORDER BY uid"
         ))
         .map_err(db_error)?;
     let rows = stmt.query_map([], task_row).map_err(db_error)?;
@@ -448,8 +448,8 @@ pub fn board(conn: &Connection) -> Result<Vec<BoardCard>, String> {
         .prepare(&format!(
             "SELECT {TASK_COLUMNS},
                 (SELECT count(*) FROM ops_candidates c
-                 WHERE c.task_id = ops_tasks.id AND c.deleted = 0)
-             FROM ops_tasks WHERE module = 'selection' AND deleted = 0 ORDER BY id DESC"
+                 WHERE c.task_id = ops_tasks.uid AND c.deleted = 0)
+             FROM ops_tasks WHERE module = 'selection' AND deleted = 0 ORDER BY uid DESC"
         ))
         .map_err(db_error)?;
     let rows = stmt
@@ -510,7 +510,7 @@ pub fn create(conn: &mut Connection, actor: &Actor, input: NewTask) -> Result<Ta
     write(conn, |tx| {
         tx.execute(
             "INSERT INTO ops_tasks
-                (id, module, title, input, status, assignee, agent, updated_by, updated_at)
+                (uid, module, title, input, status, assignee, agent, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id,
@@ -569,7 +569,7 @@ fn change(
             "UPDATE ops_tasks SET status = ?3, hold = ?4, hold_reason = ?5, hold_note = ?6,
                     assignee = ?7, agent = ?8,
                     version = version + 1, updated_by = ?9, updated_at = ?10
-                 WHERE id = ?1 AND version = ?2 AND deleted = 0",
+                 WHERE uid = ?1 AND version = ?2 AND deleted = 0",
             params![
                 id,
                 version,
@@ -731,7 +731,7 @@ pub(crate) fn report_exception_in(
 
 pub(crate) fn get_run(conn: &Connection, id: &str) -> Result<TaskRun, String> {
     conn.query_row(
-        &format!("SELECT {RUN_COLUMNS} FROM ops_task_runs WHERE id = ?1 AND deleted = 0"),
+        &format!("SELECT {RUN_COLUMNS} FROM ops_task_runs WHERE uid = ?1 AND deleted = 0"),
         [id],
         run_row,
     )
@@ -744,7 +744,7 @@ pub fn list_runs(conn: &Connection, task_id: &str) -> Result<Vec<TaskRun>, Strin
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM ops_task_runs
-             WHERE task_id = ?1 AND deleted = 0 ORDER BY id"
+             WHERE task_id = ?1 AND deleted = 0 ORDER BY uid"
         ))
         .map_err(db_error)?;
     let rows = stmt.query_map([task_id], run_row).map_err(db_error)?;
@@ -765,7 +765,7 @@ pub(crate) fn start_run_in(
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_task_runs
-                (id, task_id, runner, started_at, outcome, updated_by, updated_at)
+                (uid, task_id, runner, started_at, outcome, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, 'running', ?3, ?4)",
         params![id, task_id, actor.to_string(), now()],
     )
@@ -798,7 +798,7 @@ fn finish_run_in(
             "UPDATE ops_task_runs SET ended_at = ?2, quota_used = ?3, error = ?4,
                     outcome = CASE WHEN ?4 IS NULL THEN 'succeeded' ELSE 'failed' END,
                     version = version + 1, updated_by = ?5, updated_at = ?2
-                 WHERE id = ?1 AND outcome = 'running' AND deleted = 0",
+                 WHERE uid = ?1 AND outcome = 'running' AND deleted = 0",
             params![id, now(), quota_used, error, actor.to_string()],
         )
         .map_err(db_error)?;

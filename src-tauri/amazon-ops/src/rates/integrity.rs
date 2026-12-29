@@ -2,10 +2,10 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn check_integrity(conn: &Connection) -> Result<()> {
-    let policies = params::policy_records(conn).map_err(|_| storage_error())?;
-    let mut published: BTreeMap<_, _> = params::published_rates(conn)
-        .map_err(|_| storage_error())?
+pub fn check_integrity(conn: &Connection, schema: i64) -> Result<()> {
+    let (policies, rates) =
+        params::rate_integrity_records(conn, schema).map_err(|_| storage_error())?;
+    let mut published: BTreeMap<_, _> = rates
         .into_iter()
         .map(|record| ((record.id.clone(), record.version), record))
         .collect();

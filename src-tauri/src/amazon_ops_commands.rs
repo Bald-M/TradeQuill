@@ -337,6 +337,8 @@ mod tests {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
         amazon_ops::migrate(&tx).unwrap();
+        amazon_ops::migrate_board(&tx).unwrap();
+        amazon_ops::migrate_shortlist(&tx).unwrap();
         let id = uuid::Uuid::now_v7().to_string();
         tx.execute(
             r#"INSERT INTO ops_calculations
@@ -349,6 +351,7 @@ mod tests {
             [&id],
         )
         .unwrap();
+        amazon_ops::migrate_uids(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
         assert_eq!(detail["paramRefs"][0]["version"], 3);

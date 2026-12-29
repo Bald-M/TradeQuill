@@ -80,7 +80,7 @@ impl Scope {
         let mut stmt = tx.prepare(&format!(
             "{SCOPE} {COSTS}
              SELECT line.value FROM costs, json_each(costs.breakdown) line
-             WHERE costs.id=?4 ORDER BY line.key LIMIT ?5 OFFSET ?6"
+             WHERE costs.uid=?4 ORDER BY line.key LIMIT ?5 OFFSET ?6"
         ))?;
         let mut rows = stmt.query(params![
             self.task_id,
@@ -99,34 +99,34 @@ impl Scope {
 
 // scope 中的条件取交集；按任务查证据时也包括尚未产生候选的任务。
 const SCOPE: &str = "WITH scoped AS (
-    SELECT t.id task_id, c.id candidate_id, c.asin, c.title, c.marketplace, c.updated_at, c.updated_by
-    FROM ops_tasks t LEFT JOIN ops_candidates c ON t.id=c.task_id AND c.deleted=0
+    SELECT t.uid task_id, c.uid candidate_id, c.asin, c.title, c.marketplace, c.updated_at, c.updated_by
+    FROM ops_tasks t LEFT JOIN ops_candidates c ON t.uid=c.task_id AND c.deleted=0
     WHERE t.module='selection' AND t.deleted=0
-      AND (?1 IS NULL OR t.id=?1)
+      AND (?1 IS NULL OR t.uid=?1)
       AND (?2 IS NULL OR (json_extract(t.input,'$.source')='category' AND json_extract(t.input,'$.value')=?2))
-      AND (?3 IS NULL OR c.id=?3)
+      AND (?3 IS NULL OR c.uid=?3)
 )";
 
 // 改价或更新商品后，旧出处仍须能从候选回查。仅历史查询扩展到旧指标，
 // 不改变提交新价格和报告时的关联校验。
 const HISTORY: &str = "e.task_id=c.task_id AND (
     (e.source='1688' AND e.tool='price_1688_submit'
-        AND json_extract(e.arguments,'$.candidateId')=c.id)
+        AND json_extract(e.arguments,'$.candidateId')=c.uid)
     OR EXISTS (
         SELECT 1 FROM ops_metrics m
-        JOIN ops_audit_log a ON a.entity='ops_metrics' AND a.entity_id=m.id
-        WHERE m.candidate_id=c.id AND m.deleted=0 AND a.action='update'
-          AND json_extract(a.detail,'$.before.evidenceId')=e.id
+        JOIN ops_audit_log a ON a.entity='ops_metrics' AND a.entity_id=m.uid
+        WHERE m.candidate_id=c.uid AND m.deleted=0 AND a.action='update'
+          AND json_extract(a.detail,'$.before.evidenceId')=e.uid
     )
 )";
 
 // 成本列表与逐行明细只允许查询相同范围的试算，不能用一条计算编号跨任务读明细。
 const COSTS: &str = ", costs AS (
-    SELECT a.id, a.updated_at, a.breakdown FROM ops_calculations a
+    SELECT a.uid, a.updated_at, a.breakdown FROM ops_calculations a
     WHERE a.deleted=0 AND a.task_id IN (SELECT task_id FROM scoped)
       AND (a.kind IN ('cost','cost_estimate') OR a.kind LIKE 'cost.%')
       AND (?3 IS NULL OR json_extract(a.input,'$.candidateId')=?3 OR EXISTS
-        (SELECT 1 FROM ops_metrics m WHERE m.calculation_id=a.id
+        (SELECT 1 FROM ops_metrics m WHERE m.calculation_id=a.uid
            AND m.candidate_id=?3 AND m.deleted=0))
 )";
 
@@ -183,11 +183,11 @@ impl Input for Query {
             (Kind::Evidence, None) => scope.fetch(
                 tx, size, offset,
                 &format!(
-                    "SELECT e.task_id,e.id FROM ops_evidence e
+                    "SELECT e.task_id,e.uid FROM ops_evidence e
                      WHERE e.deleted=0 AND e.task_id IN (SELECT task_id FROM scoped)
                        AND (?3 IS NULL OR EXISTS (
-                         SELECT 1 FROM ops_candidates c WHERE c.id=?3 AND ({} OR {HISTORY})))
-                     ORDER BY julianday(e.fetched_at) DESC,e.id DESC", cache::RELATED
+                         SELECT 1 FROM ops_candidates c WHERE c.uid=?3 AND ({} OR {HISTORY})))
+                     ORDER BY julianday(e.fetched_at) DESC,e.uid DESC", cache::RELATED
                 ),
                 |row| {
                     let task = row.get::<_, String>(0)?;
@@ -198,23 +198,23 @@ impl Input for Query {
             (Kind::Usage, None) => scope.fetch(
                 tx, size, offset,
                 &format!(
-                    "SELECT u.task_id,u.id,u.source,u.tool,u.used_by,u.quota_used,u.cached,
+                    "SELECT u.task_id,u.uid,u.source,u.tool,u.used_by,u.quota_used,u.cached,
                             u.updated_at,u.evidence_id FROM ops_usage u
                      WHERE u.deleted=0 AND u.task_id IN (SELECT task_id FROM scoped)
                        AND (?3 IS NULL OR EXISTS (
                          SELECT 1 FROM ops_candidates c JOIN ops_evidence e ON ({} OR {HISTORY})
-                         WHERE c.id=?3 AND e.id=u.evidence_id AND e.deleted=0))
-                     ORDER BY u.id DESC", cache::RELATED
+                         WHERE c.uid=?3 AND e.uid=u.evidence_id AND e.deleted=0))
+                     ORDER BY u.uid DESC", cache::RELATED
                 ),
                 usage,
             )?,
             (Kind::Reports, None) => scope.fetch(
                 tx, size, offset,
-                "SELECT d.id FROM ops_suggestions d
+                "SELECT d.uid FROM ops_suggestions d
                  WHERE d.deleted=0 AND d.kind='selection.reportSection'
                    AND d.task_id IN (SELECT task_id FROM scoped)
                    AND (?3 IS NULL OR json_extract(d.params,'$.candidateId')=?3)
-                 ORDER BY d.id DESC",
+                 ORDER BY d.uid DESC",
                 |row| {
                     let d = crate::suggestions::get(tx, &row.get::<_, String>(0)?)?;
                     Ok(json!({
@@ -225,7 +225,7 @@ impl Input for Query {
             )?,
             (Kind::Costs, None) => scope.fetch(
                 tx, size, offset,
-                &format!("{COSTS} SELECT id FROM costs ORDER BY julianday(updated_at) DESC,id DESC"),
+                &format!("{COSTS} SELECT uid FROM costs ORDER BY julianday(updated_at) DESC,uid DESC"),
                 |row| calculation(tx, &row.get::<_, String>(0)?),
             )?,
         };
@@ -298,12 +298,12 @@ fn metrics(
 ) -> Result<(Vec<Metric>, bool)> {
     let mut stmt = tx.prepare(&format!(
         "{SCOPE}
-      SELECT s.task_id,s.candidate_id,m.id,m.name,m.value,m.unit,
-             e.id,e.source,e.tool,e.fetched_at,e.requested_by,
-             a.id,a.kind,a.updated_at,a.updated_by,a.param_refs
+      SELECT s.task_id,s.candidate_id,m.uid,m.name,m.value,m.unit,
+             e.uid,e.source,e.tool,e.fetched_at,e.requested_by,
+             a.uid,a.kind,a.updated_at,a.updated_by,a.param_refs
       FROM scoped s JOIN ops_metrics m ON m.candidate_id=s.candidate_id
-      LEFT JOIN ops_evidence e ON e.id=m.evidence_id AND e.task_id=s.task_id AND e.deleted=0
-      LEFT JOIN ops_calculations a ON a.id=m.calculation_id AND a.task_id=s.task_id AND a.deleted=0
+      LEFT JOIN ops_evidence e ON e.uid=m.evidence_id AND e.task_id=s.task_id AND e.deleted=0
+      LEFT JOIN ops_calculations a ON a.uid=m.calculation_id AND a.task_id=s.task_id AND a.deleted=0
       WHERE m.deleted=0 AND (?4 IS NULL OR m.name=?4)
       ORDER BY s.candidate_id,m.name LIMIT ?5 OFFSET ?6"
     ))?;

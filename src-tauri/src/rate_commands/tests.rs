@@ -139,7 +139,10 @@ fn copying_a_business_database_does_not_transfer_the_owner_credential() {
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     let tx = db.transaction().unwrap();
     amazon_ops::migrate(&tx).unwrap();
+    amazon_ops::migrate_board(&tx).unwrap();
     amazon_ops::migrate_rates(&tx).unwrap();
+    amazon_ops::migrate_shortlist(&tx).unwrap();
+    amazon_ops::migrate_uids(&tx).unwrap();
     tx.commit().unwrap();
     rates::bind(&mut db, &Actor::local_human(), &owner).unwrap();
     let today = chrono::Local::now().date_naive();

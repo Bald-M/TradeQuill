@@ -52,14 +52,14 @@ impl Input for Claim {
         let cutoff = (Utc::now() - LEASE).to_rfc3339_opts(SecondsFormat::Millis, true);
         let task_id: String = tx
             .query_row(
-                "SELECT t.id FROM ops_tasks t
+                "SELECT t.uid FROM ops_tasks t
              WHERE t.module = 'selection' AND t.deleted = 0 AND t.hold IS NULL
                AND t.status IN ('pending','screening','pricing','shortlisted','reporting')
-               AND (t.agent IS NULL OR t.agent IN (?1, ?2)) AND (?3 IS NULL OR t.id = ?3)
-               AND NOT EXISTS (SELECT 1 FROM ops_task_runs r WHERE r.task_id = t.id
+               AND (t.agent IS NULL OR t.agent IN (?1, ?2)) AND (?3 IS NULL OR t.uid = ?3)
+               AND NOT EXISTS (SELECT 1 FROM ops_task_runs r WHERE r.task_id = t.uid
                   AND r.outcome = 'running' AND r.deleted = 0
                   AND julianday(r.updated_at) > julianday(?4))
-             ORDER BY t.agent IS NULL, t.id LIMIT 1",
+             ORDER BY t.agent IS NULL, t.uid LIMIT 1",
                 params![caller.id, caller.unique_name, self.task_id, cutoff],
                 |r| r.get(0),
             )
@@ -96,8 +96,8 @@ pub(super) fn check(
     let actor = caller.actor();
     let heartbeat: String = tx
         .query_row(
-            "SELECT r.updated_at FROM ops_task_runs r JOIN ops_tasks t ON t.id = r.task_id
-         WHERE r.id = ?1 AND r.task_id = ?2 AND r.runner = ?3 AND r.deleted = 0
+            "SELECT r.updated_at FROM ops_task_runs r JOIN ops_tasks t ON t.uid = r.task_id
+         WHERE r.uid = ?1 AND r.task_id = ?2 AND r.runner = ?3 AND r.deleted = 0
            AND r.outcome = 'running' AND t.deleted = 0 AND t.module = 'selection' AND t.hold IS NULL
            AND t.status IN ('screening','pricing','shortlisted','reporting')
            AND (t.agent IS NULL OR t.agent IN (?4, ?5))",
@@ -185,9 +185,9 @@ pub(super) fn late_prices(tx: &Transaction<'_>, task: &Task) -> Result<BTreeSet<
         return Ok(BTreeSet::new());
     }
     let mut stmt = tx.prepare(
-        "SELECT c.id FROM ops_candidates c WHERE c.task_id=?1 AND c.deleted=0
-         AND EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.candidate_id=c.id AND r.deleted=0)
-         AND NOT EXISTS (SELECT 1 FROM ops_metrics m WHERE m.candidate_id=c.id
+        "SELECT c.uid FROM ops_candidates c WHERE c.task_id=?1 AND c.deleted=0
+         AND EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.candidate_id=c.uid AND r.deleted=0)
+         AND NOT EXISTS (SELECT 1 FROM ops_metrics m WHERE m.candidate_id=c.uid
                          AND m.name='purchase_price')",
     )?;
     let mut ids = stmt
@@ -208,8 +208,8 @@ pub(super) fn late_prices(tx: &Transaction<'_>, task: &Task) -> Result<BTreeSet<
 // 先在事务中试推进，再检验该阶段的前置条件。失败时连同状态和审计一起回滚。
 fn check_transition(tx: &Transaction<'_>, task: &Task, excluded: &BTreeSet<String>) -> Result<()> {
     let mut stmt = tx.prepare(
-        "SELECT c.id,m.evidence_id FROM ops_candidates c
-         LEFT JOIN ops_metrics m ON m.candidate_id=c.id AND m.deleted=0
+        "SELECT c.uid,m.evidence_id FROM ops_candidates c
+         LEFT JOIN ops_metrics m ON m.candidate_id=c.uid AND m.deleted=0
            AND m.name='purchase_price' AND m.unit='CNY'
          WHERE c.task_id=?1 AND c.deleted=0",
     )?;
@@ -268,7 +268,7 @@ impl Input for Progress {
         let heartbeat = crate::now();
         let changed = tx.execute(
             "UPDATE ops_task_runs SET updated_at=?1,updated_by=?2,version=version+1
-            WHERE id=?3 AND version=?4 AND deleted=0 AND outcome='running'",
+            WHERE uid=?3 AND version=?4 AND deleted=0 AND outcome='running'",
             params![heartbeat, actor.to_string(), run.id, run.version],
         )?;
         crate::expect_current(changed)?;

@@ -64,7 +64,7 @@ fn action(conn: &mut Connection, id: &str, action: Action) {
 
 fn expire(conn: &Connection, lease: &Value) {
     conn.execute(
-        "UPDATE ops_task_runs SET updated_at = '2000-01-01T00:00:00+00:00' WHERE id = ?1",
+        "UPDATE ops_task_runs SET updated_at = '2000-01-01T00:00:00+00:00' WHERE uid = ?1",
         [lease["leaseId"].as_str().unwrap()],
     )
     .unwrap();

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 // 读证据和提交报告共用归属规则。评论、趋势等原文可能没有产生任何数值指标。
 pub(super) const RELATED: &str = "e.task_id=c.task_id AND (
     EXISTS (SELECT 1 FROM ops_metrics m
-            WHERE m.evidence_id=e.id AND m.candidate_id=c.id AND m.deleted=0)
+            WHERE m.evidence_id=e.uid AND m.candidate_id=c.uid AND m.deleted=0)
     OR (e.source='sellersprite' AND json_extract(e.arguments,'$.marketplace')=c.marketplace
         AND (json_extract(e.arguments,'$.asin')=c.asin OR EXISTS (
           SELECT 1 FROM json_each(e.arguments,'$.asins') WHERE value=c.asin))))";
@@ -131,14 +131,14 @@ impl Input for Lookup {
             ),
         };
         let mut stmt = tx.prepare(
-            "SELECT e.id FROM ops_evidence e JOIN ops_tasks t ON e.task_id=t.id
-             WHERE t.id=?1 AND t.module='selection' AND t.deleted=0 AND e.deleted=0
+            "SELECT e.uid FROM ops_evidence e JOIN ops_tasks t ON e.task_id=t.uid
+             WHERE t.uid=?1 AND t.module='selection' AND t.deleted=0 AND e.deleted=0
                AND e.source='sellersprite'
                AND json_extract(e.arguments,'$.marketplace')='US'
                AND (json_extract(e.arguments,?2)=?4 OR EXISTS (
                  SELECT 1 FROM json_each(e.arguments,?3) WHERE value=?4))
                AND julianday(e.fetched_at)>julianday(?5) AND julianday(e.fetched_at)<=julianday(?6)
-             ORDER BY julianday(e.fetched_at) DESC, e.id DESC LIMIT ?7 OFFSET ?8",
+             ORDER BY julianday(e.fetched_at) DESC, e.uid DESC LIMIT ?7 OFFSET ?8",
         )?;
         let ids = stmt
             .query_map(
@@ -239,11 +239,11 @@ impl Input for SourceQuery {
         let now = Utc::now();
         // 复用前逐项比较参数，JSON 对象键的写入顺序不影响命中。
         let mut stmt = tx.prepare(
-            "SELECT e.id,e.arguments FROM ops_evidence e JOIN ops_tasks t ON t.id=e.task_id
-             WHERE t.module='selection' AND t.id=?1 AND t.deleted=0 AND e.deleted=0
+            "SELECT e.uid,e.arguments FROM ops_evidence e JOIN ops_tasks t ON t.uid=e.task_id
+             WHERE t.module='selection' AND t.uid=?1 AND t.deleted=0 AND e.deleted=0
                AND e.source='sellersprite' AND e.tool=?2
                AND julianday(e.fetched_at)>julianday(?3) AND julianday(e.fetched_at)<=julianday(?4)
-             ORDER BY julianday(e.fetched_at) DESC,e.id DESC",
+             ORDER BY julianday(e.fetched_at) DESC,e.uid DESC",
         )?;
         let mut rows = stmt.query(params![
             self.task_id,

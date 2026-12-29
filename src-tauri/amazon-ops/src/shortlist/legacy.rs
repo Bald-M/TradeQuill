@@ -31,23 +31,23 @@ fn assignment(original: Option<&str>) -> Option<&str> {
 pub(super) fn list(conn: &Connection, task_id: Option<&str>) -> Result<Vec<LegacyP2>, String> {
     // 补资料会生成一张待处理的后续单。只取待处理和明确终判的旧单，不重复计算其历史。
     let mut stmt = conn.prepare(
-        "SELECT s.task_id,s.id,s.version,c.id,
+        "SELECT s.task_id,s.uid,s.version,c.uid,
                 CASE WHEN json_type(s.params,'$.code')='text' THEN nullif(trim(json_extract(s.params,'$.code')),'') END,
-                e.id,s.status,s.final_params,s.reason,
+                e.uid,s.status,s.final_params,s.reason,
                 CASE WHEN json_type(s.params,'$.candidateId')='text' THEN json_extract(s.params,'$.candidateId') END,
                 coalesce(s.decided_by GLOB 'human:?*' AND length(trim(s.reason))>0,0)
          FROM ops_suggestions s
          LEFT JOIN ops_candidates c ON c.task_id=s.task_id AND c.deleted=0
-           AND c.id=CASE WHEN s.status='modified' THEN json_extract(s.final_params,'$.candidateId')
+           AND c.uid=CASE WHEN s.status='modified' THEN json_extract(s.final_params,'$.candidateId')
                          WHEN json_type(s.params,'$.candidateId')='text' THEN json_extract(s.params,'$.candidateId') END
          LEFT JOIN ops_evidence e ON e.task_id=s.task_id AND e.deleted=0
-           AND e.id=json_extract(s.basis,'$.evidence[0]')
+           AND e.uid=json_extract(s.basis,'$.evidence[0]')
          WHERE s.kind=?2 AND s.deleted=0 AND s.task_id IS NOT NULL
            AND (?1 IS NULL OR s.task_id=?1)
            AND (s.status='pending' OR (s.status='modified' AND json_extract(s.final_params,'$.legacyP2')=1
                 AND json_extract(s.final_params,'$.decision') IS NOT 'needMoreInfo'))
-           AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id=s.id)
-         ORDER BY s.id"
+           AND NOT EXISTS (SELECT 1 FROM ops_candidate_risks r WHERE r.suggestion_id=s.uid)
+         ORDER BY s.uid"
     ).map_err(db_error)?;
     let rows = stmt
         .query_map(params![task_id, P2_REVIEW_KIND], |r| {

@@ -236,7 +236,7 @@ fn product_columns_show_only_the_matching_verified_item_and_no_remote_or_script_
     assert_eq!(info["notes"], "可组合");
     assert!(info["image"].is_null());
     db.execute(
-        "UPDATE ops_evidence SET response_hash='damaged' WHERE id=?1",
+        "UPDATE ops_evidence SET response_hash='damaged' WHERE uid=?1",
         [eid],
     )
     .unwrap();

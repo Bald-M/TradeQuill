@@ -98,6 +98,7 @@ async fn success(rpc: &Rpc, tool: &str, args: Value) -> Value {
 // 日常 CI 用真实回环 HTTP 走完整工具链，不启动外部客户端或调用模型。
 #[tokio::test]
 async fn selection_draft_round_trip_over_mcp() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let (runtime, port) = running(dir.path()).await;
     let mut db = crate::storage::open(dir.path().to_owned()).unwrap();
@@ -208,6 +209,7 @@ async fn selection_draft_round_trip_over_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "需要 Claude Code 客户端和模型，使用完全隔离的合成数据"]
 async fn claude_code_selection_draft() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
     let exe = std::env::var_os("TQ_CLAUDE_CLI").expect("设置 TQ_CLAUDE_CLI 后运行");
     let dir = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

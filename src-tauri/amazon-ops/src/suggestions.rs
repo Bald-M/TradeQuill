@@ -60,7 +60,7 @@ pub struct Suggestion {
     pub updated_at: String,
 }
 
-const COLUMNS: &str = "id, task_id, kind, params, basis, status, final_params, decided_by,
+const COLUMNS: &str = "uid, task_id, kind, params, basis, status, final_params, decided_by,
     decided_at, reason, review_7d, review_14d, version, updated_by, updated_at";
 
 fn parse(r: &Row<'_>) -> rusqlite::Result<Result<Suggestion, String>> {
@@ -97,7 +97,7 @@ fn parse(r: &Row<'_>) -> rusqlite::Result<Result<Suggestion, String>> {
 
 pub fn get(conn: &Connection, id: &str) -> Result<Suggestion, String> {
     conn.query_row(
-        &format!("SELECT {COLUMNS} FROM ops_suggestions WHERE id = ?1 AND deleted = 0"),
+        &format!("SELECT {COLUMNS} FROM ops_suggestions WHERE uid = ?1 AND deleted = 0"),
         [id],
         parse,
     )
@@ -109,7 +109,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Suggestion, String> {
 pub fn list(conn: &Connection) -> Result<Vec<Suggestion>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {COLUMNS} FROM ops_suggestions WHERE deleted = 0 ORDER BY id"
+            "SELECT {COLUMNS} FROM ops_suggestions WHERE deleted = 0 ORDER BY uid"
         ))
         .map_err(db_error)?;
     let rows = stmt.query_map([], parse).map_err(db_error)?;
@@ -143,7 +143,7 @@ pub(crate) fn insert(
                 let found: bool = tx
                     .query_row(
                         &format!(
-                            "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1 AND deleted = 0)"
+                            "SELECT EXISTS (SELECT 1 FROM {table} WHERE uid = ?1 AND deleted = 0)"
                         ),
                         [basis_id],
                         |r| r.get(0),
@@ -157,7 +157,7 @@ pub(crate) fn insert(
         crate::require_reference(tx, "ops_tasks", input.task_id.as_deref())?;
         tx.execute(
             "INSERT INTO ops_suggestions
-                (id, task_id, kind, params, basis, status, updated_by, updated_at)
+                (uid, task_id, kind, params, basis, status, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
             params![
                 id,
@@ -208,7 +208,7 @@ pub(crate) fn decide_in(
             "UPDATE ops_suggestions SET status = ?3, final_params = ?4, decided_by = ?5,
                 decided_at = ?6, reason = ?7, version = version + 1, updated_by = ?5,
                 updated_at = ?6
-             WHERE id = ?1 AND version = ?2 AND status = 'pending' AND deleted = 0",
+             WHERE uid = ?1 AND version = ?2 AND status = 'pending' AND deleted = 0",
             params![
                 input.id,
                 input.version,

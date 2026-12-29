@@ -283,7 +283,7 @@ pub(super) fn linked(
     tx.query_row(
         &format!(
             "SELECT c.asin FROM ops_candidates c JOIN ops_evidence e ON {}
-             WHERE c.task_id=?1 AND c.id=?2 AND e.id=?3 AND c.deleted=0 AND e.deleted=0",
+             WHERE c.task_id=?1 AND c.uid=?2 AND e.uid=?3 AND c.deleted=0 AND e.deleted=0",
             cache::RELATED
         ),
         params![task, candidate, evidence],

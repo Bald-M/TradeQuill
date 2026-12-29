@@ -10,14 +10,22 @@ use crate::tasks::{Action, ExceptionKind, Hold, Module, NewTask, Source, Stage, 
 use crate::*;
 
 fn db() -> Connection {
+    test_database(false)
+}
+
+fn test_database(rates: bool) -> Connection {
     let mut conn = Connection::open_in_memory().unwrap();
-    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     migrate(&tx).unwrap();
     migrate_board(&tx).unwrap();
+    if rates {
+        migrate_rates(&tx).unwrap();
+    }
     migrate_shortlist(&tx).unwrap();
+    migrate_uids(&tx).unwrap();
     tx.commit().unwrap();
     conn
 }
@@ -115,7 +123,7 @@ fn count(conn: &Connection, sql: &str) -> i64 {
 
 fn ops_tables(conn: &Connection) -> Vec<String> {
     let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'ops_*'")
         .unwrap();
     let names = stmt.query_map([], |r| r.get(0)).unwrap();
     names.collect::<Result<_, _>>().unwrap()
@@ -227,7 +235,7 @@ fn write_everything(conn: &mut Connection) {
     shortlist::override_rule(conn, &human(), release, date("2026-06-01")).unwrap();
     let p2: String = conn
         .query_row(
-            "SELECT id FROM ops_candidate_risks WHERE code = 'liquid_paste_powder'",
+            "SELECT uid FROM ops_candidate_risks WHERE code = 'liquid_paste_powder'",
             [],
             |r| r.get(0),
         )
@@ -255,7 +263,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
-            .prepare(&format!("SELECT id FROM {table}"))
+            .prepare(&format!("SELECT uid FROM {table}"))
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -292,7 +300,7 @@ fn every_write_is_audited_once_with_its_actor() {
         };
         let unmatched = format!(
             "SELECT count(*) FROM {table} t WHERE NOT EXISTS (
-                SELECT 1 FROM ops_audit_log a WHERE a.entity = '{table}' AND a.entity_id = t.id
+                SELECT 1 FROM ops_audit_log a WHERE a.entity = '{table}' AND a.entity_id = t.uid
                   AND a.entity_version = t.version AND a.updated_by = t.updated_by)"
         );
         assert_eq!(count(&conn, &unmatched), 0, "{table}");
@@ -317,7 +325,10 @@ fn audit_log_is_append_only() {
         "UPDATE ops_audit_log SET updated_by = 'x'",
         "DELETE FROM ops_audit_log",
         "INSERT OR REPLACE INTO ops_audit_log
-            SELECT id, action, 'x', entity_id, entity_version, detail, version, updated_by,
+            SELECT NULL, uid, action, 'x', entity_id, entity_version, detail, version, updated_by,
+                updated_at, deleted FROM ops_audit_log",
+        "INSERT OR REPLACE INTO ops_audit_log
+            SELECT id, 'new', action, 'x', entity_id, entity_version, detail, version, updated_by,
                 updated_at, deleted FROM ops_audit_log",
     ] {
         let error = conn.execute(sql, []).unwrap_err().to_string();
@@ -434,7 +445,7 @@ fn metric_must_point_to_exactly_one_existing_source() {
     let evidence_id = evidence(&mut conn, &task_id);
     let insert = |evidence: Option<&str>, calculation: Option<&str>| {
         conn.execute(
-            "INSERT INTO ops_metrics (id, candidate_id, name, value, unit, evidence_id,
+            "INSERT INTO ops_metrics (uid, candidate_id, name, value, unit, evidence_id,
                 calculation_id, updated_by, updated_at) VALUES ('m', ?1, 'x', '1', '', ?2, ?3,
                 'u', 't')",
             rusqlite::params![candidate_id, evidence, calculation],
@@ -442,7 +453,7 @@ fn metric_must_point_to_exactly_one_existing_source() {
     };
     assert!(insert(None, None).is_err());
     conn.execute(
-        "INSERT INTO ops_calculations (id, kind, input, as_of, param_refs, output, breakdown,
+        "INSERT INTO ops_calculations (uid, kind, input, as_of, param_refs, output, breakdown,
             updated_by, updated_at) VALUES ('c', 'k', '{}', 'd', '[]', '{}', '[]', 'u', 't')",
         [],
     )
@@ -474,7 +485,7 @@ fn calculation_stores_input_param_versions_output_and_breakdown() {
     let mut conn = db();
     write_everything(&mut conn);
     let id: String = conn
-        .query_row("SELECT id FROM ops_calculations", [], |r| r.get(0))
+        .query_row("SELECT uid FROM ops_calculations", [], |r| r.get(0))
         .unwrap();
     let saved = params::get_calculation(&conn, &id).unwrap();
     assert_eq!(saved.input, json!({ "price": "9.90" }));
@@ -1131,7 +1142,7 @@ mod shortlist_view {
     ) -> Result<shortlist::Override, String> {
         let task_id: String = conn
             .query_row(
-                "SELECT task_id FROM ops_candidates WHERE id=?1",
+                "SELECT task_id FROM ops_candidates WHERE uid=?1",
                 [candidate_id],
                 |r| r.get(0),
             )

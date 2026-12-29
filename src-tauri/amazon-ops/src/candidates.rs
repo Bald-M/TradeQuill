@@ -58,7 +58,7 @@ pub struct Candidate {
 }
 
 const METRIC_COLUMNS: &str =
-    "id, name, value, unit, evidence_id, calculation_id, version, updated_by, updated_at";
+    "uid, name, value, unit, evidence_id, calculation_id, version, updated_by, updated_at";
 
 fn metric_row(r: &Row<'_>) -> rusqlite::Result<Metric> {
     Ok(Metric {
@@ -87,7 +87,7 @@ pub(crate) fn create_in(
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_candidates
-                (id, task_id, marketplace, asin, title, updated_by, updated_at)
+                (uid, task_id, marketplace, asin, title, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             id,
@@ -112,7 +112,7 @@ pub(crate) fn upsert_in(
 ) -> Result<String, String> {
     let current = tx
         .query_row(
-            "SELECT id, title, version FROM ops_candidates
+            "SELECT uid, title, version FROM ops_candidates
          WHERE task_id=?1 AND marketplace=?2 AND asin=?3 AND deleted=0",
             params![input.task_id, input.marketplace, input.asin],
             |row| {
@@ -132,7 +132,7 @@ pub(crate) fn upsert_in(
     if before != title {
         let changed = tx.execute(
             "UPDATE ops_candidates SET title=?1, updated_by=?2, updated_at=?3, version=version+1
-             WHERE id=?4 AND version=?5 AND deleted=0",
+             WHERE uid=?4 AND version=?5 AND deleted=0",
             params![title, actor.to_string(), now(), id, version],
         ).map_err(db_error)?;
         crate::expect_current(changed)?;
@@ -150,8 +150,8 @@ pub(crate) fn upsert_in(
 pub fn list(conn: &Connection, task_id: &str) -> Result<Vec<Candidate>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, task_id, marketplace, asin, title, version, updated_by, updated_at
-             FROM ops_candidates WHERE task_id = ?1 AND deleted = 0 ORDER BY id",
+            "SELECT uid, task_id, marketplace, asin, title, version, updated_by, updated_at
+             FROM ops_candidates WHERE task_id = ?1 AND deleted = 0 ORDER BY uid",
         )
         .map_err(db_error)?;
     let rows = stmt
@@ -242,7 +242,7 @@ pub(crate) fn set_metric_in(
     }
     tx.execute(
         "INSERT INTO ops_metrics
-                (id, candidate_id, name, value, unit, evidence_id, calculation_id,
+                (uid, candidate_id, name, value, unit, evidence_id, calculation_id,
                  updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (candidate_id, name) DO UPDATE SET

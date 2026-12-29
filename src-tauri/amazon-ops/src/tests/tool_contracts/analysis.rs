@@ -142,7 +142,7 @@ fn aggregate_decimal_mean_distribution_and_competition_rank_keep_all_underlying_
     )
     .unwrap();
     reject(&mut db, "metrics_summary", args.clone(), "unit_mismatch");
-    db.execute("UPDATE ops_evidence SET deleted=1 WHERE id=?", [&eid2])
+    db.execute("UPDATE ops_evidence SET deleted=1 WHERE uid=?", [&eid2])
         .unwrap();
     reject(&mut db, "metrics_summary", args, "evidence_missing");
     reject(
@@ -178,8 +178,11 @@ fn query_pagination_is_stable_and_does_not_leak_other_modules() {
             "invalid_arguments",
         );
     }
-    db.execute("UPDATE ops_tasks SET module='competitor' WHERE id=?", [&id])
-        .unwrap();
+    db.execute(
+        "UPDATE ops_tasks SET module='competitor' WHERE uid=?",
+        [&id],
+    )
+    .unwrap();
     assert_eq!(invoke(&mut db, "data_query", args)["items"], json!([]));
 }
 
@@ -391,7 +394,7 @@ fn an_invalid_row_on_the_next_page_does_not_hide_valid_current_results() {
         ),
     );
     db.execute(
-        "UPDATE ops_evidence SET response='corrupt' WHERE id=?1",
+        "UPDATE ops_evidence SET response='corrupt' WHERE uid=?1",
         [&older],
     )
     .unwrap();

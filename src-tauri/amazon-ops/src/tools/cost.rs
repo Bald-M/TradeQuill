@@ -338,7 +338,7 @@ pub(crate) fn estimate(
         *slot = get(name, unit, source)?;
     }
     let (task_id,asin):(String,String) = tx.query_row(
-            "SELECT task_id,asin FROM ops_candidates WHERE id=?1 AND marketplace='US' AND deleted=0",
+            "SELECT task_id,asin FROM ops_candidates WHERE uid=?1 AND marketplace='US' AND deleted=0",
             [candidate_id],|r|Ok((r.get(0)?,r.get(1)?)),
         ).optional()?.ok_or_else(evidence_missing)?;
     let (plan, reference) = plan_for(snapshot, &asin)?;
