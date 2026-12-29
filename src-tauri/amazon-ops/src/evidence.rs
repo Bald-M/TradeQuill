@@ -54,6 +54,7 @@ pub(crate) fn record_in(
     actor: &Actor,
     input: NewEvidence,
 ) -> Result<String, String> {
+    crate::require_reference(tx, "ops_tasks", input.task_id.as_deref())?;
     let id = new_id();
     let at = now();
     let hash = format!("{:x}", Sha256::digest(input.response.as_bytes()));
@@ -106,6 +107,8 @@ pub(crate) fn insert_usage(
     actor: &Actor,
     input: NewUsage,
 ) -> Result<String, String> {
+    crate::require_reference(tx, "ops_tasks", input.task_id.as_deref())?;
+    crate::require_reference(tx, "ops_evidence", input.evidence_id.as_deref())?;
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_usage

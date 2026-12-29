@@ -1444,7 +1444,7 @@ fn startup_recovers_every_partial_rename_and_preserves_true_orphan_originals() {
         assert!(!target.path().join(format!("{JOURNAL}.tmp")).exists());
     }
     let target = tempfile::tempdir().unwrap();
-    initialize_database(target.path()).unwrap();
+    initialize_database(target.path(), DatabaseLocation::Workspace).unwrap();
     for path in [RESTORE_STAGING, backup::BACKUP_STAGING] {
         fs::create_dir_all(target.path().join(path).join(unique_id())).unwrap();
     }

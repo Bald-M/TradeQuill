@@ -83,6 +83,7 @@ pub(crate) fn create_in(
     actor: &Actor,
     input: NewCandidate,
 ) -> Result<String, String> {
+    crate::require_reference(tx, "ops_tasks", Some(&input.task_id))?;
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_candidates
@@ -225,6 +226,9 @@ pub(crate) fn set_metric_in(
         Provenance::Evidence(id) => (Some(id), None),
         Provenance::Calculation(id) => (None, Some(id)),
     };
+    crate::require_reference(tx, "ops_candidates", Some(&input.candidate_id))?;
+    crate::require_reference(tx, "ops_evidence", evidence_id.map(String::as_str))?;
+    crate::require_reference(tx, "ops_calculations", calculation_id.map(String::as_str))?;
     let read = || metric(tx, &input.candidate_id, &name);
     let before = read()?;
     if let Some(current) = &before {

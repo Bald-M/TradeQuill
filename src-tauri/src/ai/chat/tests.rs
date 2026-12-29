@@ -101,13 +101,45 @@ fn sessions_are_created_renamed_switched_and_deleted_with_their_messages() {
     .unwrap();
     assert_eq!(list_sessions(&db).unwrap()[0].title, "邮件改写");
 
-    delete_session(&db, session.id).unwrap();
+    delete_session(&mut db, session.id).unwrap();
     assert!(list_sessions(&db).unwrap().is_empty());
     let left: i64 = db
         .query_row("SELECT count(*) FROM chat_messages", [], |row| row.get(0))
         .unwrap();
     assert_eq!(left, 0);
     assert!(messages(&db, session.id).is_err());
+}
+
+#[test]
+fn session_delete_is_atomic_and_scoped_without_foreign_keys() {
+    let mut db = database();
+    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    let pick = choice(Provider::Deepseek, "deepseek-chat");
+    let first = create_session(&db, pick.clone()).unwrap();
+    let other = create_session(&db, pick.clone()).unwrap();
+    add_user_message(&mut db, first.id, "remove", &pick).unwrap();
+    add_user_message(&mut db, other.id, "keep", &pick).unwrap();
+
+    db.execute_batch(
+        "CREATE TEMP TRIGGER block_session BEFORE DELETE ON chat_sessions
+        BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .unwrap();
+    assert!(delete_session(&mut db, first.id).is_err());
+    assert_eq!(messages(&db, first.id).unwrap().len(), 1);
+    db.execute_batch("DROP TRIGGER block_session").unwrap();
+
+    delete_session(&mut db, first.id).unwrap();
+    assert!(session(&db, first.id).is_err());
+    assert_eq!(messages(&db, other.id).unwrap()[0].content, "keep");
+    let remaining: i64 = db
+        .query_row(
+            "SELECT count(*) FROM chat_messages WHERE session_id = ?1",
+            [first.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
 }
 
 #[test]
@@ -186,7 +218,7 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
     assert_eq!(all[2].provider, Some(Provider::Deepseek));
 
     // A reply to a deleted session is refused.
-    delete_session(&db, session.id).unwrap();
+    delete_session(&mut db, session.id).unwrap();
     assert!(save_outcome(&mut db, first, reply("late", Status::Complete)).is_err());
 }
 
