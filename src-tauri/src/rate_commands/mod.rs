@@ -54,7 +54,7 @@ fn unavailable() -> Error {
     Error::new("rate_unavailable", "无法访问本机费率库，请稍后重试。")
 }
 
-async fn task<T: Send + 'static>(
+pub(crate) async fn task<T: Send + 'static>(
     app: tauri::AppHandle,
     operation: impl FnOnce(&mut rusqlite::Connection) -> Response<T> + Send + 'static,
 ) -> Response<T> {
@@ -125,7 +125,11 @@ fn inspect(name: &str, bytes: &[u8]) -> Response<Inspection> {
                 return Err(fail("文件内容与 PDF 格式不符。"));
             }
             view.tool = "pdf";
-            if let Ok(pages) = catalog::parse_pdf_bounded(bytes.to_vec()) {
+            let pages = catalog::parse_pdf_bounded(bytes.to_vec(), catalog::PdfUse::RateOriginal)
+                .map_err(|_| {
+                fail("PDF 校验失败，请确认文件完整、未加密且为 1–100 页，或换用其他原件。")
+            })?;
+            if pages.iter().all(|page| !page.text.is_empty()) {
                 view.text = Some(
                     pages
                         .into_iter()
@@ -150,6 +154,14 @@ fn inspect(name: &str, bytes: &[u8]) -> Response<Inspection> {
             if u64::from(w) * u64::from(h) > 25_000_000 {
                 return Err(fail("图片像素过多，请缩小后重试。"));
             }
+            // 文件头可读不代表原件可以打开。限制解码内存后再校验完整图像。
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(200 * 1024 * 1024);
+            reader.limits(limits);
+            reader
+                .decode()
+                .map_err(|_| fail("图片损坏或过大，请换用清晰、完整的原件。"))?;
             view.tool = "image";
             view.image = Some(format!(
                 "data:{};base64,{}",

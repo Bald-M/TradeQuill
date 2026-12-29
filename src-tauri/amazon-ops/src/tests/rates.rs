@@ -316,7 +316,10 @@ fn direct_desktop_parameter_writes_cannot_bypass_rate_review() {
     ] {
         let mut p = param(None, 1, "1", Status::Active);
         p.table = format!(" {name} ");
-        assert!(params::save_from_desktop(&mut conn, p).is_err());
+        assert_eq!(
+            params::save_from_desktop(&mut conn, p).unwrap_err().code,
+            "rate_review_required"
+        );
     }
     assert!(params::save_from_desktop(&mut conn, param(None, 1, "1", Status::Active)).is_ok());
 }
@@ -426,6 +429,46 @@ fn the_default_quote_window_is_a_versioned_audited_parameter() {
 }
 
 #[test]
+fn overlapping_legacy_freight_blocks_the_other_season_until_ended() {
+    let mut db = db();
+    let mut p = param(None, 1, "1", Status::Active);
+    p.table = "freight_quote".into();
+    p.key = "示例货代|快船|ont8/off_peak".into();
+    p.effective_from = "2026-01-01".into();
+    p.effective_to = None;
+    let saved = params::save(&mut db, &human(), p).unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_rates(&tx).unwrap();
+    tx.commit().unwrap();
+    bind(&mut db, &human(), &OWNER).unwrap();
+    let mut draft = freight("2026-03-01", None);
+    if let Detail::Freight { period, .. } = &mut draft.detail {
+        *period = Period::Peak;
+    }
+    let next = submit(&mut db, draft);
+    assert_eq!(
+        rates::confirm(&mut db, &human(), &OWNER, &next)
+            .unwrap_err()
+            .code,
+        "rate_overlap"
+    );
+    rates::retire_legacy(
+        &mut db,
+        &human(),
+        &OWNER,
+        &Revision {
+            id: saved.id,
+            version: saved.version,
+        },
+        rates::LegacyAction::End {
+            effective_to: "2026-03-01".into(),
+        },
+    )
+    .unwrap();
+    rates::confirm(&mut db, &human(), &OWNER, &next).unwrap();
+}
+
+#[test]
 fn schema16_rates_can_be_retired_only_by_owner_without_losing_published_history() {
     use rates::LegacyAction;
     let mut db = db();
@@ -493,11 +536,18 @@ fn schema16_rates_can_be_retired_only_by_owner_without_losing_published_history(
     rates::confirm(&mut db, &human(), &OWNER, &new).unwrap();
     let library = lib(&db);
     assert_eq!(library.legacy.len(), 1);
+    let recent = rates::library(&db, &OWNER, date("2026-02-27")).unwrap();
+    let json = serde_json::to_value(&recent.legacy[0]).unwrap();
+    assert_eq!(json["windowStatus"], "expiring");
     assert_eq!(
-        library.legacy[0].effective_to.as_deref(),
+        serde_json::to_value(&library.legacy[0]).unwrap()["windowStatus"],
+        "expired"
+    );
+    assert_eq!(
+        library.legacy[0].param.effective_to.as_deref(),
         Some("2026-03-01")
     );
-    assert_eq!(library.legacy[0].version, 2);
+    assert_eq!(library.legacy[0].param.version, 2);
     let linked = &library.entries[0].params[0];
     assert!(retire(&mut db, linked, LegacyAction::Void).is_err());
     let history = params::records(&db).unwrap();

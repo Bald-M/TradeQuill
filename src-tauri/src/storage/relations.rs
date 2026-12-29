@@ -126,21 +126,9 @@ pub(super) fn check(database: &Connection, version: i64) -> Result<(), Box<dyn s
               WHERE v.document_id = p.document_id AND v.version = p.version)",
         )?;
     }
-    // 费率原件使用逻辑编号。确认时写入的参数引用必须精确到版本，不能用同名新价代替。
     if version >= 17 {
-        reject_orphans(
-            "SELECT 1 FROM ops_rate_entries e WHERE NOT EXISTS (
-               SELECT 1 FROM ops_rate_sources s WHERE s.uid=e.source_uid AND s.deleted=0
-             ) OR json_type(e.param_refs)!='array'",
-        )?;
-        reject_orphans(
-            "SELECT 1 FROM ops_rate_entries e, json_each(e.param_refs) r
-             WHERE NOT EXISTS (
-               SELECT 1 FROM ops_params p
-               WHERE p.id=json_extract(r.value,'$.id') AND p.version=json_extract(r.value,'$.version')
-                 AND p.table_name=e.rate_table AND p.deleted=0
-             )",
-        )?;
+        amazon_ops::rates::check_integrity(database)
+            .map_err(|_| "物流费率关联或原件完整性检查失败，请核对数据库或备份。")?;
     }
     Ok(())
 }

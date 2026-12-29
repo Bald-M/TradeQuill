@@ -8,12 +8,15 @@ pub(super) fn recognize(bytes: &[u8]) -> Option<String> {
     let mut command = Command::new(std::env::current_exe().ok()?);
     command.arg(FLAG);
     let pages = pdf_process::parse(command, bytes.to_owned(), Duration::from_secs(30)).ok()?;
+    if pages.iter().any(|p| p.text.trim().is_empty()) {
+        return None;
+    }
     let text = pages
         .into_iter()
         .map(|page| page.text)
         .collect::<Vec<_>>()
         .join("\n");
-    (!text.trim().is_empty()).then_some(text)
+    Some(text)
 }
 
 pub(crate) fn maybe_run_worker() -> bool {

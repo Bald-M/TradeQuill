@@ -350,13 +350,18 @@ it("uses a named Excel template after a column move and keeps the original out o
   await chooseSelectOption("货代模板", "示例");
   await user.click(button("按列生成草稿"));
   expect(screen.getByLabelText("渠道")).toHaveValue("快船");
+  await user.type(screen.getByLabelText("货代"), "物流");
   await user.click(button("保存到待确认"));
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith("submit_ops_rates", {
-      original: { kind: "file", token: "preview", mapping },
+      original: {
+        kind: "file",
+        token: "preview",
+        mapping: { ...mapping, forwarder: "示例物流" },
+      },
       drafts: [
         expect.objectContaining({
-          detail: { ...entry.draft.detail, contact: "" },
+          detail: { ...entry.draft.detail, contact: "", forwarder: "示例物流" },
         }),
       ],
     }),
@@ -364,6 +369,28 @@ it("uses a named Excel template after a column move and keeps the original out o
   expect(invoke).toHaveBeenCalledWith("release_ops_rate_file", {
     token: "preview",
   });
+});
+
+it("highlights a legacy quote that is about to expire and lets its owner inspect it", async () => {
+  const old = {
+    id: "o",
+    version: 1,
+    table: "freight_quote",
+    key: "air/peak",
+    status: "active",
+    effectiveFrom: "2026-11-04",
+    effectiveTo: "2026-12-13",
+    content: { kind: "number", value: "2.25" },
+    enteredBy: "local",
+    windowStatus: "expiring",
+  };
+  invoke.mockResolvedValueOnce({ ...empty, access: "owner", legacy: [old] });
+  const user = mount();
+  await user.click(
+    await screen.findByRole("button", { name: "查看即将到期的旧版费率" }),
+  );
+  expect(screen.getByText(/即将到期.*2026-12-13/)).toBeVisible();
+  expect(button("缩短生效期")).toBeEnabled();
 });
 
 it("shows confirmed periods chronologically and graphs only the same tariff basis", async () => {

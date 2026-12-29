@@ -67,12 +67,31 @@ fn rejects_formula_cache_out_of_range_or_duplicate_cells_and_disguised_files() {
     for (name, bytes) in [
         ("a.xlsx", &b"wrong"[..]),
         ("a.pdf", b"wrong"),
+        ("truncated.pdf", b"%PDF-1.7"),
         ("a.jpeg", b"wrong"),
         ("../a.png", b"wrong"),
         ("e.exe", b"wrong"),
     ] {
         assert!(inspect(name, bytes).is_err(), "{name}");
     }
+}
+
+#[test]
+fn rejects_truncated_png_even_with_valid_dimensions() {
+    let mut file = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(5, 5)
+        .write_to(&mut file, image::ImageFormat::Png)
+        .unwrap();
+    let png = file.into_inner();
+    let start = png.windows(4).position(|chunk| chunk == b"IDAT").unwrap();
+    let truncated = &png[..start + 4];
+    assert_eq!(
+        image::ImageReader::with_format(Cursor::new(truncated), image::ImageFormat::Png)
+            .into_dimensions()
+            .unwrap(),
+        (5, 5)
+    );
+    assert!(inspect("damaged.png", truncated).is_err());
 }
 
 #[test]

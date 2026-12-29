@@ -125,13 +125,17 @@ pub(crate) fn policy_records(conn: &Connection) -> Result<Vec<ParamRecord>, Stri
     )
 }
 
+pub(crate) fn published_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(conn, "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly') AND document LIKE 'ops-rate:%'")
+}
+
 /// 仅取未由费率库管理的旧参数，避免打开列表时把已发布的全部价格历史反序列化一遍。
 pub(crate) fn legacy_rates(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
     read_records(
         conn,
         "AND table_name IN ('freight_quote','fba_fulfillment_fee','storage_monthly')
         AND version=(SELECT max(version) FROM ops_params p WHERE p.id=ops_params.id AND p.deleted=0)
-        AND status!='voided'
+        AND status!='voided' AND (document IS NULL OR document NOT LIKE 'ops-rate:%')
         AND id NOT IN (SELECT json_extract(r.value,'$.id') FROM ops_rate_entries e,
                        json_each(e.param_refs) r WHERE json_type(r.value,'$.id')='text')
         ORDER BY table_name,param_key,effective_from,id",
@@ -187,14 +191,25 @@ pub fn list(conn: &Connection) -> Result<Vec<ParamView>, String> {
 }
 
 /// 旧的通用 IPC 不能绕过费率库的原件、权限和生效期检查。
-pub fn save_from_desktop(conn: &mut Connection, input: ParamInput) -> Result<ParamView, String> {
+pub fn save_from_desktop(
+    conn: &mut Connection,
+    input: ParamInput,
+) -> Result<ParamView, crate::rates::Error> {
     if matches!(
         input.table.trim(),
         "freight_quote" | "fba_fulfillment_fee" | "storage_monthly" | "logistics_policy"
     ) {
-        return Err("请在物流费率库提交并确认。".into());
+        return Err(crate::rates::Error::new(
+            "rate_review_required",
+            "请在物流费率库提交并确认。",
+        ));
     }
-    save(conn, &Actor::local_human(), input)
+    save(conn, &Actor::local_human(), input).map_err(|_| {
+        crate::rates::Error::new(
+            "param_save_failed",
+            "保存参数失败，请核对内容、生效期和版本后重试。",
+        )
+    })
 }
 
 /// 保存一个新版本。生效和作废只能由人操作；Agent 只能存草稿或待确认。

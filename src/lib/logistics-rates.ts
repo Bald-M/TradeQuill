@@ -94,6 +94,7 @@ export type RateEntry = Revision & {
   confirmedBy: string | null;
 };
 export type LegacyRate = Revision & {
+  windowStatus: Exclude<RateStatus, "pending"> | null;
   table: "freight_quote" | "fba_fulfillment_fee" | "storage_monthly";
   key: string;
   content: { kind: "json" | "number"; value: unknown };

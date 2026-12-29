@@ -87,6 +87,24 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   );
   useUnsavedChanges({ dirty, busy, save });
   function change(next: RateForm) {
+    if (
+      mapped &&
+      mapping &&
+      next.kind === "freight" &&
+      next.forwarder !== mapping.forwarder
+    ) {
+      setMapping({ ...mapping, forwarder: next.forwarder });
+      setForms((prev) =>
+        prev.map((v, i) =>
+          i === index
+            ? next
+            : v.kind === "freight"
+              ? { ...v, forwarder: next.forwarder }
+              : v,
+        ),
+      );
+      return;
+    }
     setForms((prev) => prev.map((v, i) => (i === index ? next : v)));
   }
   function fail(e: unknown, fallback: string) {
@@ -156,7 +174,7 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
       setNote(
         "已生成 " +
           rows.length +
-          " 条报价，请逐条核对。相同渠道、日期和计费条件的多档价格会合并。",
+          " 条报价，请逐条核对。修改货代名称会同时更新整批报价和模板。相同渠道、日期和计费条件的多档价格会合并。",
       );
     } catch (e) {
       fail(e, "无法匹配报价列，请核对表头。");

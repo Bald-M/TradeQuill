@@ -51,15 +51,24 @@ fn status(
     }
     let start = date(&row.get::<_, String>(2)?)?;
     let end = date(&row.get::<_, String>(3)?)?;
-    Ok(if today < start {
+    Ok(window_status(start, Some(end), today, remind))
+}
+
+pub(super) fn window_status(
+    start: NaiveDate,
+    end: Option<NaiveDate>,
+    today: NaiveDate,
+    remind: u32,
+) -> (&'static str, &'static str) {
+    if today < start {
         ("upcoming", "即将生效")
-    } else if today >= end {
+    } else if end.is_some_and(|d| today >= d) {
         ("expired", "已过期")
-    } else if (end - today).num_days() <= i64::from(remind) {
+    } else if end.is_some_and(|d| (d - today).num_days() <= i64::from(remind)) {
         ("expiring", "即将到期")
     } else {
         ("active", "生效中")
-    })
+    }
 }
 
 pub(super) fn catalog(

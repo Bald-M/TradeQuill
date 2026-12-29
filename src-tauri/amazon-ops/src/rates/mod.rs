@@ -1,10 +1,12 @@
 //! 物流费率库。原件和草稿先落库，只有负责人确认事务会发布成本参数。
 mod impact;
+mod integrity;
 mod legacy;
 mod model;
 mod page;
 pub use impact::*;
-pub use legacy::{retire_legacy, LegacyAction};
+pub use integrity::check_integrity;
+pub use legacy::{retire_legacy, LegacyAction, LegacyRate};
 pub use model::*;
 pub use page::{rate_page, PageQuery, RatePage};
 
@@ -114,8 +116,11 @@ pub fn bind(conn: &mut Connection, actor: &Actor, store: &impl OwnerStore) -> Re
                 "无法写入系统钥匙串，请检查权限后重试。",
             )
         })?;
-        tx.execute("INSERT INTO ops_rate_owner(uid,identity_ref,updated_by,updated_at) VALUES (?1,?2,?3,?4)",
-            params![id,identity,actor.to_string(),now()])?;
+        tx.execute(
+            "INSERT INTO ops_rate_owner(uid,identity_ref,updated_by,updated_at)
+             VALUES (?1,?2,?3,?4)",
+            params![id, identity, actor.to_string(), now()],
+        )?;
         created(tx, actor, "ops_rate_owner", &id)
     })
 }
@@ -185,25 +190,41 @@ pub(crate) fn submit_in(
         ],
     )?;
     created(tx, actor, "ops_rate_sources", &source_id)?;
-    let history = records(tx)?;
+    let history = params::policy_records(tx).map_err(|_| storage_error())?;
+    let mut snapshots = std::collections::BTreeMap::new();
     let mut saved = Vec::new();
     for (i, mut draft) in drafts.into_iter().enumerate() {
         let from = date(&draft.effective_from)?;
+        let snapshot = snapshots
+            .entry(from)
+            .or_insert_with(|| ParamSnapshot::resolve(&history, from));
         let valid = draft
-            .validate(&ParamSnapshot::resolve(&history, from))
+            .validate(snapshot)
             .map_err(|e| invalid(format!("第 {} 条：{}", i + 1, e.message)))?;
         let id = new_id();
-        tx.execute("INSERT INTO ops_rate_entries(uid,source_uid,rate_table,rate_key,effective_from,effective_to,detail,updated_by,updated_at)
-              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-              params![id,source_id,valid.values[0].0.table,valid.key,valid.from.to_string(),valid.to.to_string(),serde_json::to_string(&draft.detail)?,actor.to_string(),at])?;
+        tx.execute(
+            "INSERT INTO ops_rate_entries(uid,source_uid,rate_table,rate_key,effective_from,
+             effective_to,detail,updated_by,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                id,
+                source_id,
+                valid.values[0].0.table,
+                valid.key,
+                valid.from.to_string(),
+                valid.to.to_string(),
+                serde_json::to_string(&draft.detail)?,
+                actor.to_string(),
+                at
+            ],
+        )?;
         created(tx, actor, "ops_rate_entries", &id)?;
         saved.push(Revision { id, version: 1 });
     }
     Ok(saved)
 }
 
-const SELECT_ENTRIES:&str="SELECT e.uid,e.version,e.rate_key,e.status,e.effective_from,e.effective_to,e.detail,e.param_refs,
-    e.updated_by,e.updated_at,s.uid,s.name,s.tool,s.sha256,s.updated_by,s.updated_at
+const SELECT_ENTRIES: &str = "SELECT e.uid,e.version,e.rate_key,e.status,e.effective_from,e.effective_to,e.detail,e.param_refs,
+    e.updated_by,e.updated_at,s.uid,s.name,s.tool,s.sha256,s.updated_by,s.updated_at,e.rate_table
     FROM ops_rate_entries e LEFT JOIN ops_rate_sources s ON s.uid=e.source_uid AND s.deleted=0
     WHERE e.deleted=0";
 
@@ -217,6 +238,9 @@ fn read_entry(row: &rusqlite::Row<'_>) -> Result<Entry> {
         Detail::Fulfillment { bands, .. } => ("fba_fulfillment_fee", bands),
         Detail::Storage { schedule, .. } => ("storage_monthly", schedule),
     };
+    if row.get::<_, String>(16)? != table {
+        return Err(stale());
+    }
     amazon_core::cost::validate_rate(table, value)
         .map_err(|_| invalid("物流费率内容不完整，请核对数据来源或从备份恢复。"))?;
     Ok(Entry {
@@ -254,7 +278,7 @@ pub struct Library {
     pub pending_count: usize,
     pub expiring_count: usize,
     pub mappings: Vec<Mapping>,
-    pub legacy: Vec<params::ParamView>,
+    pub legacy: Vec<LegacyRate>,
 }
 
 pub fn library(conn: &Connection, store: &impl OwnerStore, today: NaiveDate) -> Result<Library> {
@@ -263,7 +287,12 @@ pub fn library(conn: &Connection, store: &impl OwnerStore, today: NaiveDate) -> 
     let legacy = params::legacy_rates(conn)
         .map_err(|_| storage_error())?
         .into_iter()
-        .map(params::ParamView::from)
+        .map(|p| LegacyRate {
+            window_status: (p.status == ParamStatus::Active).then(|| {
+                page::window_status(p.effective_from, p.effective_to, today, policy.remind_days).0
+            }),
+            param: p.into(),
+        })
         .collect();
     let catalog = page::catalog(conn, today, &policy, None)?;
     let mut stmt=conn.prepare("SELECT mapping FROM ops_rate_sources WHERE id IN (
@@ -305,11 +334,24 @@ fn update(
     validated: &model::Validated,
     refs: &[Revision],
 ) -> Result<Revision> {
-    let changed=tx.execute("UPDATE ops_rate_entries SET status=?1,version=version+1,
-        rate_key=?2,effective_from=?3,effective_to=?4,detail=?5,param_refs=?6,updated_by=?7,updated_at=?8
-        WHERE uid=?9 AND version=?10 AND status='pending' AND rate_table=?11",
-        params![status,validated.key,validated.from.to_string(),validated.to.to_string(),serde_json::to_string(&draft.detail)?,
-            serde_json::to_string(refs)?,actor.to_string(),now(),entry.id,entry.version,validated.values[0].0.table])?;
+    let changed = tx.execute(
+        "UPDATE ops_rate_entries SET status=?1,version=version+1,rate_key=?2,
+         effective_from=?3,effective_to=?4,detail=?5,param_refs=?6,updated_by=?7,updated_at=?8
+         WHERE uid=?9 AND version=?10 AND status='pending' AND rate_table=?11",
+        params![
+            status,
+            validated.key,
+            validated.from.to_string(),
+            validated.to.to_string(),
+            serde_json::to_string(&draft.detail)?,
+            serde_json::to_string(refs)?,
+            actor.to_string(),
+            now(),
+            entry.id,
+            entry.version,
+            validated.values[0].0.table
+        ],
+    )?;
     if changed != 1 {
         return Err(stale());
     }
@@ -371,10 +413,18 @@ pub fn confirm(
                 "同一渠道或费率已有重叠生效期。请核对起止日，结束日可作为下一期的生效日。",
             )
         };
-        if matches!(draft.detail,Detail::Freight{..}) && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ops_rate_entries WHERE status='confirmed' AND rate_table='freight_quote'
-             AND rate_key=?1 AND effective_from<?2 AND effective_to>?3)",
-            params![valid.key,valid.to.to_string(),valid.from.to_string()],|r|r.get::<_,bool>(0))? {
+        // 新旧费率共用参数表。以渠道的两个时段键检查最新版本，旧版未限定结束日也算有效。
+        if matches!(draft.detail, Detail::Freight { .. })
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ops_params p
+             WHERE deleted=0 AND table_name='freight_quote' AND status='active'
+             AND param_key IN (?1||'/off_peak',?1||'/peak')
+             AND version=(SELECT max(version) FROM ops_params WHERE id=p.id AND deleted=0)
+             AND effective_from<?2 AND (effective_to IS NULL OR effective_to>?3))",
+                params![valid.key, valid.to.to_string(), valid.from.to_string()],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
             return Err(overlap());
         }
         let source = ParamSource {

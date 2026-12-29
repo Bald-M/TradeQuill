@@ -131,7 +131,7 @@ export function toDraft(f: FreightFields): Draft {
 
 function tax(value: string) {
   if (/^(?:包税|含税|是|1|yes|true)$/i.test(value)) return "yes";
-  if (/^(?:不包税|不含税|否|0|no|false)$/i.test(value)) return "no";
+  if (/^(?:[不未非][包含]税|否|0|no|false)$/i.test(value)) return "no";
   return "";
 }
 
@@ -163,15 +163,24 @@ export function extractFields(text: string): Partial<FreightFields> {
     divisor: label("体积重除数|除数"),
     effectiveFrom: label("生效日|开始日"),
     effectiveTo: label("结束日|到期日"),
-    extraFlat: label("固定附加费"),
-    extraPerCarton: label("每箱附加费"),
-    extraRate: label("附加费率"),
   };
+  const surcharge = amountLabel(source, "附加费率");
+  if (surcharge !== undefined) f.extraRate = amountText(surcharge) ?? "";
   for (const [key, value] of Object.entries(fields))
     if (value) Object.assign(f, { [key]: value });
-  const taxText =
-    label("是否包税|包税|含税") ?? source.match(/不包税|不含税|包税|含税/)?.[0];
-  if (taxText) f.tax = tax(taxText);
+  const explicit = label("是否包税|是否含税|包税|含税");
+  const terms = Array.from(
+    source.matchAll(/(?:^|[\s;,、。:])([不未非]?[包含]税)(?=$|[\s;,、。])/g),
+    (m) => tax(m[1]),
+  );
+  if (explicit !== undefined) terms.push(tax(explicit));
+  if (terms.length) {
+    f.tax =
+      new Set(terms).size === 1 &&
+      !/[包含]税\s*(?:\?|吗|么|否|待定|未知|另议|或)/.test(source)
+        ? terms[0]
+        : "";
+  }
   const prices = extractPrices(source);
   if (prices) {
     f.bands = prices.bands;
@@ -180,6 +189,20 @@ export function extractFields(text: string): Partial<FreightFields> {
   }
   if (!f.billing && f.divisor) f.billing = "kg";
   else if (!f.billing && /不计抛|实重/.test(source)) f.billing = "actual_kg";
+  for (const [key, name] of [
+    ["extraFlat", "固定附加费"],
+    ["extraPerCarton", "每箱附加费"],
+  ] as const) {
+    const raw = amountLabel(source, name);
+    if (raw !== undefined) {
+      const money = labeledPrice(raw);
+      // 明示的附加费币种与主价不一致时，留空要求重填，不能套用默认的零。
+      f[key] =
+        money && (!money.currency || money.currency === f.currency)
+          ? money.rate
+          : "";
+    }
+  }
   return f;
 }
 
@@ -191,6 +214,28 @@ function currencyOf(value?: string): FreightFields["currency"] | undefined {
 function amountText(raw: string) {
   if (/^(?:\d{1,28}|\d{1,3}(?:,\d{3}){1,8})(?:\.\d{1,28})?$/.test(raw))
     return raw.replace(/,/g, "");
+}
+
+function amountLabel(source: string, name: string) {
+  const matches = Array.from(
+    source.matchAll(
+      new RegExp(name + "\\s*[:=]\\s*([^;、。]*?)(?=;|、|。|,(?!\\d)|$)", "g"),
+    ),
+  );
+  return matches.length > 1 ? "" : matches[0]?.[1].trim();
+}
+
+function labeledPrice(raw: string) {
+  const parts =
+    /^(USD|CNY|人民币|美元|[$¥])?\s*(\d[\d,.]{0,63})\s*(人民币|美元|元|CNY|USD)?$/i.exec(
+      raw,
+    );
+  if (!parts) return;
+  const rate = amountText(parts[2]);
+  const a = currencyOf(parts[1]),
+    b = currencyOf(parts[3]);
+  if (!rate || (a && b && a !== b)) return;
+  return { rate, currency: a ?? b };
 }
 
 // 从单位向前读取完整价格。币种只取自同一价格或明确的币种标签，歧义留给人工核对。
@@ -231,10 +276,14 @@ function extractPrices(text: string) {
     bands.push({ from, rate });
   }
   if (!bands.length) {
-    const raw = /单价\s*[:=]\s*([^\s;、。]+)/.exec(text)?.[1];
-    const rate = raw && amountText(raw);
-    if (!rate) return;
-    bands.push({ from: "0", rate });
+    const labeled = labeledPrice(amountLabel(text, "单价") ?? "");
+    if (
+      !labeled ||
+      (currency && labeled.currency && currency !== labeled.currency)
+    )
+      return;
+    currency ??= labeled.currency;
+    bands.push({ from: "0", rate: labeled.rate });
   }
   return { bands, currency, volume };
 }
@@ -258,12 +307,20 @@ export const columnNames = {
   extraRate: "附加费率",
 };
 
+function headingParts(header: string) {
+  const text = header.normalize("NFKC").trim();
+  const parts =
+    /^(.+?)\s*\(([^()]*)\)$/.exec(text) ??
+    /^(.+?)\s+(\S+\s*\/\s*\S+|[a-z]{3}|人民币|美元|元|[$¥%]|kg|公斤|m3|立方米|方)$/i.exec(
+      text,
+    );
+  return { name: parts?.[1] ?? text, unit: parts?.[2].replace(/\s/g, "") };
+}
+
 export function autoMap(headers: string[]) {
   const found: Record<string, string> = {};
   for (const [key, name] of Object.entries(columnNames)) {
-    const header = headers.find(
-      (h) => h.replace(/\s*[（(].*[)）]\s*$/, "") === name,
-    );
+    const header = headers.find((h) => headingParts(h).name === name);
     if (header) found[key] = header;
   }
   return found;
@@ -286,6 +343,58 @@ function excelDay(value: string, date1904 = false) {
   );
 }
 
+function headingTerms(columns: Mapping["columns"]) {
+  let currency: FreightFields["currency"] | undefined;
+  let volume: boolean | undefined;
+  for (const key of [
+    "rate",
+    "minimum",
+    "from",
+    "extraFlat",
+    "extraPerCarton",
+    "extraRate",
+  ]) {
+    const header = columns[key]?.normalize("NFKC");
+    if (!header) continue;
+    const { unit } = headingParts(header);
+    if (key === "extraRate" && header.includes("%"))
+      throw new FieldError(
+        "附加费率列标注了百分号。请先将原表统一为小数并注明小数，例如 3% 填 0.03。",
+      );
+    if (key === "extraRate") continue;
+    if (!unit && /[/%]/.test(header))
+      throw new FieldError(
+        "请核对「" + header + "」的单位，例如单价（USD/kg）。",
+      );
+    if (!unit) continue;
+    const parts =
+      /^(USD|CNY|美元|人民币|元|[$¥])?\/?(kg|公斤|m3|立方米|方|箱)?$/i.exec(
+        unit,
+      );
+    if (
+      !parts ||
+      (!parts[1] && !parts[2]) ||
+      (parts[2] === "箱" && key !== "extraPerCarton")
+    )
+      throw new FieldError(
+        "请核对「" +
+          columns[key] +
+          "」的单位，支持人民币或美元，按公斤或立方米计费。",
+      );
+    const cur = currencyOf(parts[1]);
+    if (currency && cur && cur !== currency)
+      throw new FieldError("表头标明的币种不一致，请核对原表。");
+    currency ??= cur;
+    if (parts[2] && parts[2] !== "箱") {
+      const byVolume = !/^(kg|公斤)$/i.test(parts[2]);
+      if (volume !== undefined && volume !== byVolume)
+        throw new FieldError("单价和计费数量的单位不一致，请核对原表。");
+      volume = byVolume;
+    }
+  }
+  return { currency, volume };
+}
+
 export function fromSheet(
   sheet: Sheet,
   { forwarder, columns }: Mapping,
@@ -293,12 +402,15 @@ export function fromSheet(
 ): FreightFields[] {
   if (!forwarder.trim() || !columns.channel || !columns.rate)
     throw new FieldError("请填写货代并对应渠道和单价列。");
+  if (Array.from(forwarder.trim()).length > 40 || /[|/]/.test(forwarder))
+    throw new FieldError("货代最多 40 字，不能包含 | 或 /。");
   const mapped = Object.values(columns);
   if (new Set(mapped).size !== mapped.length)
     throw new FieldError("同一列不能重复使用。");
   for (const header of mapped)
     if (!sheet.headers.includes(header))
       throw new FieldError("缺少「" + header + "」列，请重新对应。");
+  const heading = headingTerms(columns);
   const groups = new Map<string, FreightFields>();
   for (const [idx, row] of sheet.rows.entries()) {
     const read = (key: keyof typeof columnNames) =>
@@ -326,6 +438,7 @@ export function fromSheet(
     if (columns.effectiveTo)
       f.effectiveTo = excelDay(read("effectiveTo"), sheet.date1904);
     const currency = read("currency").toUpperCase();
+    if (heading.currency) f.currency = heading.currency;
     if (currency) {
       if (currency === "人民币" || currency === "CNY") f.currency = "CNY";
       else if (currency === "美元" || currency === "USD") f.currency = "USD";
@@ -334,7 +447,12 @@ export function fromSheet(
           "数据第 " + (idx + 1) + " 行币种不明，请核对原表。",
         );
     }
+    if (heading.currency && f.currency !== heading.currency)
+      throw new FieldError(
+        "数据第 " + (idx + 1) + " 行币种与表头不一致，请核对原表。",
+      );
     const billing = read("billing");
+    if (heading.volume && !billing && !f.divisor) f.billing = "m3";
     if (/^(方|立方米|m3|m³)$/i.test(billing)) f.billing = "m3";
     else if (/^(实重|不计抛|actual_kg)$/i.test(billing))
       f.billing = "actual_kg";
@@ -342,6 +460,10 @@ export function fromSheet(
     else if (billing && !/^(公斤|kg)$/i.test(billing))
       throw new FieldError(
         "数据第 " + (idx + 1) + " 行计费方式不明，请核对原表。",
+      );
+    if (heading.volume !== undefined && heading.volume !== (f.billing === "m3"))
+      throw new FieldError(
+        "数据第 " + (idx + 1) + " 行计费方式与表头单位不一致，请核对原表。",
       );
     const key = JSON.stringify(f);
     const match = groups.get(key) ?? f;

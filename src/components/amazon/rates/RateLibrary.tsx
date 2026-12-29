@@ -222,6 +222,8 @@ export function RateLibrary() {
 
   const pending = lib?.pendingCount ?? 0;
   const expiring = lib?.expiringCount ?? 0;
+  const legacyExpiring =
+    lib?.legacy.filter((r) => r.windowStatus === "expiring").length ?? 0;
   const open = (entry: RateEntry) => show({ page: "detail", entry });
   const back = () => guard(() => show({ page: "list" }));
   const blocked = !!error || loading;
@@ -365,6 +367,21 @@ export function RateLibrary() {
                       {binding ? "绑定中…" : "确认绑定本机"}
                     </Button>
                   </div>
+                </div>
+              )}
+              {legacyExpiring > 0 && tab !== "legacy" && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-4 py-2">
+                  <CalendarClock className="size-4" aria-hidden="true" />有{" "}
+                  {legacyExpiring} 条旧版费率将在 {lib.policy.remindDays}{" "}
+                  天内到期。
+                  <Button
+                    type="button"
+                    variant="link"
+                    disabled={blocked || saving}
+                    onClick={() => show({ page: "list" }, "legacy")}
+                  >
+                    查看即将到期的旧版费率
+                  </Button>
                 </div>
               )}
               {expiring > 0 && tab !== "expiring" && (

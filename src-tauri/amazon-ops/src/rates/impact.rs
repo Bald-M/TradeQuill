@@ -66,109 +66,138 @@ fn covers(key: &ParamKey, channel: &str, suffix: &str) -> bool {
     }
 }
 
-// 一张试算矩阵可能只有部分渠道或时段成功。仅当相关格子仍在且全部失败时才回溯。
-// 已撤掉渠道、已切换费组或已成功采用新价时，不能借旧记录把产品带回清单。
-fn missing(output: &Value, key: &ParamKey) -> bool {
-    let mut failed = false;
+// 同一个配送费或仓储费可由多条渠道共用。逐格回溯，不能让海运的成功记录覆盖空派的缺价。
+#[derive(Clone)]
+struct Slot<'a> {
+    target: &'a ParamRecord,
+    channel: String,
+    period: &'static str,
+}
+
+fn slots<'a>(output: &Value, targets: &[&'a ParamRecord]) -> Vec<Slot<'a>> {
+    let mut slots = Vec::new();
     for row in output["rows"].as_array().into_iter().flatten() {
         let Some(channel) = row["channel"].as_str() else {
             continue;
         };
         for (period, suffix) in PERIODS {
-            if covers(key, channel, suffix) {
-                if row[period].get("error").is_none() {
-                    return false;
+            for target in targets {
+                if covers(&target.key, channel, suffix) {
+                    slots.push(Slot {
+                        target,
+                        channel: channel.to_owned(),
+                        period,
+                    });
                 }
-                failed = true;
             }
         }
     }
-    failed
+    slots
 }
 
-struct Previous {
+struct Previous<'a> {
     id: String,
     day: String,
-    output: Value,
-    keys: Vec<ParamKey>,
+    cells: Vec<(Slot<'a>, Decimal)>,
     revisions: Vec<Revision>,
 }
 
-fn collect_previous(
+fn collect_previous<'a>(
     row: &rusqlite::Row<'_>,
+    output: &Value,
     history: &[ParamRecord],
-    unresolved: &mut Vec<&ParamRecord>,
-    found: &mut Vec<Previous>,
+    unresolved: &mut Vec<Slot<'a>>,
+    found: &mut Vec<Previous<'a>>,
 ) -> Result<()> {
     let used: Vec<Value> = serde_json::from_str(&row.get::<_, String>(2)?)?;
-    let output = serde_json::from_str(&row.get::<_, String>(3)?)?;
-    let mut keys = Vec::new();
+    let mut cells = Vec::new();
     let mut revisions = Vec::new();
-    unresolved.retain(|target| {
-        let Some(reference) = used
+    unresolved.retain(|slot| {
+        let target = slot.target;
+        let reference = used
             .iter()
-            .find(|v| v["table"] == target.key.table && v["key"] == target.key.key)
+            .find(|v| v["table"] == target.key.table && v["key"] == target.key.key);
+        if reference.is_some_and(|r| r["id"] == target.id && r["version"] == target.version) {
+            // 这次试算已用新参数，不能在下一次预览里重复提出同一次更新。
+            return false;
+        }
+        let Some(route) = output["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["channel"] == slot.channel)
         else {
-            return missing(&output, &target.key);
+            return false; // 渠道已移除，不能跨过这一期查更早的记录。
+        };
+        let cell = &route[slot.period];
+        if cell.get("error").is_some() {
+            return true;
+        }
+        let (Some(reference), Some(price)) = (reference, amount(cell)) else {
+            return false;
         };
         if let Some(old) = history.iter().find(|p| {
             reference["id"] == p.id
                 && reference["version"] == p.version
                 && p.key == target.key
                 && p.effective_from <= target.effective_from
-                && (p.id != target.id || p.version != target.version)
         }) {
-            keys.push(old.key.clone());
-            revisions.push(Revision {
-                id: old.id.clone(),
-                version: old.version,
-            });
+            cells.push((slot.clone(), price));
+            if !revisions
+                .iter()
+                .any(|r: &Revision| r.id == old.id && r.version == old.version)
+            {
+                revisions.push(Revision {
+                    id: old.id.clone(),
+                    version: old.version,
+                });
+            }
         }
         false
     });
-    if !keys.is_empty() {
+    if !cells.is_empty() {
         found.push(Previous {
             id: row.get(0)?,
             day: row.get(1)?,
-            output,
-            keys,
+            cells,
             revisions,
         });
     }
     Ok(())
 }
 
-/// 只比较新旧矩阵中可配对且引用目标费率的格子。每个产品展示绝对变化最大的那一格。
-fn compare(before: &Value, after: &Value, keys: &[ParamKey]) -> Option<(Decimal, Change)> {
+/// 对同一试算中可配对且新旧两次均引用目标费率的格子，取绝对变化最大者。
+fn compare(before: &Previous<'_>, trial: &Trial) -> Option<(Decimal, Change)> {
     let mut best = None;
-    for row in before["rows"].as_array()? {
-        let channel = row["channel"].as_str()?;
-        let Some(next) = after["rows"]
-            .as_array()?
+    let rows = trial.calculation.result["rows"].as_array()?;
+    for (slot, price) in &before.cells {
+        if !trial
+            .calculation
+            .breakdown
+            .lines
             .iter()
-            .find(|r| r["channel"] == channel)
+            .flat_map(|l| &l.params)
+            .any(|p| p.key == slot.target.key)
+        {
+            continue;
+        }
+        let Some(next) = rows
+            .iter()
+            .find(|r| r["channel"] == slot.channel)
+            .and_then(|row| amount(&row[slot.period]))
         else {
             continue;
         };
-        for (period, suffix) in PERIODS {
-            if !keys.iter().any(|key| covers(key, channel, suffix)) {
-                continue;
-            }
-            let (Some(a), Some(b)) = (amount(&row[period]), amount(&next[period])) else {
-                continue;
-            };
-            let delta = b.checked_sub(a)?;
-            let magnitude = delta.abs();
-            if best.as_ref().is_some_and(|(v, _)| *v >= magnitude) {
-                continue;
-            }
+        let delta = next.checked_sub(*price)?;
+        let magnitude = delta.abs();
+        if best.as_ref().is_none_or(|(v, _)| *v < magnitude) {
             best = Some((
                 magnitude,
                 Change {
-                    channel: channel.to_owned(),
-                    period,
-                    before_usd: display_usd(a),
-                    after_usd: display_usd(b),
+                    channel: slot.channel.clone(),
+                    period: slot.period,
+                    before_usd: display_usd(*price),
+                    after_usd: display_usd(next),
                     delta_usd: display_usd(delta),
                 },
             ));
@@ -232,8 +261,9 @@ fn preview(tx: &Transaction<'_>, request: &ImpactRequest) -> Result<(Preview, Ve
     while let Some(row) = rows.next()? {
         let candidate: String = row.get(4)?;
         let mut previous = Vec::new();
-        let mut unresolved = targets.clone();
-        collect_previous(row, &history, &mut unresolved, &mut previous)?;
+        let output = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let mut unresolved = slots(&output, &targets);
+        collect_previous(row, &output, &history, &mut unresolved, &mut previous)?;
         if !unresolved.is_empty() {
             let mut older = prior.query(params![
                 row.get::<_, String>(7)?,
@@ -242,7 +272,8 @@ fn preview(tx: &Transaction<'_>, request: &ImpactRequest) -> Result<(Preview, Ve
             ])?;
             while !unresolved.is_empty() {
                 let Some(old) = older.next()? else { break };
-                collect_previous(old, &history, &mut unresolved, &mut previous)?;
+                let output = serde_json::from_str(&old.get::<_, String>(3)?)?;
+                collect_previous(old, &output, &history, &mut unresolved, &mut previous)?;
             }
         }
         let Some(mut base) = previous.first() else {
@@ -259,23 +290,7 @@ fn preview(tx: &Transaction<'_>, request: &ImpactRequest) -> Result<(Preview, Ve
             }
             Ok(trial) => {
                 for old in &previous {
-                    let applied: Vec<_> = old
-                        .keys
-                        .iter()
-                        .filter(|key| {
-                            trial
-                                .calculation
-                                .breakdown
-                                .lines
-                                .iter()
-                                .flat_map(|l| &l.params)
-                                .any(|p| p.key == **key)
-                        })
-                        .cloned()
-                        .collect();
-                    if let Some((size, diff)) =
-                        compare(&old.output, &trial.calculation.result, &applied)
-                    {
+                    if let Some((size, diff)) = compare(old, &trial) {
                         if magnitude.is_none_or(|best| size > best) {
                             base = old;
                             magnitude = Some(size);

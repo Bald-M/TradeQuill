@@ -708,6 +708,11 @@ fn rate_backup_requires_the_original_and_every_referenced_parameter_version() {
         "DELETE FROM ops_rate_sources",
         "UPDATE ops_params SET version=2 WHERE table_name='fba_fulfillment_fee' AND param_key LIKE '%/peak_usd'",
         "UPDATE ops_rate_entries SET param_refs='[{}]'",
+        "UPDATE ops_rate_entries SET param_refs=json_remove(param_refs,'$[1]')",
+        "UPDATE ops_rate_entries SET param_refs=json_set(param_refs,'$[1]',json_extract(param_refs,'$[0]'))",
+        "UPDATE ops_params SET value=json_set(value,'$[0].high_usd','8.99') WHERE table_name='fba_fulfillment_fee'",
+        "UPDATE ops_rate_sources SET content=x'3031'",
+        "DELETE FROM ops_rate_entries",
     ] {
         let tx=db.transaction().unwrap();
         tx.execute_batch(sql).unwrap();

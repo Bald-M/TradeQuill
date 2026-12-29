@@ -10,7 +10,7 @@ import {
   type LegacyAction,
   type RateLibraryData,
 } from "@/lib/logistics-rates";
-import { DayField, kinds } from "./controls";
+import { DayField, kinds, statusNames } from "./controls";
 
 const tables = {
   freight_quote: kinds.freight,
@@ -27,8 +27,11 @@ function Summary({ rate }: { rate: LegacyRate }) {
         {tables[rate.table]} · {rate.key}
       </h3>
       <p>
-        {states[rate.status]} · {rate.effectiveFrom} 至{" "}
-        {rate.effectiveTo ?? "长期有效"} · 版本 {rate.version}
+        {rate.windowStatus
+          ? statusNames[rate.windowStatus]
+          : states[rate.status]}{" "}
+        · {rate.effectiveFrom} 至 {rate.effectiveTo ?? "长期有效"} · 版本{" "}
+        {rate.version}
       </p>
       <details className="min-w-0">
         <summary className="cursor-pointer text-muted-foreground">

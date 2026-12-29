@@ -175,6 +175,88 @@ it("keeps an entire price token and pairs its units and currency locally", () =>
     expect(extractFields(ambiguous), ambiguous).not.toHaveProperty("bands");
 });
 
+it("never infers positive tax coverage or mixes surcharge currencies", () => {
+  for (const text of ["未含税", "未包税", "非包税"])
+    expect(extractFields(text).tax).toBe("no");
+  for (const text of [
+    "是否包税？",
+    "包税吗",
+    "包税，未包税",
+    "包税待定",
+    "包税或不包税",
+  ])
+    expect(extractFields(text).tax).not.toBe("yes");
+  expect(extractFields("21kg+ 8元/kg；固定附加费：30 美元")).toMatchObject({
+    currency: "CNY",
+    extraFlat: "",
+  });
+  expect(extractFields("21kg+ 8元/kg；固定附加费：30 人民币")).toMatchObject({
+    currency: "CNY",
+    extraFlat: "30",
+  });
+  expect(extractFields("附加费率：0.030")).toMatchObject({
+    extraRate: "0.030",
+  });
+  for (const token of ["3 %", "3％", "3 至 5", "0.02；附加费率：0.05"])
+    expect(extractFields("附加费率：" + token)).toMatchObject({
+      extraRate: "",
+    });
+});
+
+it("keeps explicit currencies on labeled amounts and declines unqualified price ranges", () => {
+  expect(extractFields("单价：10 美元；时效：12天")).toMatchObject({
+    currency: "USD",
+    bands: [{ from: "0", rate: "10" }],
+  });
+  expect(extractFields("单价：10 至 12")).not.toHaveProperty("bands");
+  expect(extractFields("单价：10 美元/磅")).not.toHaveProperty("bands");
+  expect(extractFields("单价：10 USD；单价：12 USD")).not.toHaveProperty(
+    "bands",
+  );
+});
+
+it("retains Excel heading units and refuses incompatible or ambiguous annotations", () => {
+  const read = (headers: string[], row: string[]) =>
+    fromSheet(
+      { headers: ["渠道", ...headers], rows: [["空派", ...row]] },
+      { forwarder: "样例", columns: autoMap(["渠道", ...headers]) },
+      blankFreight("2026-02-01"),
+    )[0];
+  expect(
+    read(["单价（USD/m³）", "最低计费（方）"], ["210.00", "2"]),
+  ).toMatchObject({
+    currency: "USD",
+    billing: "m3",
+    minimum: "2",
+    bands: [{ from: "0", rate: "210.00" }],
+  });
+  expect(read(["单价（美元/kg）", "除数"], ["5.50", "6000"])).toMatchObject({
+    currency: "USD",
+    billing: "kg",
+  });
+  expect(read(["单价 USD/m³"], ["205"])).toMatchObject({
+    currency: "USD",
+    billing: "m3",
+  });
+  expect(() => read(["单价 EUR/kg"], ["10"])).toThrow(/单位/);
+  expect(() =>
+    read(["单价（USD/m³）", "附加费率（%）"], ["210.00", "3"]),
+  ).toThrow(/小数/);
+  expect(() => read(["单价（USD/m³）", "币种"], ["210.00", "CNY"])).toThrow(
+    /币种/,
+  );
+  expect(() =>
+    read(["单价（USD/m³）", "计费方式"], ["210.00", "实重"]),
+  ).toThrow(/计费/);
+  expect(() => read(["单价（CNY/kg）", "档位起点（方）"], ["8", "1"])).toThrow(
+    /单位/,
+  );
+  expect(() => read(["单价（USD/lb）"], ["2"])).toThrow(/单位/);
+  expect(() =>
+    read(["单价（USD/kg）", "每箱附加费（CNY）"], ["2", "20"]),
+  ).toThrow(/币种/);
+});
+
 it("respects the workbook's epoch for numeric dates", () => {
   const headers = ["渠道", "单价", "生效日"];
   const sheet = { headers, rows: [["海运", "1.00", "44895"]], date1904: true };

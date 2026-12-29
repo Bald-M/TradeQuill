@@ -404,6 +404,70 @@ fn external_agents_can_submit_raw_quotes_but_cannot_activate_or_impersonate() {
 }
 
 #[test]
+fn shared_delivery_rates_compare_the_last_success_for_each_channel_independently() {
+    use crate::rates::{self, ImpactRequest};
+    let mut db = db();
+    let tx = db.transaction().unwrap();
+    migrate_rates(&tx).unwrap();
+    tx.commit().unwrap();
+    rates::bind(&mut db, &human(), &LocalKey).unwrap();
+    cost_parameters(&mut db);
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let evidence = product_evidence(&mut db, &id);
+    let candidate = priced(&mut db, &lease, &evidence);
+    let run = |db: &mut Connection, day: &str| {
+        invoke(
+            db,
+            "cost_estimate",
+            json!({"candidateId":candidate,"shipOn":day}),
+        )["calculationId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    db.execute_batch("UPDATE ops_params SET effective_to='2026-05-10' WHERE table_name='fba_fulfillment_fee' AND param_key='general/standard/off_peak_usd';
+        UPDATE ops_params SET effective_to='2026-05-10' WHERE table_name='freight_quote' AND param_key LIKE 'sea/%';
+        UPDATE ops_params SET effective_to='2026-05-09' WHERE table_name='freight_quote' AND param_key LIKE 'air/%';").unwrap();
+    let original = run(&mut db, "2026-05-01");
+    let incomplete = run(&mut db, "2026-05-09");
+    assert_ne!(original, incomplete);
+    // 只剩空派能参与 5 月 10 日的计算，不能用 5 月 9 日海运的配送费引用掩盖它。
+    db.execute_batch("UPDATE ops_params SET effective_to='2026-07-01' WHERE table_name='freight_quote' AND param_key LIKE 'air/%';").unwrap();
+    let draft = serde_json::from_value(
+        json!({"effectiveFrom":"2026-05-10","effectiveTo":"2026-06-01",
+        "detail":{"kind":"fulfillment","period":"offPeak","group":"general","tier":"standard",
+            "bands":[{"max_lb":"20","low_usd":"3.90","regular_usd":"6.00","high_usd":"5"}]}}),
+    )
+    .unwrap();
+    let source = rates::Source {
+        name: "fba.txt".into(),
+        tool: "text".into(),
+        content: b"synthetic delivery".to_vec(),
+        mapping: None,
+    };
+    let r = rates::submit(&mut db, &human(), source, vec![draft])
+        .unwrap()
+        .remove(0);
+    rates::confirm(&mut db, &human(), &LocalKey, &r).unwrap();
+    let request = ImpactRequest {
+        rate_id: r.id,
+        ship_on: "2026-05-10".into(),
+    };
+    let preview = rates::impact(&mut db, &request).unwrap();
+    let item = &preview.items[0];
+    assert_eq!(item.previous_id, original);
+    assert_eq!(item.change.as_ref().unwrap().channel, "air");
+    assert_eq!(
+        rates::recalculate(&mut db, &human(), &request, &preview.token)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(rates::impact(&mut db, &request).unwrap().items.is_empty());
+}
+
+#[test]
 fn freight_updates_only_reprice_products_whose_last_estimate_used_that_route() {
     use crate::rates::{self, ImpactRequest, Source};
     let mut db = db();

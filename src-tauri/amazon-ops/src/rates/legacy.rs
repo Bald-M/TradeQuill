@@ -3,6 +3,14 @@
 use super::*;
 use serde::Deserialize;
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyRate {
+    #[serde(flatten)]
+    pub param: params::ParamView,
+    pub window_status: Option<&'static str>,
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
