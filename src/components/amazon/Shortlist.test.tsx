@@ -10,6 +10,10 @@ import type {
   ShortlistRow,
   ShortlistView,
 } from "@/lib/amazon-ops";
+import {
+  UnsavedChangesProvider,
+  useGuardedNavigation,
+} from "@/components/ui/unsaved-changes";
 import { Shortlist } from "./Shortlist";
 
 vi.mock("@/lib/amazon-ops", async (original) => ({
@@ -226,6 +230,43 @@ it("retries a failed read and keeps the last table when a refresh fails", async 
   expect(screen.getByText("B0TEST0001")).toBeInTheDocument();
 });
 
+it("refreshes the candidate count and available tasks without losing the current trial", async () => {
+  const user = userEvent.setup();
+  const added = { ...task, id: "t2", title: "新增选品任务" };
+  vi.mocked(api.listBoard)
+    .mockResolvedValueOnce([task])
+    .mockResolvedValueOnce([added, { ...task, candidates: 2 }])
+    .mockResolvedValueOnce([added])
+    .mockResolvedValue([]);
+  vi.mocked(api.getShortlist).mockImplementation(async (taskId) =>
+    view({ taskId }),
+  );
+  render(<Shortlist />);
+  await screen.findByText("B0TEST0001");
+  const daily = screen.getByLabelText(/目标日销/);
+  await user.type(daily, "3");
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  await user.click(refresh);
+  const tasks = screen.getByRole("combobox", { name: "选品任务" });
+  expect(tasks).toHaveTextContent("Kitchen（2 个候选）");
+  expect(daily).toHaveValue("3");
+  expect(api.getShortlist).toHaveBeenLastCalledWith("t1", expect.any(String), {
+    channel: null,
+    dailySales: "3",
+  });
+
+  await user.click(refresh);
+  expect(tasks).toHaveTextContent("新增选品任务");
+  expect(daily).toHaveValue("");
+  expect(api.getShortlist).toHaveBeenLastCalledWith("t2", expect.any(String), {
+    channel: null,
+    dailySales: null,
+  });
+  await user.click(refresh);
+  expect(await screen.findByText(/还没有带候选产品的选品任务/)).toBeVisible();
+  expect(screen.queryByText("B0TEST0001")).not.toBeInTheDocument();
+});
+
 it("shows cost columns as not calculated and opens the provenance of a number", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);
@@ -325,6 +366,72 @@ it("judges a P2 risk with a decision and a reason", async () => {
     "补齐 MSDS",
     "2026-12-14",
   );
+});
+
+function renderGuardedPage() {
+  const leave = vi.fn();
+  function Page() {
+    const guard = useGuardedNavigation();
+    return (
+      <>
+        <button onClick={() => guard(leave)}>返回看板</button>
+        <Shortlist />
+      </>
+    );
+  }
+  render(
+    <UnsavedChangesProvider>
+      <Page />
+    </UnsavedChangesProvider>,
+  );
+  return leave;
+}
+
+it("lets an empty workspace enable risk rules before the first candidate arrives", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([]);
+  let finish!: (count: number) => void;
+  vi.mocked(api.loadDefaultRules).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const leave = renderGuardedPage();
+  await screen.findByText(/还没有带候选产品/);
+  await user.click(screen.getByRole("button", { name: "载入 V1.1 默认规则" }));
+  expect(api.loadDefaultRules).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "确认载入" }));
+  await user.click(screen.getByRole("button", { name: "返回看板" }));
+  expect(leave).not.toHaveBeenCalled();
+  await act(async () => finish(23));
+  expect(await screen.findByText(/已载入 23 条/)).toBeVisible();
+  expect(api.loadDefaultRules).toHaveBeenCalledOnce();
+  await user.click(screen.getByRole("button", { name: "返回看板" }));
+  expect(leave).toHaveBeenCalledOnce();
+});
+
+it("stays after save-and-leave if the write succeeded but the re-read failed", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist)
+    .mockResolvedValueOnce(view())
+    .mockRejectedValueOnce("读取失败")
+    .mockResolvedValue(view());
+  vi.mocked(api.decideP2).mockResolvedValue(undefined);
+  const leave = renderGuardedPage();
+  await user.click(await screen.findByRole("button", { name: /去判定.*液体/ }));
+  await user.click(screen.getByLabelText("有条件继续"));
+  await user.type(screen.getByLabelText(/判定理由/), "核实包装");
+  await user.click(screen.getByRole("button", { name: "返回看板" }));
+  await user.click(await screen.findByRole("button", { name: "保存后离开" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/刷新失败/);
+  expect(leave).not.toHaveBeenCalled();
+  expect(screen.queryByRole("form")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "刷新" }));
+  await user.click(screen.getByRole("button", { name: "返回看板" }));
+  expect(leave).toHaveBeenCalledOnce();
+  expect(api.decideP2).toHaveBeenCalledOnce();
 });
 
 it("loads the default rules after a confirmation that defaults to cancel", async () => {

@@ -30,7 +30,7 @@ export function OverrideForm({
   options: ShortlistOptions;
   asOf: string;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: () => Promise<boolean>;
 }) {
   const id = useId();
   const [rule, setRule] = useState<RuleKey>(rules[0]);
@@ -66,8 +66,7 @@ export function OverrideForm({
       setBusy(false);
       return false;
     }
-    await onSaved();
-    return true;
+    return onSaved();
   };
   useUnsavedChanges({
     dirty: reason.trim() !== "" || ownerConfirmed,
@@ -172,7 +171,7 @@ export function P2Form({
   risk: RiskView;
   asOf: string;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: () => Promise<boolean>;
 }) {
   const id = useId();
   const [decision, setDecision] = useState<P2Decision | "">("");
@@ -194,8 +193,7 @@ export function P2Form({
       setBusy(false);
       return false;
     }
-    await onSaved();
-    return true;
+    return onSaved();
   };
   useUnsavedChanges({
     dirty: decision !== "" || reason.trim() !== "",

@@ -1,6 +1,9 @@
 import { Fragment, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
+import {
+  useGuardedNavigation,
+  useUnsavedChanges,
+} from "@/components/ui/unsaved-changes";
 import {
   actorLabel,
   errorText,
@@ -87,7 +90,7 @@ export function GateTable({
   options: ShortlistOptions;
   readOnly: boolean;
   onFocus: (focus: Focus) => void;
-  onChanged: () => Promise<void>;
+  onChanged: () => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState<Editing>(null);
   const table = useRef<HTMLDivElement>(null);
@@ -108,6 +111,12 @@ export function GateTable({
     message: string;
   } | null>(null);
   const [busyId, setBusyId] = useState("");
+  useUnsavedChanges({ dirty: false, busy: !!busyId, save: async () => false });
+  const afterSave = () => {
+    // 写入已完成，刷新失败时留在本页重试读取，不能再次提交。
+    close();
+    return onChanged();
+  };
   return (
     <section aria-labelledby="shortlist-gates" className="space-y-2">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -463,10 +472,7 @@ export function GateTable({
                               rules={releasable}
                               asOf={view.asOf}
                               onClose={close}
-                              onSaved={async () => {
-                                close();
-                                await onChanged();
-                              }}
+                              onSaved={afterSave}
                             />
                           ) : (
                             <P2Form
@@ -477,10 +483,7 @@ export function GateTable({
                               )!}
                               asOf={view.asOf}
                               onClose={close}
-                              onSaved={async () => {
-                                close();
-                                await onChanged();
-                              }}
+                              onSaved={afterSave}
                             />
                           )}
                         </fieldset>

@@ -12,7 +12,10 @@ import { Card, CardContent } from "@/components/ui/card";
 import { DateTimeField } from "@/components/ui/date-time-field";
 import { Input } from "@/components/ui/input";
 import { SelectField } from "@/components/ui/select";
-import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
+import {
+  useGuardedNavigation,
+  useUnsavedChanges,
+} from "@/components/ui/unsaved-changes";
 import { localDateValue } from "@/lib/business";
 import { isDateValue } from "@/lib/date-input";
 import {
@@ -28,6 +31,9 @@ import { type Focus } from "./shortlist/common";
 import { MainTable } from "./shortlist/MainTable";
 import { GateTable } from "./shortlist/GateTable";
 import { Provenance } from "./shortlist/Provenance";
+
+const candidateTasks = async () =>
+  (await listBoard()).filter((card) => card.candidates > 0);
 
 /** 选品任务：只列出已有候选产品的任务。 */
 type Tasks =
@@ -78,7 +84,7 @@ export function Shortlist() {
   const loadTasks = useCallback(async () => {
     setTasks({ kind: "loading" });
     try {
-      const board = (await listBoard()).filter((card) => card.candidates > 0);
+      const board = await candidateTasks();
       setTasks({ kind: "ready", tasks: board });
       setTaskId((current) =>
         board.some((card) => card.id === current)
@@ -90,25 +96,43 @@ export function Shortlist() {
     }
   }, []);
 
-  const load = useCallback(async () => {
-    const current = ++request.current;
-    setLoadError("");
-    if (!taskId || !valid) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      const next = await getShortlist(taskId, asOf, options);
-      if (current !== request.current) return;
-      setResult({ view: next, date: asOf, options });
-    } catch (error) {
-      if (current !== request.current) return;
-      setLoadError(errorText(error));
-    } finally {
-      if (current === request.current) setLoading(false);
-    }
-  }, [taskId, asOf, options, valid]);
+  const load = useCallback(
+    async (refreshTasks = false): Promise<boolean> => {
+      const current = ++request.current;
+      setLoadError("");
+      if (!taskId || !valid) {
+        setLoading(false);
+        return false;
+      }
+      setLoading(true);
+      try {
+        // 仅显式刷新时重读任务列表。试算过程中保持任务选择和已输入参数。
+        if (refreshTasks) {
+          const board = await candidateTasks();
+          if (current !== request.current) return false;
+          setTasks({ kind: "ready", tasks: board });
+          if (!board.some((card) => card.id === taskId)) {
+            setResult(null);
+            setFocus(null);
+            setChannel("");
+            setDaily("");
+            setTaskId(board[0]?.id ?? "");
+            return false;
+          }
+        }
+        const next = await getShortlist(taskId, asOf, options);
+        if (current !== request.current) return false;
+        setResult({ view: next, date: asOf, options });
+        return true;
+      } catch (error) {
+        if (current === request.current) setLoadError(errorText(error));
+        return false;
+      } finally {
+        if (current === request.current) setLoading(false);
+      }
+    },
+    [taskId, asOf, options, valid],
+  );
 
   useEffect(() => {
     void loadTasks();
@@ -158,10 +182,15 @@ export function Shortlist() {
         <div className="rounded-md border border-dashed p-6 text-sm leading-6 text-muted-foreground">
           还没有带候选产品的选品任务。在任务看板新建任务后，由 Agent
           初筛写入候选产品，这里才会出现简化表。
-          <div className="mt-3">
-            <Button variant="outline" onClick={() => void loadTasks()}>
+          <p>首次提交带风险的候选前，请先确认选品规则。</p>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <Button
+              variant="outline"
+              onClick={() => guard(() => void loadTasks())}
+            >
               刷新
             </Button>
+            <DefaultRulesButton />
           </div>
         </div>
       ) : (
@@ -191,7 +220,7 @@ export function Shortlist() {
                 setAsOf(value);
               })
             }
-            onRefresh={() => guard(() => void load())}
+            onRefresh={() => guard(() => void load(true))}
           />
 
           {current === null ? (
@@ -390,15 +419,8 @@ function RulesUnavailable({
   onLoaded,
 }: {
   view: ShortlistView;
-  onLoaded: () => Promise<void>;
+  onLoaded: () => Promise<boolean>;
 }) {
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const keep = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (confirming) keep.current?.focus();
-  }, [confirming]);
   const shown = view.rulesUnavailable.slice(0, 3);
   const more = view.rulesUnavailable.length - shown.length;
   return (
@@ -416,53 +438,89 @@ function RulesUnavailable({
         {more > 0 && <li>另有 {more} 条参数同样不可用。</li>}
       </ul>
       {view.canLoadDefaults ? (
-        confirming ? (
-          <div className="space-y-2">
-            <p>
-              将把选品约束 V1.1
-              的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                ref={keep}
-                variant="outline"
-                disabled={busy}
-                onClick={() => setConfirming(false)}
-              >
-                取消
-              </Button>
-              <Button
-                aria-disabled={busy}
-                onClick={async () => {
-                  if (busy) return;
-                  setBusy(true);
-                  setError("");
-                  try {
-                    await loadDefaultRules();
-                    await onLoaded();
-                    setConfirming(false);
-                  } catch (failure) {
-                    setError(errorText(failure));
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                {busy ? "正在载入…" : "确认载入"}
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <Button onClick={() => setConfirming(true)}>
-            载入 V1.1 默认规则
-          </Button>
-        )
+        <DefaultRulesButton onLoaded={onLoaded} />
       ) : (
         <p>
           参数表里已有这些键，但在该日期过期、尚未生效或有冲突，请调整计划发货日期或修正参数。
         </p>
       )}
-      {error && <p className="text-destructive">载入失败：{error}</p>}
+    </div>
+  );
+}
+
+function DefaultRulesButton({
+  onLoaded,
+}: {
+  onLoaded?: () => Promise<boolean>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const keep = useRef<HTMLButtonElement>(null);
+  const guard = useGuardedNavigation();
+  useUnsavedChanges({ dirty: false, busy, save: async () => false });
+  useEffect(() => {
+    if (confirming) keep.current?.focus();
+  }, [confirming]);
+
+  async function loadDefaults() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const count = await loadDefaultRules();
+      setConfirming(false);
+      setMessage(
+        count ? `已载入 ${count} 条默认规则。` : "已有规则，未重复写入。",
+      );
+      await onLoaded?.();
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!confirming) {
+    return message ? (
+      <p role="status">{message}</p>
+    ) : (
+      <Button onClick={() => guard(() => setConfirming(true))}>
+        载入 V1.1 默认规则
+      </Button>
+    );
+  }
+  return (
+    <div className="space-y-2">
+      <p>
+        将把选品约束 V1.1
+        的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          ref={keep}
+          variant="outline"
+          disabled={busy}
+          onClick={() => {
+            setError("");
+            setConfirming(false);
+          }}
+        >
+          取消
+        </Button>
+        <Button
+          aria-disabled={busy}
+          onClick={() => guard(() => void loadDefaults())}
+        >
+          {busy ? "正在载入…" : "确认载入"}
+        </Button>
+      </div>
+      {error && (
+        <p role="alert" className="text-destructive">
+          载入失败：{error}
+        </p>
+      )}
     </div>
   );
 }
