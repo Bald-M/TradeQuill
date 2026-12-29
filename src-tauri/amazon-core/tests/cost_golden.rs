@@ -1,9 +1,6 @@
-//! #57 公开核对表的独立复算，见 docs/validation/issue57.md。成本引擎对照见 cost/issue57.rs。
+//! #57 公开核对表的独立复算和 #60 选品门禁与压力测试。成本引擎对照见 cost/issue57.rs。
 
-use amazon_core::selection::{
-    default_screen_rules, micro_finance, sensitivity, FinanceInput, MarginInput, MarketTier,
-    RuleStatus, SensitivityInput,
-};
+use amazon_core::selection::*;
 use amazon_core::{
     convert_money, exchange_rate_key, validate_save, CoreError, Currency, Dimensions,
     FreightDivisor, Length, Money, ParamKey, ParamRecord, ParamSnapshot, ParamSource, ParamStatus,
@@ -216,6 +213,8 @@ fn cny(amount: Decimal) -> Money {
     Money::new(amount, Currency::Cny)
 }
 
+const TOP100: u32 = 20_000;
+
 fn reconcile(name: &str, status: RuleStatus) {
     let (data, records) = fixture();
     let sample = &data["synthetic"];
@@ -278,9 +277,21 @@ fn reconcile(name: &str, status: RuleStatus) {
     // 用选品核心独立汇总基准净利，退货损失只扣一次。这里的净销售额假设不决定团队口径。
     let return_rate = d(&assumptions["return_ratio"]);
     let sales = price - return_rate * value("loss_per_return_usd");
+    // #60 以类目第五名推算目标月销量。每箱件数只用于分摊头程。
+    let selection = &input["selection"];
+    let market = market_tier(
+        &MarketInput {
+            top100_monthly_units: Decimal::from(TOP100),
+            rank5_monthly_units: d(&selection["rank5_monthly_units"]),
+        },
+        &sale,
+    )
+    .unwrap()
+    .result;
+    assert_eq!(market.tier, MarketTier::Micro);
     let costs = SensitivityInput {
         price: usd(price),
-        monthly_units: value("units"),
+        monthly_units: market.target_monthly_units,
         referral_rate: referral,
         fba_fee: usd(fba),
         ad_cost_per_unit: usd(value("ad_usd")),
@@ -290,7 +301,27 @@ fn reconcile(name: &str, status: RuleStatus) {
         purchase_cost: cny(value("purchase_cny") + value("handling_cny")),
         first_leg_cost: cny(freight),
     };
-    let net = sensitivity(&costs, &sale).unwrap().result.base.unit_profit;
+    let economics = sensitivity(&costs, &sale).unwrap().result;
+    let base = &economics.base;
+    let stress = &economics.stressed;
+    for (field, actual) in [
+        ("target_units", base.monthly_units),
+        ("monthly_profit_usd", base.monthly_profit.amount),
+        ("stress_price_usd", stress.price.amount),
+        ("stress_units", stress.monthly_units),
+        ("stress_unit_profit_usd", stress.unit_profit.amount),
+        ("stress_net_margin", stress.net_margin),
+        ("stress_monthly_profit_usd", stress.monthly_profit.amount),
+    ] {
+        assert_eq!(
+            actual.round_dp(8),
+            d(&selection["expected"][field]),
+            "{name} {field}"
+        );
+    }
+    assert_eq!(stress.exchange_rate, Decimal::new(6984, 3));
+    check("break_even_net_margin", base.net_margin.round_dp(8));
+    let net = base.unit_profit;
     assert_eq!(net, usd(sales - complete - value("ad_usd")));
     check("net_sales_usd", sales);
     check("net_profit_usd", net.amount);
@@ -303,13 +334,17 @@ fn reconcile(name: &str, status: RuleStatus) {
         net_profit: net,
     };
     let finance = FinanceInput {
-        tier: MarketTier::Micro,
+        tier: market.tier,
         workflow: margin(sales, landed),
         break_even: margin(price, break_even),
         payback_days: d(&assumptions["payback_days"]),
     };
     let result = micro_finance(&finance, &sale).unwrap().result;
     assert_eq!(result.status, status);
+    assert_eq!(result.payback_ok, Some(true));
+    assert_eq!(result.workflow.as_ref().unwrap().passes, name == "case");
+    assert!(!result.break_even.as_ref().unwrap().passes);
+    check_gates(name, &sale, &market, costs.price, result.status);
     for (basis, margins) in [
         ("workflow", result.workflow),
         ("break_even", result.break_even),
@@ -324,6 +359,121 @@ fn reconcile(name: &str, status: RuleStatus) {
             margins.net_margin.round_dp(8),
         );
     }
+}
+
+// 固定竞争、首批投入和六维评分，隔离 G6 风险与 G7 财务结论的影响。
+// G2 假设已完成，G9 尚未测品。所有风险标记均为测试输入。
+fn check_gates(
+    name: &str,
+    params: &ParamSnapshot,
+    market: &MarketResult,
+    price: Money,
+    finance: RuleStatus,
+) {
+    let bid = cpc(
+        &CpcInput {
+            price,
+            suggested_cpc: usd(Decimal::new(95, 2)),
+        },
+        params,
+    )
+    .unwrap()
+    .result;
+    let [listing, brand, seller] = [6000, 8000, 10000].map(|units| Share {
+        top3_units: Decimal::from(units),
+        top100_units: Decimal::from(TOP100),
+    });
+    let shares = concentration(
+        &ConcentrationInput {
+            listing,
+            brand,
+            seller,
+        },
+        params,
+    )
+    .unwrap()
+    .result;
+    let retail = amazon_retail(
+        &AmazonRetailInput {
+            retail_in_top5: 0,
+            amazon_basics_in_head: false,
+            vc_in_head: 0,
+        },
+        params,
+    )
+    .unwrap()
+    .result;
+    let sku = sku_screen(
+        &[LaunchSku {
+            parent: name.into(),
+            code: format!("{name}-1"),
+            evidence_id: Some(format!("synthetic-{name}")),
+        }],
+        0,
+        params,
+    )
+    .unwrap()
+    .result;
+    let investment = micro_investment(market.tier, cny(Decimal::from(15_000)), params).unwrap();
+    assert_eq!(investment.result, RuleStatus::Pass);
+    let (code, expected_risk, failed, open) = match name {
+        "case" => (
+            "cell_phones_accessories",
+            RuleStatus::Exclude,
+            Gate::G6,
+            Gate::G7,
+        ),
+        "iron" => (
+            "high_certification_or_ip_risk",
+            RuleStatus::Pending,
+            Gate::G7,
+            Gate::G6,
+        ),
+        _ => panic!("缺少 {name} 的风险与门禁预期"),
+    };
+    let risk = risk_screen(
+        &[RiskFlag {
+            code: code.into(),
+            decision: RiskDecision::Undecided,
+        }],
+        params,
+    )
+    .unwrap()
+    .result;
+    assert_eq!(risk.status, expected_risk);
+    let scores = [
+        ("market_top5", 20),
+        ("demand_keywords", 15),
+        ("competition_entry", 15),
+        ("product_differentiation", 15),
+        ("economics_cash", 12),
+        ("execution_compliance", 8),
+    ]
+    .map(|(code, points)| DimensionScore {
+        code: code.into(),
+        score: Decimal::from(points),
+    });
+    let rating = score(&scores, params).unwrap().result;
+    assert_eq!(rating.total, Decimal::from(85));
+    assert!(rating.g8_pass);
+    let result = conclude(
+        &[
+            (Gate::G1, market.status),
+            (Gate::G2, RuleStatus::Pass),
+            (Gate::G3, bid.status),
+            (Gate::G4, shares.status),
+            (Gate::G4, retail.status),
+            (Gate::G5, sku.status),
+            (Gate::G6, risk.status),
+            (Gate::G7, finance),
+            (Gate::G7, investment.result),
+            (Gate::G9, RuleStatus::Pending),
+        ],
+        &rating,
+    );
+    assert_eq!(result.failed_gates, [failed]);
+    assert_eq!(result.open_gates, [open, Gate::G9]);
+    assert_eq!(result.band, ScoreBand::Eliminated);
 }
 
 #[test]
