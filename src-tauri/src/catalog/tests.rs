@@ -895,6 +895,37 @@ fn replacement_keeps_old_content_and_capacity_failure_keeps_preview() {
 }
 
 #[test]
+fn deletes_pages_before_unreferenced_contents_and_preserves_shared_pages() {
+    let root = TempData::new();
+    let a = save_knowledge(root.0.clone(), document(None, "shared")).unwrap();
+    let b = save_knowledge(root.0.clone(), document(None, "shared")).unwrap();
+    let mut changed = document(None, "unique");
+    changed.id = Some(a.id);
+    changed.expected_version = Some(1);
+    save_knowledge(root.0.clone(), changed).unwrap();
+    let mut db = open_catalog(root.0.clone()).unwrap();
+    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER block_delete BEFORE DELETE ON knowledge_contents
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .unwrap();
+    assert!(delete_knowledge_from(&mut db, a.id).is_err());
+    assert_eq!(read_pages(&db, a.id, 2).unwrap()[0].text, "unique");
+    db.execute_batch("DROP TRIGGER block_delete").unwrap();
+    delete_knowledge_from(&mut db, a.id).unwrap();
+    assert_eq!(read_pages(&db, b.id, 1).unwrap()[0].text, "shared");
+    assert_eq!(content_count(&db), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM knowledge_content_pages", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn deleting_shared_text_and_expiring_previews_preserves_remaining_references() {
     let root = TempData::new();
     let a = save_knowledge(root.0.clone(), document(None, "shared text")).unwrap();

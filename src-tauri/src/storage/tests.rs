@@ -68,10 +68,38 @@ fn legacy_schema2(root: &TempData) -> Connection {
 }
 
 #[test]
+fn logical_relations_match_all_physical_foreign_keys() {
+    let root = TempData::new();
+    let db = open(root.0.clone()).unwrap();
+    let mut query = db
+        .prepare(
+            r#"SELECT t.name || '.' || f."from" || ' -> ' || f."table" || '.' || f."to"
+           FROM sqlite_schema t JOIN pragma_foreign_key_list(t.name) f
+           WHERE t.type = 'table' ORDER BY 1"#,
+        )
+        .unwrap();
+    let physical = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let mut logical: Vec<_> = relations::for_version(SCHEMA_VERSION)
+        .map(|(child, column, parent, key)| format!("{child}.{column} -> {parent}.{key}"))
+        .collect();
+    logical.sort_unstable();
+    assert_eq!(logical, physical);
+}
+
+#[test]
 fn upgrades_schema2_without_changing_existing_business_data() {
     let root = TempData::new();
     drop(legacy_schema2(&root));
     initialize(root.0.clone()).expect("upgrade schema 2");
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    let archive = directory.join(&folder_listing(&directory)[0]);
+    let manifest = backup::verify_backup(&root.0, &archive).unwrap();
+    assert_eq!(manifest.schema_version, 2);
+    assert_eq!(manifest.counts.customers, 1);
     let snapshot = business_snapshot(root.0.clone()).expect("old business remains readable");
     assert_eq!(snapshot.customers[0].name, "Legacy contact");
     assert_eq!(snapshot.inquiries[0].products, vec!["Free text product"]);
@@ -81,6 +109,114 @@ fn upgrades_schema2_without_changing_existing_business_data() {
         business_snapshot(root.0.clone()).unwrap().customers.len(),
         1
     );
+}
+
+fn schema_fifteen_workspace() -> TempData {
+    let root = local_target();
+    assert!(!root.0.join(backup::SAFETY_BACKUPS).exists());
+    let db = configured_connection(&root.0.join(DATABASE)).unwrap();
+    undo_schema_16(&db);
+    db.pragma_update(None, "user_version", 15).unwrap();
+    fs::write(root.0.join(ATTACHMENTS).join("sample.txt"), "fixture").unwrap();
+    root
+}
+
+#[test]
+fn concurrent_startup_backs_up_schema_fifteen_once_before_upgrading() {
+    let root = schema_fifteen_workspace();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 16);
+            });
+        }
+    });
+    let files = folder_listing(&directory);
+    assert_eq!(files.len(), 1);
+    let archive = directory.join(&files[0]);
+    let manifest = backup::verify_backup(&root.0, &archive).unwrap();
+    assert_eq!(manifest.schema_version, 15);
+    assert_eq!(manifest.counts.customers, 1);
+    let staged = StagingDir(root.0.join(restore::RESTORE_STAGING).join(unique_id()));
+    backup::verify_and_extract(&root.0, &archive, &staged.0).unwrap();
+    assert!(!staged.0.join(backup::SAFETY_BACKUPS).exists());
+    assert_eq!(
+        fs::read(staged.0.join(ATTACHMENTS).join("sample.txt")).unwrap(),
+        b"fixture"
+    );
+    assert_eq!(customer_names(&root), ["Local contact"]);
+    initialize(root.0.clone()).unwrap();
+    assert_eq!(folder_listing(&directory), files);
+}
+
+#[test]
+fn failed_upgrade_backup_preserves_original_bytes_and_allows_retry() {
+    let root = schema_fifteen_workspace();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    fs::write(&directory, b"blocked").unwrap();
+    let before = fs::read(root.0.join(DATABASE)).unwrap();
+    let error = initialize(root.0.clone()).err().expect("backup must fail");
+    assert!(
+        error.contains("升级前") && error.contains("备份") && error.contains("重试"),
+        "{error}"
+    );
+    assert_eq!(fs::read(root.0.join(DATABASE)).unwrap(), before);
+    assert!(!root.0.join(backup::BACKUP_STAGING).exists());
+    assert_eq!(fs::read(&directory).unwrap(), b"blocked");
+    fs::remove_file(&directory).unwrap();
+    assert_eq!(initialize(root.0.clone()).unwrap().schema_version, 16);
+    assert_eq!(folder_listing(&directory).len(), 1);
+}
+
+fn schema_fifteen_with_safety_backups() -> TempData {
+    let root = schema_fifteen_workspace();
+    let _exclusive = exclusive_access().unwrap();
+    for _ in 0..3 {
+        backup::write_safety_backup(&root.0).unwrap();
+    }
+    root
+}
+
+#[test]
+fn failed_upgrade_retries_do_not_displace_restorable_safety_backups() {
+    let _serial = gate_serial();
+    let root = schema_fifteen_with_safety_backups();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    let archives = folder_listing(&directory);
+    let db = configured_connection(&root.0.join(DATABASE)).unwrap();
+    // A second connection can keep a WAL around even after a clean rollback.
+    let mode: String = db
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    db.execute_batch("ALTER TABLE ops_tasks ADD COLUMN hold_note TEXT;")
+        .unwrap();
+    for _ in 0..3 {
+        let error = initialize(root.0.clone()).err().unwrap();
+        assert!(error.contains("hold_note"), "{error}");
+        assert_eq!(folder_listing(&directory), archives);
+    }
+    for archive in archives {
+        backup::verify_backup(&root.0, &directory.join(archive)).unwrap();
+    }
+}
+
+#[test]
+fn failed_upgrade_keeps_the_recovery_archive_if_original_is_unavailable() {
+    let _serial = gate_serial();
+    let root = schema_fifteen_with_safety_backups();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    let archive = backup::write_upgrade_backup(&root.0).unwrap();
+    fs::rename(root.0.join(DATABASE), root.0.join("unavailable")).unwrap();
+    backup::finish_upgrade_backup(&root.0, &archive, 15, false);
+    assert!(!root.0.join(DATABASE).exists());
+    assert_eq!(folder_listing(&directory).len(), 3);
+    let manifest = backup::verify_backup(&root.0, &archive).unwrap();
+    assert_eq!(manifest.schema_version, 15);
+    assert_eq!(manifest.counts.customers, 1);
 }
 
 #[test]
@@ -447,6 +583,7 @@ fn refuses_to_open_newer_schema() {
         .err()
         .expect("newer schema must fail");
     assert!(error.contains("更新版本"));
+    assert!(!root.0.join(backup::SAFETY_BACKUPS).exists());
     assert_eq!(
         fs::read(root.0.join("tradequill.sqlite3")).expect("read refused database"),
         before,
@@ -1015,6 +1152,16 @@ fn keeps_only_the_three_newest_safety_backups() {
     let mut newest = created[1..].to_vec();
     newest.sort();
     assert_eq!(kept, newest);
+
+    let db = configured_connection(&target.0.join(DATABASE)).unwrap();
+    undo_schema_16(&db);
+    db.pragma_update(None, "user_version", 15).unwrap();
+    drop(db);
+    initialize(target.0.clone()).unwrap();
+    let directory = target.0.join(backup::SAFETY_BACKUPS);
+    assert_eq!(folder_listing(&directory).len(), 3);
+    assert!(!created[1].exists());
+    assert!(created[2].exists() && created[3].exists());
 }
 
 #[test]

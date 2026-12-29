@@ -20,6 +20,20 @@ use std::fmt;
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
+/// schema 12 起的逻辑关联，依次为子表、关联字段、父表、被引用字段。
+pub const LOGICAL_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    ("ops_task_runs", "task_id", "ops_tasks", "id"),
+    ("ops_evidence", "task_id", "ops_tasks", "id"),
+    ("ops_usage", "task_id", "ops_tasks", "id"),
+    ("ops_usage", "evidence_id", "ops_evidence", "id"),
+    ("ops_calculations", "task_id", "ops_tasks", "id"),
+    ("ops_candidates", "task_id", "ops_tasks", "id"),
+    ("ops_metrics", "candidate_id", "ops_candidates", "id"),
+    ("ops_metrics", "evidence_id", "ops_evidence", "id"),
+    ("ops_metrics", "calculation_id", "ops_calculations", "id"),
+    ("ops_suggestions", "task_id", "ops_tasks", "id"),
+];
+
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
@@ -76,11 +90,33 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+const CONSTRAINT_ERROR: &str = "关联的记录不存在，或内容不符合要求。";
+
 fn db_error(error: rusqlite::Error) -> String {
     match error.sqlite_error_code() {
-        Some(ErrorCode::ConstraintViolation) => "关联的记录不存在，或内容不符合要求。".into(),
+        Some(ErrorCode::ConstraintViolation) => CONSTRAINT_ERROR.into(),
         _ => "运营数据操作失败，请重试。".into(),
     }
+}
+
+/// 在写事务内检查关联。与原外键一致，可空字段允许 NULL，软删除不移除父记录。
+fn require_reference(
+    tx: &Transaction<'_>,
+    table: &'static str,
+    id: Option<&str>,
+) -> Result<(), String> {
+    let Some(id) = id else { return Ok(()) };
+    let exists: bool = tx
+        .query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1)"),
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if !exists {
+        return Err(CONSTRAINT_ERROR.into());
+    }
+    Ok(())
 }
 
 fn json_error(_: serde_json::Error) -> String {

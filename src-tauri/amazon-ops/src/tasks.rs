@@ -761,6 +761,7 @@ pub(crate) fn start_run_in(
     actor: &Actor,
     task_id: &str,
 ) -> Result<TaskRun, String> {
+    crate::require_reference(tx, "ops_tasks", Some(task_id))?;
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_task_runs

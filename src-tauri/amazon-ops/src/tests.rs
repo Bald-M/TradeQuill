@@ -41,8 +41,8 @@ fn task(conn: &mut Connection) -> String {
     tasks::create(conn, &human(), input).unwrap().id
 }
 
-fn evidence(conn: &mut Connection, task_id: &str) -> String {
-    let input = NewEvidence {
+fn new_evidence(task_id: &str) -> NewEvidence {
+    NewEvidence {
         task_id: Some(task_id.into()),
         source: "sellersprite".into(),
         tool: "asin_detail".into(),
@@ -50,18 +50,24 @@ fn evidence(conn: &mut Connection, task_id: &str) -> String {
         response: "{\"price\":9.9}".into(),
         device: "mac-1".into(),
         quota_used: 2,
-    };
-    evidence::record(conn, &agent(), input).unwrap()
+    }
 }
 
-fn candidate(conn: &mut Connection, task_id: &str) -> String {
-    let input = NewCandidate {
+fn evidence(conn: &mut Connection, task_id: &str) -> String {
+    evidence::record(conn, &agent(), new_evidence(task_id)).unwrap()
+}
+
+fn new_candidate(task_id: &str) -> NewCandidate {
+    NewCandidate {
         task_id: task_id.into(),
         marketplace: "US".into(),
         asin: "B0TEST".into(),
         title: "样品".into(),
-    };
-    candidates::create(conn, &agent(), input).unwrap()
+    }
+}
+
+fn candidate(conn: &mut Connection, task_id: &str) -> String {
+    candidates::create(conn, &agent(), new_candidate(task_id)).unwrap()
 }
 
 fn metric(candidate_id: &str, value: &str, provenance: Provenance) -> MetricInput {
@@ -324,18 +330,97 @@ fn failed_write_leaves_no_audit() {
     let mut conn = db();
     assert!(tasks::start_run(&mut conn, &agent(), "missing").is_err());
     let task_id = task(&mut conn);
-    let mut second = || {
-        let input = NewCandidate {
-            task_id: task_id.clone(),
-            marketplace: "US".into(),
-            asin: "B0TEST".into(),
-            title: "样品".into(),
-        };
-        candidates::create(&mut conn, &agent(), input)
-    };
+    let mut second = || candidates::create(&mut conn, &agent(), new_candidate(&task_id));
     second().unwrap();
     assert!(second().is_err());
     assert_eq!(audit::list(&conn).unwrap().len(), 2);
+}
+
+#[test]
+fn missing_references_are_rejected_before_any_write_without_foreign_keys() {
+    let mut conn = db();
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    let task_id = task(&mut conn);
+    let evidence_id = evidence(&mut conn, &task_id);
+    let candidate_id = candidate(&mut conn, &task_id);
+    let source = Provenance::Evidence(evidence_id.clone());
+    candidates::set_metric(
+        &mut conn,
+        &agent(),
+        metric(&candidate_id, "1", source.clone()),
+    )
+    .unwrap();
+    let before = conn.total_changes();
+    let usage = |task: &str, evidence: &str| NewUsage {
+        task_id: Some(task.into()),
+        evidence_id: Some(evidence.into()),
+        source: "sellersprite".into(),
+        tool: "asin_detail".into(),
+        quota_used: 0,
+        cached: true,
+    };
+    let suggestion = NewSuggestion {
+        task_id: Some("missing".into()),
+        kind: "price".into(),
+        params: json!({}),
+        basis: Basis {
+            evidence: vec![evidence_id.clone()],
+            calculations: vec![],
+        },
+    };
+    #[track_caller]
+    fn rejected<T>(result: Result<T, String>) {
+        assert_eq!(
+            result.err().as_deref(),
+            Some("关联的记录不存在，或内容不符合要求。")
+        );
+    }
+    rejected(candidates::create(
+        &mut conn,
+        &agent(),
+        new_candidate("missing"),
+    ));
+    rejected(evidence::record(
+        &mut conn,
+        &agent(),
+        new_evidence("missing"),
+    ));
+    rejected(evidence::record_usage(
+        &mut conn,
+        &agent(),
+        usage("missing", &evidence_id),
+    ));
+    rejected(evidence::record_usage(
+        &mut conn,
+        &agent(),
+        usage(&task_id, "missing"),
+    ));
+    rejected(tasks::start_run(&mut conn, &agent(), "missing"));
+    rejected(params::record_calculation(
+        &mut conn,
+        &Actor::Platform,
+        Some("missing".into()),
+        "test",
+        &json!({}),
+        &calculation(vec![]),
+    ));
+    rejected(suggestions::create(&mut conn, &agent(), suggestion));
+    for input in [
+        metric("missing", "2", source),
+        metric(&candidate_id, "2", Provenance::Evidence("missing".into())),
+        metric(
+            &candidate_id,
+            "2",
+            Provenance::Calculation("missing".into()),
+        ),
+    ] {
+        rejected(candidates::set_metric(&mut conn, &agent(), input));
+    }
+    assert_eq!(
+        conn.total_changes(),
+        before,
+        "包括用量、审计和已有指标的更新"
+    );
 }
 
 #[test]
@@ -882,16 +967,14 @@ fn suggestions_need_basis_and_a_human_decision() {
 /// 运营表只引用运营表，不接触客户、询盘、报价、样品、订单。
 #[test]
 fn ops_tables_reference_only_ops_tables() {
-    let conn = db();
-    for table in ops_tables(&conn) {
-        let targets: Vec<String> = conn
-            .prepare(&format!("PRAGMA foreign_key_list({table})"))
-            .unwrap()
-            .query_map([], |r| r.get(2))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert!(targets.iter().all(|name| name.starts_with("ops_")));
+    let tables = ops_tables(&db());
+    for &(child, _, parent, _) in LOGICAL_RELATIONS {
+        for table in [child, parent] {
+            assert!(
+                table.starts_with("ops_") && tables.iter().any(|name| name == table),
+                "{table}"
+            );
+        }
     }
 }
 
