@@ -229,3 +229,137 @@ fn source_query_accepts_only_typed_exact_requests_and_accounts_once_on_a_hit() {
         .unwrap();
     assert_eq!(count, 2);
 }
+
+#[test]
+fn paid_misses_require_a_live_lease_and_canonical_asins() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let request = with(
+        lease.clone(),
+        json!({"tool":"asin_detail","arguments":{"marketplace":"US","asin":"b0test0001"}}),
+    );
+    reject(
+        &mut db,
+        "source_query",
+        request.clone(),
+        "source_unavailable",
+    );
+    reject(
+        &mut db,
+        "source_query",
+        with(
+            request.clone(),
+            json!({"arguments":{"marketplace":"US","asins":["B0TEST0001","b0test0001"]}}),
+        ),
+        "invalid_arguments",
+    );
+    expire(&db, &lease);
+    reject(&mut db, "source_query", request, "lease_invalid");
+}
+
+#[test]
+fn quota_hold_releases_lease_instead_of_rolling_back_on_tool_error() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let mut input = param(None, 1, "0", Status::Active);
+    input.table = "selection.playbook".into();
+    input.key = "screening".into();
+    input.content = Content::Json(
+        json!({"goal":"缓存","steps":["查缓存"],"quotaBudget":0,"outputRequirements":"记录"}),
+    );
+    params::save(&mut db, &human(), input).unwrap();
+    let request = with(
+        lease.clone(),
+        json!({"tool":"asin_list","arguments":{"marketplace":"US","keyword":"kitchen"}}),
+    );
+    reject(&mut db, "source_query", request, "quota_exhausted");
+    assert_eq!(
+        tasks::get(&db, &id).unwrap().exception,
+        Some(ExceptionKind::QuotaExhausted)
+    );
+    reject(&mut db, "task_progress", lease, "lease_invalid");
+}
+
+#[test]
+fn online_batch_records_once_then_reuses_exact_response_across_selection_tasks() {
+    let mut db = db();
+    let tool = TOOLS.iter().find(|t| t.name == "source_query").unwrap();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let args = json!({"tool":"asin_detail","arguments":{"marketplace":"US","asin":"b0test0001"}});
+    let request = with(lease, args.clone());
+    let raw = include_str!("../fixtures/source_detail.json");
+    let first = tool
+        .call_with_source(&mut db, &reader(), request.clone(), |conn, q| {
+            assert!(conn.is_autocommit());
+            assert_eq!(q.arguments["asins"], json!(["B0TEST0001"]));
+            assert_eq!(q.estimate, 1);
+            Ok(crate::tools::SourceReply {
+                device: "test-device".into(),
+                raw: raw.into(),
+                units: 1,
+            })
+        })
+        .unwrap();
+    assert_eq!(first["cached"], false);
+    assert_eq!(first["quotaUsed"], 1);
+    assert_eq!(first["response"]["data"], raw);
+    let again = invoke(&mut db, "source_query", request);
+    assert_eq!(again["quotaUsed"], 0);
+    assert_eq!(first["evidenceId"], again["evidenceId"]);
+    let other = task(&mut db);
+    let other_lease = claim(&mut db, &other);
+    let reused = invoke(&mut db, "source_query", with(other_lease.clone(), args));
+    assert_eq!(reused["cached"], true);
+    assert_eq!(reused["quotaUsed"], 0);
+    assert_ne!(first["evidenceId"], reused["evidenceId"]);
+    assert_eq!(first["fetchedAt"], reused["fetchedAt"]);
+    assert_eq!(reused["taskId"], other);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_usage", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    submit(
+        &mut db,
+        &other_lease,
+        reused["evidenceId"].as_str().unwrap(),
+    );
+}
+
+#[test]
+fn a_supplied_expired_lease_is_rejected_even_when_a_new_query_has_just_filled_the_cache() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let query = with(
+        lease.clone(),
+        json!({"tool":"asin_detail","arguments":{"marketplace":"US","asin":"B0TEST0001"}}),
+    );
+    let tool = TOOLS.iter().find(|t| t.name == "source_query").unwrap();
+    let err = tool
+        .call_with_source(&mut db, &reader(), query.clone(), |conn, _| {
+            expire(conn, &lease);
+            Ok(crate::tools::SourceReply {
+                raw: include_str!("../fixtures/source_detail.json").into(),
+                device: "test".into(),
+                units: 1,
+            })
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "lease_invalid");
+    reject(&mut db, "source_query", query.clone(), "lease_invalid");
+    let mut cached = query;
+    cached.as_object_mut().unwrap().remove("leaseId");
+    assert_eq!(invoke(&mut db, "source_query", cached)["quotaUsed"], 0);
+    let summary: (u32, u32) = db
+        .query_row(
+            "SELECT sum(quota_used),sum(cached) FROM ops_usage",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(summary, (1, 1));
+}

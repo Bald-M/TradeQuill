@@ -262,3 +262,167 @@ fn changed_titles_refresh_candidate_metadata_once_and_keep_an_audit_trail() {
         after.title
     );
 }
+
+// 回放美国站 MCP 的裁剪响应，替换标识、文案和经营数字。保留字段、单位和缺失值。
+#[test]
+fn recorded_list_uses_package_measurements_and_preserves_raw_evidence() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let raw = include_str!("../fixtures/source_list.json");
+    let eid = evidence::record(
+        &mut db,
+        &agent(),
+        NewEvidence {
+            task_id: Some(id),
+            source: "sellersprite".into(),
+            tool: "asin_list".into(),
+            arguments: json!({"marketplace":"US","keyword":"kitchen"}),
+            response: raw.into(),
+            device: "test".into(),
+            quota_used: 1,
+        },
+    )
+    .unwrap();
+    let cid = submit(&mut db, &lease, &eid);
+    let metric =
+        |name: &str| {
+            db.query_row(
+        "SELECT value FROM ops_metrics WHERE candidate_id=?1 AND evidence_id=?2 AND name=?3",
+        rusqlite::params![cid,eid,name],|r|r.get::<_,String>(0)).unwrap()
+        };
+    assert_eq!(metric("length"), "25.4");
+    assert_eq!(metric("width"), "10.16");
+    assert_eq!(metric("height"), "2.54");
+    assert_eq!(metric("weight"), "226.796");
+    assert_eq!(metric("representative_monthly_units"), "275");
+    assert_eq!(evidence::get(&db, &eid).unwrap().response, raw);
+}
+
+#[test]
+fn recorded_detail_does_not_turn_item_weight_or_variant_sales_into_packaged_metrics() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let eid = evidence::record(
+        &mut db,
+        &agent(),
+        NewEvidence {
+            task_id: Some(id),
+            source: "sellersprite".into(),
+            tool: "asin_detail".into(),
+            arguments: json!({"marketplace":"US","asins":["B0TEST0001"]}),
+            response: include_str!("../fixtures/source_detail.json").into(),
+            device: "test".into(),
+            quota_used: 1,
+        },
+    )
+    .unwrap();
+    let cid = submit(&mut db, &lease, &eid);
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM ops_metrics WHERE candidate_id=?1 ORDER BY name")
+        .unwrap()
+        .query_map([cid], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, ["bsr", "price", "rating"]);
+}
+
+#[test]
+fn only_a_full_sorted_category_sample_can_supply_market_inputs() {
+    let mut db = db();
+    activate_rules(&mut db);
+    let category_id = "123:456:789";
+    let id = category(&mut db, category_id);
+    let lease = claim(&mut db, &id);
+    let registry = TOOLS.iter().find(|t| t.name == "source_query").unwrap();
+    let request = with(
+        lease.clone(),
+        json!({"tool":"asin_list",
+        "arguments":{"marketplace":"US","categoryId":category_id,"bestSellingVariant":true}}),
+    );
+    let rows = (1..=100)
+        .map(|n| {
+            json!({
+                "asin":format!("B0TEST{n:04}"),"price":15,"title":"example","nodeIdPath":category_id,
+                "monthlySales":101-n,"monthlySalesScope":"representative_variant"
+            })
+        })
+        .collect::<Vec<_>>();
+    let first = registry
+        .call_with_source(&mut db, &writer(), request, |_, req| {
+            assert_eq!(req.arguments["categoryIdExact"], true);
+            assert_eq!(req.arguments["page"]["size"], 100);
+            assert_eq!(req.arguments["orderField"], "total_units");
+            Ok(crate::tools::SourceReply {
+                raw: json!({"dataMode":"NEAR_30_DAYS","items":rows,"page":{"cursor":0,"size":100,"truncated":false}})
+                    .to_string(),
+                device: "sample".into(),
+                units: 1,
+            })
+        })
+        .unwrap();
+    let cid = submit(&mut db, &lease, first["evidenceId"].as_str().unwrap());
+    let metrics = invoke(
+        &mut db,
+        "data_query",
+        json!({"scope":{"candidateId":cid},"kind":"metrics"}),
+    );
+    let values = metrics["items"].as_array().unwrap();
+    assert!(values
+        .iter()
+        .any(|v| v["name"] == "top100_monthly_units" && v["value"] == "5050"));
+    let result = invoke(
+        &mut db,
+        "rules_evaluate",
+        json!({"candidateId":cid,"rule":"market"}),
+    );
+    assert_eq!(result["output"]["targetMonthlyUnits"], "100.8");
+}
+
+#[test]
+fn mixed_missing_or_truncated_category_rows_do_not_supply_market_totals() {
+    let rows = (1..=100)
+        .map(|n| {
+            json!({
+                "asin":format!("B0TEST{n:04}"),"title":"test","price":12,"nodeIdPath":"123:456",
+                "monthlySales":101-n,"monthlySalesScope":"representative_variant"
+            })
+        })
+        .collect::<Vec<_>>();
+    for case in [
+        "mixed",
+        "duplicate",
+        "scope",
+        "truncated",
+        "order",
+        "missing",
+        "mode",
+    ] {
+        let mut response = json!({"dataMode":"NEAR_30_DAYS","items":rows,"page":{"cursor":0,"size":100,"truncated":false}});
+        match case {
+            "mixed" => response["items"][5]["nodeIdPath"] = json!("123:999"),
+            "duplicate" => response["items"][5]["asin"] = json!("B0TEST0004"),
+            "scope" => response["items"][5]["monthlySalesScope"] = json!("parent"),
+            "truncated" => response["page"]["truncated"] = json!(true),
+            "order" => response["items"][5]["monthlySales"] = json!(99999),
+            "missing" => {
+                response["items"].as_array_mut().unwrap().pop();
+            }
+            "mode" => response["dataMode"] = json!("MONTH"),
+            _ => unreachable!(),
+        }
+        let mut db = db();
+        let task = category(&mut db, "123:456");
+        let lease = claim(&mut db, &task);
+        let eid=evidence::record(&mut db,&agent(),NewEvidence{
+            task_id:Some(task),source:"sellersprite".into(),tool:"asin_list".into(),
+            arguments:json!({"marketplace":"US","categoryId":"123:456","categoryIdExact":true,"orderField":"total_units","bestSellingVariant":true,"desc":true,"page":{"size":100}}),
+            response:response.to_string(),device:"sample".into(),quota_used:1
+        }).unwrap();
+        let cid = submit(&mut db, &lease, &eid);
+        let rows:i64=db.query_row("SELECT count(*) FROM ops_metrics WHERE candidate_id=?1 AND name IN ('top100_monthly_units','rank5_monthly_units')",[cid],|r|r.get(0)).unwrap();
+        assert_eq!(rows, 0, "{case}");
+    }
+}

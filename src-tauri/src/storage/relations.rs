@@ -5,6 +5,12 @@ use rusqlite::Connection;
 // 子表、关联字段、父表、被引用字段。标识符只取自本清单，不读入外部 SQL。
 type Relation = (&'static str, &'static str, &'static str, &'static str);
 
+// Agent 接入库使用独立版本号和快照，不参与业务库备份检查。
+pub(crate) const AGENT_RELATIONS: &[(i64, Relation)] = &[
+    (2, ("ops_audit_log", "agent_id", "ops_agents", "uid")),
+    (3, ("source_requests", "agent_id", "ops_agents", "uid")),
+];
+
 const RELATIONS: &[(i64, &[Relation])] = &[
     (
         2,

@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "asin": "B0TEST0001",
+      "bsr": 356,
+      "categoryId": "test",
+      "categoryPath": ["Test"],
+      "currency": "USD",
+      "dimensions": "3.5\"L x 3.5\"W",
+      "monthlySales": 128,
+      "price": 15.15,
+      "rating": 4.3,
+      "resultStatus": "success",
+      "title": "Fixture",
+      "weight": "6.4 ounces"
+    }
+  ]
+}

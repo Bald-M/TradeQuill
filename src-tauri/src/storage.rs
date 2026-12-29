@@ -15,6 +15,7 @@ use std::{
 pub(crate) mod backup;
 pub mod commerce;
 mod relations;
+pub(crate) use relations::AGENT_RELATIONS;
 pub(crate) mod restore;
 
 pub use restore::import_database;

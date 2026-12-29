@@ -223,6 +223,7 @@ type HttpResponse = Response<BoxBody<Bytes, Infallible>>;
 /// request `Parts` (with this extension) to the tool handler.
 #[derive(Clone)]
 struct Caller {
+    token_hash: String,
     agent: AgentRecord,
     unique_name: Option<String>,
 }
@@ -398,6 +399,7 @@ impl Gate {
                                 && uuid::Uuid::parse_str(&agent.name).is_err())
                             .then(|| agent.name.clone());
                             return Ok(Caller {
+                                token_hash,
                                 agent: agent.clone(),
                                 unique_name,
                             });
@@ -614,6 +616,7 @@ impl McpHandler {
             .iter()
             .find(|t| t.name == request.name)
             .ok_or_else(|| ToolError::new("unknown_tool", "工具不存在。"))?;
+        let token_hash = caller.token_hash.clone();
         let caller = caller.ops();
         if !tool.allowed(&caller) {
             return Err(ToolError::new(
@@ -621,12 +624,40 @@ impl McpHandler {
                 "当前 Agent 无权调用此工具。",
             ));
         }
+        // 同机排队后重新读缓存。即使客户端断开，已发出的请求也要完成记账。
+        static SOURCE_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let slot = if tool.uses_source() {
+            Some(SOURCE_QUEUE.lock().await)
+        } else {
+            None
+        };
         let dir = self.dir.clone();
         let data = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let auth = if tool.uses_source() {
+                let local = store::open(&dir)?;
+                crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+                Some(local)
+            } else {
+                None
+            };
             let _access = crate::storage::shared_access()?;
             let mut db = crate::storage::open((*dir).clone())?;
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
-            tool.call(&mut db, &caller, args)
+            let result = tool.call_with_source(&mut db, &caller, args, |conn, query| {
+                crate::sources::query::Proxy {
+                    dir: &dir,
+                    caller: &caller,
+                    token_hash: &token_hash,
+                    store: &crate::source_keys(),
+                    endpoint: crate::sources::ENDPOINT,
+                }
+                .send(conn, query)
+            });
+            if let Some(local) = auth {
+                crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+            }
+            result
         })
         .await
         .map_err(|_| ToolError::unavailable())??;

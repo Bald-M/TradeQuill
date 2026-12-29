@@ -1,3 +1,5 @@
+mod proxy;
+
 use super::*;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -74,11 +76,11 @@ impl Fake {
 impl ServerHandler for Fake {
     async fn call_tool(
         &self,
-        _request: CallToolRequestParams,
+        request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.counts.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(CallToolResponse::Complete(CallToolResult::success(vec![])))
+        Ok(CallToolResponse::Complete(proxy::replay(request)))
     }
 }
 

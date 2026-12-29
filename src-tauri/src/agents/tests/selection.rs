@@ -293,3 +293,61 @@ fn assert_draft(db: &Connection, id: &str, dir: &std::path::Path) {
     assert_eq!(runs[0].outcome, "succeeded");
     assert_eq!(runs[0].quota_used, 0);
 }
+
+#[tokio::test]
+async fn over_budget_mcp_query_holds_task_without_requesting_credentials_or_writing_evidence() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let mut db = crate::storage::open(dir.path().to_owned()).unwrap();
+    let task = tasks::create(
+        &mut db,
+        &Actor::local_human(),
+        tasks::NewTask {
+            module: tasks::Module::Selection,
+            title: String::new(),
+            input: json!({"source":"keyword","value":"sample"}),
+            assignee: None,
+            agent: None,
+        },
+    )
+    .unwrap();
+    let agent = create_submitter(dir.path(), &runtime);
+    let mut rpc = Rpc::new(port, Some(&agent.token));
+    rpc.initialize().await;
+    let claim = success(&rpc, "task_claim", json!({})).await;
+    let request = json!({"taskId":task.id,"leaseId":claim["leaseId"],"tool":"asin_review_list","arguments":{"marketplace":"US","asin":"B0TEST0001"}});
+    assert_eq!(
+        rpc.tool("source_query", request.clone()).await["error"]["code"],
+        "source_disabled"
+    );
+    let local = store::open(dir.path()).unwrap();
+    local
+        .execute(
+            "UPDATE source_policy SET enabled=1,daily_limit=4,monthly_limit=20",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        rpc.tool("source_query", request).await["error"]["code"],
+        "quota_exhausted"
+    );
+    assert_eq!(
+        tasks::get(&db, &task.id).unwrap().exception,
+        Some(tasks::ExceptionKind::QuotaExhausted)
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_evidence", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        local
+            .query_row("SELECT count(*) FROM source_requests", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    runtime.stop().await;
+}

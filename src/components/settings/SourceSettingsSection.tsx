@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
+import { SourceBudget } from "./SourceBudget";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,6 +22,7 @@ type TestState =
 export function SourceSettingsSection() {
   const [status, setStatus] = useState<SourceStatus | null>(null);
   const [key, setKey] = useState("");
+  const [editingBudget, setEditingBudget] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -121,8 +123,6 @@ export function SourceSettingsSection() {
             <dd className="break-all font-mono text-xs leading-5">
               {status.endpoint}
             </dd>
-            <dt className="text-muted-foreground">用量</dt>
-            <dd>未接入（#63）</dd>
           </dl>
           <form className="space-y-2" onSubmit={submit}>
             <label htmlFor="source-key" className="text-sm font-medium">
@@ -142,14 +142,13 @@ export function SourceSettingsSection() {
               id="source-key-hint"
               className="text-xs leading-5 text-muted-foreground"
             >
-              授权只存系统钥匙串，保存后不再显示。source_query
-              仅查询有效缓存，未命中时不会联网或扣费。
+              授权只存系统钥匙串，更新或清除授权会关闭联网。缓存命中不扣次。
             </p>
             <div className="flex flex-wrap gap-2">
               <Button
                 type="submit"
                 variant="outline"
-                disabled={busy || !key.trim()}
+                disabled={busy || editingBudget || !key.trim()}
               >
                 {stored ? "更新授权" : "保存授权"}
               </Button>
@@ -157,7 +156,7 @@ export function SourceSettingsSection() {
                 <Button
                   type="button"
                   variant="ghost"
-                  disabled={busy}
+                  disabled={busy || editingBudget}
                   onClick={() =>
                     void write(clearSourceCredential, "卖家精灵授权已清除。")
                   }
@@ -197,6 +196,11 @@ export function SourceSettingsSection() {
               卖家精灵连接失败：{test.message}
             </p>
           )}
+          <SourceBudget
+            stored={stored}
+            busy={busy}
+            onEditing={setEditingBudget}
+          />
         </>
       )}
     </section>

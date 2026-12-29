@@ -49,7 +49,7 @@ fn stage_invalid() -> ToolError {
     ToolError::new("stage_invalid", "当前选品阶段不允许这项提交。")
 }
 
-fn decimal(text: &str) -> Result<Decimal> {
+pub(super) fn decimal(text: &str) -> Result<Decimal> {
     if text.is_empty() || text.len() > 32 || !text.bytes().all(|c| c.is_ascii_digit() || c == b'.')
     {
         return Err(invalid("请输入非负十进制文本。"));
@@ -155,6 +155,71 @@ pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fie
     Ok(item)
 }
 
+// 只从同一精准类目的完整首页计算。缺项、乱序或混用销量口径时不生成市场指标。
+fn market_sample(row: &evidence::Evidence) -> Option<(Decimal, Decimal)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Sample {
+        data_mode: String,
+        page: Page,
+        items: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        cursor: u32,
+        size: u32,
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Item {
+        asin: String,
+        monthly_sales: u32,
+        monthly_sales_scope: String,
+        node_id_path: String,
+    }
+    let args = &row.arguments;
+    let category = args["categoryId"].as_str()?;
+    if row.tool != "asin_list"
+        || args.get("keyword").is_some()
+        || args["categoryIdExact"] != true
+        || !category.contains(':')
+        || args["orderField"] != "total_units"
+        || args["desc"] != true
+        || args["bestSellingVariant"] != true
+        || args["page"]["size"] != 100
+    {
+        return None;
+    }
+    let sample: Sample = serde_json::from_str(&row.response).ok()?;
+    if sample.data_mode != "NEAR_30_DAYS"
+        || sample.page.cursor != 0
+        || sample.page.truncated
+        || sample.page.size != 100
+        || sample.items.len() != 100
+    {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut total = 0u64;
+    let mut previous = u32::MAX;
+    for item in &sample.items {
+        if item.node_id_path != category
+            || item.monthly_sales_scope != "representative_variant"
+            || !seen.insert(asin(&item.asin).ok()?)
+            || item.monthly_sales > previous
+        {
+            return None;
+        }
+        previous = item.monthly_sales;
+        total += u64::from(previous);
+    }
+    Some((
+        Decimal::from(total),
+        Decimal::from(sample.items[4].monthly_sales),
+    ))
+}
+
 impl Input for Candidates {
     fn run(self, tx: &Transaction<'_>, caller: &Caller) -> Result<Value> {
         let (task, _) = work::check(tx, caller, &self.task_id, &self.lease_id)?;
@@ -187,12 +252,35 @@ impl Input for Candidates {
                     title,
                 },
             )?;
-            let mut count = 0;
+            if item.contains_key("currency") && text(&item, "currency").as_deref() != Some("USD") {
+                return Err(evidence_missing());
+            }
+            let mut metrics = super::package::measurements(&item);
+            if let Some((total, fifth)) = market_sample(&row) {
+                metrics.push(("top100_monthly_units", "件", total));
+                metrics.push(("rank5_monthly_units", "件", fifth));
+            }
+            // 畅销代表变体的估算不混入普通月销量，详情缺少口径时不猜测。
+            if text(&item, "monthlySalesScope").as_deref() == Some("representative_variant") {
+                if let Some(raw) = item.get("monthlySales").filter(|v| v.get() != "null") {
+                    let name = "representative_monthly_units";
+                    metrics.push((name, "件", value_for(name, "件", raw)?));
+                }
+            }
             for &(field, name, unit) in FIELDS {
                 let Some(raw) = item.get(field).filter(|v| v.get() != "null") else {
                     continue;
                 };
-                let value = value_for(name, unit, raw)?;
+                metrics.push((name, unit, value_for(name, unit, raw)?));
+            }
+            if metrics.is_empty() {
+                return Err(evidence_missing());
+            }
+            let mut distinct = BTreeSet::new();
+            for (name, unit, value) in metrics {
+                if !distinct.insert(name) {
+                    return Err(evidence_missing());
+                }
                 candidates::set_metric_in(
                     tx,
                     &actor,
@@ -204,10 +292,6 @@ impl Input for Candidates {
                         provenance: Provenance::Evidence(row.id.clone()),
                     },
                 )?;
-                count += 1;
-            }
-            if count == 0 {
-                return Err(evidence_missing());
             }
             if let Some(checks) = submission.checks {
                 if !report::valid_checks(&checks) {

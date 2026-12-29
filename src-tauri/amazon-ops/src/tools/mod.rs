@@ -1,10 +1,12 @@
 //! 本机 MCP 与进程内 Agent 共用的业务工具。调用方由接入层认证，不从工具参数读取。
-//! 每次调用在一个事务里完成，防止校验租约之后被暂停、重领或换掉依据。
+//! 本机操作在事务内完成。联网前后分段校验租约，不在等待网络时占用写锁。
 
 mod cache;
 pub(crate) use cache::verified;
+pub use cache::{SourceReply, SourceRequest};
 pub(crate) mod cost;
 pub(crate) use cost::{estimate, Trial};
+mod package;
 mod playbook;
 mod query;
 mod report;
@@ -78,12 +80,17 @@ enum Access {
     Submit,
 }
 
+enum Handler {
+    Local(fn(&Transaction<'_>, &Caller, Value) -> Result<Value>),
+    Source,
+}
+
 pub struct Definition {
     pub name: &'static str,
     pub description: &'static str,
     access: Access,
     pub input_schema: fn() -> Map<String, Value>,
-    execute: fn(&Transaction<'_>, &Caller, Value) -> Result<Value>,
+    handler: Handler,
 }
 
 impl Definition {
@@ -91,11 +98,26 @@ impl Definition {
         self.access != Access::Submit || caller.can_submit
     }
 
+    pub fn uses_source(&self) -> bool {
+        matches!(self.handler, Handler::Source)
+    }
+
     pub fn read_only(&self) -> bool {
         self.access == Access::Read
     }
 
     pub fn call(&self, conn: &mut Connection, caller: &Caller, arguments: Value) -> Result<Value> {
+        self.call_with_source(conn, caller, arguments, |_, _| Err(cache::offline()))
+    }
+
+    /// 同一注册表供桌面 MCP 和进程内调用。只有平台能提供联网适配器。
+    pub fn call_with_source(
+        &self,
+        conn: &mut Connection,
+        caller: &Caller,
+        arguments: Value,
+        send: impl FnOnce(&mut Connection, &SourceRequest) -> Result<SourceReply>,
+    ) -> Result<Value> {
         if caller.id.trim().is_empty() || !self.allowed(caller) {
             return Err(ToolError::new(
                 "permission_denied",
@@ -105,20 +127,36 @@ impl Definition {
         if !arguments.is_object() || arguments.to_string().len() > 64 * 1024 {
             return Err(invalid("参数必须为不超过 64 KiB 的对象。"));
         }
+        let Handler::Local(execute) = self.handler else {
+            return cache::query(conn, caller, parse(arguments)?, send);
+        };
         let behavior = if self.read_only() {
             TransactionBehavior::Deferred
         } else {
             TransactionBehavior::Immediate
         };
         let tx = conn.transaction_with_behavior(behavior)?;
-        let result = (self.execute)(&tx, caller, arguments)?;
+        let result = execute(&tx, caller, arguments)?;
         tx.commit()?;
         Ok(result)
     }
 }
 
+fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
+    serde_json::from_value(args)
+        .map_err(|_| invalid("请按工具定义填写必填字段、类型和枚举值，不得附加其他字段。"))
+}
+
 trait Input: DeserializeOwned + JsonSchema {
     fn run(self, tx: &Transaction<'_>, caller: &Caller) -> Result<Value>;
+}
+
+fn schema<T: JsonSchema>() -> Map<String, Value> {
+    schemars::schema_for!(T)
+        .to_value()
+        .as_object()
+        .unwrap()
+        .clone()
 }
 
 const fn define<T: Input>(
@@ -130,19 +168,11 @@ const fn define<T: Input>(
         name,
         description,
         access,
-        input_schema: || {
-            schemars::schema_for!(T)
-                .to_value()
-                .as_object()
-                .unwrap()
-                .clone()
-        },
-        execute: |tx, caller, args| {
-            let input: T = serde_json::from_value(args).map_err(|_| {
-                invalid("请按工具定义填写必填字段、类型和枚举值，不得附加其他字段。")
-            })?;
+        input_schema: schema::<T>,
+        handler: Handler::Local(|tx, caller, args| {
+            let input: T = parse(args)?;
             input.run(tx, caller)
-        },
+        }),
     }
 }
 
@@ -285,11 +315,13 @@ pub static TOOLS: &[Definition] = &[
         "按任务和 ASIN、关键词或类目精确查找有效缓存；命中自动登记零消耗，不连接外部数据源。",
         Access::TrackedRead,
     ),
-    define::<cache::SourceQuery>(
-        "source_query",
-        "按白名单工具和完整参数复用本任务的有效证据，平台自动记账。未命中时不联网、不扣费。",
-        Access::TrackedRead,
-    ),
+    Definition {
+        name: "source_query",
+        description: "优先复用美国站缓存。提供当前 leaseId 且本机启用联网时，未命中将消耗卖家精灵额度并自动记账。省略 leaseId 仅查本任务缓存。",
+        access: Access::TrackedRead,
+        input_schema: schema::<cache::SourceQuery>,
+        handler: Handler::Source,
+    },
     define::<cost::Estimate>(
         "cost_estimate",
         "按有据指标、负责人确认的方案及发货日试算各渠道淡旺季成本。报告引用 calculationId，逐项明细用 data_query 的 costLines 查询。",
