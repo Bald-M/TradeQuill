@@ -5,6 +5,7 @@ mod backup_commands;
 mod catalog;
 mod leads;
 mod pages;
+mod product_commands;
 mod qa;
 mod quote_pdf;
 mod rate_commands;
@@ -1693,6 +1694,15 @@ pub fn run() {
             rate_commands::export_ops_rate_original,
             rate_commands::preview_ops_rate_impact,
             rate_commands::recalculate_ops_rates,
+            product_commands::list_ops_products,
+            product_commands::get_ops_product,
+            product_commands::lookup_ops_product_code,
+            product_commands::save_ops_product_owner,
+            product_commands::save_ops_style,
+            product_commands::save_ops_variant,
+            product_commands::bind_ops_product_code,
+            product_commands::correct_ops_product_code,
+            product_commands::end_ops_product_code,
             amazon_ops_commands::list_ops_params,
             amazon_ops_commands::save_ops_param,
             amazon_ops_commands::list_ops_suggestions,

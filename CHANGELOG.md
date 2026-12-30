@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+### Added
+
+- [商品档案](docs/product-archive.md)（#170）按款式和子款登记团队的商品，关联厂家款号、厂家规格、店铺 SKU 和可选的 ASIN、FNSKU，保留来源和生效历史。首款没有 ASIN 也可建档。同一店铺重复的 SKU 会被拒绝，不同店铺的同名 SKU 互不影响。更正后仍可按日期或映射编号查到原映射。查不到时列出候选和依据，由人选定。业务库升级至 schema 22，新增六张表，不读写个人业务的产品和供应商。见[验证记录](docs/validation/issue170.md)。
+
 ## [0.2.0] - 2026-12-30
 
 Sprint 3（[#212](https://github.com/Bald-M/TradeQuill/issues/212)），发布日期按 GitHub Release 的 UTC 日期记录。可在本机比较候选产品、核对物流报价和试算成本。外部 Agent 可按授权从卖家精灵取证，提交报告草稿后停在待评审。
