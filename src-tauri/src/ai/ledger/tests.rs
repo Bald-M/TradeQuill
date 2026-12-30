@@ -549,10 +549,9 @@ fn only_requests_that_never_connected_are_released() {
         .unwrap();
         outcome.error.unwrap()
     };
-    let (closed, listener) = silent();
-    drop(listener);
-    assert!(test(&closed).contains("无法连接"));
-    assert!(chat(&closed).contains("无法连接"));
+    let closed = "http://127.0.0.1:1";
+    assert!(test(closed).contains("无法连接"));
+    assert!(chat(closed).contains("无法连接"));
 
     // 已经连上就可能计费。没有收到用量的都保留预留金额，不自动退回。
     let denied = || http("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
