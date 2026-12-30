@@ -87,6 +87,14 @@ pub(super) fn path(provider: Provider) -> &'static str {
     }
 }
 
+/// 每轮的输出上限，含思考内容。OpenAI 的推理指南建议至少给推理和输出预留 25,000 token。
+fn max_output(provider: Provider) -> u32 {
+    match provider {
+        Provider::Openai => 25_000,
+        Provider::Anthropic | Provider::Deepseek => 16_000,
+    }
+}
+
 /// 构造一轮请求体。同一轮对话内 `system`、`tools` 和已发送的 `items` 不能改动，
 /// 否则回传的思考内容会失效。收尾轮保留工具声明，只用 `tool_choice` 禁止调用。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -96,8 +104,8 @@ pub(super) fn body(
     tools: &[ToolSpec],
     items: &[Item],
     tools_allowed: bool,
-    max_output: u32,
 ) -> Value {
+    let max_output = max_output(plan.provider);
     let tools: Vec<Value> = tools
         .iter()
         .map(|tool| declaration(plan.provider, tool))
@@ -130,6 +138,12 @@ pub(super) fn body(
             "messages": messages,
         }),
     };
+    // DeepSeek 思考时，带工具的请求要附上此前每条回答的思考内容，缺一条就返回 400。以前的回答
+    // 只存了正文，历史里有它们就整轮关闭思考。本轮的回答都带 `raw`，开关中途不会变。
+    let unsaved = |item: &Item| matches!(item, Item::Assistant { raw, .. } if raw.is_null());
+    if plan.provider == Provider::Deepseek && items.iter().any(unsaved) {
+        body["thinking"] = json!({ "type": "disabled" });
+    }
     if !tools_allowed {
         body["tool_choice"] = match plan.provider {
             Provider::Anthropic => json!({ "type": "none" }),
@@ -185,9 +199,6 @@ fn messages(provider: Provider, system: &str, items: &[Item]) -> Vec<Value> {
                 }
             }
             Item::Assistant { text, raw } => match raw {
-                Value::Null if provider == Provider::Deepseek => {
-                    messages.push(deepseek_answer(text, ""));
-                }
                 Value::Null => messages.push(json!({ "role": "assistant", "content": text })),
                 Value::Array(output) => messages.extend(output.iter().cloned()),
                 message => messages.push(message.clone()),
@@ -227,13 +238,6 @@ fn messages(provider: Provider, system: &str, items: &[Item]) -> Vec<Value> {
     messages
 }
 
-/// 带工具的请求要给此前每条回答附上 `reasoning_content`，缺少会返回 400。
-/// 没有保存思考内容时用空格占位；官方文档没有说明能否为空。
-fn deepseek_answer(text: &str, reasoning: &str) -> Value {
-    let reasoning = if reasoning.is_empty() { " " } else { reasoning };
-    json!({ "role": "assistant", "content": text, "reasoning_content": reasoning })
-}
-
 /// 逐行解析一轮流式回复。
 #[derive(Default)]
 pub(super) struct Parser {
@@ -241,8 +245,8 @@ pub(super) struct Parser {
     key: String,
     received: usize,
     text: String,
-    /// DeepSeek 的思考内容。
-    reasoning: String,
+    /// DeepSeek 的思考内容，关闭思考时没有。
+    reasoning: Option<String>,
     /// Anthropic 的内容块或 OpenAI 的输出项，按服务给出的序号保存，用于回传。
     blocks: BTreeMap<u64, Map<String, Value>>,
     calls: BTreeMap<u64, PendingCall>,
@@ -368,7 +372,10 @@ impl Parser {
             }
             Provider::Openai => self.blocks.values().cloned().collect(),
             Provider::Deepseek => {
-                let mut message = deepseek_answer(&self.text, &self.reasoning);
+                let mut message = json!({ "role": "assistant", "content": self.text });
+                if let Some(reasoning) = &self.reasoning {
+                    message["reasoning_content"] = json!(reasoning);
+                }
                 if !self.calls.is_empty() {
                     message["tool_calls"] = self
                         .calls
@@ -514,8 +521,9 @@ impl Parser {
         self.absorb(&event["usage"]);
         let choice = &event["choices"][0];
         let delta = &choice["delta"];
-        self.reasoning
-            .push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+        if let Some(part) = delta["reasoning_content"].as_str() {
+            self.reasoning.get_or_insert_default().push_str(part);
+        }
         for part in delta["tool_calls"].as_array().into_iter().flatten() {
             // 编号和名称只在第一段给出，参数分段到达。
             let call = self.calls.entry(part["index"].as_u64()?).or_default();

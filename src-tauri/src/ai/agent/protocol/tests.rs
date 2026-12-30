@@ -1,4 +1,5 @@
 use super::*;
+use crate::ai::Ledger;
 
 const KEY: &str = "sk-agent-secret";
 const SYSTEM: &str = "只引用平台数字";
@@ -10,6 +11,7 @@ fn plan(provider: Provider) -> TestPlan {
         endpoint: "http://127.0.0.1".into(),
         model: "test-model".into(),
         key: KEY.into(),
+        ledger: Ledger::untracked(),
     }
 }
 
@@ -297,8 +299,7 @@ fn anthropic_request_echoes_every_block_and_groups_results() {
             SYSTEM,
             &tools(),
             &conversation(provider),
-            false,
-            16_000
+            false
         ),
         json!({
             "model": "test-model",
@@ -342,12 +343,11 @@ fn openai_request_uses_responses_without_storing_and_echoes_output_items() {
             SYSTEM,
             &tools(),
             &conversation(provider),
-            false,
-            16_000
+            false
         ),
         json!({
             "model": "test-model",
-            "max_output_tokens": 16_000,
+            "max_output_tokens": 25_000,
             "stream": true,
             "store": false,
             "tools": [{ "type": "function", "name": "cost_estimate",
@@ -374,19 +374,14 @@ fn openai_request_uses_responses_without_storing_and_echoes_output_items() {
 }
 
 #[test]
-fn deepseek_request_returns_reasoning_on_every_answer() {
+fn deepseek_request_returns_reasoning_exactly_as_received() {
     let provider = Provider::Deepseek;
     assert_eq!(path(provider), "/chat/completions");
     let schema = json!({ "type": "object", "properties": { "candidateId": { "type": "string" } } });
+    // 第一次提问没有历史回答，本轮的思考内容都在，保持默认的思考模式。
+    let items = &conversation(provider)[2..];
     assert_eq!(
-        body(
-            &plan(provider),
-            SYSTEM,
-            &tools(),
-            &conversation(provider),
-            false,
-            16_000
-        ),
+        body(&plan(provider), SYSTEM, &tools(), items, false),
         json!({
             "model": "test-model",
             "max_tokens": 16_000,
@@ -397,9 +392,6 @@ fn deepseek_request_returns_reasoning_on_every_answer() {
             "tool_choice": "none",
             "messages": [
                 { "role": "system", "content": SYSTEM },
-                { "role": "user", "content": "上次的成本？" },
-                // 历史没有保存思考内容，用空格占位。
-                { "role": "assistant", "content": "请先附加任务。", "reasoning_content": " " },
                 { "role": "user", "content": "试算 SAMPLE-1" },
                 { "role": "assistant", "content": "我来试算。", "reasoning_content": "先查成本",
                     "tool_calls": [
@@ -414,6 +406,43 @@ fn deepseek_request_returns_reasoning_on_every_answer() {
             ],
         })
     );
+}
+
+#[test]
+fn deepseek_stops_thinking_for_the_whole_turn_when_an_earlier_answer_kept_none() {
+    let provider = Provider::Deepseek;
+    // 关闭思考后，本轮的回答也没有思考内容。
+    let answered = one_call(provider, ARGUMENTS) + &ending(provider, "tool_calls");
+    let (round, _) = read(provider, &answered);
+    let mut items = conversation(provider);
+    items[3] = Item::Assistant {
+        text: round.text,
+        raw: round.raw,
+    };
+    let request = |count: usize| body(&plan(provider), SYSTEM, &tools(), &items[..count], true);
+    // 从提问到收尾，每一轮的开关都一样。
+    for count in 3..=items.len() {
+        assert_eq!(request(count)["thinking"], json!({ "type": "disabled" }));
+    }
+    assert_eq!(
+        request(4)["messages"],
+        json!([
+            { "role": "system", "content": SYSTEM },
+            { "role": "user", "content": "上次的成本？" },
+            { "role": "assistant", "content": "请先附加任务。" },
+            { "role": "user", "content": "试算 SAMPLE-1" },
+            { "role": "assistant", "content": "我来试算。", "tool_calls": [
+                { "id": "call_1", "type": "function",
+                    "function": { "name": "cost_estimate", "arguments": ARGUMENTS } },
+            ] },
+        ])
+    );
+    // 别家没有这个限制，也不认这个字段。
+    for provider in [Provider::Anthropic, Provider::Openai] {
+        let items = conversation(provider);
+        let request = body(&plan(provider), SYSTEM, &tools(), &items, true);
+        assert!(request.get("thinking").is_none(), "{provider:?}");
+    }
 }
 
 #[test]
@@ -433,7 +462,7 @@ fn later_rounds_only_append_to_what_was_sent() {
 fn closing_round_changes_nothing_but_tool_choice() {
     for provider in Provider::ALL {
         let items = conversation(provider);
-        let request = |allowed| body(&plan(provider), SYSTEM, &tools(), &items, allowed, 16_000);
+        let request = |allowed| body(&plan(provider), SYSTEM, &tools(), &items, allowed);
         let open = request(true);
         let mut closing = request(false);
         assert!(open.get("tool_choice").is_none(), "{provider:?}");
@@ -550,9 +579,7 @@ fn finished_answers_have_text_and_no_calls() {
             Provider::Openai => json!([{ "id": "msg_1", "type": "message", "role": "assistant",
                 "phase": "final_answer",
                 "content": [{ "type": "output_text", "text": "结论", "annotations": [] }] }]),
-            Provider::Deepseek => {
-                json!({ "role": "assistant", "content": "结论", "reasoning_content": " " })
-            }
+            Provider::Deepseek => json!({ "role": "assistant", "content": "结论" }),
         };
         assert_eq!(round.raw, raw, "{provider:?}");
     }
