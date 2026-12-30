@@ -1,10 +1,10 @@
 # 亚马逊运营本机存储
 
-需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库和简化表通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
+需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#68](https://github.com/Bald-M/TradeQuill/issues/68)、[#69](https://github.com/Bald-M/TradeQuill/issues/69) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表和选品报告通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
-当前业务库有 16 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，见下文。
+当前业务库有 21 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，选品报告增加 5 张，见下文。
 
 | 表                              | 内容                                                                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------ |
@@ -28,14 +28,14 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
 - 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
 - 运营表不引用客户、询盘、报价、样品、订单等个人业务表。
-- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算。证据、指标、计算记录、用量和审计只由 Rust 端写入。
+- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、生成报告、评分、评审、给出结论、更新排雷清单和定款。证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
 ## 选品任务看板（schema 16，#66）
 
 schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 Agent）、`hold`、`hold_reason`、`hold_note` 四列，并把 schema 12 里无法识别的状态改回 `pending`（之前没有界面写入任务）。
 
-- 状态（`status`）：`pending` 待领取 → `screening` 初筛中 → `pricing` 待补价 → `shortlisted` 简化表完成 → `reporting` 报告生成中 → `reviewing` 待评审 → `kept` 已留 / `dropped` 已砍 / `undecided` 待定 → `vetting` 排雷中 → `finalized` 定款。初筛找齐 1688 价时可从初筛中直接到简化表完成；待定之后只能留或砍；排雷不通过可砍。
-- 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`dropped` 和 `finalized` 是结束状态。
+- 状态（`status`）：`pending` 待领取 → `screening` 初筛中 → `pricing` 待补价 → `shortlisted` 简化表完成 → `reporting` 报告生成中 → `reviewing` 待评审 → `kept` 已留 / `dropped` 已砍 / `undecided` 待定 → `vetting` 排雷中 → `finalized` 定款。初筛找齐 1688 价时可从初筛中直接到简化表完成；待定之后只能留或砍；已留和排雷中都可以改为砍，排雷中也可以改回待定。
+- 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`tasks::advance` 拒绝进入定款，只有[选品报告](selection-report.md#定款)核对全部条件后才能写入。`dropped` 和 `finalized` 是结束状态。
 - 挂起（`hold`）叠加在状态上，状态本身不变：`paused` 暂停、`cancelled` 取消、`exception` 异常。异常原因为 `sourceError` 数据源报错、`quotaExhausted` 次数不足、`dataMissing` 数据缺失、`rateExpired` 费率过期，任一未结束、未挂起的任务都可进入（`tasks::report_exception`），由人点「已处理」后回到原状态。挂起期间不能推进状态。
 - 人在看板上的操作（`update_ops_task`）：指派负责人和 Agent、暂停、继续、取消、重跑、处理异常。取消和重跑只适用于还没有评审结论的任务（已有结论的放弃走评审改为砍）；重跑把任务放回待领取并清除挂起，已有证据、计算记录和运行记录保留。内容没有变化的操作不写入、不升版本。
 - [本机选品工具](agent-tools.md)在同一事务中校验运行记录、权限与任务状态，推进到待评审或报告异常。领取返回运行记录编号，`ops_task_runs.updated_at` 记录续租时间。暂停、改派、重跑等操作会结束旧租约。留、砍、待定等评审结论由人决定。
@@ -85,6 +85,43 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - 升级前已有的独立 P2 单没有关联的风险行。简化表单独列出历史单与依据。`decide_ops_p2` 仅对这类旧单接受 `legacyCandidateId`，已有候选的不能改指其他商品。缺少编号、编号为空白或非文本时，须人工选择同任务的候选。导入库中已指定的候选不存在、终判归属冲突或缺少人审依据时，只提示核对原始数据，阻止进入报告。补资料保留历史并生成后续待判定单，排除和有条件继续为终判。关联风险行的单据不可借此入口绕过分级和版本检查。
 - `override_ops_rule(input, asOf, options)` 依据同一组试算参数核验后放行。`revoke_ops_override(input)` 按放行编号和版本撤销。以上写操作均以本机用户身份执行。简化表 IPC 失败时返回 `{ code, message }`，保留上次可读结果，恢复后再允许提交。
 - 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
+
+## 选品报告与评审（schema 24，#68）
+
+[schema 24](../src-tauri/amazon-ops/src/reports/schema.sql) 在一个迁移事务里新增五张表，不为已有任务补生成报告。写入时在事务内校验关联并记审计。备份与恢复从版本 24 开始检查这五张表的十处逻辑关联。生成条件、门禁依据、评审和定款规则见[选品报告](selection-report.md)。
+
+| 表                     | 内容                                                                                                                                                |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ops_reports`          | 报告版本，同一候选从 1 起编号。`content` 是生成时的完整快照，`round` 是段落草稿所属的轮次。触发器禁止修改、删除和替换。关联候选、成本试算和情景计算 |
+| `ops_report_reviews`   | 每个评审人在一版报告上的 1–5 分和意见。评审人是自填的名字，不代表已核实的身份。关联报告                                                             |
+| `ops_report_decisions` | `keep` 留、`drop` 砍、`undecided` 待定及理由。改结论时旧行标记删除并另存一行，每个候选最多一条有效结论。关联候选和报告                              |
+| `ops_vetting_items`    | 「留」同时生成的排雷清单，代码为 `trialListing`、`samples`、`negotiate`、`recalculate`、`ipCheck`。关联结论                                         |
+| `ops_finalizations`    | 定款交接：对标竞品及入选理由、当时引用的首批备货方案。每个候选最多一条。关联候选、报告和方案的计算记录                                              |
+
+### 写入与计算
+
+- 进入待评审时生成的报告与状态推进在同一事务，操作人记为 `platform`。费率重算后的新版与重算在同一事务。任何一份存不下就整体回滚。
+- `content_hash` 是内容去掉记录编号、证据编号、时间和操作人之后的 SHA-256，参数引用保留编号和版本。与最新版相同时不新增行。读取最新版时按当前数据重新排版一次，摘要不同就标为过期（`stale`）。
+- 成本表引用 `cost.estimate` 计算记录。人另填目标日销时记为 `selection.reportCost`，不当作该产品最新的试算。三档销售情景记为 `selection.scenarios`。输入、明细和结果都相同的记录直接引用，不重复保存。
+- 综合评分记为 `selection.score`，`input.reportId` 指向所属版本。重新评分另存一条，读取最新一条。G1–G7 的状态和原因随报告保存，G8 在读取时按最新评分得出。
+- 给出结论或定款后，任务状态在同一事务里推进。定款提交在写事务里重查全部条件，通过后才写入。
+- **首批备货方案（#61）还没有接入**，[读取方案的函数](../src-tauri/amazon-ops/src/reports/handoff.rs)固定返回空，因此所有定款都会被拒绝。
+
+### 报告接口
+
+| 命令                      | 用途                                                             | 专用错误码                                    |
+| ------------------------- | ---------------------------------------------------------------- | --------------------------------------------- |
+| `get_ops_report_overview` | 任务下各候选的报告版本、平均分、总分和当前结论                   |                                               |
+| `get_ops_report`          | 一版报告的内容、门禁、评分、评审、结论、清单和定款阻止项         |                                               |
+| `compare_ops_reports`     | 同一候选两版之间有变化的数字、门禁和文字，以及数字引用的参数版本 |                                               |
+| `generate_ops_report`     | 手动生成一版，返回编号和是否新增                                 | `OPS_REPORT_GENERATE_FAILED`                  |
+| `score_ops_report`        | 提交六个维度的得分                                               | `OPS_INVALID_SCORE`                           |
+| `review_ops_report`       | 新增或修改一个评审人的评分                                       | `OPS_INVALID_REVIEW_INPUT`                    |
+| `conclude_ops_report`     | 给出留、砍或待定                                                 | `OPS_DECISION_REJECTED`、`OPS_OWNER_REQUIRED` |
+| `update_ops_vetting_item` | 更新一条排雷清单                                                 | `OPS_VETTING_REJECTED`                        |
+| `finalize_ops_candidate`  | 定款                                                             | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
+
+失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定或版本号不一致为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
 
 ## 备份与回退
 

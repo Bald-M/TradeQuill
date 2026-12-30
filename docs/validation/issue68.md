@@ -34,9 +34,23 @@
 | 出处     | 成本、情景、评分和门禁的弹窗，关闭后焦点回到原数字                                                                                     |
 | 键盘     | Tab 和 Enter 打开弹窗，焦点留在弹窗内，Escape 关闭。方向键切换单选项。确认「砍」和「定款」时默认焦点在「取消」，关闭后焦点回到提交按钮 |
 
+## 2026-12-31 Rust 检查
+
+macOS Apple Silicon，分支上还没有合入 [#168](https://github.com/Bald-M/TradeQuill/issues/168) 和 [#170](https://github.com/Bald-M/TradeQuill/issues/170)。
+
+- `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 通过。
+- `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` 通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked` 通过 616 项，没有失败。3 项按原有设置忽略，需要真实的 Agent 客户端、模型或系统钥匙串。
+- 报告流程的 21 项测试从 Agent 写完段落走到定款，覆盖三处生成时机、数字与计算记录逐项一致、门禁、评分、评审、结论、清单和每个定款阻止项。
+- schema 24 的 3 项测试覆盖建表中途失败整体回滚、重复启动保留数据、恢复 schema 21 的升级前备份、关联登记，以及已保存的报告不能修改或替换。
+- 在临时副本里逐个打开 44 处人为错误，例如跳过负责人核对、忽略资金上限、缺数据写成 0，确认都有测试失败。首轮有 5 处没有被发现，补上测试后全部发现。
+- 检查中修正两处问题：情景的基准利润点开后会混入压力情景的算式；其他产品在评审中途被排除时，任务会停在待评审。
+
+两个渠道的合成候选，每版报告的快照约 330 KB，主要是各渠道淡旺季的计算明细。
+
 ## 待协调者实测
 
-- [ ] Rust 格式、Clippy 和测试的最终结果，包括 schema 24 迁移、备份与恢复。
+- [ ] 与 #168、#170 合并后重跑 Rust 格式、Clippy 和测试，并核对 schema 编号和表数量。
 - [ ] macOS 桌面应用：Agent 写完六部分并进入待评审后自动生成报告，再评分、评审、选「留」和更新清单，重启后内容仍在。
 - [ ] Windows 桌面应用执行同一流程。
 - [ ] 在物流费率库确认新费率并「一键重算」后生成新版本，旧版数字不变，两版对比列出费率的生效日期。
