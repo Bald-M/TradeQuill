@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ledger::{Ledger, Purpose, Reported};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -188,6 +189,7 @@ impl SecretStore for KeyringStore {
 
 pub mod chat;
 pub mod generation;
+pub mod ledger;
 
 /// Connection tests and answer generation share one cancellable request slot.
 #[derive(Default)]
@@ -334,14 +336,20 @@ pub struct TestPlan {
     endpoint: String,
     model: String,
     key: String,
+    /// Every request is recorded here and checked against the monthly cap before it is sent.
+    ledger: Ledger,
 }
 
 pub fn plan_test(data_dir: &Path, store: &dyn SecretStore) -> Result<TestPlan, String> {
     let settings = load_settings(data_dir)?;
-    plan_request(settings, store)
+    plan_request(settings, store, Ledger::new(data_dir, Purpose::Test))
 }
 
-fn plan_request(settings: AiSettings, store: &dyn SecretStore) -> Result<TestPlan, String> {
+fn plan_request(
+    settings: AiSettings,
+    store: &dyn SecretStore,
+    ledger: Ledger,
+) -> Result<TestPlan, String> {
     if !settings.enabled {
         return Err("AI 服务未启用，未发送任何请求。".into());
     }
@@ -353,6 +361,7 @@ fn plan_request(settings: AiSettings, store: &dyn SecretStore) -> Result<TestPla
         endpoint: settings.provider.endpoint().into(),
         model: settings.model,
         key,
+        ledger,
     })
 }
 
@@ -435,20 +444,37 @@ fn request_body(plan: &TestPlan) -> serde_json::Value {
     }
 }
 
+/// Billed input and output tokens of a `usage` object. Anthropic counts cached input
+/// separately; the OpenAI-style total already includes it.
+fn usage_tokens(provider: Provider, usage: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+    let count = |name: &str| usage[name].as_u64();
+    match provider {
+        Provider::Anthropic => {
+            let cached = |name| count(name).unwrap_or(0);
+            let input = count("input_tokens").map(|input| {
+                input
+                    .saturating_add(cached("cache_creation_input_tokens"))
+                    .saturating_add(cached("cache_read_input_tokens"))
+            });
+            (input, count("output_tokens"))
+        }
+        Provider::Openai | Provider::Deepseek => {
+            (count("prompt_tokens"), count("completion_tokens"))
+        }
+    }
+}
+
 fn parse_success(plan: &TestPlan, body: &str, latency_ms: u64) -> Result<ConnectionReport, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "服务返回的内容不是有效的模型响应。")?;
-    let (input, output, reply) = match plan.provider {
-        Provider::Anthropic => ("/usage/input_tokens", "/usage/output_tokens", "content"),
-        Provider::Openai | Provider::Deepseek => (
-            "/usage/prompt_tokens",
-            "/usage/completion_tokens",
-            "choices",
-        ),
+    let reply = match plan.provider {
+        Provider::Anthropic => "content",
+        Provider::Openai | Provider::Deepseek => "choices",
     };
     if !value.get(reply).is_some_and(|c| c.is_array()) {
         return Err("服务返回的内容不是有效的模型响应。".into());
     }
+    let (input_tokens, output_tokens) = usage_tokens(plan.provider, &value["usage"]);
     Ok(ConnectionReport {
         provider: plan.provider,
         endpoint: plan.endpoint.clone(),
@@ -458,8 +484,8 @@ fn parse_success(plan: &TestPlan, body: &str, latency_ms: u64) -> Result<Connect
             .and_then(|m| m.as_str())
             .map(str::to_string),
         latency_ms,
-        input_tokens: value.pointer(input).and_then(|v| v.as_u64()),
-        output_tokens: value.pointer(output).and_then(|v| v.as_u64()),
+        input_tokens,
+        output_tokens,
     })
 }
 
@@ -492,10 +518,20 @@ async fn fetch(
     limit: usize,
 ) -> Result<(String, u64), String> {
     let started = Instant::now();
-    let mut response = request
+    let response = request
         .send()
         .await
         .map_err(|error| classify_transport(&error))?;
+    read(response, started, key, limit).await
+}
+
+/// Reads at most `limit` bytes of a successful response to a request sent at `started`.
+async fn read(
+    mut response: reqwest::Response,
+    started: Instant,
+    key: &str,
+    limit: usize,
+) -> Result<(String, u64), String> {
     let status = response.status();
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -519,7 +555,8 @@ async fn fetch(
     Ok((body, latency_ms))
 }
 
-/// Posts a JSON body to the vendor's chat endpoint with the planned key.
+/// Posts a JSON body to the vendor's chat endpoint with the planned key. The highest
+/// possible cost is reserved first, so a request over the monthly cap is never sent.
 async fn send_body(
     plan: &TestPlan,
     body: serde_json::Value,
@@ -537,7 +574,40 @@ async fn send_body(
     .header("content-type", "application/json")
     .timeout(timeout)
     .body(body.to_string());
-    fetch(request, &plan.key, MAX_RESPONSE_BYTES).await
+    let reservation = plan
+        .ledger
+        .reserve(plan.provider, &plan.model, &body)
+        .await
+        .map_err(|error| error.message)?;
+    let started = Instant::now();
+    let result = match request.send().await {
+        Ok(response) => read(response, started, &plan.key, MAX_RESPONSE_BYTES).await,
+        Err(error) => {
+            let message = classify_transport(&error);
+            if error.is_connect() {
+                // Never connected, so nothing was sent or billed.
+                reservation.release().await;
+                return Err(message);
+            }
+            Err(message)
+        }
+    };
+    let reported = match &result {
+        Ok((body, latency_ms)) => parse_success(plan, body, *latency_ms).ok(),
+        Err(_) => None,
+    };
+    reservation
+        .settle(reported.map_or_else(Reported::default, |report| {
+            Reported {
+                model: report
+                    .reported_model
+                    .map(|model| redact(&model, Some(&plan.key))),
+                input: report.input_tokens,
+                output: report.output_tokens,
+            }
+        }))
+        .await;
+    result
 }
 
 async fn send(plan: &TestPlan) -> Result<ConnectionReport, String> {

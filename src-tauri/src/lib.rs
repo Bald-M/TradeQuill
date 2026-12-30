@@ -773,7 +773,14 @@ async fn list_chat_messages(
     app: tauri::AppHandle,
     session_id: i64,
 ) -> Result<Vec<ai::chat::Message>, String> {
-    chat_task(&app, move |db| ai::chat::messages(db, session_id)).await
+    let dir = app_data_dir(&app)?;
+    chat_task(&app, move |db| {
+        let mut messages = ai::chat::messages(db, session_id)?;
+        // 账本读不出来时，对话仍可查看，只是费用未知。
+        let _ = ai::ledger::attach_costs(&dir, &mut messages);
+        Ok(messages)
+    })
+    .await
 }
 
 /// Sends `content` (or, without it, regenerates the last reply) with `choice`, streaming
@@ -817,7 +824,11 @@ async fn chat_reply(
         },
     )
     .await?;
-    chat_task(&app, move |db| ai::chat::save_outcome(db, target, outcome)).await
+    let dir = app_data_dir(&app)?;
+    chat_task(&app, move |db| {
+        ai::chat::save_reply(&dir, db, target, outcome)
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -1458,6 +1469,39 @@ async fn test_agent_connection(
     agents::probe::run(port, token).await
 }
 
+async fn model_ledger(
+    app: tauri::AppHandle,
+    operation: impl FnOnce(&std::path::Path) -> Result<ai::ledger::ModelUsage, ai::ledger::Error>
+        + Send
+        + 'static,
+) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    let dir = app_data_dir(&app).map_err(|_| ai::ledger::Error::unavailable())?;
+    tauri::async_runtime::spawn_blocking(move || operation(&dir))
+        .await
+        .map_err(|_| ai::ledger::Error::unavailable())?
+}
+
+#[tauri::command]
+async fn model_usage(app: tauri::AppHandle) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    model_ledger(app, ai::ledger::usage).await
+}
+
+#[tauri::command]
+async fn save_model_policy(
+    app: tauri::AppHandle,
+    input: ai::ledger::Policy,
+) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    model_ledger(app, |dir| ai::ledger::save_policy(dir, input)).await
+}
+
+#[tauri::command]
+async fn save_model_price(
+    app: tauri::AppHandle,
+    input: ai::ledger::PriceInput,
+) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    model_ledger(app, |dir| ai::ledger::save_price(dir, input)).await
+}
+
 #[tauri::command]
 async fn source_usage(
     app: tauri::AppHandle,
@@ -1659,6 +1703,9 @@ pub fn run() {
             reset_agent_token,
             test_agent_connection,
             source_status,
+            model_usage,
+            save_model_policy,
+            save_model_price,
             source_usage,
             save_source_policy,
             set_source_credential,

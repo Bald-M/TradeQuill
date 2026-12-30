@@ -17,8 +17,8 @@ const MAX_MESSAGE: usize = 20_000;
 const MAX_HISTORY: usize = 60_000;
 /// A reply longer than this stops reading and is kept as truncated.
 const MAX_REPLY_BYTES: usize = 512 * 1024;
-/// Anthropic requires an explicit output limit; the other vendors use their defaults.
-const ANTHROPIC_MAX_TOKENS: u32 = 8192;
+/// Sent with every request, so its highest possible cost is known beforehand.
+const MAX_OUTPUT_TOKENS: u32 = 8192;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reasoning models can stay silent for a while before the first visible text.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -124,6 +124,10 @@ pub struct Message {
     pub reported_model: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// Estimated cost in US dollars from this device's ledger: null when no price had been
+    /// entered, absent when the ledger has no entry or the vendor returned no usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<Option<String>>,
     pub created_at: String,
 }
 
@@ -187,6 +191,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         reported_model: row.get(7)?,
         input_tokens: row.get(8)?,
         output_tokens: row.get(9)?,
+        cost_usd: None,
         created_at: row.get(10)?,
     })
 }
@@ -524,6 +529,22 @@ pub fn save_outcome(
     })
 }
 
+/// Stores the reply and records in the ledger which request it came from.
+pub fn save_reply(
+    data_dir: &Path,
+    connection: &mut Connection,
+    target: Target,
+    mut outcome: Outcome,
+) -> Result<SendResult, String> {
+    let request = outcome.request.take();
+    let saved = save_outcome(connection, target, outcome)?;
+    if let (Some(request), Some(message)) = (request, &saved.message) {
+        // The reply is stored; without this record only its own cost stays unknown.
+        let _ = ledger::link(data_dir, &request, message);
+    }
+    Ok(saved)
+}
+
 /// Resolves the vendor, model and key before any network use. AI must be enabled and
 /// the chosen vendor's key saved; nothing is sent otherwise.
 pub fn plan(
@@ -540,6 +561,7 @@ pub fn plan(
             model: choice.model,
         },
         store,
+        Ledger::new(data_dir, Purpose::Chat),
     )
 }
 
@@ -551,16 +573,25 @@ fn request_body(plan: &TestPlan, turns: &[Turn]) -> serde_json::Value {
     match plan.provider {
         Provider::Anthropic => serde_json::json!({
             "model": plan.model,
-            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "stream": true,
             "messages": messages,
         }),
-        Provider::Openai | Provider::Deepseek => serde_json::json!({
-            "model": plan.model,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-            "messages": messages,
-        }),
+        Provider::Openai | Provider::Deepseek => {
+            // Newer OpenAI models reject `max_tokens` and take `max_completion_tokens`.
+            let limit = if plan.provider == Provider::Openai {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            serde_json::json!({
+                "model": plan.model,
+                limit: MAX_OUTPUT_TOKENS,
+                "stream": true,
+                "stream_options": { "include_usage": true },
+                "messages": messages,
+            })
+        }
     }
 }
 
@@ -569,6 +600,8 @@ fn request_body(plan: &TestPlan, turns: &[Turn]) -> serde_json::Value {
 pub struct Outcome {
     pub reply: Option<Reply>,
     pub error: Option<String>,
+    /// The ledger entry of the request, if one was sent.
+    pub request: Option<String>,
 }
 
 /// Accumulates one streamed reply from server-sent event lines.
@@ -628,7 +661,7 @@ impl Stream {
             "message_start" => {
                 let message = &value["message"];
                 self.set_model(message["model"].as_str());
-                self.reply.input_tokens = message["usage"]["input_tokens"].as_u64();
+                self.reply.input_tokens = usage_tokens(Provider::Anthropic, &message["usage"]).0;
                 None
             }
             // Thinking blocks are not part of the answer.
@@ -636,12 +669,9 @@ impl Stream {
                 value["delta"]["text"].as_str().map(str::to_string)
             }
             "message_delta" => {
-                if let Some(output) = value["usage"]["output_tokens"].as_u64() {
-                    self.reply.output_tokens = Some(output);
-                }
-                if let Some(input) = value["usage"]["input_tokens"].as_u64() {
-                    self.reply.input_tokens = Some(input);
-                }
+                let (input, output) = usage_tokens(Provider::Anthropic, &value["usage"]);
+                self.reply.input_tokens = input.or(self.reply.input_tokens);
+                self.reply.output_tokens = output.or(self.reply.output_tokens);
                 self.reply.status = match value["delta"]["stop_reason"].as_str() {
                     Some("max_tokens") => Status::Truncated,
                     _ => Status::Complete,
@@ -660,8 +690,8 @@ impl Stream {
         self.set_model(value["model"].as_str());
         let usage = &value["usage"];
         if usage.is_object() {
-            self.reply.input_tokens = usage["prompt_tokens"].as_u64();
-            self.reply.output_tokens = usage["completion_tokens"].as_u64();
+            (self.reply.input_tokens, self.reply.output_tokens) =
+                usage_tokens(self.reply.provider, usage);
         }
         let choice = &value["choices"][0];
         match choice["finish_reason"].as_str() {
@@ -718,6 +748,7 @@ impl Stream {
                     "模型没有返回可显示的内容（可能输出额度用在了推理上，或被服务过滤），可重新生成或换用其他模型。"
                         .into(),
                 ),
+                request: None,
             };
         }
         if error.is_some() && self.reply.status == Status::Complete {
@@ -730,6 +761,7 @@ impl Stream {
         Outcome {
             reply: (!self.reply.text.is_empty()).then_some(self.reply),
             error,
+            request: None,
         }
     }
 }
@@ -737,7 +769,8 @@ impl Stream {
 const STOPPED: &str = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
 
 /// Sends the request and streams the reply, keeping whatever text arrived when the user
-/// stops, the connection drops or a limit is reached.
+/// stops, the connection drops or a limit is reached. The highest possible cost is
+/// reserved first, so a request over the monthly cap is never sent.
 async fn stream(
     plan: &TestPlan,
     turns: &[Turn],
@@ -745,6 +778,7 @@ async fn stream(
     on_text: &mut impl FnMut(&str),
 ) -> Outcome {
     let mut state = Stream::new(plan);
+    let body = request_body(plan, turns);
     let path = match plan.provider {
         Provider::Anthropic => "/v1/messages",
         Provider::Openai | Provider::Deepseek => "/chat/completions",
@@ -760,21 +794,64 @@ async fn stream(
     )
     .header("content-type", "application/json")
     .header("accept", "text/event-stream")
-    .body(request_body(plan, turns).to_string());
+    .body(body.to_string());
 
+    let reserved = plan.ledger.reserve(plan.provider, &plan.model, &body).await;
+    // A stop requested while preparing takes effect here, before anything is sent.
+    if cancelled.try_recv().is_ok() {
+        if let Ok(reservation) = reserved {
+            reservation.release().await;
+        }
+        return state.end(Some(STOPPED.into()));
+    }
+    let reservation = match reserved {
+        Ok(reservation) => reservation,
+        Err(error) => return state.end(Some(error.message)),
+    };
     let sent = tokio::select! {
         biased;
-        _ = &mut *cancelled => return state.end(Some(STOPPED.into())),
-        sent = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => sent,
+        _ = &mut *cancelled => None,
+        sent = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => Some(sent),
     };
-    let mut response = match sent {
-        Err(_) => return state.end(Some("等待服务响应超时，请稍后重试。".into())),
-        Ok(Err(error)) => return state.end(Some(classify_transport(&error))),
-        Ok(Ok(response)) => response,
+    let error = match sent {
+        None => Some(STOPPED.into()),
+        Some(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
+        Some(Ok(Err(error))) if error.is_connect() => {
+            // Never connected, so nothing was sent or billed.
+            reservation.release().await;
+            return state.end(Some(classify_transport(&error)));
+        }
+        Some(Ok(Err(error))) => Some(classify_transport(&error)),
+        Some(Ok(Ok(response))) => receive(&mut state, response, cancelled, on_text).await,
     };
+    let request = reservation.id();
+    reservation
+        .settle(Reported {
+            model: state
+                .reply
+                .reported_model
+                .as_deref()
+                .map(|model| redact(model, Some(&plan.key))),
+            input: state.reply.input_tokens,
+            output: state.reply.output_tokens,
+        })
+        .await;
+    Outcome {
+        request,
+        ..state.end(error)
+    }
+}
+
+/// Reads the reply into `state`. Returns the error that ended it, if one did.
+async fn receive(
+    state: &mut Stream,
+    mut response: reqwest::Response,
+    cancelled: &mut oneshot::Receiver<()>,
+    on_text: &mut impl FnMut(&str),
+) -> Option<String> {
     let status = response.status();
     if status.is_redirection() {
-        return state.end(Some("服务要求重定向，为避免凭据被转发已停止请求。".into()));
+        return Some("服务要求重定向，为避免凭据被转发已停止请求。".into());
     }
     if !status.is_success() {
         let mut body = Vec::new();
@@ -785,33 +862,29 @@ async fn stream(
             body.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&body);
-        return state.end(Some(classify_status(
-            status.as_u16(),
-            &body,
-            Some(&plan.key),
-        )));
+        return Some(classify_status(status.as_u16(), &body, Some(&state.key)));
     }
 
     let mut buffer = Vec::new();
     loop {
         let chunk = tokio::select! {
             biased;
-            _ = &mut *cancelled => return state.end(Some(STOPPED.into())),
+            _ = &mut *cancelled => return Some(STOPPED.into()),
             chunk = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()) => chunk,
         };
         match chunk {
-            Err(_) => return state.end(Some("等待服务响应超时，已收到的内容已保留。".into())),
-            Ok(Err(error)) => return state.end(Some(classify_transport(&error))),
+            Err(_) => return Some("等待服务响应超时，已收到的内容已保留。".into()),
+            Ok(Err(error)) => return Some(classify_transport(&error)),
             Ok(Ok(None)) => {
                 buffer.push(b'\n');
                 state.feed(&mut buffer, on_text);
-                return state.end(None);
+                return None;
             }
             Ok(Ok(Some(chunk))) => {
                 buffer.extend_from_slice(&chunk);
                 state.feed(&mut buffer, on_text);
                 if state.finished {
-                    return state.end(None);
+                    return None;
                 }
             }
         }

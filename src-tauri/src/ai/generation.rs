@@ -96,7 +96,7 @@ pub fn plan(
     if &settings != expected {
         return Err("模型设置已变化，请重新查看处理方后再生成。".into());
     }
-    plan_request(settings, store)
+    plan_request(settings, store, Ledger::new(dir, Purpose::Generation))
 }
 
 fn request(plan: &TestPlan, context: &GenerationContext) -> serde_json::Value {
