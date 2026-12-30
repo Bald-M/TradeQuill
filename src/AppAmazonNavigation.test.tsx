@@ -118,6 +118,22 @@ it("keeps the rate library unavailable until the desktop workspace connects", as
   expect(screen.queryByRole("button", { name: "录入报价" })).toBeNull();
 });
 
+it("opens the first-batch plan instead of a placeholder and waits for the desktop workspace", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "补货计划" }));
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
+    "补货计划",
+  );
+  expect(screen.queryByText("补货计划尚未实现")).not.toBeInTheDocument();
+  // 页面只有首批方案，动态补货不能写成可用。
+  expect(screen.getByText(/首批分批发货方案/)).toHaveTextContent(
+    "动态补货尚未实现",
+  );
+  expect(screen.getByText(/需要桌面环境/)).toBeVisible();
+  expect(screen.queryByRole("region", { name: "首批备货方案" })).toBeNull();
+});
+
 it.each(
   amazonPages.filter(
     ({ id }) =>
@@ -125,7 +141,8 @@ it.each(
       id !== "ops-board" &&
       id !== "ops-shortlist" &&
       id !== "ops-agents" &&
-      id !== "ops-rates",
+      id !== "ops-rates" &&
+      id !== "ops-replenishment",
   ),
 )("marks $label as not implemented", async ({ label }) => {
   const user = userEvent.setup();

@@ -229,7 +229,7 @@ function MetricSource({ metric }: { metric: Metric }) {
   );
 }
 
-function SourceDetail({
+export function SourceDetail({
   evidenceId = null,
   calculationId = null,
 }: {
@@ -309,7 +309,7 @@ function SourceDetail({
   ) : null;
 }
 
-function paramText(param: LineView["params"][number]) {
+export function paramText(param: LineView["params"][number]) {
   return `${param.table}/${param.key} 第 ${param.version} 版（${param.effectiveFrom} 起${param.effectiveTo ? `，至 ${param.effectiveTo} 前` : ""}）`;
 }
 
@@ -330,7 +330,7 @@ function RuleDetail({ cell }: { cell: RuleCell }) {
   );
 }
 
-function Breakdown({ lines }: { lines: LineView[] }) {
+export function Breakdown({ lines }: { lines: LineView[] }) {
   const versions = [
     ...new Map(
       lines
