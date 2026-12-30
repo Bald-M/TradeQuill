@@ -30,10 +30,20 @@ fn storage_task<T: Send + 'static>(
     })
 }
 
+/// 启动、恢复备份和加载数据库后，界面都从这里读取工作区，写入中断的运营事件随之继续处理。
+/// 处理失败不影响打开：事件仍为 pending，由「流程任务」页显示并可手动继续。
+fn open_workspace(data_dir: std::path::PathBuf) -> Result<storage::WorkspaceStatus, String> {
+    let status = storage::initialize(data_dir.clone())?;
+    if let Ok(mut conn) = storage::open(data_dir) {
+        let _ = amazon_ops::workflow::recover(&mut conn);
+    }
+    Ok(status)
+}
+
 #[tauri::command]
 async fn workspace_status(app: tauri::AppHandle) -> Result<storage::WorkspaceStatus, String> {
     let data_dir = app_data_dir(&app)?;
-    storage_task(move || storage::initialize(data_dir))
+    storage_task(move || open_workspace(data_dir))
         .await
         .map_err(|error| format!("本地存储任务失败：{error}"))?
 }
@@ -1696,6 +1706,11 @@ pub fn run() {
             amazon_ops_commands::override_ops_rule,
             amazon_ops_commands::revoke_ops_override,
             amazon_ops_commands::decide_ops_p2,
+            amazon_ops_commands::list_ops_flows,
+            amazon_ops_commands::complete_ops_flow_task,
+            amazon_ops_commands::fail_ops_flow_task,
+            amazon_ops_commands::resume_ops_events,
+            amazon_ops_commands::replay_ops_event_sample,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TradeQuill");
