@@ -78,14 +78,38 @@ async function enter(title, values) {
   }
   return form;
 }
-/** 提示就在这个字段下面，字段标为出错并得到焦点。 */
+/** 提示就在这个字段下面，字段标为出错。焦点另外用 errorFocus 核对。 */
 const blames = (control, message) =>
   control.getAttribute("aria-invalid") === "true" &&
-  focused(control) &&
   control
     .getAttribute("aria-describedby")
     .split(" ")
     .some((id) => document.getElementById(id)?.innerText.includes(message));
+
+/**
+ * 平台拒绝保存后，焦点应当移到出错的位置。移动焦点的帧回调可能早于错误显示，只看一次
+ * 说明不了问题：同一份表单连续提交，数出焦点移到的次数，以及回调执行时还没有错误的次数。
+ */
+async function errorFocus(name, form, submit) {
+  const rounds = 12;
+  const wrong = () => find('[aria-invalid="true"], [role="alert"]', form)[0];
+  const schedule = window.requestAnimationFrame;
+  let [moved, early] = [0, 0];
+  window.requestAnimationFrame = (callback) =>
+    schedule((time) => {
+      if (!wrong()) early++;
+      callback(time);
+    });
+  for (let round = 0; round < rounds; round++) {
+    await click(submit, name + "-submit", form);
+    await wait(wrong, name + "-rejected");
+    for (let tries = 0; tries < 10 && !focused(wrong()); tries++)
+      await pause(100);
+    if (focused(wrong())) moved++;
+  }
+  window.requestAnimationFrame = schedule;
+  await mark(`focus-${name}-${moved}-of-${rounds}-early-${early}`);
+}
 
 const dayButton = (date) =>
   dialog()?.querySelector(`button[data-date="${date}"]`);
@@ -190,6 +214,7 @@ async function owners() {
     name.value === STORE && (await count("ops_stores")) === 2,
     "duplicate-store-name-blamed",
   );
+  await errorFocus("store", form, "添加店铺");
   await views("owners");
   await section("商品", "owners-leave");
   await leave("放弃并离开", "owners-discard");
@@ -273,12 +298,12 @@ async function duplicates() {
   const rows = alert.previousElementSibling;
   await check(
     clean(alert.textContent) === "该款式已有相同规格的子款。" &&
-      focused(alert) &&
       rows.querySelector("legend").textContent === "规格" &&
       field("内容", rows).value === "红",
     "duplicate-spec-blamed",
   );
   await snap("duplicate-spec");
+  await errorFocus("spec", form, "保存子款");
   await click("返回款式", "variant-back", form);
   await leave("放弃并离开", "variant-discard");
 
@@ -311,7 +336,12 @@ async function bindings() {
   await click(`为 ${RED} 关联店铺 SKU`, "bind-blank");
   const form = await wait(() => region("关联店铺 SKU"), "bind-form");
   await click("保存关联", "bind-blank-save", form);
-  await wait(() => blames(field("店铺", form), "请选择店铺。"), "bind-missing");
+  await wait(
+    () =>
+      blames(field("店铺", form), "请选择店铺。") &&
+      focused(field("店铺", form)),
+    "bind-missing",
+  );
   await enter("关联店铺 SKU", { 店铺: STORE, SKU, 来源: SOURCE });
   await click("选择生效日期", "calendar-shot");
   await wait(() => dayButton(TODAY), "calendar-shown");
@@ -542,6 +572,7 @@ async function conflict() {
     "same-store-duplicate-rejected",
   );
   await views("conflict", () => region("关联店铺 SKU"));
+  await errorFocus("conflict", form, "保存关联");
   await click("查看现有映射", "conflict-open");
   await leave("继续编辑", "conflict-stay");
   await check(form.isConnected && kept(), "conflict-stay-keeps-input");
@@ -698,7 +729,6 @@ async function saveFailures() {
   const alert = await wait(() => find('[role="alert"]', form)[0], "save-error");
   await check(
     clean(alert.textContent) === BROKEN &&
-      focused(alert) &&
       field("SKU", form).value === other &&
       clean(field("店铺", form).textContent) === SECOND &&
       field("来源", form).value === SOURCE &&
@@ -706,6 +736,7 @@ async function saveFailures() {
     "failed-save-keeps-input",
   );
   await snap("save-failed", false);
+  await errorFocus("storage", form, "保存关联");
   await mark("savesok-ops_store_skus");
 
   // 保存进行中再点一次、再按一次回车，都不会重复写入。
