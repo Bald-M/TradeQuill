@@ -1,4 +1,359 @@
-//! 内置 Agent：让对话调用平台工具。目前只有协议层，尚未接入对话。
+//! 内置 Agent：对话附带任务资料时，模型经平台工具取数后作答。
+//! 循环只管轮次、上限和记录；能调用什么、能看哪些资料由工具宿主决定。
 
 mod protocol;
 mod provenance;
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use amazon_ops::tools::ToolError;
+use chrono::{SecondsFormat, Utc};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use tokio::sync::oneshot;
+
+use super::{
+    chat::{self, Interrupt, Reply, Status, Turn},
+    ledger, TestPlan,
+};
+use protocol::{Item, Parser, Stop, ToolCall, ToolResult, ToolSpec};
+use provenance::{Citation, Fact};
+
+// 单次回复的安全边界。
+/// 向模型请求的次数，最后一轮只作答、不调用工具。
+const MAX_ROUNDS: u32 = 8;
+/// 每轮执行的调用数，超出的逐个返回错误。
+const MAX_CALLS: usize = 8;
+const MAX_RESULT_BYTES: usize = 32 * 1024;
+/// 交给模型的全部结果合计。
+const MAX_TOTAL_BYTES: usize = 256 * 1024;
+const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// 同一工具连续几轮以同一原因失败就停止。
+const MAX_SAME_FAILURES: u32 = 3;
+/// 模型可能给出不存在的工具名，只留可以显示和保存的长度。
+const MAX_NAME: usize = 64;
+
+const CLOSING: &str = "工具调用已到上限，请根据已有结果作答；还缺数据就直接说明缺什么。";
+const LIMIT: &str = "已达到单次回复的工具调用上限，回复可能不完整。可以缩小问题后再问。";
+const REFUSED: &str = "模型拒绝了这次请求。";
+
+/// 给循环提供工具的一方，负责资料范围、权限和审计。
+pub(crate) trait ToolHost {
+    fn system(&self) -> &str;
+    fn tools(&self) -> &[ToolSpec];
+    /// 名称和参数由模型给出，未经检查。
+    async fn call(&self, name: &str, arguments: Map<String, Value>) -> Result<Value, ToolError>;
+}
+
+/// 生成过程中推给界面的事件。
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Event {
+    /// 依次拼接就是保存的正文。
+    Text { text: String },
+    /// 每次调用先是 running，再是一次 done 或 failed。
+    Tool {
+        name: String,
+        state: ToolState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// 一次工具调用的记录，按执行顺序排列。参数和结果不在这里，另有审计。
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct ToolRun {
+    pub tool: String,
+    /// 成功时为空。
+    pub error_code: Option<&'static str>,
+    pub called_at: String,
+    pub duration_ms: u64,
+}
+
+/// 一次回复的全部结果，供保存。
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct Answer {
+    /// 正文、状态、模型和合计用量。没有收到正文，或模型拒绝时为空。
+    pub reply: Option<Reply>,
+    /// 没有正常答完的原因，可以直接显示。
+    pub error: Option<String>,
+    /// 已发出的请求在账本里的编号，这条回复的费用按它们合计。
+    pub requests: Vec<String>,
+    pub tools: Vec<ToolRun>,
+    /// 平台工具给出的数字。
+    pub facts: Vec<Fact>,
+}
+
+impl Answer {
+    /// 核对正文里的数字。`earlier` 是同一会话之前回复的核对结果，`turns` 是这次发送的对话。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn citations(&self, earlier: Vec<Citation>, turns: &[Turn]) -> Vec<Citation> {
+        let Some(reply) = &self.reply else {
+            return Vec::new();
+        };
+        let mut facts = self.facts.clone();
+        facts.extend(earlier.iter().filter_map(Citation::fact));
+        let entered = turns.iter().filter(|turn| turn.role == "user");
+        let entered: Vec<_> = entered.map(|turn| turn.content.as_str()).collect();
+        provenance::cite(&reply.text, &facts, &entered.join("\n"))
+    }
+}
+
+/// 附带资料的一次回复。模型要求工具时执行并交回结果，直到作答或到达上限。
+/// 停止、出错和到达上限时保留已收到的正文。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn reply(
+    plan: &TestPlan,
+    turns: &[Turn],
+    host: &impl ToolHost,
+    cancelled: &mut oneshot::Receiver<()>,
+    on_event: &mut impl FnMut(Event),
+) -> Answer {
+    let interrupt = Interrupt {
+        cancelled,
+        deadline: Some(tokio::time::Instant::now() + TIME_LIMIT),
+    };
+    converse(plan, turns, host, interrupt, on_event).await
+}
+
+async fn converse(
+    plan: &TestPlan,
+    turns: &[Turn],
+    host: &impl ToolHost,
+    mut interrupt: Interrupt<'_>,
+    on_event: &mut impl FnMut(Event),
+) -> Answer {
+    let history = |turn: &Turn| match turn.role {
+        "assistant" => Item::Assistant {
+            text: turn.content.clone(),
+            raw: Value::Null,
+        },
+        _ => Item::User(turn.content.clone()),
+    };
+    let mut items: Vec<Item> = turns.iter().map(history).collect();
+    let mut reply = Reply {
+        provider: plan.provider,
+        model: plan.model.clone(),
+        text: String::new(),
+        status: Status::Interrupted,
+        reported_model: None,
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+    };
+    let mut requests = Vec::new();
+    let mut calls = Calls::default();
+    let mut round = 0;
+    let (status, error) = loop {
+        round += 1;
+        let closing = round == MAX_ROUNDS || calls.full;
+        if closing {
+            items.push(Item::User(CLOSING.into()));
+        }
+        let body = protocol::body(plan, host.system(), host.tools(), &items, !closing);
+        let mut parser = Parser::new(plan);
+        // 每轮的正文各成一段。
+        let mut separate = !reply.text.trim().is_empty();
+        let mut show = |part: &str| {
+            let gap = if std::mem::take(&mut separate) {
+                "\n\n"
+            } else {
+                ""
+            };
+            let text = format!("{gap}{part}");
+            reply.text.push_str(&text);
+            on_event(Event::Text { text });
+        };
+        let path = protocol::path(plan.provider);
+        let (request, error) =
+            chat::send(plan, path, &body, &mut parser, &mut interrupt, &mut show).await;
+        let error = error.map(|error| match error.strip_suffix(ledger::NOTHING_SENT) {
+            Some(reason) if round > 1 => format!("{reason}已停在这里，后续请求没有发送。"),
+            _ => error,
+        });
+        let received = parser.end(error);
+        if let Some(request) = request {
+            requests.push(request);
+            // 任一次没有返回用量，合计就不完整，记为未知。
+            let add = |sum: Option<u64>, count: Option<u64>| Some(sum?.saturating_add(count?));
+            reply.input_tokens = add(reply.input_tokens, received.input_tokens);
+            reply.output_tokens = add(reply.output_tokens, received.output_tokens);
+        }
+        reply.reported_model = received.model.or(reply.reported_model.take());
+        match received.stop {
+            Err(error) => break (Status::Interrupted, Some(error)),
+            Ok(Stop::Refused) => {
+                reply.text.clear();
+                break (Status::Interrupted, Some(REFUSED.into()));
+            }
+            Ok(Stop::Truncated) if reply.text.trim().is_empty() => {
+                break (Status::Truncated, Some(chat::EMPTY.into()))
+            }
+            Ok(Stop::Truncated) => break (Status::Truncated, None),
+            Ok(Stop::Done) if received.text.trim().is_empty() => {
+                break (Status::Interrupted, Some(chat::EMPTY.into()))
+            }
+            Ok(Stop::Done) => break (Status::Complete, None),
+            Ok(Stop::Tools) if closing => break (Status::Truncated, Some(LIMIT.into())),
+            Ok(Stop::Tools) => {}
+        }
+        items.push(Item::Assistant {
+            text: received.text,
+            raw: received.raw,
+        });
+        match calls
+            .execute(received.calls, round, host, &mut interrupt, on_event)
+            .await
+        {
+            Ok(results) => items.push(Item::Results(results)),
+            Err(reason) => break (Status::Interrupted, Some(reason)),
+        }
+    };
+    reply.status = status;
+    Answer {
+        reply: (!reply.text.trim().is_empty()).then_some(reply),
+        error,
+        requests,
+        tools: calls.runs,
+        facts: calls.facts,
+    }
+}
+
+/// 一次回复里的工具调用：记录、取到的数字和累计的上限。
+#[derive(Default)]
+struct Calls {
+    runs: Vec<ToolRun>,
+    facts: Vec<Fact>,
+    /// 已交给模型的结果大小。
+    bytes: usize,
+    /// 合计已到上限，下一轮只作答。
+    full: bool,
+    /// 各工具最近连续失败的错误码、轮数，以及最后一次在第几轮。
+    failures: BTreeMap<String, (&'static str, u32, u32)>,
+}
+
+impl Calls {
+    /// 按顺序执行一轮调用，每个调用都有一条结果。返回错误表示整个回复要停在这里。
+    async fn execute(
+        &mut self,
+        calls: Vec<ToolCall>,
+        round: u32,
+        host: &impl ToolHost,
+        interrupt: &mut Interrupt<'_>,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<Vec<ToolResult>, String> {
+        let mut results = Vec::new();
+        if let Some(reason) = interrupt.check() {
+            return Err(reason.into());
+        }
+        for (index, call) in calls.into_iter().enumerate() {
+            let name: String = call.name.chars().take(MAX_NAME).collect();
+            let event = |state, code| Event::Tool {
+                name: name.clone(),
+                state,
+                code,
+            };
+            on_event(event(ToolState::Running, None));
+            let called_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            let started = Instant::now();
+            let outcome = match call.arguments {
+                _ if index >= MAX_CALLS => Err(ToolError::new(
+                    "too_many_calls",
+                    "一轮最多执行 8 个工具调用，这个没有执行，请在下一轮重新调用。",
+                )),
+                Err(message) => Err(ToolError::new("invalid_arguments", message)),
+                // 中途停止也等它执行完，写操作和审计才完整。
+                Ok(arguments) => host.call(&call.name, arguments).await,
+            };
+            let stopped = interrupt.check();
+            let outcome = outcome.and_then(|data| self.admit(data));
+            let code = outcome.as_ref().err().map(|error| error.code);
+            let state = match code {
+                None => ToolState::Done,
+                Some(_) => ToolState::Failed,
+            };
+            on_event(event(state, code));
+            self.runs.push(ToolRun {
+                tool: name.clone(),
+                error_code: code,
+                called_at,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+            if let Some(reason) = stopped {
+                return Err(reason.into());
+            }
+            let content = match outcome {
+                Ok(content) => {
+                    self.failures.remove(&name);
+                    self.facts
+                        .extend(provenance::collect(&call.name, &content["data"]));
+                    content
+                }
+                Err(error) => {
+                    if self.repeated(name, error.code, round) {
+                        return Err(format!(
+                            "平台工具连续 {MAX_SAME_FAILURES} 次因同一原因失败，已停止。最后一次的说明：{}",
+                            error.message
+                        ));
+                    }
+                    json!({ "ok": false, "error": error })
+                }
+            };
+            results.push(ToolResult {
+                call_id: call.id,
+                is_error: code.is_some(),
+                content: content.to_string(),
+            });
+        }
+        Ok(results)
+    }
+
+    /// 把结果写成交给模型的内容。太大时换成错误，不截断：半截 JSON 会让模型读错。
+    fn admit(&mut self, data: Value) -> Result<Value, ToolError> {
+        let content = json!({ "ok": true, "data": data });
+        let size = content.to_string().len();
+        if size > MAX_RESULT_BYTES {
+            return Err(ToolError::new(
+                "result_too_large",
+                "结果超过 32 KiB，请用 page、pageSize 分页，或缩小范围后重新调用。",
+            ));
+        }
+        if self.bytes + size > MAX_TOTAL_BYTES {
+            self.full = true;
+            return Err(ToolError::new(
+                "result_too_large",
+                "本次回复读取的结果合计已到 256 KiB 上限，不能再读取。",
+            ));
+        }
+        self.bytes += size;
+        Ok(content)
+    }
+
+    /// 记下一次失败，返回是否已连续多轮因同一原因失败。同一轮里并行的失败只算一次：
+    /// 模型还没有看到错误，不是在重试。
+    fn repeated(&mut self, tool: String, code: &'static str, round: u32) -> bool {
+        let last = self.failures.entry(tool).or_insert((code, 0, 0));
+        if last.0 != code {
+            *last = (code, 0, 0);
+        }
+        if last.2 != round {
+            *last = (code, last.1 + 1, round);
+        }
+        last.1 >= MAX_SAME_FAILURES
+    }
+}
+
+#[cfg(test)]
+mod tests;

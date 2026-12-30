@@ -17,6 +17,7 @@ use tauri::async_runtime::spawn_blocking;
 
 /// 金额以微美元记账，即 6 位小数的美元。
 const USD_PLACES: u32 = 6;
+pub(super) const NOTHING_SENT: &str = "未发送任何请求。";
 
 /// 返回给界面的稳定错误码和说明。
 #[derive(Debug, Serialize)]
@@ -133,7 +134,7 @@ impl Ledger {
         }
     }
 
-    /// 发送前调用。返回错误时不得发送请求。
+    /// 发送前调用。返回错误时不得发送请求，说明以 `NOTHING_SENT` 结尾。
     pub(super) async fn reserve(
         &self,
         provider: Provider,
@@ -158,7 +159,7 @@ impl Ledger {
             .await
             .unwrap_or_else(|_| Err(Error::unavailable()))
             .map_err(|error| Error {
-                message: format!("{}未发送任何请求。", error.message),
+                message: format!("{}{NOTHING_SENT}", error.message),
                 ..error
             })
     }

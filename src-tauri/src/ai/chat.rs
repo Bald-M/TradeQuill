@@ -789,7 +789,7 @@ impl Stream {
     }
 }
 
-const STOPPED: &str = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
+pub(super) const STOPPED: &str = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
 pub(super) const EMPTY: &str = "模型没有返回可显示的内容（可能输出额度用在了推理上，或被服务过滤），可重新生成或换用其他模型。";
 
 /// What ends a reply early: a stop request, and a time limit if there is one.

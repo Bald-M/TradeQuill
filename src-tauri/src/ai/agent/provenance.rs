@@ -1,9 +1,6 @@
 //! 对话里数字的出处：`collect` 从平台工具结果取出带来源的数字，`cite` 逐个核对回复里的数字。
 //! 只比对数值、币种和单位，不判断整句话是否正确；对不上的一律算未核实。
 
-// 对话循环接入后，这里不再有未使用的代码，编译器会提示删掉这一行。
-#![cfg_attr(not(test), expect(dead_code))]
-
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};

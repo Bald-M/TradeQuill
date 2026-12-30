@@ -15,7 +15,7 @@ fn plan(provider: Provider) -> TestPlan {
     }
 }
 
-fn sse(events: &[Value]) -> String {
+pub(in crate::ai::agent) fn sse(events: &[Value]) -> String {
     events
         .iter()
         .map(|event| format!("event: sample\ndata: {event}\n\n"))
@@ -31,13 +31,13 @@ fn read(provider: Provider, stream: &str) -> (Round, String) {
     (parser.end(None), shown)
 }
 
-fn chunk(delta: Value) -> Value {
+pub(in crate::ai::agent) fn chunk(delta: Value) -> Value {
     json!({ "model": "reported-model", "usage": null,
         "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] })
 }
 
 /// DeepSeek 一个调用的第一段，编号和名称只在这里给出。
-fn call_chunk(index: u64, id: &str, name: &str, arguments: &str) -> Value {
+pub(in crate::ai::agent) fn call_chunk(index: u64, id: &str, name: &str, arguments: &str) -> Value {
     let function = json!({ "name": name, "arguments": arguments });
     let call = json!({ "index": index, "id": id, "type": "function", "function": function });
     chunk(json!({ "tool_calls": [call] }))
@@ -132,7 +132,7 @@ fn tool_stream(provider: Provider) -> String {
 }
 
 /// 输出「我来试算。」和一个 `cost_estimate` 调用，不含收尾。
-fn one_call(provider: Provider, arguments: &str) -> String {
+pub(in crate::ai::agent) fn one_call(provider: Provider, arguments: &str) -> String {
     match provider {
         Provider::Anthropic => sse(&[
             json!({ "type": "message_start", "message": { "model": "reported-model",
@@ -160,7 +160,7 @@ fn one_call(provider: Provider, arguments: &str) -> String {
 }
 
 /// 各家正常结束一轮的事件。OpenAI 只有提前结束才带原因，空字符串表示正常完成。
-fn ending(provider: Provider, reason: &str) -> String {
+pub(in crate::ai::agent) fn ending(provider: Provider, reason: &str) -> String {
     match provider {
         Provider::Anthropic => sse(&[
             json!({ "type": "message_delta", "delta": { "stop_reason": reason },
@@ -183,11 +183,36 @@ fn ending(provider: Provider, reason: &str) -> String {
     }
 }
 
-fn calls_tools(provider: Provider) -> &'static str {
+pub(in crate::ai::agent) fn calls_tools(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "tool_use",
         Provider::Openai => "",
         Provider::Deepseek => "tool_calls",
+    }
+}
+
+/// 一轮正常答完、没有调用工具的回复。
+pub(in crate::ai::agent) fn finished(provider: Provider, text: &str) -> String {
+    match provider {
+        Provider::Anthropic => {
+            sse(&[
+                json!({ "type": "message_start", "message": { "model": "reported-model",
+                    "usage": { "input_tokens": 123, "output_tokens": 1 } } }),
+                json!({ "type": "content_block_start", "index": 0,
+                    "content_block": { "type": "text", "text": "" } }),
+                json!({ "type": "content_block_delta", "index": 0,
+                    "delta": { "type": "text_delta", "text": text } }),
+            ]) + &ending(provider, "end_turn")
+        }
+        Provider::Openai => {
+            sse(&[
+                json!({ "type": "response.output_text.delta", "output_index": 0, "delta": text }),
+                json!({ "type": "response.output_item.done", "output_index": 0, "item": {
+                    "id": "msg_1", "type": "message", "role": "assistant", "phase": "final_answer",
+                    "content": [{ "type": "output_text", "text": text, "annotations": [] }] } }),
+            ]) + &ending(provider, "")
+        }
+        Provider::Deepseek => sse(&[chunk(json!({ "content": text }))]) + &ending(provider, "stop"),
     }
 }
 
@@ -547,29 +572,8 @@ fn bad_arguments_are_reported_and_the_call_still_goes_back() {
 
 #[test]
 fn finished_answers_have_text_and_no_calls() {
-    let answer = |provider| match provider {
-        Provider::Anthropic => {
-            sse(&[
-                json!({ "type": "content_block_start", "index": 0,
-                    "content_block": { "type": "text", "text": "" } }),
-                json!({ "type": "content_block_delta", "index": 0,
-                    "delta": { "type": "text_delta", "text": "结论" } }),
-            ]) + &ending(provider, "end_turn")
-        }
-        Provider::Openai => {
-            sse(&[
-                json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "结论" }),
-                json!({ "type": "response.output_item.done", "output_index": 0, "item": {
-                    "id": "msg_1", "type": "message", "role": "assistant", "phase": "final_answer",
-                    "content": [{ "type": "output_text", "text": "结论", "annotations": [] }] } }),
-            ]) + &ending(provider, "")
-        }
-        Provider::Deepseek => {
-            sse(&[chunk(json!({ "content": "结论" }))]) + &ending(provider, "stop")
-        }
-    };
     for provider in Provider::ALL {
-        let (round, _) = read(provider, &answer(provider));
+        let (round, _) = read(provider, &finished(provider, "结论"));
         assert_eq!(round.stop, Ok(Stop::Done), "{provider:?}");
         assert_eq!(round.text, "结论");
         assert!(round.calls.is_empty());

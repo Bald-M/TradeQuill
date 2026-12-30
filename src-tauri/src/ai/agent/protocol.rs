@@ -14,20 +14,19 @@ use crate::ai::{chat::Reader, ledger::Reported, redact, Provider, TestPlan, MAX_
 const MAX_ROUND_BYTES: usize = 16 * 1024 * 1024;
 
 /// 向模型声明的一个平台工具。
-pub(super) struct ToolSpec {
+pub(crate) struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
     pub schema: Map<String, Value>,
 }
 
 /// 模型要求执行的一次调用。
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 pub(super) struct ToolCall {
     pub id: String,
     pub name: String,
     /// 参数不是 JSON 对象时为错误说明，应作为工具错误回给模型。
-    pub arguments: Result<Map<String, Value>, String>,
+    pub arguments: Result<Map<String, Value>, &'static str>,
 }
 
 pub(super) struct ToolResult {
@@ -37,7 +36,6 @@ pub(super) struct ToolResult {
 }
 
 /// 发给模型的对话内容，只在末尾追加。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum Item {
     User(String),
     /// `raw` 是本轮内模型的输出，原样回传。以前的回答只存了正文，`raw` 为 Null。
@@ -59,7 +57,6 @@ pub(super) enum Stop {
 }
 
 /// 一轮回复。
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 pub(super) struct Round {
     /// 出错或截断时是已收到的部分；拒绝时为空，已显示的内容也要撤下。
@@ -78,7 +75,6 @@ pub(super) struct Round {
 
 /// 接在接口地址后的路径。OpenAI 自 GPT-5.4 起，Chat Completions 开启推理就不能调用工具，
 /// 部分模型只在 Responses 提供工具，所以带工具的请求走 Responses。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn path(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "/v1/messages",
@@ -97,7 +93,6 @@ fn max_output(provider: Provider) -> u32 {
 
 /// 构造一轮请求体。同一轮对话内 `system`、`tools` 和已发送的 `items` 不能改动，
 /// 否则回传的思考内容会失效。收尾轮保留工具声明，只用 `tool_choice` 禁止调用。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn body(
     plan: &TestPlan,
     system: &str,
@@ -267,7 +262,6 @@ struct PendingCall {
 }
 
 impl Parser {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(plan: &TestPlan) -> Self {
         Self {
             provider: plan.provider,
@@ -322,7 +316,6 @@ impl Reader for Parser {
 
 impl Parser {
     /// 收尾。`error` 是网络层的错误，例如超时或手动停止。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn end(mut self, error: Option<String>) -> Round {
         let mut stop = match (error.or(self.error.take()), self.stop) {
             (Some(error), _) => Err(error),
@@ -615,13 +608,12 @@ fn string(value: &Value) -> String {
 }
 
 /// 没有参数的调用可能只给空字符串。
-fn arguments(json: &str) -> Result<Map<String, Value>, String> {
+fn arguments(json: &str) -> Result<Map<String, Value>, &'static str> {
     if json.trim().is_empty() {
         return Ok(Map::new());
     }
-    serde_json::from_str(json)
-        .map_err(|_| "工具参数不是有效的 JSON 对象，请修正后重新调用。".into())
+    serde_json::from_str(json).map_err(|_| "工具参数不是有效的 JSON 对象，请修正后重新调用。")
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
