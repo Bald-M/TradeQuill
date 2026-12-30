@@ -64,7 +64,8 @@ import {
   type WorkspaceStatus,
 } from "@/lib/workspace";
 import { AmazonOpsOverview } from "@/components/amazon/AmazonOpsOverview";
-import { Shortlist } from "@/components/amazon/Shortlist";
+import { Reports } from "@/components/amazon/Reports";
+import { Shortlist, type ShortlistPreset } from "@/components/amazon/Shortlist";
 import { RateLibrary } from "@/components/amazon/rates/RateLibrary";
 import { TaskBoard } from "@/components/amazon/TaskBoard";
 import { amazonPages } from "@/components/amazon/pages";
@@ -98,6 +99,7 @@ const implementedAmazonPages = new Set<string>([
   "ops-overview",
   "ops-board",
   "ops-shortlist",
+  "ops-reports",
   "ops-rates",
   "ops-agents",
 ]);
@@ -125,8 +127,18 @@ function Workspace() {
   const guard = useGuardedNavigation();
   const formSaving = useNavigationSaving();
   const [page, setPageNow] = useState<Page>("overview");
+  // 看板、简化表和报告互相打开时带的参数，从导航进入时清空。
+  const [opsLink, setOpsLink] = useState<{
+    reportTaskId?: string;
+    shortlist?: ShortlistPreset;
+  }>({});
+  const openOps = (next: Page, link: typeof opsLink) =>
+    guard(() => {
+      setOpsLink(link);
+      setPageNow(next);
+    });
   const setPage = (next: Page) => {
-    if (next !== page) guard(() => setPageNow(next));
+    if (next !== page) openOps(next, {});
   };
   const [storage, setStorage] = useState<StorageState>({ kind: "loading" });
   const [chatOpened, setChatOpened] = useState(false);
@@ -469,11 +481,13 @@ function Workspace() {
                               ? "建选品任务，按状态跟进进度，处理暂停、异常和重跑。"
                               : page === "ops-shortlist"
                                 ? "看候选产品是否过市场与竞争硬门槛，判定 P2 风险，必要时写理由放行。"
-                                : page === "ops-rates"
-                                  ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
-                                  : page === "ops-agents"
-                                    ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
-                                    : "亚马逊运营模块的规划页面。"
+                                : page === "ops-reports"
+                                  ? "看六部分报告和门禁，给产品评分，决定留、砍或待定。"
+                                  : page === "ops-rates"
+                                    ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
+                                    : page === "ops-agents"
+                                      ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
+                                      : "亚马逊运营模块的规划页面。"
                           : "一个专注、轻量的本地外贸工作空间。"}
             </p>
           </div>
@@ -817,11 +831,25 @@ function Workspace() {
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <TaskBoard key={attempt} />
+            <TaskBoard
+              key={attempt}
+              onOpenReport={(reportTaskId) =>
+                openOps("ops-reports", { reportTaskId })
+              }
+            />
           )}
 
           {page === "ops-shortlist" && storage.kind === "ready" && (
-            <Shortlist key={attempt} />
+            <Shortlist key={attempt} preset={opsLink.shortlist} />
+          )}
+          {page === "ops-reports" && storage.kind === "ready" && (
+            <Reports
+              key={attempt}
+              initialTaskId={opsLink.reportTaskId}
+              onOpenShortlist={(shortlist) =>
+                openOps("ops-shortlist", { shortlist })
+              }
+            />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
             <RateLibrary key={attempt} />

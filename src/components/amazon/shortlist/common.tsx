@@ -2,6 +2,7 @@ import { type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
   type Check,
+  type LineView,
   type Metric,
   type P2Decision,
   type RiskView,
@@ -67,10 +68,10 @@ export function share(value: { ratio: string; band: string }) {
 }
 
 export function ruleFocus(
-  row: ShortlistRow,
+  row: Pick<ShortlistRow, "rules" | "metrics">,
   rule: RuleKey,
   label: string,
-): Focus {
+): Extract<Focus, { kind: "rule" }> {
   return {
     kind: "rule",
     label,
@@ -104,6 +105,21 @@ export type Focus =
   | { kind: "rule"; label: string; cell: RuleCell; inputs: Metric[] }
   | { kind: "check"; label: string; check: Check }
   | { kind: "risk"; label: string; risk: RiskView; cell: RuleCell }
+  | {
+      kind: "calculation";
+      label: string;
+      /** 只引用参数、没有计算记录时为 null。 */
+      calculationId: string | null;
+      value: string;
+      lines: LineView[];
+    }
+  | {
+      kind: "gate";
+      label: string;
+      status: string;
+      reasons: string[];
+      rules: { label: string; cell: RuleCell; inputs: Metric[] }[];
+    }
   | {
       kind: "cost";
       label: string;

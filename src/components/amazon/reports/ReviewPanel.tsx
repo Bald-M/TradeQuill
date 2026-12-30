@@ -1,0 +1,407 @@
+import { useId, useRef, useState } from "react";
+import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input, Textarea } from "@/components/ui/input";
+import { actorLabel } from "@/lib/amazon-ops";
+import {
+  concludeReport,
+  reviewReport,
+  type Access,
+  type ReportDecision,
+  type ReportView,
+  type Review,
+  type Verdict,
+} from "@/lib/amazon-reports";
+import { shortTime } from "../shortlist/common";
+import {
+  Block,
+  EditButton,
+  gateNames,
+  ReportForm,
+  useReportForm,
+  verdictLabels,
+  type Editor,
+} from "./common";
+
+/** 这台电脑不能给结论的原因；可以时为空。沿用费率库的负责人绑定。 */
+export const accessReasons: Record<Access, string> = {
+  owner: "",
+  unbound: "",
+  member: "本机不是绑定的负责人，不能给结论和定款。",
+  unavailable: "读不到负责人身份，请检查系统钥匙串后刷新。",
+};
+
+/** 还没有绑定负责人时，提交人要自己确认。 */
+export function OwnerConfirm({
+  access,
+  checked,
+  onChange,
+}: {
+  access: Access;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  if (access !== "unbound") return null;
+  return (
+    <label className="flex items-center gap-2 text-sm">
+      <Checkbox
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      我是负责人（本机还没有绑定负责人）
+    </label>
+  );
+}
+
+export function Reviews({
+  report,
+  editor,
+}: {
+  report: ReportView;
+  editor: Editor;
+}) {
+  const { reviews, averageRating, lockedReason } = report;
+  return (
+    <Block
+      id="report-reviews"
+      title="团队评审"
+      action={
+        <EditButton editor={editor} form="review" blocked={!!lockedReason}>
+          添加评分
+        </EditButton>
+      }
+    >
+      <p className="text-sm">
+        {averageRating === null
+          ? "本版还没有人评分。"
+          : `平均 ${averageRating} 分（${reviews.length} 人）`}
+        <span className="block text-xs leading-5 text-muted-foreground">
+          姓名由填写人自填，未经登录核实。评分只属于这一版，只保存在本机。
+        </span>
+      </p>
+      {editor.form === "review" && (
+        <ReviewForm report={report} editor={editor} />
+      )}
+      {reviews.length > 0 && (
+        <ul className="divide-y rounded-md border">
+          {reviews.map((review) => (
+            <li key={review.id} className="space-y-2 p-3 text-sm">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="font-medium wrap-anywhere">
+                  {review.reviewer}
+                </span>
+                <span className="tabular-nums">{review.rating} 分</span>
+                <span className="mr-auto text-xs text-muted-foreground">
+                  {shortTime(review.updatedAt)}
+                </span>
+                <EditButton
+                  editor={editor}
+                  form={`review:${review.id}`}
+                  blocked={!!lockedReason}
+                  aria-label={`修改${review.reviewer}的评分`}
+                >
+                  修改
+                </EditButton>
+              </div>
+              {review.comment && (
+                <p className="leading-6 whitespace-pre-wrap wrap-anywhere">
+                  {review.comment}
+                </p>
+              )}
+              {editor.form === `review:${review.id}` && (
+                <ReviewForm report={report} review={review} editor={editor} />
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Block>
+  );
+}
+
+function ReviewForm({
+  report,
+  review,
+  editor,
+}: {
+  report: ReportView;
+  review?: Review;
+  editor: Editor;
+}) {
+  const id = useId();
+  const [reviewer, setReviewer] = useState(review?.reviewer ?? "");
+  const [rating, setRating] = useState(review?.rating ?? 0);
+  const [comment, setComment] = useState(review?.comment ?? "");
+  const name = reviewer.trim();
+  const form = useReportForm({
+    dirty:
+      name !== (review?.reviewer ?? "") ||
+      rating !== (review?.rating ?? 0) ||
+      comment.trim() !== (review?.comment ?? ""),
+    check: () => {
+      if (!name) return "请填写评审人姓名。";
+      if (!rating) return "请选择 1 到 5 分。";
+      if (!review && report.reviews.some((item) => item.reviewer === name))
+        return `「${name}」在本版已有评分，请在列表里修改。`;
+      return "";
+    },
+    submit: () =>
+      reviewReport({
+        reportId: report.version.id,
+        reviewer: name,
+        rating,
+        comment: comment.trim(),
+        version: review?.version ?? null,
+      }),
+    editor,
+  });
+  return (
+    <ReportForm
+      form={form}
+      title={review ? `修改「${review.reviewer}」的评分` : "给本版报告评分"}
+      submitLabel="保存"
+    >
+      <div className="max-w-sm space-y-1.5">
+        <label htmlFor={`${id}-name`} className="text-sm font-medium">
+          评审人姓名（自填）
+        </label>
+        <Input
+          id={`${id}-name`}
+          autoFocus={!review}
+          readOnly={!!review}
+          maxLength={80}
+          value={reviewer}
+          onChange={(event) => setReviewer(event.target.value)}
+        />
+      </div>
+      <fieldset className="space-y-1.5">
+        <legend className="text-sm font-medium">评分（1 最低，5 最高）</legend>
+        <div className="flex flex-wrap gap-4">
+          {[1, 2, 3, 4, 5].map((value) => (
+            <label key={value} className="flex items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name={`${id}-rating`}
+                autoFocus={value === review?.rating}
+                className="size-4 accent-primary dark:scheme-dark"
+                checked={rating === value}
+                onChange={() => setRating(value)}
+              />
+              {value}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <div className="space-y-1.5">
+        <label htmlFor={`${id}-comment`} className="text-sm font-medium">
+          意见（选填）
+        </label>
+        <Textarea
+          id={`${id}-comment`}
+          maxLength={1000}
+          value={comment}
+          onChange={(event) => setComment(event.target.value)}
+        />
+      </div>
+    </ReportForm>
+  );
+}
+
+function DecisionText({ decision }: { decision: ReportDecision }) {
+  return (
+    <div className="text-sm">
+      <p>
+        <span className="font-medium">{verdictLabels[decision.decision]}</span>
+        <span className="text-muted-foreground">
+          {" "}
+          · 针对第 {decision.reportNo} 版 · {actorLabel(decision.decidedBy)} ·{" "}
+          {shortTime(decision.decidedAt)}
+        </span>
+      </p>
+      <p className="leading-6 whitespace-pre-wrap wrap-anywhere">
+        {decision.reason}
+      </p>
+    </div>
+  );
+}
+
+export function VerdictPanel({
+  report,
+  title,
+  editor,
+}: {
+  report: ReportView;
+  title: string;
+  editor: Editor;
+}) {
+  const { access, decision, history, latest, lockedReason, version } = report;
+  const denied = accessReasons[access];
+  return (
+    <Block
+      id="report-verdict"
+      title="负责人结论"
+      action={
+        <EditButton
+          editor={editor}
+          form="verdict"
+          blocked={!!lockedReason || !!denied}
+        >
+          {decision ? "修改结论" : "给出结论"}
+        </EditButton>
+      }
+    >
+      {decision ? (
+        <DecisionText decision={decision} />
+      ) : (
+        <p className="text-sm text-muted-foreground">还没有结论。</p>
+      )}
+      {latest && decision && decision.reportId !== version.id && (
+        <p className="text-sm text-muted-foreground">
+          这个结论不是针对本版给出的。数字有变化，请重新确认。
+        </p>
+      )}
+      {denied && <p className="text-sm text-muted-foreground">{denied}</p>}
+      <p className="text-xs leading-5 text-muted-foreground">
+        选「留」会生成定款前排雷清单。给出结论后任务不能重跑，分析文字不再变化，之后的新版本只更新数字。
+      </p>
+      {editor.form === "verdict" && (
+        <VerdictForm report={report} title={title} editor={editor} />
+      )}
+      {history.length > 0 && (
+        <details className="text-sm">
+          <summary className="cursor-pointer font-medium">
+            历史结论（{history.length}）
+          </summary>
+          <ul className="mt-2 space-y-3 border-l-2 pl-3">
+            {history.map((item) => (
+              <li key={item.id}>
+                <DecisionText decision={item} />
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </Block>
+  );
+}
+
+function VerdictForm({
+  report,
+  title,
+  editor,
+}: {
+  report: ReportView;
+  title: string;
+  editor: Editor;
+}) {
+  const id = useId();
+  const { gates, access } = report;
+  const [verdict, setVerdict] = useState<Verdict | "">("");
+  const [reason, setReason] = useState("");
+  const [ownerConfirmed, setOwnerConfirmed] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const submit = useRef<HTMLButtonElement>(null);
+  const failed = gates.filter((gate) => gate.status === "exclude");
+  const open = gates.filter(
+    ({ gate, status }) =>
+      gate !== "G9" && (status === "review" || status === "pending"),
+  );
+  const names = (list: typeof gates) =>
+    gateNames(
+      gates,
+      list.map((gate) => gate.gate),
+    );
+  const form = useReportForm({
+    dirty: verdict !== "" || reason.trim() !== "" || ownerConfirmed,
+    check: () => {
+      if (!verdict) return "请选择留、待定或砍。";
+      if (!reason.trim()) return "请填写理由。";
+      if (access === "unbound" && !ownerConfirmed)
+        return "请确认你是负责人，再保存结论。";
+      return "";
+    },
+    submit: () =>
+      concludeReport({
+        reportId: report.version.id,
+        decision: verdict as Verdict,
+        reason: reason.trim(),
+        taskVersion: report.task.version,
+        ownerConfirmed,
+      }),
+    editor,
+  });
+  return (
+    <ReportForm
+      form={form}
+      title={`「${title}」的结论`}
+      submitLabel="保存结论"
+      submitRef={submit}
+      onSubmit={async () => {
+        if (verdict !== "drop") return form.save();
+        if (form.valid()) setConfirming(true);
+        return false;
+      }}
+    >
+      <fieldset className="space-y-1.5">
+        <legend className="text-sm font-medium">结论</legend>
+        <div className="flex flex-wrap gap-4">
+          {(Object.keys(verdictLabels) as Verdict[]).map((value) => (
+            <label key={value} className="flex items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name={`${id}-verdict`}
+                autoFocus={value === (failed.length ? "undecided" : "keep")}
+                className="size-4 accent-primary dark:scheme-dark"
+                disabled={value === "keep" && failed.length > 0}
+                checked={verdict === value}
+                onChange={() => setVerdict(value)}
+              />
+              {verdictLabels[value]}
+            </label>
+          ))}
+        </div>
+        {failed.length > 0 && (
+          <p className="text-xs leading-5 text-muted-foreground">
+            {names(failed)} 未通过，不能选「留」。
+            {failed.some(({ gate }) => gate !== "G8") &&
+              "硬门槛可在选品简化表写理由放行，再生成新版本。"}
+          </p>
+        )}
+        {verdict === "keep" && open.length > 0 && (
+          <p className="text-xs leading-5 text-muted-foreground">
+            还没有通过：{names(open)}。可以先留，定款前要处理。
+          </p>
+        )}
+      </fieldset>
+      <div className="space-y-1.5">
+        <label htmlFor={`${id}-reason`} className="text-sm font-medium">
+          理由（必填）
+        </label>
+        <Textarea
+          id={`${id}-reason`}
+          maxLength={1000}
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+        />
+      </div>
+      <OwnerConfirm
+        access={access}
+        checked={ownerConfirmed}
+        onChange={setOwnerConfirmed}
+      />
+      <ConfirmationDialog
+        open={confirming}
+        returnFocus={submit}
+        title={`确认砍掉「${title}」？`}
+        description="砍掉后不再排雷和定款。任务里的候选产品都砍掉时，任务进入「已砍」，结论不能再改。"
+        busy={false}
+        confirmLabel="确认砍掉"
+        onCancel={() => setConfirming(false)}
+        onConfirm={() => {
+          setConfirming(false);
+          void form.save();
+        }}
+      />
+    </ReportForm>
+  );
+}
