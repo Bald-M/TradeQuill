@@ -42,7 +42,7 @@ fn content(value: &ParamValue) -> Option<(Decimal, Decimal)> {
 }
 
 fn amount(text: &str) -> Option<Decimal> {
-    if !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if text.len() > 24 || !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
     let value: Decimal = text.parse().ok()?;
@@ -152,12 +152,12 @@ pub struct NewPrice {
 
 impl NewPrice {
     pub fn parse(model: Model, input: &str, output: &str, from: &str) -> Result<Self, String> {
-        let price = |text: &str| {
+        let price = |field: &str, text: &str| {
             amount(text.trim()).ok_or_else(|| {
-                format!("单价须大于 0 且不超过 {MAX_PRICE} 美元 / 百万 tokens，最多 6 位小数。")
+                format!("{field}须大于 0 且不超过 {MAX_PRICE} 美元 / 百万 tokens，最多 6 位小数。")
             })
         };
-        let (input, output) = (price(input)?, price(output)?);
+        let (input, output) = (price("输入单价", input)?, price("输出单价", output)?);
         Ok(Self {
             key: key(model),
             value: ParamValue::Json(json!({
@@ -167,7 +167,7 @@ impl NewPrice {
             from: from
                 .parse::<NaiveDate>()
                 .ok()
-                .filter(|date| date.to_string() == from)
+                .filter(|date| from.len() == 10 && date.to_string() == from)
                 .ok_or("请填写有效的生效日期（YYYY-MM-DD）。")?,
         })
     }

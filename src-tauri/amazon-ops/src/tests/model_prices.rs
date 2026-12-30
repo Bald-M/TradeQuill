@@ -134,13 +134,21 @@ fn invalid_prices_are_refused_and_a_failed_save_changes_nothing() {
         "NaN",
         "1.1234567",
         "10000.1",
+        "0000000000000000000000001",
     ] {
-        for (input, output) in [(bad, "1"), ("1", bad)] {
+        for (input, output, field) in [(bad, "1", "输入单价"), ("1", bad, "输出单价")] {
             let error = NewPrice::parse(MODEL, input, output, "2026-12-01").err();
-            assert!(error.unwrap().contains("单价"), "{bad}");
+            assert!(error.unwrap().starts_with(field), "{bad}");
         }
     }
-    for bad in ["", "2026-1-5", "2026-02-30", "2026-12-01 ", "20261201"] {
+    for bad in [
+        "",
+        "2026-1-5",
+        "2026-02-30",
+        "2026-12-01 ",
+        "20261201",
+        "+12026-12-01",
+    ] {
         let error = NewPrice::parse(MODEL, "1", "1", bad).err();
         assert!(error.unwrap().contains("生效日期"), "{bad}");
     }
