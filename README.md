@@ -22,7 +22,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/LICENSE-APACHE%202.0-06b6d4?style=for-the-badge&amp;labelColor=525252" alt="许可证：Apache 2.0"></a>
-    <img src="https://img.shields.io/badge/VERSION-0.1.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="版本：0.1.0">
+    <img src="https://img.shields.io/badge/VERSION-0.2.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="版本：0.2.0">
     <img src="https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-16a34a?style=for-the-badge&amp;labelColor=525252" alt="状态：开发中">
   </p>
   <p>
@@ -38,7 +38,7 @@
 
 ## 当前范围
 
-[下载 v0.1.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.1.0) · [变更记录](CHANGELOG.md) · [验收记录](docs/validation.md)
+[下载 v0.2.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.2.0) · [变更记录](CHANGELOG.md) · [验收记录](docs/validation.md)
 
 ### 本地业务
 
@@ -46,7 +46,7 @@ TradeQuill 支持客户档案、询盘归档与四维组合筛选、报价和样
 
 [产品档案与知识库](docs/catalog-workflow.md)可维护产品参数、MOQ 和交期，录入文本与 FAQ，预览导入 TXT、Markdown 和含文本的 PDF，并在本机检索和管理版本。供应商、结构化报价与 PDF、订单、成本利润和期间统计共用产品档案。详见[交易业务工作流](docs/commerce-workflow.md)。
 
-数据管理支持创建、校验完整备份和整体恢复。升级前请先创建并校验备份。业务数据保存在本机，无需数据库服务器，个人业务数据不自动同步。应用无遥测，不加载远程字体。CSV / Excel 导入导出尚未实现。
+数据管理支持创建、校验完整备份和整体恢复。升级前请先创建并校验备份。业务数据保存在本机，无需数据库服务器，个人业务数据不自动同步。应用无遥测，不加载远程字体。客户、订单等业务表格的 CSV / Excel 导入导出尚未实现。
 
 ### 可选的 AI 与公开搜索
 
@@ -68,7 +68,9 @@ TradeQuill 支持客户档案、询盘归档与四维组合筛选、报价和样
 
 [物流费率库](docs/logistics-rates.md)支持导入货代 Excel、图片、PDF 或粘贴报价原文，也可维护 FBA 配送和月度仓储费。原件随待确认记录保存在本机，绑定的负责人核对后才参与计算。可按发货日预览受影响的选品并重算，原试算保留。团队账号接入前，确认权限绑定当前系统账户的钥匙串。
 
-「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本、提交报价与报告草稿。卖家精灵默认只查缓存。同页保存授权、填写每日和每月上限并明确启用联网后，持有任务租约的 Agent 才能在缓存未命中时通过平台查询美国站数据。页面按 Agent 显示用量和本机剩余预算。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[真实类目验收](docs/validation/issue63.md)。
+「Agent 与数据源」页可登记 Claude Code、Codex 和 DeepSeek Harness，提供可复制的配置片段。本机 MCP 服务仅监听 `127.0.0.1`。用 `whoami` 核对身份后，可按权限领取选品任务、查询证据、汇总指标、试算成本、提交报价与报告草稿。卖家精灵默认只查缓存。同页保存授权、填写每日和每月上限并明确启用联网后，持有任务租约的 Agent 才能在缓存未命中时通过平台查询美国站数据。启用后，持有效租约的只读 Agent 也能消耗额度。页面按 Agent 显示用量和本机剩余预算。详见 [Agent 接入](docs/agent-access.md)、[工具与任务说明书](docs/agent-tools.md)和[真实类目验收](docs/validation/issue63.md)。
+
+成本和选品规则已用[公开费率与模拟成本](docs/validation/issue59.md)和[两款选品样例](docs/validation/issue60.md)复核。真实产品的采购、物流成本与选品结论仍待人工核对（#208、#209）。请按实际报价和适用日期复核试算结果。
 
 ## 开发环境
 
@@ -137,7 +139,13 @@ Tauri 按 `com.tradequill.desktop` 标识确定应用数据目录，设置页显
 - macOS：`~/Library/Application Support/com.tradequill.desktop/`。
 - Windows：`%APPDATA%/com.tradequill.desktop/`。
 
-目录内包含 `tradequill.sqlite3`、`attachments/`，以及 `safety-backups/`。升级已有数据库、加载数据库文件或从备份恢复前，应用会自动创建安全备份（`.tqbackup` 格式的未加密完整副本，保留最近 3 份）。schema 18 保留客户、询盘、报价、样品进度、跟进任务和每日提醒去重记录，包含产品档案、轻量知识库、供应商、报价版本、订单及成本历史，并追加独立保存的问答与引用快照、竞品对比报告，以及线索池、线索评估、人工复核、模型核实要点与客户关联；读取的网页正文快照也保存在本机；线索和竞品的公开搜索结果不保存（schema 14 删除了之前保存的搜索结果并覆写其占用的空间；升级前已有的备份文件仍含旧结果，需要时自行删除）。AI 对话的会话与消息（schema 15 新增）也保存在本机。schema 16 为选品任务增加挂起与指定 Agent 字段。schema 17 增加物流费率、原件与负责人凭据引用。schema 18 新增候选产品的手册六项、风险标记和门槛放行记录。任务看板、物流费率库和选品简化表使用[运营本机存储](docs/amazon-ops-storage.md)。知识资料原件、解析文本与版本保存在 SQLite 中，未改变的内容由版本共享引用，元数据修订不重复占用内容容量；资料删除只清除无引用内容。存储、迁移与回退规则见 [内容复用方案](docs/knowledge-content-storage.md)。迁移通过事务和 `PRAGMA user_version` 控制；高于当前支持版本的数据会被拒绝，不做降级覆盖。再次启动不会清空数据。当前数据库没有应用层加密。
+目录内包含 `tradequill.sqlite3`、`attachments/`，以及 `safety-backups/`。升级已有数据库、加载数据库文件或从备份恢复前，应用会自动创建安全备份（`.tqbackup` 格式的未加密完整副本，保留最近 3 份）。
+
+**从 v0.1.0 升级**前，请先在「数据管理」创建并校验完整备份，预留足够的磁盘空间。首次打开时，业务库从 schema 16 升到 21，Agent 接入库从版本 1 升到 3。接入库的升级前副本单独保存在 `agent-access-backups/`，不包含在业务备份中。旧版无法直接打开升级后的库。回退前请退出应用并另存当前数据目录，再分别使用兼容的升级前副本。旧副本不含升级后的新增记录。请勿手动调低数据库版本号。详见[备份与恢复](docs/backup-restore.md)。
+
+业务库保留客户、询盘、报价、样品进度、跟进任务和每日提醒去重记录，包含产品档案、轻量知识库、供应商、报价版本、订单及成本历史，并追加独立保存的问答与引用快照、竞品对比报告，以及线索池、线索评估、人工复核、模型核实要点与客户关联；读取的网页正文快照也保存在本机；线索和竞品的公开搜索结果不保存（schema 14 删除了之前保存的搜索结果并覆写其占用的空间；升级前已有的备份文件仍含旧结果，需要时自行删除）。AI 对话的会话与消息（schema 15 新增）也保存在本机。schema 16 为选品任务增加挂起与指定 Agent 字段。schema 17 增加物流费率、原件与负责人凭据引用。schema 18 新增候选产品的手册六项、风险标记和门槛放行记录。[schema 19 和 20](docs/adr/0001-sqlite-keys-and-relations.md) 统一本机自增主键，保留原有业务编号，由应用在事务中检查关联。schema 21 将新联网查询的用量记到发起请求的那次运行。任务看板、物流费率库和选品简化表使用[运营本机存储](docs/amazon-ops-storage.md)。
+
+知识资料原件、解析文本与版本保存在 SQLite 中，未改变的内容由版本共享引用，元数据修订不重复占用内容容量；资料删除只清除无引用内容。存储、迁移与回退规则见 [内容复用方案](docs/knowledge-content-storage.md)。迁移通过事务和 `PRAGMA user_version` 控制；高于当前支持版本的数据会被拒绝，不做降级覆盖。再次启动不会清空数据。当前数据库没有应用层加密。
 
 主题偏好存于本机 WebView localStorage，不纳入备份；业务数据只经 Rust 访问 SQLite。完整备份使用 `.tqbackup`，包含数据库和 `attachments/`，覆盖客户、交易、资料原件、版本与提醒去重记录，不包含系统钥匙串中的密钥。CSV / Excel 导出不能替代完整备份。
 
