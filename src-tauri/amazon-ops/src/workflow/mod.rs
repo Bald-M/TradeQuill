@@ -247,7 +247,7 @@ fn identifier(value: &str, label: &str, limit: usize) -> Result<String> {
 }
 
 impl NewEvent {
-    fn resolve(self, book: &[RuleSet]) -> Result<Event> {
+    fn resolve(self, conn: &Connection, book: &[RuleSet]) -> Result<Event> {
         if self.source == SourceKind::UpstreamCompleted {
             return Err(invalid("上游完成事件由完成任务产生，不能直接提交。"));
         }
@@ -257,30 +257,60 @@ impl NewEvent {
         if !self.payload.is_object() || self.payload.to_string().len() > PAYLOAD_LIMIT {
             return Err(invalid("事件内容应为 16 KiB 以内的 JSON 对象。"));
         }
-        let rules = rules::effective(book, occurred_at)
-            .ok_or_else(|| invalid("触发时间早于第一版流程规则的生效时间。"))?;
-        if rules.steps(&self.event_type).is_none() {
-            return Err(Error::new(
-                "OPS_EVENT_UNSUPPORTED",
-                "触发时生效的流程规则不处理这类事件。",
-            ));
-        }
+        let scope = Scope {
+            kind: self.scope.kind,
+            id: identifier(&self.scope.id, "店铺或上新池编号", 64)?,
+        };
+        let object = BusinessObject {
+            kind: identifier(&self.object.kind, "对象类型", 64)?,
+            id: identifier(&self.object.id, "对象编号", 64)?,
+            version: identifier(&self.object.version, "对象版本", 64)?,
+        };
+        let source_key = identifier(&self.source_key, "来源键", 128)?;
+        // 保存过的事件沿用当时的规则版本，应用升级后重投也认得出来；新事件才按触发时间选择。
+        let stored = conn
+            .query_row(
+                "SELECT rule_version FROM ops_events
+                 WHERE team_id = ?1 AND scope_kind = ?2 AND scope_id = ?3 AND object_type = ?4
+                   AND object_id = ?5 AND object_version = ?6 AND source_kind = ?7
+                   AND source_key = ?8 AND event_type = ?9",
+                params![
+                    LOCAL_TEAM,
+                    scope.kind,
+                    scope.id,
+                    object.kind,
+                    object.id,
+                    object.version,
+                    self.source,
+                    source_key,
+                    self.event_type
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let rule_version = match stored {
+            Some(version) => version,
+            None => {
+                let rules = rules::effective(book, occurred_at)
+                    .ok_or_else(|| invalid("触发时间早于第一版流程规则的生效时间。"))?;
+                if rules.steps(&self.event_type).is_none() {
+                    return Err(Error::new(
+                        "OPS_EVENT_UNSUPPORTED",
+                        "触发时生效的流程规则不处理这类事件。",
+                    ));
+                }
+                rules.version
+            }
+        };
         Ok(Event {
             chain: Chain {
                 team: LOCAL_TEAM.into(),
-                scope: Scope {
-                    kind: self.scope.kind,
-                    id: identifier(&self.scope.id, "店铺或上新池编号", 64)?,
-                },
-                object: BusinessObject {
-                    kind: identifier(&self.object.kind, "对象类型", 64)?,
-                    id: identifier(&self.object.id, "对象编号", 64)?,
-                    version: identifier(&self.object.version, "对象版本", 64)?,
-                },
-                rule_version: rules.version,
+                scope,
+                object,
+                rule_version,
             },
             source: self.source,
-            source_key: identifier(&self.source_key, "来源键", 128)?,
+            source_key,
             event_type: self.event_type,
             payload: self.payload,
             occurred_at: occurred_at.to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -300,8 +330,10 @@ pub(crate) fn submit_with(
     input: NewEvent,
     book: &[RuleSet],
 ) -> Result<Receipt> {
-    let event = input.resolve(book)?;
-    let (id, duplicate) = transact(conn, |tx| record_in(tx, actor, &event))?;
+    let (id, duplicate) = transact(conn, |tx| {
+        let event = input.resolve(tx, book)?;
+        record_in(tx, actor, &event)
+    })?;
     Ok(dispatch(conn, id, duplicate, book))
 }
 

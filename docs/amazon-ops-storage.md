@@ -101,9 +101,9 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 
 ### 去重与规则
 
-- 投递去重：团队、归属、对象及版本、规则版本、来源、来源键和事件类型相同，就是同一事件（`ops_events` 的唯一键）。重复投递返回原事件，不写入；内容不同则拒绝，返回 `OPS_EVENT_CONFLICT`。来源键取计划时点、消息编号或一次人工操作的编号，不取接收时间。
+- 投递去重：团队、归属、对象及版本、来源、来源键和事件类型相同，就是同一事件（`ops_events` 的唯一键），不看规则版本和触发时间。重复投递返回原事件，不写入；内容不同则拒绝，返回 `OPS_EVENT_CONFLICT`。来源键取计划时点、消息编号或一次人工操作的编号，不取接收时间。
 - 任务去重：团队、归属、对象及版本、规则版本和步骤相同，只有一个任务（`ops_task_origins` 的唯一键）。定时和外部消息指向同一批次时保留两个事件、一个任务。
-- 哪类事件生成哪些步骤、哪些步骤完成后汇总，写在带生效时间的[规则表](../src-tauri/amazon-ops/src/workflow/rules.rs)里。按事件的触发时间取版本，升级应用后重投的旧事件仍按原版本去重。已发布的版本不修改，变化时追加新版本。上游完成的事件沿用任务链原来的规则版本。
+- 哪类事件生成哪些步骤、哪些步骤完成后汇总，写在带生效时间的[规则表](../src-tauri/amazon-ops/src/workflow/rules.rs)里。新事件按触发时间取版本。已保存的事件沿用保存时的版本，升级应用后重投也不变。已发布的版本不修改，变化时追加新版本。上游完成的事件沿用任务链原来的规则版本。
 - 汇总任务在所需步骤全部完成后生成一次，`input.upstream` 固定所依据的任务和版本。阻塞原因在读取时计算，不存库：缺少任务、尚未完成、已暂停、已取消、失败及其原因。
 
 ### 中断与恢复
@@ -117,13 +117,13 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 
 | 命令                      | 参数                                 | 返回                                                                            |
 | ------------------------- | ------------------------------------ | ------------------------------------------------------------------------------- |
-| `list_ops_flows`          | `page`，从 1 开始                    | `entries`、`total`、`page`、`pageSize`，每页固定 30 条任务链                    |
+| `list_ops_flows`          | `page`，从 1 开始                    | `entries`、`total`、`pendingEvents`、`page`、`pageSize`，每页固定 30 条任务链   |
 | `complete_ops_flow_task`  | `id`、`version`                      | `eventId`、`duplicate`、`pending`、`created`、`existing`                        |
 | `fail_ops_flow_task`      | `id`、`version`、`reason`、`note`    | 更新后的任务                                                                    |
 | `resume_ops_events`       | 无                                   | `processed`、`remaining`                                                        |
 | `replay_ops_event_sample` | `sample`、`storeId`、`objectVersion` | 同 `complete_ops_flow_task`。上游完成样例合并多次操作的结果，编号取最后一个事件 |
 
-有 `pending` 事件的任务链排在最前，其余按最近的事件倒序。失败返回 `{ code, message }`：`OPS_INVALID_ID` 编号无效，`OPS_EVENT_INVALID` 样例参数无效，`OPS_WORKFLOW_FAILED` 其余失败，包括任务版本已变化。指派、暂停、继续、取消、重跑和处理异常沿用 `update_ops_task`。
+有 `pending` 事件的任务链排在最前，其余按最近的事件倒序。`pendingEvents` 是全部 `pending` 事件数，不限于当前页。失败返回 `{ code, message }`：`OPS_INVALID_ID` 编号无效，`OPS_EVENT_INVALID` 样例参数无效，`OPS_WORKFLOW_FAILED` 其余失败，包括任务版本已变化。指派、暂停、继续、取消、重跑和处理异常沿用 `update_ops_task`。
 
 没有提交任意事件的接口。后续来源在 Rust 端调用 `workflow::submit`，规则不处理的事件类型返回 `OPS_EVENT_UNSUPPORTED`。
 

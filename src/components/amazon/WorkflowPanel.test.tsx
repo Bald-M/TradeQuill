@@ -702,7 +702,7 @@ it("stays at the draft that could not be saved and sends only that one again", a
   expect(await within(row("文案准备")).findByRole("alert")).toHaveTextContent(
     "「文案准备」的失败说明没有保存：运营数据操作失败，请重试。",
   );
-  expect(row("文案准备")).toHaveFocus();
+  await waitFor(() => expect(row("文案准备")).toHaveFocus());
   expect(row("图片准备")).toHaveTextContent("失败：数据缺失");
   expect(screen.getByRole("textbox", { name: /失败说明/ })).toHaveValue(
     "缺卖点",
@@ -757,11 +757,10 @@ it("keeps a draft unsaved while the list is out of date and drops the hint after
   expect(await screen.findByRole("alert")).toHaveTextContent("刷新失败");
   await press(user, "离开");
   await press(user, "保存后离开");
-  expect(
-    await screen.findByText(
-      "「图片准备」的失败说明没有保存：现在显示的内容可能已过期，请先刷新。",
-    ),
-  ).toHaveFocus();
+  const hint = await screen.findByText(
+    "「图片准备」的失败说明没有保存：现在显示的内容可能已过期，请先刷新。",
+  );
+  await waitFor(() => expect(hint).toHaveFocus());
   expect(within(row("图片准备")).queryByRole("alert")).toBeNull();
   expect(left).not.toHaveBeenCalled();
   expect(reported()).toEqual([]);
@@ -939,6 +938,7 @@ it("replays a sample on request and tells new tasks from a repeated event", asyn
   });
   expect(await screen.findByText("已生成 2 个任务。")).toBeVisible();
   expect(row("图片准备")).toBeVisible();
+  expect(replay).toHaveFocus();
   await user.click(replay);
   expect(
     await screen.findByText("这个事件已经处理过，没有重复生成任务。"),
@@ -1083,8 +1083,8 @@ it("asks before completing a task on a later page and then shows it on the first
       "「图片准备」已完成，但后续任务还没有处理。请点「继续处理」。",
     ),
   ).toBeVisible();
+  await waitFor(() => expect(row("图片准备")).toHaveFocus());
   expect(invoke).toHaveBeenLastCalledWith("list_ops_flows", { page: 1 });
-  expect(row("图片准备")).toHaveFocus();
   expect(
     screen.getByRole("button", { name: "继续处理 1 条未完成事件" }),
   ).toBeEnabled();
@@ -1099,7 +1099,31 @@ it("offers to continue on every page and asks before leaving a draft there", asy
   await press(user, "继续处理 2 条未完成事件");
   expect(invoke).toHaveBeenCalledTimes(2);
   await press(user, "放弃并离开");
-  expect(await screen.findByText("已处理 2 条未完成事件。")).toHaveFocus();
+  const result = await screen.findByText("已处理 2 条未完成事件。");
+  await waitFor(() => expect(result).toHaveFocus());
   expect(invoke).toHaveBeenLastCalledWith("list_ops_flows", { page: 1 });
   expect(screen.queryByRole("button", { name: /继续处理/ })).toBeNull();
+});
+
+it("does not ask about a draft that stays on the first page", async () => {
+  const user = userEvent.setup();
+  invoke
+    .mockResolvedValueOnce(page([flow()], { pendingEvents: 1 }))
+    .mockResolvedValueOnce({ processed: 1, remaining: 0 })
+    .mockResolvedValueOnce(page([flow()]))
+    .mockResolvedValueOnce(receipt())
+    .mockResolvedValueOnce(
+      page([flow({ tasks: [images({ status: "done", version: 2 }), copy()] })]),
+    );
+  await renderGuarded();
+  await draftFailure(user, "文案准备", "缺卖点");
+  await press(user, "继续处理 1 条未完成事件");
+  expect(await screen.findByText("已处理 1 条未完成事件。")).toBeVisible();
+  await user.click(
+    actions("图片准备").getByRole("button", { name: "标记完成" }),
+  );
+  expect(await screen.findByText("「图片准备」已完成。")).toBeVisible();
+  expect(screen.getByRole("textbox", { name: /失败说明/ })).toHaveValue(
+    "缺卖点",
+  );
 });

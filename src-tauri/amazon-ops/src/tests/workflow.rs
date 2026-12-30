@@ -337,13 +337,20 @@ fn new_object_or_rule_version_creates_new_tasks() {
     assert_eq!((revised.duplicate, revised.created.len()), (false, 2));
     assert_eq!(tasks::get(&conn, &first.created[0]).unwrap().version, 1);
 
-    // 升级后重投旧消息仍按触发时间落在旧规则上，不会重复建任务。
+    // 升级后重投旧消息不会重复建任务。来源键相同就是同一个事件，不看触发时间。
     let upgraded = &[OLD_RULES, NEW_RULES];
-    let late = workflow::submit_with(&mut conn, &human(), finalized("A"), upgraded).unwrap();
-    assert!(late.duplicate);
-    assert_eq!(late.event_id, first.event_id);
-    // 生效时刻起的事件用新规则，同一对象版本另建任务。
+    for occurred_at in [finalized("A").occurred_at, "2027-02-01T00:00:00Z".into()] {
+        let again = NewEvent {
+            occurred_at,
+            ..finalized("A")
+        };
+        let late = workflow::submit_with(&mut conn, &human(), again, upgraded).unwrap();
+        assert!(late.duplicate);
+        assert_eq!(late.event_id, first.event_id);
+    }
+    // 生效时刻起的新事件用新规则，同一对象版本另建任务。
     let effective = NewEvent {
+        source_key: "request-2".into(),
         occurred_at: "2027-02-01T00:00:00Z".into(),
         ..finalized("A")
     };
@@ -356,6 +363,51 @@ fn new_object_or_rule_version_creates_new_tasks() {
         ),
         1
     );
+}
+
+/// 新规则已经生效、应用还没升级时，事件按旧规则保存。升级后原样重投仍是同一事件。
+#[test]
+fn redelivery_after_an_upgrade_keeps_the_original_rules() {
+    // 第二种新规则不再处理这类事件，收到过的仍要认出来。
+    const NARROWED: RuleSet = RuleSet {
+        routes: &[],
+        ..NEW_RULES
+    };
+    for newer in [NEW_RULES, NARROWED] {
+        let mut conn = db();
+        let event = || NewEvent {
+            occurred_at: "2027-02-10T00:00:00Z".into(),
+            ..finalized("A")
+        };
+        let first = workflow::submit_with(&mut conn, &human(), event(), &[OLD_RULES]).unwrap();
+        assert_eq!(first.created.len(), 2);
+        let before = conn.total_changes();
+        let upgraded = &[OLD_RULES, newer];
+        let again = workflow::submit_with(&mut conn, &human(), event(), upgraded).unwrap();
+        assert!(again.duplicate && !again.pending && again.created.is_empty());
+        assert_eq!(again.event_id, first.event_id);
+        assert_eq!(again.existing, first.created);
+        let changed = NewEvent {
+            payload: json!({ "a": 2 }),
+            ..event()
+        };
+        let error = workflow::submit_with(&mut conn, &human(), changed, upgraded).unwrap_err();
+        assert_eq!(error.code, "OPS_EVENT_CONFLICT");
+        assert_eq!(conn.total_changes(), before);
+
+        // 数据库的唯一键同样不含规则版本。
+        let copy = conn.execute(
+            "INSERT INTO ops_events
+                (uid, team_id, scope_kind, scope_id, object_type, object_id, object_version,
+                 rule_version, source_kind, source_key, event_type, payload, occurred_at,
+                 received_at, updated_by, updated_at)
+             SELECT 'copy', team_id, scope_kind, scope_id, object_type, object_id, object_version,
+                 2, source_kind, source_key, event_type, payload, occurred_at,
+                 received_at, updated_by, updated_at FROM ops_events",
+            [],
+        );
+        assert!(copy.unwrap_err().to_string().contains("UNIQUE"));
+    }
 }
 
 #[test]
@@ -764,6 +816,17 @@ fn flows_are_paged_by_chain() {
     assert_eq!(last["entries"][0]["scope"]["id"], "store-0");
     assert_eq!(page(3)["entries"], json!([]));
     assert!(workflow::flows(&conn, 0).is_err());
+
+    // 没处理完的排在第 1 页，每一页都给出全部未完成事件数。
+    assert_eq!(last["pendingEvents"], 0);
+    interrupt(&conn, "INSERT ON ops_task_origins");
+    submit(&mut conn, finalized("store-31"));
+    let last = json!(workflow::flows(&conn, 2).unwrap());
+    assert_eq!(last["pendingEvents"], 1);
+    let entries = last["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .all(|flow| flow["events"][0]["status"] == "processed"));
 }
 
 /// 版本和生效时间只增不减，触发时间才能唯一对应一个规则版本。

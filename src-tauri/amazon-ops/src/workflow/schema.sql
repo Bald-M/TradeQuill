@@ -38,7 +38,8 @@ WHERE current.name = previous.name AND current.seq < previous.seq;
 DROP TABLE temp.workflow_task_sequence;
 
 -- 先落库再派发：pending 行就是待处理队列，写入中断后按 id 顺序继续。
--- UNIQUE 是投递级幂等键，任务链的列排在前面，读取一条任务链时可以走这个索引。
+-- UNIQUE 是投递级幂等键，不含 rule_version：应用升级后重投的仍是同一个事件。
+-- 对象的列排在前面，读取一条任务链时可以走这个索引。
 CREATE TABLE ops_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     uid TEXT NOT NULL UNIQUE,
@@ -65,7 +66,7 @@ CREATE TABLE ops_events (
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
     CHECK ((source_kind = 'upstreamCompleted') = (cause_task_id IS NOT NULL)),
     CHECK ((status = 'processed') = (outcome IS NOT NULL)),
-    UNIQUE (team_id, scope_kind, scope_id, object_type, object_id, object_version, rule_version,
+    UNIQUE (team_id, scope_kind, scope_id, object_type, object_id, object_version,
             source_kind, source_key, event_type)
 );
 CREATE INDEX ops_events_cause_idx ON ops_events(cause_task_id);
