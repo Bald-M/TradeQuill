@@ -7,6 +7,7 @@ import { Input, Textarea } from "@/components/ui/input";
 import { SelectField } from "@/components/ui/select";
 import { ModelPreview } from "@/components/catalog/AnswerGeneration";
 import { Field, ErrorNotice } from "@/components/catalog/CatalogForms";
+import { errorText } from "@/lib/amazon-ops";
 import { catalogError } from "@/lib/catalog";
 import {
   buyerTypeLabels,
@@ -20,6 +21,7 @@ import {
   parseExclusions,
   parseLeadRequest,
   previewLeadQuery,
+  renameLeadCandidate,
   searchLeads,
   setLeadCandidateStatus,
   type BuyerType,
@@ -41,6 +43,7 @@ import {
 import { cancelSearchTest, getSearchStatus } from "@/lib/search";
 import {
   useGuardedNavigation,
+  useNavigationSaving,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
 import { LeadEvaluation } from "./LeadEvaluation";
@@ -82,6 +85,7 @@ export function LeadWorkspace() {
   const [profileCountry, setProfileCountry] = useState("");
   const [profileBuyer, setProfileBuyer] = useState<BuyerType | "">("");
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [renaming, setRenaming] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const searchRequest = useRef(0);
@@ -223,6 +227,7 @@ export function LeadWorkspace() {
         status,
         name,
       );
+      if (renaming === candidate.id) setRenaming(null);
       patchResults(group.domain, {
         candidateId: candidate.id,
         status,
@@ -258,6 +263,7 @@ export function LeadWorkspace() {
     try {
       const next = await setLeadCandidateStatus(candidate.id, status, name);
       if (next.status !== "saved" && expanded === next.id) setExpanded(null);
+      if (renaming === next.id) setRenaming(null);
       setPool((current) =>
         (current ?? []).map((c) => (c.id === next.id ? next : c)),
       );
@@ -268,6 +274,28 @@ export function LeadWorkspace() {
       });
     } catch (failure) {
       setError(catalogError(failure));
+    } finally {
+      writing.current = false;
+      setBusyDomain(null);
+    }
+  };
+
+  const rename = async (candidate: LeadCandidate, name: string) => {
+    if (writing.current) throw new Error("请等待当前操作完成后重试。");
+    writing.current = true;
+    setBusyDomain(candidate.domain);
+    setError("");
+    try {
+      const next = await renameLeadCandidate(candidate.id, name);
+      setPool((current) =>
+        (current ?? []).map((c) => (c.id === next.id ? next : c)),
+      );
+      patchResults(next.domain, {
+        candidateId: next.id,
+        status: next.status,
+        name: next.name,
+      });
+      setMessage(`已将 ${next.domain} 的企业名称改为「${next.name}」。`);
     } finally {
       writing.current = false;
       setBusyDomain(null);
@@ -296,8 +324,9 @@ export function LeadWorkspace() {
           (f) => f.status === "unknown" || f.status === "conflict",
         ),
       );
-    // The lead being evaluated stays visible even if the result no longer fits the filter.
-    if (c.id === expanded && c.status === poolTab) return true;
+    // The lead being evaluated or renamed stays visible even if it no longer fits the filter.
+    if ((c.id === expanded || c.id === renaming) && c.status === poolTab)
+      return true;
     return (
       c.status === poolTab &&
       (reviewsLoaded ||
@@ -565,8 +594,9 @@ export function LeadWorkspace() {
                     onMark={(status, name) => {
                       const action = () => void mark(group, status, name);
                       if (
-                        status === "ignored" &&
-                        group.pool?.candidateId === expanded
+                        (status === "ignored" &&
+                          group.pool?.candidateId === expanded) ||
+                        group.pool?.candidateId === renaming
                       )
                         guard(action);
                       else action();
@@ -616,6 +646,7 @@ export function LeadWorkspace() {
                 if (tab !== poolTab)
                   guard(() => {
                     setExpanded(null);
+                    setRenaming(null);
                     setPoolTab(tab);
                   });
               }}
@@ -787,28 +818,54 @@ export function LeadWorkspace() {
                         </p>
                       </div>
                       {!needsName(candidate) && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={busyDomain !== null}
-                          onClick={() =>
-                            guard(
-                              () =>
-                                void setStatus(
-                                  candidate,
-                                  candidate.status === "saved"
-                                    ? "ignored"
-                                    : "saved",
-                                ),
-                            )
-                          }
-                        >
-                          {candidate.status === "saved"
-                            ? "忽略"
-                            : "恢复到已保存"}
-                        </Button>
+                        <div className="flex flex-wrap gap-2">
+                          {renaming !== candidate.id && (
+                            <Button
+                              id={`lead-rename-${candidate.id}`}
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`修改名称：${candidate.name}`}
+                              disabled={busyDomain !== null}
+                              onClick={() => {
+                                const open = () => setRenaming(candidate.id);
+                                // 同时只改一条；关掉另一条的表单前先确认。
+                                if (renaming === null) open();
+                                else guard(open);
+                              }}
+                            >
+                              修改名称
+                            </Button>
+                          )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busyDomain !== null}
+                            onClick={() =>
+                              guard(
+                                () =>
+                                  void setStatus(
+                                    candidate,
+                                    candidate.status === "saved"
+                                      ? "ignored"
+                                      : "saved",
+                                  ),
+                              )
+                            }
+                          >
+                            {candidate.status === "saved"
+                              ? "忽略"
+                              : "恢复到已保存"}
+                          </Button>
+                        </div>
                       )}
                     </div>
+                    {renaming === candidate.id && (
+                      <RenameLead
+                        candidate={candidate}
+                        onSave={(name) => rename(candidate, name)}
+                        onClose={() => setRenaming(null)}
+                      />
+                    )}
                     {needsName(candidate) && (
                       <RestoreWithName
                         candidate={candidate}
@@ -930,6 +987,113 @@ function RestoreWithName({
         恢复到已保存
       </Button>
     </div>
+  );
+}
+
+function RenameLead({
+  candidate,
+  onSave,
+  onClose,
+}: {
+  candidate: LeadCandidate;
+  onSave: (name: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(candidate.name);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const waiting = useNavigationSaving();
+  const changed = name.trim() !== candidate.name;
+  const disabled = waiting || !changed || !name.trim();
+  const id = `lead-name-edit-${candidate.id}`;
+
+  // 不用 autoFocus：从未保存弹窗里打开时，弹窗会把焦点收回去。
+  // 取消或保存后焦点交还「修改名称」；线索被筛选隐藏时交给检索框。
+  const input = useRef<HTMLInputElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    input.current?.focus();
+    return () => {
+      if (!returnFocus.current) return;
+      const button = document.getElementById(`lead-rename-${candidate.id}`);
+      (button ?? document.getElementById("lead-pool-filter"))?.focus();
+    };
+  }, [candidate.id]);
+
+  const close = (focus: boolean) => {
+    returnFocus.current = focus;
+    onClose();
+  };
+  const save = async (focus: boolean) => {
+    setSaving(true);
+    setError("");
+    try {
+      await onSave(name);
+    } catch (failure) {
+      setError(errorText(failure));
+      setSaving(false);
+      return false;
+    }
+    close(focus);
+    return true;
+  };
+  // 从未保存弹窗保存或放弃时，焦点由弹窗交还。
+  useUnsavedChanges({
+    dirty: changed,
+    busy: saving,
+    save: () => save(false),
+    discard: () => close(false),
+  });
+
+  return (
+    <form
+      className="max-w-xl space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!saving && !disabled) void save(true);
+      }}
+      onKeyDown={(event) => {
+        // 输入法组字时的 Escape 不关闭表单；WebKit 只能靠按键码 229 识别。
+        const composing =
+          event.nativeEvent.isComposing || event.keyCode === 229;
+        if (event.key === "Escape" && !composing && !saving) close(true);
+      }}
+    >
+      <ErrorNotice message={error} />
+      <Field
+        id={id}
+        label="企业名称"
+        hint="只改线索名称；已转为客户的，客户档案不变。"
+      >
+        <Input
+          id={id}
+          ref={input}
+          value={name}
+          maxLength={120}
+          readOnly={saving}
+          onChange={(e) => setName(e.target.value)}
+        />
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="submit"
+          size="sm"
+          aria-disabled={saving}
+          disabled={!saving && disabled}
+        >
+          {saving ? "正在保存…" : "保存名称"}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={saving}
+          onClick={() => close(true)}
+        >
+          取消
+        </Button>
+      </div>
+    </form>
   );
 }
 
