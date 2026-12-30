@@ -37,6 +37,9 @@ const STUCK =
   "条未能处理，事件仍保存在本机。请稍后重试，或把应用升级到最新版本。";
 const STALE = "下面是上次读取的内容。";
 const EXPIRED = "现在显示的内容可能已过期，请先刷新。";
+const REFUSED_NOTE = "失败说明不能超过 500 字或包含凭据。";
+/** 失败说明没有保存成功时，错误前面写明是哪个任务的。 */
+const unsaved = (label) => `「${label}」的失败说明没有保存：`;
 
 const seed = (step) => mark("seed-s168-" + step);
 const state = async () => JSON.parse(await seed("state"));
@@ -93,9 +96,14 @@ const events = (card) =>
   );
 
 const notice = () => clean(document.getElementById("flow-notice")?.textContent);
-/** 写入和重新读取都结束后，「刷新」才可用。 */
-const settled = (text, tag) =>
-  wait(() => (text ? notice() === text : notice()) && button("刷新"), tag);
+/** 写入和重新读取都结束后，「刷新」才可用；焦点在这之后才移到结果上。 */
+async function settled(text, tag) {
+  await wait(
+    () => (text ? notice() === text : notice()) && button("刷新"),
+    tag,
+  );
+  await pause(100);
+}
 async function act(card, label, action, text, tag) {
   const row = await wait(() => task(card, label), tag + "-row");
   await click(action, tag, row);
@@ -389,7 +397,7 @@ async function failedCopy() {
   fill(note(form), "Authorization: Bearer qa-synthetic-value");
   await click("确认失败", "fail-credential", form);
   await wait(
-    () => alertText(form) === "失败说明不能超过 500 字或包含凭据。",
+    () => alertText(form) === unsaved(COPY) + REFUSED_NOTE,
     "fail-credential-refused",
   );
   await check(
@@ -614,7 +622,11 @@ async function paging() {
   );
   await views("long-identifiers");
   await click("下一页", "next-page");
-  await wait(() => visible(`第 2 页，共 ${total} 条流程。`), "second-page");
+  await wait(
+    () => visible(`第 2 页，共 ${total} 条流程。`) && button("刷新"),
+    "second-page",
+  );
+  await pause(100);
   await check(
     focused(document.getElementById("flow-count")) &&
       !button("下一页") &&
@@ -727,6 +739,32 @@ async function reviewedDrafts() {
     "both-drafts-saved-before-leaving",
   );
 
+  // 其中一份保存不了：停在原页，指出是哪一份，另一份已经保存。
+  await openFlows();
+  await draft(lot(31), IMAGES, "可以保存的草稿");
+  await draft(lot(29), COPY, "api_key: x-api-key qa-synthetic");
+  await click("选品任务", "refused-draft");
+  await answer("保存后离开", "refused-draft");
+  await wait(
+    () => alertText(task(lot(29), COPY)) && tab("流程任务") && button("刷新"),
+    "refused-draft-error",
+  );
+  await check(
+    current("流程任务") &&
+      alertText(task(lot(29), COPY)) === unsaved(COPY) + REFUSED_NOTE &&
+      drafted(lot(29), COPY, "api_key: x-api-key qa-synthetic") &&
+      task(lot(29), COPY).contains(document.activeElement) &&
+      (await failure(29, COPY)) === null &&
+      (await failure(31, IMAGES)) === "可以保存的草稿",
+    "refused-draft-stays-and-is-named",
+  );
+  await snap("refused-draft", false);
+  await click(
+    "取消",
+    "refused-close",
+    task(lot(29), COPY).querySelector("form"),
+  );
+
   // 已经保存，但随后读取失败：留在原页说明情况。
   await openFlows();
   await draft(lot(33), IMAGES, "保存后读取失败");
@@ -766,9 +804,11 @@ async function reviewedDrafts() {
   await wait(() => visible("刷新失败："), "expired");
   await click("选品任务", "expired-leave");
   await answer("保存后离开", "expired-leave");
-  await wait(() => visible(EXPIRED), "expired-message");
+  await wait(() => visible(EXPIRED) && tab("流程任务"), "expired-message");
   await check(
-    current("流程任务") && drafted(lot(32), IMAGES, "过期时填写"),
+    current("流程任务") &&
+      notice() === unsaved(IMAGES) + EXPIRED &&
+      drafted(lot(32), IMAGES, "过期时填写"),
     "expired-content-cannot-be-saved",
   );
   await snap("expired-draft", false);
@@ -782,19 +822,31 @@ async function reviewedDrafts() {
   await click("确认失败", "expired-save", task(lot(32), IMAGES));
   await settled(`已记录「${IMAGES}」失败。`, "expired-saved");
 
-  // 第 2 页：完成同一条流程的另一个任务会让流程换页，草稿不能悄悄丢掉。
+  // 第 2 页：完成任务后流程排到第 1 页，同一条流程里没保存的草稿要先处理。
+  const far = lot(5);
+  const secondPage = "第二页的草稿";
   await click("下一页", "far-page");
   await wait(() => visible("第 2 页，"), "far-page-open");
-  await draft(lot(5), COPY, "第二页的草稿");
-  await click("标记完成", "far-complete", task(lot(5), IMAGES));
-  await wait(() => dialog() || button("刷新"), "far-settled");
-  if (dialog()) await answer("继续编辑", "far-complete");
+  await draft(far, COPY, secondPage);
+  await click("标记完成", "far-complete", task(far, IMAGES));
+  await answer("继续编辑", "far-complete");
   await check(
-    drafted(lot(5), COPY, "第二页的草稿"),
-    "second-page-draft-is-not-lost",
+    visible("第 2 页，") &&
+      drafted(far, COPY, secondPage) &&
+      status(far, IMAGES) === "待处理",
+    "second-page-asks-before-moving-the-flow",
   );
   await snap("second-page-draft", false);
-  await click("取消", "far-close", task(lot(5), COPY).querySelector("form"));
+  await click("标记完成", "far-complete-again", task(far, IMAGES));
+  await answer("保存后离开", "far-complete-again");
+  await settled(`「${IMAGES}」已完成。`, "far-completed");
+  await check(
+    visible("第 1 页，") &&
+      status(far, IMAGES) === "已完成" &&
+      status(far, COPY) === "失败：" + DRAFT_REASON &&
+      (await failure(5, COPY)) === secondPage,
+    "second-page-draft-saved-then-completed",
+  );
 }
 
 /** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
@@ -1020,6 +1072,16 @@ async function blockedEvents() {
     "completed-task-waits-for-its-summary",
   );
   await views("unfinished-summary", chain);
+
+  // 未完成事件都在第 1 页，第 2 页也能看到总数并继续处理。
+  await click("下一页", "pending-next");
+  await wait(() => visible("第 2 页，"), "pending-second-page");
+  await click("继续处理 2 条未完成事件", "pending-resume");
+  await settled("还有 2 " + STUCK, "pending-resumed");
+  await check(
+    visible("第 1 页，") && (await state()).pending === 2,
+    "every-page-counts-unfinished-events",
+  );
 }
 
 async function unblockedEvents() {
