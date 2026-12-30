@@ -52,11 +52,13 @@ import { shortTime } from "./shortlist/common";
 
 type Notice = { text: string; tone?: "warning" | "error" };
 
-/** 写入一次再重新读取。写入成功才返回 true，读取失败另行提示，不重复写入。 */
+/** 写入一次再重新读取。写入成功并读到最新内容才返回 true；只有读取失败时另行提示，不重复写入。 */
 type Run = (
   operation: () => Promise<Notice>,
   options?: {
     onError?: (text: string) => void;
+    /** 写在错误前面，说明哪一份草稿没有保存。 */
+    draft?: string;
     focusId?: string;
     page?: number;
   },
@@ -113,18 +115,25 @@ export function WorkflowPanel() {
     target?.focus();
   });
 
-  const load = useCallback(async (page: number) => {
-    setLoading(true);
-    try {
-      setData(await listFlows(page));
-      setLoadError("");
-      return true;
-    } catch (error) {
-      setLoadError(errorText(error));
-      return false;
-    } finally {
-      setLoading(false);
-    }
+  // 「保存后离开」会接连写入，中间不一定重新渲染，所以不能用渲染时的 busy 和 loading 判断。
+  const writing = useRef(false);
+  const reading = useRef(Promise.resolve(true));
+  const load = useCallback((page: number) => {
+    const read = async () => {
+      setLoading(true);
+      try {
+        setData(await listFlows(page));
+        setLoadError("");
+        return true;
+      } catch (error) {
+        setLoadError(errorText(error));
+        return false;
+      } finally {
+        setLoading(false);
+      }
+    };
+    reading.current = read();
+    return reading.current;
   }, []);
   useEffect(() => {
     void load(1);
@@ -136,27 +145,34 @@ export function WorkflowPanel() {
   const page = data?.page ?? 1;
 
   const run: Run = async (operation, options = {}) => {
-    if (waiting) return false;
-    const fail =
-      options.onError ?? ((text: string) => setNotice({ text, tone: "error" }));
-    if (loadError) {
-      fail("现在显示的内容可能已过期，请先刷新。");
-      return false;
-    }
+    if (writing.current) return false;
+    const { onError, draft = "", focusId = "" } = options;
+    const warn = (text: string) => setNotice({ text, tone: "error" });
+    writing.current = true;
     setBusy(true);
-    setNotice(null);
-    options.onError?.("");
     try {
+      // 正在读取时等它结束；上次没读到最新内容就不写入。
+      if (!(await reading.current)) {
+        warn(`${draft}现在显示的内容可能已过期，请先刷新。`);
+        focusAfter.current = noticeId;
+        return false;
+      }
+      setNotice(null);
+      onError?.("");
       setNotice(await operation());
     } catch (error) {
-      fail(errorText(error));
+      (onError ?? warn)(draft + errorText(error));
+      // 「保存后离开」时焦点不在这份草稿上，移到它所在的任务。
+      const row = document.getElementById(focusId);
+      if (draft && !row?.contains(document.activeElement))
+        focusAfter.current = focusId;
       return false;
     } finally {
+      writing.current = false;
       setBusy(false);
     }
-    focusAfter.current = options.focusId ?? "";
-    await load(options.page ?? page);
-    return true;
+    focusAfter.current = focusId;
+    return load(options.page ?? page);
   };
 
   function refresh() {
@@ -176,9 +192,14 @@ export function WorkflowPanel() {
     });
   }
 
-  const unfinished = (data?.entries ?? [])
-    .flatMap((flow) => flow.events)
-    .filter((event) => event.status === "pending").length;
+  /** 完成任务后流程排到第 1 页。从后面的页过去之前，先处理没保存的失败说明。 */
+  const toFirstPage = (action: () => void) =>
+    page > 1 ? guard(action) : action();
+  const resume = () =>
+    void run(async () => resumeNotice(await resumeEvents()), {
+      focusId: noticeId,
+      page: 1,
+    });
 
   return (
     <div ref={container} tabIndex={-1} className="space-y-5 outline-none">
@@ -187,16 +208,15 @@ export function WorkflowPanel() {
           平台收到事件后按规则生成任务，每个任务都能查到来自哪个事件。真实的定时、消息来源和团队同步尚未接入，这里只显示本机数据，也不会向店铺发送内容。
         </p>
         <div className="flex flex-wrap gap-2">
-          {unfinished > 0 && (
+          {data && data.pendingEvents > 0 && (
             <ActionButton
               blocked={blocked}
+              // 处理后流程会重新排序，有多页时草稿所在的流程可能换页。
               onClick={() =>
-                void run(async () => resumeNotice(await resumeEvents()), {
-                  focusId: noticeId,
-                })
+                data.total > data.pageSize ? guard(resume) : resume()
               }
             >
-              继续处理 {unfinished} 条未完成事件
+              继续处理 {data.pendingEvents} 条未完成事件
             </ActionButton>
           )}
           {data && (
@@ -284,6 +304,7 @@ export function WorkflowPanel() {
                   busy={busy}
                   blocked={blocked}
                   run={run}
+                  toFirstPage={toFirstPage}
                 />
               ))}
             </>
@@ -444,7 +465,12 @@ function SampleSelect({
   );
 }
 
-type FlowProps = { busy: boolean; blocked: boolean; run: Run };
+type FlowProps = {
+  busy: boolean;
+  blocked: boolean;
+  run: Run;
+  toFirstPage: (action: () => void) => void;
+};
 
 function FlowCard({ flow, ...props }: { flow: Flow } & FlowProps) {
   const id = useId();
@@ -602,7 +628,13 @@ function TaskStatus({ task }: { task: FlowTask }) {
   );
 }
 
-function TaskRow({ task, busy, blocked, run }: { task: FlowTask } & FlowProps) {
+function TaskRow({
+  task,
+  busy,
+  blocked,
+  run,
+  toFirstPage,
+}: { task: FlowTask } & FlowProps) {
   const [open, setOpen] = useState<"fail" | "cancel" | null>(null);
   const [error, setError] = useState({ text: "", version: 0 });
   const triggers = {
@@ -618,21 +650,26 @@ function TaskRow({ task, busy, blocked, run }: { task: FlowTask } & FlowProps) {
     returnTo.current = null;
   });
 
-  // 读到新版本后，针对旧版本的错误不再显示。
-  const report = (text: string) => setError({ text, version: task.version });
+  // 读到新版本后，针对旧版本的错误不再显示。等待读取期间版本可能已经变了，按最新的记。
+  const version = useRef(task.version);
+  version.current = task.version;
+  const report = (text: string) => setError({ text, version: version.current });
   function show(next: typeof open) {
     returnTo.current = next ? null : open;
     report("");
     setOpen(next);
   }
-  const save = (operation: () => Promise<Notice>) =>
+  const save = (
+    operation: () => Promise<Notice>,
+    options?: { draft?: string; page?: number },
+  ) =>
     run(
       async () => {
         const notice = await operation();
         setOpen(null);
         return notice;
       },
-      { onError: report, focusId: taskRowId(task.id) },
+      { onError: report, focusId: taskRowId(task.id), ...options },
     );
   const act = (action: keyof typeof actionResults) =>
     void save(async () => {
@@ -640,19 +677,22 @@ function TaskRow({ task, busy, blocked, run }: { task: FlowTask } & FlowProps) {
       return { text: actionResults[action](task.label) };
     });
   const complete = () =>
-    void save(async () => {
-      const receipt = await completeFlowTask(task);
-      if (receipt.pending)
+    void save(
+      async () => {
+        const receipt = await completeFlowTask(task);
+        if (receipt.pending)
+          return {
+            text: `「${task.label}」已完成，但后续任务还没有处理。请点「继续处理」。`,
+            tone: "warning",
+          };
         return {
-          text: `「${task.label}」已完成，但后续任务还没有处理。请点「继续处理」。`,
-          tone: "warning",
+          text: receipt.created.length
+            ? `「${task.label}」已完成，生成了 ${receipt.created.length} 个后续任务。`
+            : `「${task.label}」已完成。`,
         };
-      return {
-        text: receipt.created.length
-          ? `「${task.label}」已完成，生成了 ${receipt.created.length} 个后续任务。`
-          : `「${task.label}」已完成。`,
-      };
-    });
+      },
+      { page: 1 },
+    );
 
   const alert = error.version === task.version && error.text && (
     <p
@@ -688,10 +728,13 @@ function TaskRow({ task, busy, blocked, run }: { task: FlowTask } & FlowProps) {
           onClose={() => show(null)}
           onError={report}
           onSave={(reason, note) =>
-            save(async () => {
-              await failFlowTask(task, reason, note);
-              return { text: `已记录「${task.label}」失败。` };
-            })
+            save(
+              async () => {
+                await failFlowTask(task, reason, note);
+                return { text: `已记录「${task.label}」失败。` };
+              },
+              { draft: `「${task.label}」的失败说明没有保存：` },
+            )
           }
         >
           {alert}
@@ -729,7 +772,11 @@ function TaskRow({ task, busy, blocked, run }: { task: FlowTask } & FlowProps) {
         >
           {task.hold === null && (
             <>
-              <ActionButton size="sm" blocked={blocked} onClick={complete}>
+              <ActionButton
+                size="sm"
+                blocked={blocked}
+                onClick={() => toFirstPage(complete)}
+              >
                 标记完成
               </ActionButton>
               <ActionButton
