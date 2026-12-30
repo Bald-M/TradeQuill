@@ -6,7 +6,17 @@
 
 ## 2026-12-31 本机检查
 
-环境为 macOS 15.2（Apple Silicon）、Node 22.22.2、pnpm 11.19.0。
+环境为 macOS 15.2（Apple Silicon）、Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
+
+### Rust 自动测试
+
+`cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops` 通过 127 项。应用库的 `storage::tests::workflow` 通过 5 项，`refusing_newer_databases` 通过 1 项。
+
+- [流程规则与去重](../../src-tauri/amazon-ops/src/tests/workflow.rs)：四类样例都能查到来源、归属、触发时间、规则版本和因果链，重复回放不写入任何内容。同一事件重放、不同店铺、同一批次的两个来源、新对象版本、新规则版本和内容冲突各有用例。
+- 汇总：图片和文案先后完成、两个完成事件都已保存但还没处理、[两个连接同时完成](../../src-tauri/src/storage/tests/workflow.rs)，都只生成一个汇总任务。逐一核对缺少、未完成、暂停、取消和失败的原因。
+- 中断与恢复：生成任务中途失败时整体回滚并保留事件，恢复后不漏不重。任务完成和它的事件一起保存或一起回滚。一个事件处理不了，不影响其他事件。启动时自动继续处理。
+- [迁移](../../src-tauri/src/storage/tests/workflow.rs)：schema 21 升级失败时原库逐字节不变，重试成功后选品任务、运行记录等旧表逐列一致，重复启动不变，升级前备份可以恢复。已发出的任务编号不会重用，新关联拒绝孤儿数据。[更高版本的库](../../src-tauri/src/storage/tests/schema_20.rs)拒绝打开且文件不变。
+- 流程任务不进入选品看板，不能由 Agent 领取，也不能直接新建或推进。
 
 ### 界面自动测试
 
