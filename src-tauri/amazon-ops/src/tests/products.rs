@@ -1260,6 +1260,17 @@ fn styles_are_paged_and_searched_by_any_code() {
         ),
         (2, 1, 1)
     );
+    // 生效日之前不计入。
+    let query = PageQuery {
+        page: 2,
+        filter: String::new(),
+    };
+    let earlier = products::page(&conn, query, date("2026-02-28")).unwrap();
+    assert_eq!(
+        (earlier.items[0].sku_count, earlier.items[0].factory_count),
+        (0, 0)
+    );
+
     for (filter, total) in [
         ("sample-a", 1),
         ("样品 sample", 1),

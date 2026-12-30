@@ -115,11 +115,9 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - SKU 和款号去掉首尾空白后逐字比较，区分大小写。只有大小写不同的记录作为候选提示，不自动匹配。平台是否区分 SKU 大小写、SKU 的长度上限（现按 40 字符）和 FNSKU 的格式（现按 10 位字母或数字）都未对照 Seller Central 核实。
 - 查不到映射时，按固定规则列出最多 20 个候选子款和依据，例如同店铺的 FNSKU 相同、其他店铺有同名 SKU。查询不写入，也不预选。人选定后走同样的保存检查，审计记录来源和当时支持该子款的依据。
 
-### 业务接口
+### 读写边界
 
-`list_ops_products(query)` 按页返回款式，`page` 从 1 开始，每页 30 条。`filter` 匹配款式编号、名称、子款编号，以及现在和过去的任一编码。计数只含当天有效的编码。`get_ops_product(styleId)` 返回一个款式的全部子款和编码历史，`lookup_ops_product_code(code, on)` 查某天的映射或候选。列表、详情和查询各在一个读取事务内完成。
-
-写操作是 `save_ops_product_owner`、`save_ops_style`、`save_ops_variant`、`bind_ops_product_code`、`correct_ops_product_code` 和 `end_ops_product_code`，只能由人执行，目前不提供 Agent 工具。修改须带读取时的 `version`，内容没有变化时不写入。[字段和长度](../src-tauri/amazon-ops/src/products/input.rs)由 Rust 检查。失败时返回 `{ code, message }`，输入错误另带 `field`，编码冲突另带对方所在款式的 `styleId`。
+列表、详情和编码查询各在一个读取事务内完成。写操作只能由人执行，目前不提供 Agent 工具。修改须带读取时的 `version`，内容没有变化时不写入。九个 IPC 的参数、录入限制和错误码见[商品档案](product-archive.md#业务接口)。
 
 ## 备份与回退
 
