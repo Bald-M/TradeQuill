@@ -323,7 +323,7 @@ function CapForm({ usage: { policy }, stale, writing, write }: FormProps) {
           发送前按单价预留最高可能费用，剩余额度不够就不发送。设上限后，没有单价的模型也不能发送。
         </p>
       </div>
-      {error && (
+      {error && !changed && (
         <p role="alert" className="break-words text-destructive">
           {error}
         </p>

@@ -237,7 +237,9 @@ it("keeps a cap draft when saving fails and blocks it after the cap changed else
     policy: { monthlyCap: "6", revision: 5 },
   });
   await user.click(screen.getByRole("button", { name: "刷新用量" }));
+  // 已经刷新过，只留下一步该做什么，不再提示「请刷新后重试」。
   expect(await screen.findByText(/请取消修改后按最新上限重填/)).toBeVisible();
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
   expect(cap).toHaveValue("8.5");
   await user.click(save);
   expect(saveModelPolicy).toHaveBeenCalledOnce();
