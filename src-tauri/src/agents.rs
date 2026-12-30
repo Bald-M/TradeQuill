@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod dispatch;
 pub mod probe;
 pub mod registry;
 pub mod server;
