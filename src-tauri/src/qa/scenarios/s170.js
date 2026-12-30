@@ -1,0 +1,1059 @@
+// phases: 2
+// 商品档案（#170）。第一阶段从空库开始建档、关联、更正、停用和查询，再逐个触发异常。
+// 第二阶段核对重启后的内容，只用键盘操作一遍，最后完整备份与恢复。
+
+const STYLE = "SAMPLE-A";
+const RED = "SAMPLE-A-RED";
+const BLUE = "SAMPLE-A-BLUE";
+const STORE = "示例一店";
+const SECOND = "示例二店";
+const FACTORY = "示例厂甲";
+const SKU = "SAMPLE-SKU-1";
+const OTHER = "SAMPLE-SKU-2";
+const ASIN = "B0TEST0001";
+const SOURCE = "合成样例";
+const BROKEN = "商品档案读取或写入失败，请重试。";
+const TODAY = day(0);
+const YESTERDAY = day(-1);
+const START = day(-5);
+
+/** 本机日历上与今天相差 offset 天的日期。 */
+function day(offset) {
+  const date = new Date();
+  date.setDate(date.getDate() + offset);
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+    .map((part) => String(part).padStart(2, "0"))
+    .join("-");
+}
+
+const archive = () => region("商品档案");
+const variant = (code) => region("子款 " + code);
+const section = (name, tag) => click(name, tag, region("商品档案分区"));
+const count = async (table) => Number(await mark("count-" + table));
+/** 与副本相比有变化的表。 */
+async function changed(name, wanted = () => true) {
+  const { lost, added } = JSON.parse(await mark("compare-" + name));
+  return [...new Set([...lost, ...added])].filter(wanted);
+}
+/** 平台保存的款式详情，用来核对页面和数据库是否一致。 */
+async function saved(code = STYLE) {
+  const query = { page: 1, filter: code };
+  const { items } = await invoke("list_ops_products", { query });
+  const styleId = items.find((item) => item.code === code).id;
+  return invoke("get_ops_product", { styleId });
+}
+
+/** 超出视口，或内容比自己的框还宽的元素。 */
+const overflowing = () =>
+  find("*", dialog() ?? document.querySelector("main")).filter((el) => {
+    const { left, right } = el.getBoundingClientRect();
+    return (
+      !el.closest(".sr-only") &&
+      (left < -1 ||
+        right > innerWidth + 1 ||
+        (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1))
+    );
+  });
+/** 四种窗口和主题各一张，并核对没有横向溢出。target 是要滚到的位置。 */
+async function views(name, target) {
+  const wide = new Set();
+  await shots(name, async () => {
+    window.scrollTo(0, 0);
+    target?.().scrollIntoView({ block: "start" });
+    for (const el of overflowing())
+      wide.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
+  });
+  if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
+  await check(!wide.size, "fits-" + name);
+}
+
+/** 按标签填写一个表单，下拉框按文字选，其余直接填。 */
+async function enter(title, values) {
+  const form = await wait(() => region(title), "form-open");
+  for (const [label, value] of Object.entries(values)) {
+    const control = await wait(() => field(label, form), "form-field");
+    if (control.tagName === "BUTTON") await selectOption(control, value);
+    else fill(control, value);
+  }
+  return form;
+}
+/** 提示就在这个字段下面，字段标为出错并得到焦点。 */
+const blames = (control, message) =>
+  control.getAttribute("aria-invalid") === "true" &&
+  focused(control) &&
+  control
+    .getAttribute("aria-describedby")
+    .split(" ")
+    .some((id) => document.getElementById(id)?.innerText.includes(message));
+
+const dayButton = (date) =>
+  dialog()?.querySelector(`button[data-date="${date}"]`);
+/** 用日历选日期，需要时翻到前面或后面的月份。 */
+async function pickDay(label, date) {
+  await click("选择" + label, "calendar-open");
+  const month = () => dialog()?.querySelector("button[data-date]");
+  await wait(month, "calendar-month");
+  while (!dayButton(date)) {
+    const later = month().dataset.date < date;
+    await click(later ? "下一月" : "上一月", "calendar-turn", dialog());
+  }
+  await press(dayButton(date));
+  await click("应用", "calendar-apply", dialog());
+  await wait(() => field(label).value === date, "calendar-filled");
+}
+
+/** 展开编码历史，读出页面上列的每一条。 */
+async function history(code) {
+  const toggle = await wait(
+    () =>
+      find("button", variant(code)).find((el) =>
+        clean(el.textContent).startsWith("编码历史"),
+      ),
+    "history-toggle",
+  );
+  if (toggle.getAttribute("aria-expanded") !== "true") await press(toggle);
+  const list = await wait(() => find("ol", variant(code))[0], "history-open");
+  return [...list.children].map((item) => ({
+    text: clean(item.innerText),
+    id: /映射编号 ([0-9a-f-]{36})/.exec(item.textContent)[1],
+  }));
+}
+
+async function openStyle(code = STYLE) {
+  await section("商品", "list-open");
+  await click(code, "style-link");
+  await wait(() => region("款式 " + code), "style-shown");
+}
+
+async function addOwner(kind, name) {
+  const form = await enter("添加" + kind, { [kind + "名称"]: name });
+  await click("添加" + kind, "owner-save", form);
+  await wait(
+    () => visible(`已添加${kind}。`) && button("改名 " + name),
+    "owner-saved",
+  );
+}
+
+/** 从子款打开关联表单并填好，不保存。 */
+async function bindForm(code, kind, values) {
+  await click(`为 ${code} 关联${kind}`, "bind-open");
+  return enter("关联" + kind, { ...values, 来源: SOURCE });
+}
+async function bind(code, kind, values, from) {
+  const form = await bindForm(code, kind, values);
+  if (from) await pickDay("生效日期", from);
+  await click("保存关联", "bind-save", form);
+  await wait(() => visible("已保存关联。") && variant(code), "bind-saved");
+}
+
+/** 在编码查询里查一次，返回结果区的文字。 */
+async function ask(values) {
+  const form = await enter("编码查询", values);
+  await click("查询", "ask", form);
+  await wait(() => visible("查询结果"), "answered");
+  return clean(form.innerText);
+}
+const unsavedDialog = () =>
+  wait(() => dialog()?.innerText.includes("有未保存的内容"), "unsaved-dialog");
+async function leave(choice, tag) {
+  await unsavedDialog();
+  await click(choice, tag, dialog());
+  await wait(() => !dialog(), tag + "-closed");
+}
+
+async function emptyArchive() {
+  await held(async () => {
+    await nav("ops-products");
+    await wait(() => visible("正在读取商品档案…"), "loading", 3000);
+    await snap("loading");
+  });
+  await wait(() => visible("还没有款式"), "empty");
+  await check((await count("ops_styles")) === 0, "empty-archive");
+  await views("empty");
+}
+
+async function owners() {
+  await section("店铺与厂家", "owners-open");
+  await addOwner("店铺", STORE);
+  await addOwner("店铺", SECOND);
+  await addOwner("厂家", FACTORY);
+  await check(
+    visible("店铺（2）") && visible("厂家（1）"),
+    "two-stores-and-a-factory",
+  );
+  const form = await enter("添加店铺", { 店铺名称: STORE });
+  await click("添加店铺", "store-again", form);
+  const name = field("店铺名称", form);
+  await wait(() => blames(name, "店铺名称已存在。"), "store-duplicate");
+  await check(
+    name.value === STORE && (await count("ops_stores")) === 2,
+    "duplicate-store-name-blamed",
+  );
+  await views("owners");
+  await section("商品", "owners-leave");
+  await leave("放弃并离开", "owners-discard");
+}
+
+async function styleAndVariants() {
+  await click("新建款式", "style-open");
+  const form = await enter("新建款式", {
+    款式编号: STYLE,
+    款式名称: "示例款式",
+    "备注（选填）": "合成数据",
+  });
+  await click("保存款式", "style-save", form);
+  await wait(() => visible("已新建款式。") && visible("还没有子款"), "style");
+  for (const [code, color] of [
+    [RED, "红"],
+    [BLUE, "蓝"],
+  ]) {
+    const variantForm = await newVariant(code, color);
+    await click("保存子款", "variant-save", variantForm);
+    await wait(() => visible("已新建子款。") && variant(code), "variant");
+  }
+  await check(
+    visible("子款（2）") &&
+      visible("颜色：红", variant(RED)) &&
+      visible("颜色：蓝", variant(BLUE)),
+    "style-with-red-and-blue",
+  );
+}
+async function newVariant(code, color) {
+  await click("新建子款", "variant-open");
+  const form = await enter("新建子款", { 子款编号: code });
+  await click("添加规格", "spec-add", form);
+  return enter("新建子款", { 名称: "颜色", 内容: color });
+}
+
+async function duplicates() {
+  const form = await newVariant(RED.toLowerCase(), "黄");
+  await click("保存子款", "variant-again", form);
+  const code = field("子款编号", form);
+  await wait(
+    () => blames(code, "子款编号已被使用，请换一个。"),
+    "variant-duplicate",
+  );
+  await check(
+    code.value === RED.toLowerCase() && field("内容", form).value === "黄",
+    "duplicate-variant-code-blamed",
+  );
+  await snap("duplicate-variant-code");
+
+  fill(code, "SAMPLE-A-NEW");
+  fill(field("内容", form), "红");
+  await click("保存子款", "spec-again", form);
+  const alert = await wait(() => find('[role="alert"]', form)[0], "spec-error");
+  const rows = alert.previousElementSibling;
+  await check(
+    clean(alert.textContent) === "该款式已有相同规格的子款。" &&
+      focused(alert) &&
+      rows.querySelector("legend").textContent === "规格" &&
+      field("内容", rows).value === "红",
+    "duplicate-spec-blamed",
+  );
+  await snap("duplicate-spec");
+  await click("返回款式", "variant-back", form);
+  await leave("放弃并离开", "variant-discard");
+
+  await section("商品", "list-open");
+  await click("新建款式", "style-again");
+  const styleForm = await enter("新建款式", {
+    款式编号: STYLE.toLowerCase(),
+    款式名称: "另一个示例",
+  });
+  await click("保存款式", "style-save-again", styleForm);
+  const styleCode = field("款式编号", styleForm);
+  await wait(
+    () => blames(styleCode, "款式编号已被使用，请换一个。"),
+    "style-duplicate",
+  );
+  await check(
+    field("款式名称", styleForm).value === "另一个示例" &&
+      (await count("ops_styles")) === 1 &&
+      (await count("ops_variants")) === 2,
+    "duplicate-style-code-blamed",
+  );
+  await snap("duplicate-style-code");
+  await click("返回商品列表", "style-back", styleForm);
+  await leave("放弃并离开", "style-discard");
+}
+
+async function bindings() {
+  await openStyle();
+  // 必填项没填时先指出店铺，不提交。
+  await click(`为 ${RED} 关联店铺 SKU`, "bind-blank");
+  const form = await wait(() => region("关联店铺 SKU"), "bind-form");
+  await click("保存关联", "bind-blank-save", form);
+  await wait(() => blames(field("店铺", form), "请选择店铺。"), "bind-missing");
+  await enter("关联店铺 SKU", { 店铺: STORE, SKU, 来源: SOURCE });
+  await click("选择生效日期", "calendar-shot");
+  await wait(() => dayButton(TODAY), "calendar-shown");
+  await views("calendar");
+  await click("取消选择", "calendar-cancel", dialog());
+  await wait(() => !dialog(), "calendar-cancelled");
+  await check(field("生效日期", form).value === TODAY, "cancel-keeps-date");
+  await pickDay("生效日期", START);
+  await views("bind");
+  await click("保存关联", "bind-save", form);
+  await wait(() => visible("已保存关联。") && variant(RED), "bind-saved");
+
+  await bind(BLUE, "店铺 SKU", { 店铺: STORE, SKU: OTHER }, START);
+  for (const [code, color] of [
+    [RED, "红"],
+    [BLUE, "蓝"],
+  ])
+    await bind(
+      code,
+      "厂家款号",
+      { 厂家: FACTORY, 厂家款号: "F-100", "厂家规格（选填）": color },
+      START,
+    );
+  const row = (code, text) =>
+    visible(text, variant(code)) &&
+    visible(`${START} 起 · 来源：${SOURCE}`, variant(code));
+  await check(
+    row(RED, `${STORE} · ${SKU}`) &&
+      row(RED, `${FACTORY} · F-100 / 红`) &&
+      row(BLUE, `${STORE} · ${OTHER}`) &&
+      row(BLUE, `${FACTORY} · F-100 / 蓝`) &&
+      visible("未填 ASIN", variant(RED)) &&
+      visible("未填 ASIN", variant(BLUE)),
+    "each-variant-bound-without-asin",
+  );
+
+  await bind(BLUE, "店铺 SKU", { 店铺: SECOND, SKU }, START);
+  const { variants } = await saved();
+  const sameName = variants.flatMap(({ code, codes }) =>
+    codes
+      .filter((row) => row.code.sku === SKU && !row.effectiveTo)
+      .map((row) => `${row.code.ownerName} ${code}`),
+  );
+  await check(
+    visible(`${STORE} · ${SKU}`, variant(RED)) &&
+      visible(`${SECOND} · ${SKU}`, variant(BLUE)) &&
+      sameName.join() === [`${STORE} ${RED}`, `${SECOND} ${BLUE}`].join(),
+    "same-sku-in-two-stores-kept",
+  );
+  await views("detail");
+}
+
+/** 更正红色子款的 SKU，返回更正前后的映射编号。 */
+async function correction() {
+  const [before] = (await history(RED)).filter((row) => row.text.includes(SKU));
+  await click(`更正 ${STORE} ${SKU}`, "correct-open");
+  const form = await wait(() => region("更正店铺 SKU"), "correct-form");
+  await check(
+    field("SKU", form).value === SKU &&
+      clean(field("店铺", form).textContent) === STORE &&
+      field("生效日期", form).value === TODAY &&
+      visible(`对应 ${STYLE} / ${RED}，${START} 起。`, form),
+    "correct-form-starts-from-mapping",
+  );
+  await enter("更正店铺 SKU", {
+    "ASIN（选填）": ASIN,
+    来源: SOURCE,
+    更正原因: "补录 ASIN",
+  });
+  await views("correct");
+  await click("保存更正", "correct-save", form);
+  await wait(() => visible("已保存更正。") && variant(RED), "corrected");
+  const rows = (await history(RED)).filter((row) => row.text.includes(SKU));
+  const old = rows.find((row) => row.text.includes("已结束"));
+  const current = rows.find((row) => row.text.includes("当前有效"));
+  await check(
+    rows.length === 2 &&
+      old.id === before.id &&
+      old.id !== current.id &&
+      old.text.includes(`${START} 至 ${TODAY}（不含结束日）`) &&
+      old.text.includes("未填 ASIN") &&
+      old.text.includes("结束原因：补录 ASIN") &&
+      current.text.includes(`${TODAY} 起`) &&
+      current.text.includes(`ASIN ${ASIN}`),
+    "history-lists-both-mappings",
+  );
+  const { variants } = await saved();
+  const { codes } = variants.find(({ code }) => code === RED);
+  await check(
+    codes.find((row) => row.id === current.id).replacesId === old.id,
+    "new-mapping-points-to-old",
+  );
+  await views("history", () => variant(RED));
+  return { old: old.id, current: current.id };
+}
+
+async function lookups(ids) {
+  await section("编码查询", "lookup-open");
+  const question = { 店铺: STORE, SKU };
+  const answer = (date) => `${date} 对应 ${STYLE} / ${RED}。`;
+  const past = await ask({ ...question, 日期: YESTERDAY });
+  await check(
+    past.includes(answer(YESTERDAY)) && past.includes("映射编号 " + ids.old),
+    "day-before-gives-old-mapping",
+  );
+  await views("lookup", () => region("编码查询").querySelector("h2"));
+  const present = await ask({ ...question, 日期: TODAY });
+  await check(
+    present.includes(answer(TODAY)) &&
+      present.includes("映射编号 " + ids.current),
+    "same-day-gives-new-mapping",
+  );
+  await check(
+    ids.old !== ids.current && (await count("ops_store_skus")) === 4,
+    "lookup-writes-nothing",
+  );
+}
+
+async function endAndRebind() {
+  await openStyle();
+  await click(`停用 ${STORE} ${OTHER}`, "end-open");
+  const form = await enter("停用店铺 SKU", { 停用原因: "合成停用" });
+  await check(field("停用日期", form).value === TODAY, "end-defaults-to-today");
+  await views("end");
+  await click("确认停用", "end-save", form);
+  await wait(() => visible("已停用映射。") && variant(BLUE), "ended");
+  const [ended] = (await history(BLUE)).filter((r) => r.text.includes(OTHER));
+  await check(
+    !button(`停用 ${STORE} ${OTHER}`) &&
+      ended.text.includes("已结束") &&
+      ended.text.includes("结束原因：合成停用"),
+    "sku-ended",
+  );
+
+  // 起始日早于停用日会和旧映射重叠，改成停用当天即可。
+  const again = await bindForm(BLUE, "店铺 SKU", { 店铺: STORE, SKU: OTHER });
+  await pickDay("生效日期", START);
+  await click("保存关联", "rebind-overlap", again);
+  await wait(
+    () =>
+      blames(
+        field("生效日期", again),
+        `日期与历史映射重叠，请选择 ${TODAY} 或之后。`,
+      ),
+    "rebind-overlaps",
+  );
+  await check(field("SKU", again).value === OTHER, "overlap-keeps-input");
+  await snap("overlap", false);
+  await pickDay("生效日期", TODAY);
+  await click("保存关联", "rebind-save", again);
+  await wait(() => visible("已保存关联。") && variant(BLUE), "rebound");
+  const rows = (await history(BLUE)).filter((r) => r.text.includes(OTHER));
+  const live = rows.filter((row) => row.text.includes("当前有效"));
+  await check(
+    rows.length === 2 &&
+      live.length === 1 &&
+      live[0].id !== ended.id &&
+      rows.some((row) => row.id === ended.id),
+    "sku-bound-again",
+  );
+}
+
+async function candidates() {
+  await section("编码查询", "lookup-again");
+  const answer = await ask({
+    店铺: SECOND,
+    SKU: OTHER,
+    "ASIN（选填）": ASIN,
+  });
+  await check(
+    answer.includes(`${TODAY} 没有映射。下面的子款只供核对，不会自动关联。`) &&
+      answer.includes("其他店铺的 ASIN 相同") &&
+      answer.includes("其他店铺有同名 SKU，不代表同一商品") &&
+      button("选择此子款 " + RED) &&
+      button("选择此子款 " + BLUE),
+    "unknown-code-lists-candidates",
+  );
+  await views("candidates", () => region("编码查询").querySelector("h2"));
+  const before = await count("ops_store_skus");
+  await click("选择此子款 " + RED, "candidate-pick");
+  const form = await wait(() => region("关联店铺 SKU"), "candidate-form");
+  await check(
+    visible(`关联到 ${STYLE} / ${RED}（颜色：红）。`, form) &&
+      clean(field("店铺", form).textContent) === SECOND &&
+      field("SKU", form).value === OTHER &&
+      field("ASIN（选填）", form).value === ASIN &&
+      (await count("ops_store_skus")) === before &&
+      !(await lookup(SECOND, OTHER)),
+    "candidate-only-fills-the-form",
+  );
+  await snap("candidate-form");
+  fill(field("来源", form), SOURCE);
+  await click("保存关联", "candidate-save", form);
+  await wait(() => visible("已保存关联。") && variant(RED), "candidate-saved");
+  const found = await lookup(SECOND, OTHER);
+  await check(
+    (await count("ops_store_skus")) === before + 1 &&
+      found.variantCode === RED &&
+      visible(`${SECOND} · ${OTHER}`, variant(RED)),
+    "candidate-bound-after-saving",
+  );
+}
+/** 今天这个店铺的 SKU 对应哪条映射，没有时返回 null。 */
+async function lookup(store, sku) {
+  const { stores } = await saved();
+  const storeId = stores.find(({ name }) => name === store).id;
+  const code = { kind: "storeSku", storeId, sku, asin: null, fnsku: null };
+  const answer = await invoke("lookup_ops_product_code", { code, on: TODAY });
+  return answer.resolved;
+}
+
+async function conflict() {
+  const before = await count("ops_store_skus");
+  const form = await bindForm(BLUE, "店铺 SKU", {
+    店铺: STORE,
+    SKU,
+    "FNSKU（选填）": "X0TEST0009",
+  });
+  await click("保存关联", "conflict-save", form);
+  const message = "该店铺的 SKU 已关联其他记录，请核对后更正原映射。";
+  await wait(() => blames(field("SKU", form), message), "conflict");
+  const kept = () =>
+    clean(field("店铺", form).textContent) === STORE &&
+    field("SKU", form).value === SKU &&
+    field("FNSKU（选填）", form).value === "X0TEST0009" &&
+    field("来源", form).value === SOURCE;
+  await check(
+    kept() && (await count("ops_store_skus")) === before,
+    "same-store-duplicate-rejected",
+  );
+  await views("conflict");
+  await click("查看现有映射", "conflict-open");
+  await leave("继续编辑", "conflict-stay");
+  await check(form.isConnected && kept(), "conflict-stay-keeps-input");
+  await click("查看现有映射", "conflict-open-again");
+  await leave("放弃并离开", "conflict-discard");
+  await wait(
+    () => region("款式 " + STYLE) && button(`更正 ${STORE} ${SKU}`),
+    "conflict-existing",
+  );
+  await check(
+    visible(`${STORE} · ${SKU}`, variant(RED)),
+    "conflict-opens-existing-mapping",
+  );
+}
+
+async function unsaved() {
+  const before = await count("ops_store_skus");
+  const values = { 店铺: SECOND, SKU: "SAMPLE-SKU-3" };
+  let form = await bindForm(BLUE, "店铺 SKU", values);
+  const kept = () =>
+    form.isConnected &&
+    field("SKU", form).value === values.SKU &&
+    clean(field("店铺", form).textContent) === SECOND;
+  await press(navButton("overview"));
+  await unsavedDialog();
+  await views("unsaved");
+  await leave("继续编辑", "page-stay");
+  await check(
+    kept() && navButton("ops-products").getAttribute("aria-current") === "page",
+    "page-switch-asks-first",
+  );
+  await section("编码查询", "section-switch");
+  await unsavedDialog();
+  await escapeKey();
+  await wait(() => !dialog(), "section-stay");
+  await check(kept(), "section-switch-asks-first");
+  await section("编码查询", "section-switch-again");
+  await leave("放弃并离开", "section-discard");
+  await wait(() => region("编码查询"), "section-left");
+  await check(
+    (await count("ops_store_skus")) === before,
+    "discard-writes-nothing",
+  );
+
+  await openStyle();
+  form = await bindForm(BLUE, "店铺 SKU", values);
+  await press(navButton("overview"));
+  await leave("保存后离开", "page-save");
+  await wait(
+    () => navButton("overview")?.getAttribute("aria-current") === "page",
+    "page-left",
+  );
+  await check(
+    (await count("ops_store_skus")) === before + 1 &&
+      (await lookup(SECOND, values.SKU)).variantCode === BLUE,
+    "save-then-leave-saves-once",
+  );
+}
+
+async function readFailures() {
+  await mark("break-ops_styles");
+  await nav("ops-products");
+  await wait(() => visible(BROKEN), "first-read-failed");
+  await views("first-read-failed");
+  await click("重试", "first-read-retry-fails");
+  await wait(() => visible(BROKEN) && button("重试"), "first-read-fails-again");
+  await mark("heal-ops_styles");
+  await click("重试", "first-read-retry");
+  await wait(() => region("款式列表") && !visible(BROKEN), "first-read-healed");
+  await check(Boolean(button(STYLE)), "first-read-retry-works");
+
+  await mark("break-ops_styles");
+  await click("刷新", "list-refresh");
+  const stale = "以下是上次读取的记录，刷新成功后可继续操作。";
+  await wait(() => visible(BROKEN) && visible(stale), "list-stale");
+  await check(
+    visible(STYLE, region("款式列表")) &&
+      !button(STYLE) &&
+      !button("新建款式") &&
+      Boolean(button("重试")),
+    "failed-refresh-keeps-list",
+  );
+  await views("refresh-failed");
+  await mark("heal-ops_styles");
+  await click("重试", "list-retry");
+  await wait(() => button(STYLE) && !visible(stale), "list-healed");
+  await check(!visible(BROKEN), "list-refresh-retry-works");
+
+  await mark("break-ops_factory_codes");
+  await click(STYLE, "detail-open");
+  // 款式列表也要读厂家款号，这里只看详情自己的首次读取。
+  await wait(() => visible(BROKEN, region("款式")), "detail-read-failed");
+  await snap("detail-first-read-failed");
+  await mark("heal-ops_factory_codes");
+  await click("重试", "detail-retry", region("款式"));
+  await wait(() => variant(RED), "detail-healed");
+  await mark("break-ops_factory_codes");
+  await click("刷新", "detail-refresh", region("款式 " + STYLE));
+  await wait(() => visible(BROKEN), "detail-stale");
+  await check(
+    visible(`${STORE} · ${SKU}`, variant(RED)) &&
+      !button("新建子款") &&
+      !button(`更正 ${STORE} ${SKU}`),
+    "failed-refresh-keeps-detail",
+  );
+  await snap("detail-refresh-failed");
+  await mark("heal-ops_factory_codes");
+  await click("重试", "detail-refresh-retry");
+  await wait(
+    () => button(`更正 ${STORE} ${SKU}`) && !visible(BROKEN),
+    "detail-refreshed",
+  );
+  await check(Boolean(button("新建子款")), "detail-retry-works");
+}
+
+async function saveFailures() {
+  // 写入成功，但刷新时读不到厂家款号。
+  const before = await count("ops_store_skus");
+  const sku = "SAMPLE-SKU-4";
+  let form = await bindForm(BLUE, "店铺 SKU", { 店铺: SECOND, SKU: sku });
+  await mark("break-ops_factory_codes");
+  await click("保存关联", "saved-not-refreshed", form);
+  const partial = "已保存关联。 刷新失败，请重试读取。" + BROKEN;
+  await wait(() => visible(partial), "refresh-after-save-failed");
+  await check(
+    (await count("ops_store_skus")) === before + 1 &&
+      !region("关联店铺 SKU") &&
+      !button("保存关联"),
+    "saved-once-and-cannot-save-again",
+  );
+  await views("saved-refresh-failed");
+  await click("重试", "saved-retry-fails");
+  await wait(() => visible(partial) && button("重试"), "saved-still-failing");
+  await mark("heal-ops_factory_codes");
+  await click("重试", "saved-retry");
+  await wait(
+    () => variant(BLUE) && visible("已保存关联。") && !visible(BROKEN),
+    "saved-refreshed",
+  );
+  const { variants } = await saved();
+  const { codes } = variants.find(({ code }) => code === BLUE);
+  await check(
+    (await count("ops_store_skus")) === before + 1 &&
+      codes.filter((row) => row.code.sku === sku).length === 1 &&
+      Boolean(button(`更正 ${SECOND} ${sku}`)),
+    "retry-reads-without-saving-again",
+  );
+
+  // 写入失败：输入留在表单里，恢复后同一份表单可以保存。
+  const other = "SAMPLE-SKU-5";
+  form = await bindForm(BLUE, "店铺 SKU", { 店铺: SECOND, SKU: other });
+  await mark("failsave-ops_store_skus");
+  await click("保存关联", "save-fails", form);
+  const alert = await wait(() => find('[role="alert"]', form)[0], "save-error");
+  await check(
+    clean(alert.textContent) === BROKEN &&
+      focused(alert) &&
+      field("SKU", form).value === other &&
+      clean(field("店铺", form).textContent) === SECOND &&
+      field("来源", form).value === SOURCE &&
+      (await count("ops_store_skus")) === before + 1,
+    "failed-save-keeps-input",
+  );
+  await snap("save-failed", false);
+  await mark("savesok-ops_store_skus");
+
+  // 保存进行中再点一次、再按一次回车，都不会重复写入。
+  await held(async () => {
+    await press(button("保存关联", form));
+    await wait(() => visible("正在保存…", form), "saving", 2000);
+    await press(find('button[type="submit"]', form)[0]);
+    await key("Enter");
+    await snap("saving", false);
+  });
+  await wait(
+    () => visible("已保存关联。") && button(`更正 ${SECOND} ${other}`),
+    "saved-after-failure",
+  );
+  await check(
+    (await count("ops_store_skus")) === before + 2,
+    "repeated-submit-saves-once",
+  );
+
+  // 更正分两步写入：审计写不进去时，已关闭的旧映射也要还原。
+  const detail = JSON.stringify(await saved());
+  await click(`更正 ${SECOND} ${SKU}`, "rollback-open");
+  form = await enter("更正店铺 SKU", {
+    "FNSKU（选填）": "X0TEST0001",
+    来源: SOURCE,
+    更正原因: "合成更正",
+  });
+  await mark("failsave-ops_audit_log");
+  await click("保存更正", "rollback-save", form);
+  await wait(() => find('[role="alert"]', form).length, "rollback-error");
+  await check(
+    JSON.stringify(await saved()) === detail &&
+      field("FNSKU（选填）", form).value === "X0TEST0001" &&
+      field("更正原因", form).value === "合成更正",
+    "failed-correction-rolls-back",
+  );
+  await mark("savesok-ops_audit_log");
+  await click("保存更正", "rollback-retry", form);
+  await wait(() => visible("已保存更正。") && variant(BLUE), "rollback-done");
+  const rows = (await history(BLUE)).filter((row) =>
+    row.text.startsWith(`${START} 至`),
+  );
+  await check(
+    rows.some((row) => row.text.includes(`${SECOND} · 店铺 SKU ${SKU}`)),
+    "correction-saved-after-failure",
+  );
+}
+
+/** 编号、名称、规格和来源都写到上限，看换行。界面流程前面已经走过，这里直接写入。 */
+async function longContent() {
+  const long = (text, length) => text.repeat(length).slice(0, length);
+  const code = long("SAMPLE-LONG-", 40);
+  const revision = null;
+  const style = await invoke("save_ops_style", {
+    input: { revision, code, name: long("很长的款式名称", 200), notes: "" },
+  });
+  const { id: variantId } = await invoke("save_ops_variant", {
+    input: {
+      revision,
+      styleId: style.id,
+      code: long("SAMPLE-WIDE-", 40),
+      attributes: [{ name: "尺寸", value: long("LONGSPEC", 80) }],
+    },
+  });
+  const { stores, factories } = await saved();
+  const mapping = {
+    variantId,
+    effectiveFrom: START,
+    source: long("很长的来源", 200),
+  };
+  const storeSku = {
+    kind: "storeSku",
+    storeId: stores[0].id,
+    sku: long("WIDE-SKU-", 40),
+    asin: "B0TEST0002",
+    fnsku: "X0TEST0002",
+  };
+  const factory = {
+    kind: "factory",
+    factoryId: factories[0].id,
+    articleNo: long("WIDE-ARTICLE-", 80),
+    spec: long("很长的厂家规格", 120),
+  };
+  for (const entry of [storeSku, factory])
+    await invoke("bind_ops_product_code", {
+      input: { ...mapping, code: entry },
+    });
+  await section("商品", "long-list");
+  await wait(() => button(code), "long-listed");
+  await views("list");
+  await openStyle(code);
+  await history(long("SAMPLE-WIDE-", 40));
+  await views("long-content");
+  await views("long-history", () => find("ol", archive())[0]);
+}
+
+async function personalUntouched(name) {
+  await check(
+    !(await changed("personal", (table) => !table.startsWith("ops_"))).length,
+    "personal-tables-unchanged-" + name,
+  );
+  await nav("business");
+  await click("产品、报价与订单", "personal-open");
+  await click("产品档案", "personal-products");
+  await press(
+    await wait(
+      () =>
+        find("main button").find((el) =>
+          el.textContent.includes("SAMPLE-A · 个人示例产品"),
+        ),
+      "personal-product",
+    ),
+  );
+  await wait(() => visible("内部备注：个人业务的内部备注"), "personal-detail");
+  await check(
+    find("main button").filter((el) => el.textContent.includes("SAMPLE-A"))
+      .length === 1 && visible(FACTORY),
+    "personal-product-shown-" + name,
+  );
+  await snap("personal-product-" + name);
+  await click("供应商", "personal-suppliers");
+  await press(
+    await wait(
+      () => find("main button").find((el) => el.textContent.includes(FACTORY)),
+      "personal-supplier",
+    ),
+  );
+  await wait(() => visible("个人业务的供应商备注"), "personal-supplier-detail");
+  await check(!visible(SECOND), "personal-supplier-shown-" + name);
+  await snap("personal-supplier-" + name);
+}
+
+async function afterRestart() {
+  await nav("ops-products");
+  await wait(() => button(STYLE), "restart-list");
+  await check(!(await changed("archive")).length, "archive-kept-after-restart");
+  await openStyle();
+  const { variants } = await saved();
+  for (const { code, codes } of variants) {
+    const shown = await history(code);
+    await check(
+      codes.length > 2 &&
+        shown.map((row) => row.id).join() === codes.map((r) => r.id).join(),
+      "history-kept-" + code,
+    );
+  }
+  await snap("restart-history");
+}
+
+/** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
+const unseen = new Set();
+async function tabTo(target, tag, step = "Tab") {
+  for (let presses = 0; presses < 60; presses++) {
+    if (focused(target())) return;
+    await mark("key-" + step);
+    await pause(60);
+    const el = document.activeElement;
+    const { top, bottom, height } = el.getBoundingClientRect();
+    if (el !== document.body && height && (bottom < 1 || top > innerHeight - 1))
+      unseen.add(nameOf(el) || clean(el.textContent));
+  }
+  stage = tag;
+  throw Error("unreachable");
+}
+async function type(digits) {
+  for (const digit of digits) await mark("key-" + digit);
+  await pause(100);
+}
+/** 打开下拉框，按几次下方向键，回车选中。 */
+async function choose(target, downs, text, tag) {
+  await tabTo(target, tag);
+  await key("Enter");
+  await wait(() => find('[role="option"]').length, tag + "-open");
+  await pause(300);
+  for (let presses = 0; presses < downs; presses++) await key("Down");
+  await key("Enter");
+  await wait(() => clean(target()?.textContent) === text, tag + "-chosen");
+}
+
+async function keyboardOnly() {
+  await nav("overview");
+  await size(true);
+  await theme(true);
+  navButton("overview").focus();
+  await tabTo(() => navButton("ops-products"), "kb-nav");
+  await key("Enter");
+  await tabTo(() => button("新建款式"), "kb-style-new");
+  await key("Enter");
+  let form = await wait(() => region("新建款式"), "kb-style-form");
+  await tabTo(() => field("款式编号", form), "kb-style-code");
+  await type("1701");
+  await tabTo(() => field("款式名称", form), "kb-style-name");
+  await type("1702");
+  await tabTo(() => button("保存款式", form), "kb-style-save");
+  await key("Enter");
+  await wait(() => visible("已新建款式。"), "kb-style-saved");
+
+  await tabTo(() => button("新建子款"), "kb-variant-new");
+  await key("Enter");
+  form = await wait(() => region("新建子款"), "kb-variant-form");
+  await tabTo(() => field("子款编号", form), "kb-variant-code");
+  await type("1703");
+  await tabTo(() => button("添加规格", form), "kb-spec-add");
+  await key("Space");
+  await tabTo(() => field("名称", form), "kb-spec-name", "ShiftTab");
+  await type("1");
+  await tabTo(() => field("内容", form), "kb-spec-value");
+  await type("2");
+  await tabTo(() => button("保存子款", form), "kb-variant-save");
+  await key("Enter");
+  await wait(() => visible("已新建子款。") && variant("1703"), "kb-variant");
+  await check(visible("1：2", variant("1703")), "keyboard-creates-variant");
+
+  await tabTo(() => button("为 1703 关联店铺 SKU"), "kb-bind-new");
+  await key("Enter");
+  form = await wait(() => region("关联店铺 SKU"), "kb-bind-form");
+  await choose(() => field("店铺", form), 2, SECOND, "kb-store");
+  await check(focused(field("店铺", form)), "keyboard-select-returns-focus");
+  await tabTo(() => field("SKU", form), "kb-sku");
+  await type("1704");
+  await tabTo(() => button("选择生效日期", form), "kb-calendar");
+  await key("Enter");
+  await wait(() => focused(dayButton(TODAY)), "kb-calendar-open");
+  for (let presses = 0; presses < 3; presses++) await key("Left");
+  await wait(() => focused(dayButton(day(-3))), "kb-calendar-moved");
+  await key("Enter");
+  await wait(() => visible("已选：" + day(-3), dialog()), "kb-calendar-day");
+  await snap("keyboard-calendar", false);
+  await tabTo(() => button("应用", dialog()), "kb-calendar-apply");
+  await key("Enter");
+  await wait(() => !dialog(), "kb-calendar-closed");
+  await check(
+    field("生效日期", form).value === day(-3) &&
+      focused(button("选择生效日期", form)),
+    "keyboard-picks-date",
+  );
+  await tabTo(() => field("来源", form), "kb-source");
+  await type("1");
+  await snap("keyboard-bind", false);
+  await tabTo(() => button("保存关联", form), "kb-bind-save");
+  await key("Enter");
+  await wait(() => visible("已保存关联。") && variant("1703"), "kb-bound");
+  await check(
+    visible(`${SECOND} · 1704`, variant("1703")) &&
+      visible(`${day(-3)} 起 · 来源：1`, variant("1703")),
+    "keyboard-binds-sku",
+  );
+
+  await tabTo(() => button("编码查询"), "kb-lookup", "ShiftTab");
+  await key("Enter");
+  form = await wait(() => region("编码查询"), "kb-lookup-form");
+  await choose(() => field("店铺", form), 2, SECOND, "kb-lookup-store");
+  await tabTo(() => field("SKU", form), "kb-lookup-sku");
+  await type("1704");
+  await key("Enter");
+  await wait(() => visible(`${TODAY} 对应 1701 / 1703。`), "kb-answer");
+  await check(
+    (await lookup(SECOND, "1704")).styleCode === "1701",
+    "keyboard-lookup-works",
+  );
+  await snap("keyboard-lookup", false);
+  if (unseen.size) await mark("unseen-focus", [...unseen].join("\n"));
+  await check(!unseen.size, "keyboard-focus-stays-in-view");
+  await theme(false);
+  await size(false);
+}
+
+/** 只替换选文件这一步：由驱动固定选数据目录外的同一个文件，其余都走产品代码。 */
+function chooseFiles() {
+  const send = window.fetch;
+  const steps = { create_backup: "backup", prepare_restore: "restore" };
+  window.fetch = async (url, options) => {
+    const step = steps[String(url).split("/").pop()];
+    if (!step) return send(url, options);
+    let [body, status] = [undefined, "ok"];
+    try {
+      body = await mark(step);
+    } catch (error) {
+      [body, status] = [JSON.stringify(error.message), "error"];
+    }
+    const headers = {
+      "Content-Type": "application/json",
+      "Tauri-Response": status,
+    };
+    return new Response(body, { headers });
+  };
+}
+
+async function backupAndRestore() {
+  chooseFiles();
+  const before = JSON.stringify(await saved());
+  await mark("keep-backup");
+  await nav("data");
+  await click("创建备份", "backup-create");
+  await wait(() => visible("备份已完成"), "backup-created");
+  await snap("backup-created");
+
+  // 备份之后再改一条映射和一个店铺名，恢复后应当都回到备份时的样子。
+  await nav("ops-products");
+  await openStyle();
+  await click(`停用 ${STORE} ${SKU}`, "later-end");
+  const end = await enter("停用店铺 SKU", { 停用原因: "备份之后的改动" });
+  await click("确认停用", "later-end-save", end);
+  await wait(() => visible("已停用映射。"), "later-ended");
+  await section("店铺与厂家", "later-owners");
+  await click("改名 " + STORE, "later-rename");
+  const rename = await enter("修改店铺 " + STORE, { 店铺名称: "改过的店名" });
+  await click("保存名称", "later-rename-save", rename);
+  await wait(() => visible("已保存店铺名称。"), "later-renamed");
+  const later = await changed("backup");
+  await check(
+    ["ops_store_skus", "ops_stores"].every((table) => later.includes(table)) &&
+      JSON.stringify(await saved()) !== before,
+    "changed-after-backup",
+  );
+
+  await nav("data");
+  await click("从备份恢复", "restore-open");
+  await wait(
+    () => dialog()?.innerText.includes("确认恢复备份"),
+    "restore-confirm",
+  );
+  await snap("restore-confirm");
+  await click("替换为此备份", "restore-apply", dialog());
+  await wait(
+    () => visible("备份恢复成功") && visible("工作空间已重新连接"),
+    "restored",
+  );
+  await snap("restored");
+  await check(
+    !(await changed("backup")).length,
+    "restore-brings-back-all-rows",
+  );
+  await nav("ops-products");
+  await wait(() => button(STYLE), "restored-list");
+  await openStyle();
+  const detail = await saved();
+  const shown = (await history(RED)).map((row) => row.id);
+  await check(
+    JSON.stringify(detail) === before &&
+      shown.join() ===
+        detail.variants
+          .find(({ code }) => code === RED)
+          .codes.map((row) => row.id)
+          .join(),
+    "mapping-ids-same-after-restore",
+  );
+  await snap("restored-history");
+}
+
+run(async () => {
+  if (PHASE === 1) {
+    await mark("seed-s170");
+    await mark("keep-personal");
+    await emptyArchive();
+    await owners();
+    await styleAndVariants();
+    await duplicates();
+    await bindings();
+    const ids = await correction();
+    await lookups(ids);
+    await endAndRebind();
+    await candidates();
+    await conflict();
+    await unsaved();
+    await readFailures();
+    await saveFailures();
+    await longContent();
+    await personalUntouched("after-edits");
+    await mark("keep-archive");
+  } else {
+    await afterRestart();
+    await keyboardOnly();
+    await backupAndRestore();
+    await personalUntouched("after-restore");
+  }
+});
