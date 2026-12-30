@@ -31,6 +31,8 @@ pub(super) struct Planner<'a> {
     /// 标准箱规，箱数记为 1。
     pub carton: Carton,
     pub cartons: u32,
+    /// 默认件数只因凑整箱而变多时，凑整前的销量。
+    pub rounded: Option<Decimal>,
     /// 与方案无关、每个方案都要带的提醒。
     pub notices: Vec<Issue>,
     quotes: Vec<[Result<Terms>; 2]>,
@@ -197,8 +199,10 @@ impl<'a> Planner<'a> {
             .map(|c| [Season::OffPeak, Season::Peak].map(|s| terms(&[carton], c, s, params)))
             .collect();
         let days = rules.first_order_cover_days.n as usize;
-        let needed = demand[EXPECTED][..days].iter().sum::<Decimal>().ceil();
-        let (cartons, raised) = order(input, carton.units, needed)?;
+        let needed: Decimal = demand[EXPECTED][..days].iter().sum();
+        let (cartons, raised) = order(input, carton.units, needed.ceil())?;
+        let filled = Decimal::from(cartons * carton.units) > needed;
+        let rounded = (filled && input.order_units.is_none() && raised.is_none()).then_some(needed);
         notices.extend(raised);
         let produced_on = add(cost.ship_on, production.n)?;
         let ready_on = add(produced_on, rules.own_warehouse_days.n + rules.qc_days.n)?;
@@ -213,6 +217,7 @@ impl<'a> Planner<'a> {
             ready_on,
             carton,
             cartons,
+            rounded,
             notices,
             quotes,
             demand,

@@ -198,6 +198,12 @@ impl Plan {
         self.issues.iter().filter(|issue| issue.blocking)
     }
 
+    /// 提醒的种类数。同一种提醒会逐批重复，按条数算的话拆得越细越吃亏。
+    fn reminders(&self) -> usize {
+        let notes = self.issues.iter().filter(|issue| !issue.blocking);
+        notes.map(|issue| issue.code).collect::<BTreeSet<_>>().len()
+    }
+
     fn channels(&self) -> impl Iterator<Item = &str> {
         self.batches.iter().map(|batch| batch.channel.as_str())
     }
@@ -276,21 +282,20 @@ impl Search {
     }
 }
 
-/// 阻止项少的在前；都超资金上限时先比最高占用，其余先比提醒个数，再比单件完整成本。
+/// 阻止项少的在前；都超资金上限时先比最高占用，其余先比提醒种类数，再比单件完整成本。
 /// 完全相同时取批次少的，再按渠道键排，结果与渠道的填写顺序无关。
 fn rank(a: &Plan, b: &Plan) -> Ordering {
     let key = |plan: &Plan| {
-        let blocking = plan.blocking().count();
         let over = plan.over_cap();
         (
-            blocking,
+            plan.blocking().count(),
             over,
             if over {
                 plan.peak.amount
             } else {
                 Decimal::ZERO
             },
-            plan.issues.len() - blocking,
+            plan.reminders(),
             plan.complete.amount,
             plan.batches.len(),
         )
@@ -421,6 +426,12 @@ fn suggestions(found: &[Candidate], affordable: Option<&Plan>) -> Vec<String> {
             ))
         })
         .collect()
+}
+
+/// 只按销量、箱规和起订量算下单件数，不比较方案，也不需要报价。
+pub fn order_units(input: &FirstBatchInput, params: &ParamSnapshot) -> Result<u32, CoreError> {
+    let planner = Planner::new(input, params)?;
+    Ok(planner.cartons * planner.carton.units)
 }
 
 /// 比较各拆法和渠道组合，给出首批件数、批次、渠道、资金曲线和能否定款。

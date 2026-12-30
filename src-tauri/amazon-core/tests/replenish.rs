@@ -772,6 +772,39 @@ fn a_batch_may_take_ninety_days_to_sell_but_not_ninety_one() {
     assert_eq!(days, [(460, 46), (450, 59)]);
 }
 
+/// 默认首单按 90 天销量凑满整箱，一次发完会多卖几天。规则不变，原因里写明是凑整造成的。
+#[test]
+fn selling_past_ninety_days_because_of_whole_cartons_says_so() {
+    let single = split_records(json!([["1"]]));
+    let mut i = input();
+    i.order_units = None;
+    // 9.95 × 90 = 895.5，凑满 90 箱 900 件，900 ÷ 9.95 卖到第 91 天。
+    i.sales[0].daily_units = d("9.95");
+    let out = run(&i, &single);
+    assert_eq!(out.plan.units, 900);
+    let blocked = issue(&out.plan, "sell_out").unwrap();
+    assert!(blocked.blocking);
+    assert_eq!(
+        blocked.message,
+        "第 1 批上架后 91 天才卖完，超过 90 天\
+         （首单按 90 天销量 895.5 件向上凑满整箱到 900 件，多卖 1 天）"
+    );
+    // 人指定的件数或为满足起订量提高的件数，不是凑整造成的。
+    i.order_units = Some(900);
+    let out = run(&i, &single);
+    assert_eq!(
+        issue(&out.plan, "sell_out").unwrap().message,
+        "第 1 批上架后 91 天才卖完，超过 90 天"
+    );
+    i.order_units = None;
+    i.minimum_order = Some(1000);
+    let out = run(&i, &single);
+    assert_eq!(
+        issue(&out.plan, "sell_out").unwrap().message,
+        "第 1 批上架后 101 天才卖完，超过 90 天"
+    );
+}
+
 #[test]
 fn latest_ship_date_counts_back_through_the_october_receiving_delay() {
     // 07-10 下单，07-27 质检完，首批贴标 3 + 1 天，08-01 发出，海运 30 天，09-07 上架。
@@ -1225,6 +1258,23 @@ fn order_units_round_up_to_cartons_and_respect_the_minimum_order() {
 }
 
 #[test]
+fn order_units_alone_match_the_plan() {
+    let mut p = records();
+    let mut i = input();
+    for (units, minimum) in [(None, None), (None, Some(945)), (Some(941), None)] {
+        i.order_units = units;
+        i.minimum_order = minimum;
+        let s = snapshot(&p, i.cost.ship_on);
+        assert_eq!(order_units(&i, &s).unwrap(), run(&i, &p).plan.units);
+    }
+    // 只换箱规和规则读取，不需要任何报价。
+    p.retain(|r| r.key.table != "freight_quote");
+    let s = snapshot(&p, i.cost.ship_on);
+    assert_eq!(order_units(&i, &s).unwrap(), 950);
+    assert!(first_batch(&i, &s).is_err());
+}
+
+#[test]
 fn every_split_gets_a_best_plan_with_faster_channels_first() {
     let mut i = input();
     channels(&mut i, &["boat", "sea", "air"]);
@@ -1259,6 +1309,39 @@ fn every_split_gets_a_best_plan_with_faster_channels_first() {
     }
     assert!(out.alternatives.contains(&out.plan));
     assert!(out.skipped.is_empty());
+}
+
+/// 拆得细的方案会逐批重复同一种提醒，排序时每种只算一次。
+#[test]
+fn repeated_reminders_of_one_kind_do_not_outrank_a_lower_cost() {
+    let mut p = split_records(json!([["0.5", "0.5"], ["0.3", "0.3", "0.4"]]));
+    set(&mut p, "fba_cover_min_days", json!("0"));
+    let out = run(&input(), &p);
+    let [two, three] = &out.alternatives[..] else {
+        panic!("两种拆法都应有方案")
+    };
+    // 保守日销 5 件。两批：首批 450 件够卖 90 天，第 2 批第 31 天上架，要到第 180 天才卖完；
+    // 三批：第 2、3 批各重复一次「压货」和「保守销量下卖不完」。
+    assert_eq!(
+        codes(two),
+        [
+            ("conservative_sell_out", false, Some(2)),
+            ("cover_high", false, Some(1)),
+            ("cover_high", false, Some(2)),
+        ]
+    );
+    assert_eq!(
+        codes(three),
+        [
+            ("conservative_sell_out", false, Some(2)),
+            ("conservative_sell_out", false, Some(3)),
+            ("cover_high", false, Some(2)),
+            ("cover_high", false, Some(3)),
+        ]
+    );
+    // 种类相同，三批在库时间短，单件完整成本低，排在前面。
+    assert!(three.complete.amount < two.complete.amount);
+    assert_eq!(&out.plan, three);
 }
 
 #[test]

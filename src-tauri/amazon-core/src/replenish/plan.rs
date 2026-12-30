@@ -333,7 +333,17 @@ impl Planner<'_> {
         let limit = rules.sell_out_max_days.n;
         if batch.days_to_sell > limit {
             let days = batch.days_to_sell;
-            let message = format!("{name}上架后 {days} 天才卖完，超过 {limit} 天");
+            let mut message = format!("{name}上架后 {days} 天才卖完，超过 {limit} 天");
+            // 默认首单一次发完时，凑整箱多出的几件就会超期，不写明会像是销量算错了。
+            let cover = rules.first_order_cover_days.n;
+            if let Some(needed) = self.rounded.filter(|_| steps.len() == 1 && cover <= limit) {
+                message += &format!(
+                    "（首单按 {cover} 天销量 {} 件向上凑满整箱到 {} 件，多卖 {} 天）",
+                    needed.round_dp(2).normalize(),
+                    batch.units,
+                    days - cover
+                );
+            }
             issues.push(Issue::block("sell_out", number, message));
         }
         let days = (self.sold_out_on(steps, index, CONSERVATIVE)? - batch.shelf_on).num_days();
