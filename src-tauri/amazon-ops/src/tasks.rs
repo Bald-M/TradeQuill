@@ -17,6 +17,8 @@ pub enum Module {
     Cost,
     Competitor,
     Replenishment,
+    /// 由事件生成的流程任务（#168），只能经 [`crate::workflow`] 建立和完成。
+    Workflow,
 }
 
 impl Module {
@@ -26,6 +28,7 @@ impl Module {
             Self::Cost => "cost",
             Self::Competitor => "competitor",
             Self::Replenishment => "replenishment",
+            Self::Workflow => "workflow",
         }
     }
 
@@ -34,12 +37,13 @@ impl Module {
             "cost" => Self::Cost,
             "competitor" => Self::Competitor,
             "replenishment" => Self::Replenishment,
+            "workflow" => Self::Workflow,
             _ => Self::Selection,
         }
     }
 }
 
-/// 选品看板的状态列（需求-01 第 4.2 节）。其他模块的状态由各自的需求定义时再扩展。
+/// 选品看板的状态列（需求-01 第 4.2 节）。流程任务只用「待领取」和「已完成」。其他模块的状态由各自的需求定义时再扩展。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
@@ -65,10 +69,12 @@ pub enum Stage {
     Vetting,
     /// 定款
     Finalized,
+    /// 已完成，只用于流程任务
+    Done,
 }
 
 impl Stage {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Pending,
         Self::Screening,
         Self::Pricing,
@@ -80,6 +86,7 @@ impl Stage {
         Self::Undecided,
         Self::Vetting,
         Self::Finalized,
+        Self::Done,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -95,6 +102,7 @@ impl Stage {
             Self::Undecided => "undecided",
             Self::Vetting => "vetting",
             Self::Finalized => "finalized",
+            Self::Done => "done",
         }
     }
 
@@ -114,7 +122,7 @@ impl Stage {
             Self::Undecided => &[Self::Kept, Self::Dropped],
             Self::Kept => &[Self::Vetting],
             Self::Vetting => &[Self::Finalized, Self::Dropped],
-            Self::Dropped | Self::Finalized => &[],
+            Self::Dropped | Self::Finalized | Self::Done => &[],
         }
     }
 
@@ -128,11 +136,11 @@ impl Stage {
 
     /// 还没有评审结论，可以从头重跑。
     fn before_decision(self) -> bool {
-        !self.decided_by_human()
+        !self.decided_by_human() && !self.closed()
     }
 
     fn closed(self) -> bool {
-        matches!(self, Self::Dropped | Self::Finalized)
+        matches!(self, Self::Dropped | Self::Finalized | Self::Done)
     }
 }
 
@@ -181,6 +189,15 @@ impl ExceptionKind {
             Self::QuotaExhausted => "quotaExhausted",
             Self::DataMissing => "dataMissing",
             Self::RateExpired => "rateExpired",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::SourceError => "数据源报错",
+            Self::QuotaExhausted => "次数不足",
+            Self::DataMissing => "数据缺失",
+            Self::RateExpired => "费率过期",
         }
     }
 
@@ -495,39 +512,46 @@ fn optional_name(value: Option<String>) -> Option<String> {
 }
 
 /// 新任务一律进入「待领取」。
-pub fn create(conn: &mut Connection, actor: &Actor, input: NewTask) -> Result<Task, String> {
-    let (title, task_input) = match input.module {
+pub fn create(conn: &mut Connection, actor: &Actor, mut input: NewTask) -> Result<Task, String> {
+    match input.module {
         Module::Selection => {
             let parsed: SelectionInput =
                 serde_json::from_value(input.input).map_err(|_| "选品任务参数无效。")?;
             let parsed = parsed.normalized()?;
-            let title = format!("{}：{}", parsed.source.label(), parsed.value);
-            (title, serde_json::to_value(parsed).map_err(json_error)?)
+            input.title = format!("{}：{}", parsed.source.label(), parsed.value);
+            input.input = serde_json::to_value(parsed).map_err(json_error)?;
         }
-        _ => (input.title, input.input),
-    };
+        Module::Workflow => return Err("流程任务只能由事件生成。".into()),
+        _ => {}
+    }
+    write(conn, |tx| insert_in(tx, actor, input))
+}
+
+pub(crate) fn insert_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    input: NewTask,
+) -> Result<Task, String> {
     let id = new_id();
-    write(conn, |tx| {
-        tx.execute(
-            "INSERT INTO ops_tasks
+    tx.execute(
+        "INSERT INTO ops_tasks
                 (uid, module, title, input, status, assignee, agent, updated_by, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                input.module.as_str(),
-                required(&title, "任务标题")?,
-                task_input.to_string(),
-                Stage::Pending.as_str(),
-                optional_name(input.assignee),
-                optional_name(input.agent),
-                actor.to_string(),
-                now()
-            ],
-        )
-        .map_err(db_error)?;
-        audit::created(tx, actor, "ops_tasks", &id, 1)?;
-        get(tx, &id)
-    })
+        params![
+            id,
+            input.module.as_str(),
+            required(&input.title, "任务标题")?,
+            input.input.to_string(),
+            Stage::Pending.as_str(),
+            optional_name(input.assignee),
+            optional_name(input.agent),
+            actor.to_string(),
+            now()
+        ],
+    )
+    .map_err(db_error)?;
+    audit::created(tx, actor, "ops_tasks", &id, 1)?;
+    get(tx, &id)
 }
 
 /// 在读取时的版本上修改任务并写审计；`apply` 校验并给出修改后的任务。
@@ -617,6 +641,7 @@ pub fn act(conn: &mut Connection, actor: &Actor, input: TaskAction) -> Result<Ta
     let action = input.action;
     write(conn, |tx| {
         change(tx, actor, &input.id, input.version, |task| match action {
+            _ if task.status == Stage::Done => Err("任务已完成，不能修改。".into()),
             Action::Assign { assignee, agent } => Ok(Task {
                 assignee: optional_name(assignee),
                 agent: optional_name(agent),
@@ -685,12 +710,34 @@ pub(crate) fn advance_in(
         actor.require_human("评审结论、排雷和定款")?;
     }
     change(tx, actor, id, version, |task| {
+        if task.module == Module::Workflow {
+            return Err("流程任务请通过完成或报告异常推进。".into());
+        }
         require_running(task, "推进")?;
         if !task.status.next().contains(&to) {
             return Err("任务不能从当前状态直接进入该状态。".into());
         }
         Ok(Task {
             status: to,
+            ..task.clone()
+        })
+    })
+}
+
+/// 完成一个流程任务，由 [`crate::workflow::complete`] 与完成事件一起提交。
+pub(crate) fn complete_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    id: &str,
+    version: i64,
+) -> Result<Task, String> {
+    change(tx, actor, id, version, |task| {
+        if task.module != Module::Workflow {
+            return Err("只有流程任务可以直接完成。".into());
+        }
+        require_running(task, "完成")?;
+        Ok(Task {
+            status: Stage::Done,
             ..task.clone()
         })
     })

@@ -7,6 +7,8 @@ import { getWorkspaceStatus } from "@/lib/workspace";
 import { amazonPages } from "@/components/amazon/pages";
 import App from "./App";
 
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@/hooks/use-daily-reminder", () => ({ useDailyReminder: () => "" }));
 vi.mock("@/hooks/use-theme", () => ({
   useTheme: () => ({ dark: false, toggleTheme: vi.fn() }),
@@ -20,6 +22,7 @@ beforeEach(() => {
   // Skip the first-launch tour; ProductTour.test.tsx covers it.
   localStorage.setItem("tradequill-tour", "done");
   vi.mocked(getWorkspaceStatus).mockRejectedValue(new Error("需要桌面环境"));
+  invoke.mockRejectedValue(new Error("需要桌面环境"));
 });
 afterEach(cleanup);
 
@@ -107,6 +110,48 @@ it("opens the task board instead of a placeholder", async () => {
     "任务看板",
   );
   expect(screen.queryByText("任务看板尚未实现")).toBeNull();
+});
+
+it("opens selection tasks first and asks before leaving a draft for flow tasks", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getWorkspaceStatus).mockResolvedValue({
+    databasePath: "/tmp/tradequill.sqlite3",
+    attachmentsPath: "/tmp/attachments",
+    safetyBackupsPath: "/tmp/safety-backups",
+    hasRestorePrevious: false,
+    schemaVersion: 23,
+    interruptedRestore: false,
+  });
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "list_ops_board") return [];
+    if (command === "list_ops_flows")
+      return { entries: [], total: 0, page: 1, pageSize: 30 };
+    throw new Error("需要桌面环境");
+  });
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "任务看板" }));
+  const kinds = within(
+    await screen.findByRole("navigation", { name: "任务类型" }),
+  );
+  const selection = kinds.getByRole("button", { name: "选品任务" });
+  const workflow = kinds.getByRole("button", { name: "流程任务" });
+  expect(selection).toHaveAttribute("aria-current", "page");
+  expect(await screen.findByText(/还没有选品任务/)).toBeVisible();
+  expect(invoke).not.toHaveBeenCalledWith("list_ops_flows", expect.anything());
+
+  await user.click(screen.getByRole("button", { name: "新建任务" }));
+  await user.type(
+    screen.getByRole("textbox", { name: "类目节点" }),
+    "SAMPLE-NODE",
+  );
+  await user.click(workflow);
+  await user.click(screen.getByRole("button", { name: "放弃并离开" }));
+  expect(await screen.findByText(/还没有流程任务/)).toBeVisible();
+  expect(workflow).toHaveAttribute("aria-current", "page");
+  expect(screen.queryByText(/还没有选品任务/)).toBeNull();
+
+  await user.click(selection);
+  expect(await screen.findByText(/还没有选品任务/)).toBeVisible();
 });
 
 it("keeps the rate library unavailable until the desktop workspace connects", async () => {
