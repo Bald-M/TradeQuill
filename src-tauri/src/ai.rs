@@ -18,8 +18,11 @@ use tokio::sync::oneshot;
 
 const SETTINGS_FILE: &str = "ai-settings.json";
 const KEYRING_SERVICE: &str = "com.tradequill.desktop.ai";
+#[cfg(test)]
 const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com";
+#[cfg(test)]
 const OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
+#[cfg(test)]
 const DEEPSEEK_ENDPOINT: &str = "https://api.deepseek.com";
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
@@ -58,6 +61,10 @@ impl Provider {
     }
 
     pub fn endpoint(self) -> &'static str {
+        // QA 分支：真实厂商地址只留给单元测试，应用里一律是本机回环地址。
+        #[cfg(not(test))]
+        return crate::qa::model_endpoint();
+        #[cfg(test)]
         match self {
             Provider::Anthropic => ANTHROPIC_ENDPOINT,
             Provider::Openai => OPENAI_ENDPOINT,
@@ -137,32 +144,27 @@ pub struct NamedKeyring {
 }
 
 impl NamedKeyring {
-    fn entry(&self, account: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(self.service, account)
-            .map_err(|_| "无法访问系统钥匙串，请检查系统凭据服务后重试。".to_string())
+    fn key(&self, account: &str) -> String {
+        format!("{}/{account}", self.service)
     }
 }
 
+/// QA 分支：凭据写进隔离目录里的文件，不读写系统钥匙串。
 impl SecretStore for NamedKeyring {
     fn get(&self, account: &str) -> Result<Option<String>, String> {
-        match self.entry(account)?.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err("读取系统钥匙串失败，请检查系统凭据服务后重试。".into()),
-        }
+        crate::qa::secrets(|items| items.get(&self.key(account)).cloned())
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<(), String> {
-        self.entry(account)?
-            .set_password(secret)
-            .map_err(|_| "无法写入系统钥匙串，凭据未保存。".to_string())
+        crate::qa::secrets(|items| {
+            items.insert(self.key(account), secret.to_owned());
+        })
     }
 
     fn delete(&self, account: &str) -> Result<(), String> {
-        match self.entry(account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err("无法从系统钥匙串删除凭据，请重试。".into()),
-        }
+        crate::qa::secrets(|items| {
+            items.remove(&self.key(account));
+        })
     }
 }
 

@@ -5,6 +5,7 @@ mod backup_commands;
 mod catalog;
 mod leads;
 mod pages;
+mod qa;
 mod quote_pdf;
 mod rate_commands;
 mod reminder_notifications;
@@ -16,8 +17,12 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use storage::commerce;
 use tauri::Manager;
 
+/// QA 分支：只认隔离目录，缺标识或缺目录就拒绝，不回退到真实数据目录。
 fn app_data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path().app_data_dir().map_err(|error| error.to_string())
+    if app.config().identifier != qa::IDENTIFIER {
+        return Err("缺少验收专用标识。".into());
+    }
+    qa::dir()
 }
 
 /// Runs a business-data operation off the main thread while holding the shared data gate.
@@ -1520,6 +1525,7 @@ pub fn run() {
         return;
     }
     tauri::Builder::default()
+        .on_page_load(qa::driver())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1541,6 +1547,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            qa::checkpoint,
             reminder_notifications::reminder_notification_setting,
             workspace_status,
             backup_commands::create_backup,

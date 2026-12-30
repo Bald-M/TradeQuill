@@ -1,0 +1,536 @@
+//! Sprint 4 原生桌面验收驱动。只存在于一次性分支，不进入 main。
+//!
+//! `tests/sprint4.rs` 用隔离目录启动应用；这里把 `lib.js` 和 `scenarios/<名>.js` 注入页面，
+//! 页面再经唯一的 `checkpoint` 命令回来截图、按键、造故障和结束。
+
+#[cfg(windows)]
+mod cdp;
+mod seed;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{mpsc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use rusqlite::Connection;
+use serde::Serialize;
+use tauri::{webview::PageLoadEvent, Manager};
+
+pub(crate) const IDENTIFIER: &str = "com.tradequill.sprint4.qa";
+const DATABASES: [&str; 2] = ["tradequill.sqlite3", "agent-access.sqlite3"];
+/// 测试程序被强行结束时，应用也不会一直留在屏幕上。
+const WATCHDOG: Duration = Duration::from_secs(300);
+const REPLY_LIMIT: Duration = Duration::from_secs(20);
+
+/// 正在独占业务库的连接，见 `hold` / `release`。
+static HOLD: Mutex<Option<Connection>> = Mutex::new(None);
+
+#[derive(Debug, Serialize)]
+pub(crate) struct StepError {
+    code: &'static str,
+    message: &'static str,
+}
+
+fn fault(code: &'static str, message: &'static str) -> StepError {
+    StepError { code, message }
+}
+
+/// 细节只进本次运行的 stderr 文件，不回给页面。
+fn logged<E: std::fmt::Display>(
+    code: &'static str,
+    message: &'static str,
+) -> impl FnOnce(E) -> StepError {
+    move |error| {
+        eprintln!("QA {code}: {error}");
+        fault(code, message)
+    }
+}
+
+impl From<rusqlite::Error> for StepError {
+    fn from(error: rusqlite::Error) -> Self {
+        logged("QA_DATABASE", "隔离数据库操作失败。")(error)
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 隔离数据目录：环境变量指定的绝对路径，且里面有测试程序写的 `isolated` 标记。
+pub(crate) fn dir() -> Result<PathBuf, String> {
+    std::env::var_os("TRADEQUILL_QA")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.join("isolated").is_file())
+        .ok_or_else(|| "缺少验收用的隔离目录。".into())
+}
+
+/// 代替系统钥匙串：全部凭据放在隔离目录的一个文件里，重启后仍在。
+pub(crate) fn secrets<T>(
+    change: impl FnOnce(&mut BTreeMap<String, String>) -> T,
+) -> Result<T, String> {
+    static FILE: Mutex<()> = Mutex::new(());
+    let _guard = locked(&FILE);
+    let path = dir()?.join("qa-secrets.json");
+    let before: BTreeMap<String, String> = if path.is_file() {
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or("无法读取隔离凭据文件。")?
+    } else {
+        BTreeMap::new()
+    };
+    let mut items = before.clone();
+    let result = change(&mut items);
+    if items != before {
+        fs::write(&path, serde_json::json!(items).to_string())
+            .map_err(|_| "无法写入隔离凭据文件。")?;
+    }
+    Ok(result)
+}
+
+/// 模型地址只用端口拼成，不可能指向外网；没有给端口时指向不可用的端口。
+#[cfg(not(test))]
+pub(crate) fn model_endpoint() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| format!("http://127.0.0.1:{}", port("TRADEQUILL_QA_MODEL_PORT")))
+}
+
+fn port(variable: &str) -> u16 {
+    std::env::var(variable)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(9)
+}
+
+fn phase() -> u32 {
+    std::env::var("TRADEQUILL_QA_PHASE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+fn scenario() -> Result<String, String> {
+    std::env::var("TRADEQUILL_QA_SCENARIO")
+        .ok()
+        .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+        .ok_or_else(|| "缺少场景名。".into())
+}
+
+/// 运行时读取脚本，改 JS 不用重新编译。
+fn script() -> Result<String, String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qa");
+    let name = scenario()?;
+    let read = |file: String| {
+        fs::read_to_string(root.join(&file)).map_err(|_| format!("读不到脚本 {file}。"))
+    };
+    let info = serde_json::json!({
+        "scenario": name,
+        "phase": phase(),
+        "os": std::env::consts::OS,
+        "port": port("TRADEQUILL_QA_PORT"),
+    });
+    Ok(format!(
+        "(() => {{\nif (window.__qa) return;\nwindow.__qa = true;\nconst QA = {info};\n{}\n{}\n}})();",
+        read("lib.js".into())?,
+        read(format!("scenarios/{name}.js"))?,
+    ))
+}
+
+/// 编译时没有带 qa/tauri.json，或运行时没有隔离目录，就直接退出，窗口都不会打开。
+pub(crate) fn driver(
+) -> impl Fn(&tauri::Webview, &tauri::webview::PageLoadPayload<'_>) + Send + Sync + 'static {
+    let configured = option_env!("TAURI_CONFIG").is_some_and(|json| json.contains(IDENTIFIER));
+    let ready = if configured {
+        dir().map(|_| ())
+    } else {
+        Err("编译时没有带验收配置，请用 qa/run.sh 运行。".into())
+    };
+    if let Err(message) = ready {
+        eprintln!("QA {message}");
+        std::process::exit(2);
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(WATCHDOG);
+        eprintln!("QA 超过运行上限，自动退出。");
+        std::process::exit(3);
+    });
+    |view, payload| {
+        if payload.event() != PageLoadEvent::Finished {
+            return;
+        }
+        let started = script().and_then(|js| view.eval(js).map_err(|error| error.to_string()));
+        if let Err(message) = started {
+            eprintln!("QA {message}");
+        }
+    }
+}
+
+/// 页面唯一的入口。步骤名只允许字母、数字、`-` 和 `_`，日志里不会出现页面文字；
+/// `note` 只追加到证据目录的 notes.txt。
+#[tauri::command]
+pub(crate) async fn checkpoint(
+    app: tauri::AppHandle,
+    step: String,
+    note: Option<String>,
+) -> Result<Option<String>, StepError> {
+    let dir = dir().map_err(logged("QA_DISABLED", "当前不是验收环境。"))?;
+    if step.is_empty()
+        || step.len() > 100
+        || !step
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    {
+        return Err(fault("QA_STEP", "步骤名不合法。"));
+    }
+    println!("QA {} p{} {step}", scenario().unwrap_or_default(), phase());
+    save(&dir.join("last"), &step)?;
+    if let Some(note) = note {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("notes.txt"))
+            .and_then(|mut file| writeln!(file, "[p{} {step}]\n{note}\n", phase()))
+            .map_err(logged("QA_FILE", "无法写入隔离目录。"))?;
+    }
+    tauri::async_runtime::spawn_blocking(move || perform(&app, &dir, &step))
+        .await
+        .map_err(logged("QA_STEP", "步骤没有执行完。"))?
+}
+
+fn save(path: &Path, content: impl AsRef<[u8]>) -> Result<(), StepError> {
+    fs::write(path, content).map_err(logged("QA_FILE", "无法写入隔离目录。"))
+}
+
+fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<String>, StepError> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or(fault("QA_WINDOW", "主窗口不存在。"))?;
+    let (verb, rest) = step.split_once('-').unwrap_or((step, ""));
+    match verb {
+        "start" => window
+            .set_focus()
+            .map_err(logged("QA_WINDOW", "无法激活窗口。"))?,
+        "dir" => return Ok(Some(dir.to_string_lossy().into_owned())),
+        "requests" => {
+            return Ok(Some(
+                fs::read_to_string(dir.join("model-requests.txt")).unwrap_or_default(),
+            ))
+        }
+        "small" => resize(&window, false, 0)?,
+        "large" => resize(&window, true, 0)?,
+        "size" => {
+            let (which, gap) = rest.split_once('-').unwrap_or_default();
+            let gap = gap
+                .parse()
+                .ok()
+                .filter(|gap| *gap <= 80)
+                .ok_or(fault("QA_WINDOW", "窗口高度修正值不合法。"))?;
+            resize(&window, which == "large", gap)?;
+        }
+        "shot" => native::capture(&window, &dir.join(format!("{step}.png")))?,
+        "key" => native::press(&window, rest)?,
+        "hold" => {
+            let db = connect(dir, DATABASES[0])?;
+            db.execute_batch("BEGIN EXCLUSIVE")?;
+            *locked(&HOLD) = Some(db);
+        }
+        "release" => drop(locked(&HOLD).take()),
+        "break" => rename(dir, rest, &hidden(rest))?,
+        "heal" => rename(dir, &hidden(rest), rest)?,
+        "failsave" => holding(dir, rest)?.execute_batch(&format!(
+            "CREATE TRIGGER \"qa_insert_{rest}\" BEFORE INSERT ON \"{rest}\"
+                BEGIN SELECT raise(ABORT, 'qa'); END;
+             CREATE TRIGGER \"qa_update_{rest}\" BEFORE UPDATE ON \"{rest}\"
+                BEGIN SELECT raise(ABORT, 'qa'); END;"
+        ))?,
+        "savesok" => holding(dir, rest)?.execute_batch(&format!(
+            "DROP TRIGGER \"qa_insert_{rest}\"; DROP TRIGGER \"qa_update_{rest}\";"
+        ))?,
+        "count" => {
+            let sql = format!("SELECT count(*) FROM \"{rest}\"");
+            let count: i64 = holding(dir, rest)?.query_row(&sql, [], |row| row.get(0))?;
+            return Ok(Some(count.to_string()));
+        }
+        "seed" => return seed::run(rest, dir),
+        "finish" | "fail" => {
+            drop(locked(&HOLD).take());
+            let healthy = DATABASES.iter().try_fold(true, |healthy, name| {
+                let state: String =
+                    connect(dir, name)?
+                        .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+                Ok::<_, StepError>(healthy && state == "ok")
+            });
+            let passed = verb == "finish" && matches!(healthy, Ok(true));
+            // Tauri 会丢掉退出码，测试程序只认这个文件。
+            save(&dir.join("outcome"), if passed { "finish" } else { "fail" })?;
+            app.exit(0);
+        }
+        // 其余名字只是日志标记。
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用 `gap` 补上。
+fn resize(window: &tauri::WebviewWindow, large: bool, gap: u32) -> Result<(), StepError> {
+    let (width, height) = if large { (1280, 820) } else { (900, 600) };
+    window
+        .set_size(tauri::LogicalSize::new(width, height + gap))
+        .map_err(logged("QA_WINDOW", "无法调整窗口尺寸。"))
+}
+
+fn connect(dir: &Path, name: &str) -> Result<Connection, StepError> {
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err(fault("QA_DATABASE", "隔离数据库还没有建立。"));
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    // 改名只动这张表自己，不改写其他表、视图和触发器里的引用。
+    db.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;")?;
+    Ok(db)
+}
+
+/// 打开含有这张表的隔离库。
+fn holding(dir: &Path, table: &str) -> Result<Connection, StepError> {
+    for name in DATABASES {
+        let db = connect(dir, name)?;
+        let found: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if found {
+            return Ok(db);
+        }
+    }
+    Err(fault("QA_TABLE", "两个隔离库里都没有这张表。"))
+}
+
+fn hidden(table: &str) -> String {
+    format!("qa_hidden_{table}")
+}
+
+fn rename(dir: &Path, from: &str, to: &str) -> Result<(), StepError> {
+    holding(dir, from)?.execute_batch(&format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\""))?;
+    Ok(())
+}
+
+/// 等主线程上的回调把结果送回来。
+fn reply<T>(ready: mpsc::Receiver<T>) -> Result<T, StepError> {
+    ready
+        .recv_timeout(REPLY_LIMIT)
+        .map_err(logged("QA_VIEW", "页面没有及时响应。"))
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use block2::RcBlock;
+    use objc2::{class, msg_send, runtime::AnyObject};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use std::ptr::null_mut;
+
+    /// 截取页面视口，输出 1 倍像素的 PNG。不需要屏幕录制权限，窗口在后台也可以。
+    pub(super) fn capture(window: &tauri::WebviewWindow, path: &Path) -> Result<(), StepError> {
+        let (done, ready) = mpsc::channel();
+        window
+            .with_webview(move |webview| {
+                let view = webview.inner().cast::<AnyObject>();
+                let host = webview.ns_window().cast::<AnyObject>();
+                let complete = RcBlock::new(move |image: *mut AnyObject, _: *mut AnyObject| {
+                    // SAFETY: WebKit 在主线程回调，图像在回调期间有效。
+                    let _ = done.send(unsafe { png(image) });
+                });
+                // SAFETY: 主线程；两个指针来自仍打开的主窗口。
+                unsafe {
+                    let frame: NSRect = msg_send![view, bounds];
+                    let layout: NSRect = msg_send![host, contentLayoutRect];
+                    let scale: f64 = msg_send![host, backingScaleFactor];
+                    // 视图延伸到标题栏下面，快照底部会多出同样高的空白，只取页面可见的高度。
+                    let size = NSSize::new(frame.size.width, layout.size.height);
+                    let width: *mut AnyObject =
+                        msg_send![class!(NSNumber), numberWithDouble: size.width / scale];
+                    let options: *mut AnyObject = msg_send![class!(WKSnapshotConfiguration), new];
+                    let _: () = msg_send![options, setRect: NSRect::new(NSPoint::ZERO, size)];
+                    let _: () = msg_send![options, setSnapshotWidth: width];
+                    let _: () = msg_send![
+                        view,
+                        takeSnapshotWithConfiguration: options,
+                        completionHandler: &*complete
+                    ];
+                    let _: () = msg_send![options, release];
+                }
+            })
+            .map_err(logged("QA_VIEW", "无法访问页面。"))?;
+        let image = reply(ready)?.ok_or(fault("QA_SHOT", "没有得到截图。"))?;
+        save(path, image)
+    }
+
+    unsafe fn png(image: *mut AnyObject) -> Option<Vec<u8>> {
+        if image.is_null() {
+            return None;
+        }
+        let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
+        if tiff.is_null() {
+            return None;
+        }
+        let bitmap: *mut AnyObject = msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+        if bitmap.is_null() {
+            return None;
+        }
+        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+        // 4 是 NSBitmapImageFileTypePNG。
+        let data: *mut AnyObject =
+            msg_send![bitmap, representationUsingType: 4usize, properties: options];
+        if data.is_null() {
+            return None;
+        }
+        let length: usize = msg_send![data, length];
+        let bytes: *const std::ffi::c_void = msg_send![data, bytes];
+        (length > 0 && !bytes.is_null())
+            .then(|| std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
+    }
+
+    /// 向自己的窗口投递真实的 NSEvent 按键，不经过系统，也不会影响其他应用。
+    pub(super) fn press(window: &tauri::WebviewWindow, name: &str) -> Result<(), StepError> {
+        const SHIFT: usize = 1 << 17;
+        const FUNCTION: usize = 1 << 23;
+        const ARROW: usize = FUNCTION | 1 << 21;
+        let (code, text, flags): (u16, &str, usize) = match name {
+            "Tab" => (48, "\t", 0),
+            "ShiftTab" => (48, "\u{19}", SHIFT),
+            "Enter" => (36, "\r", 0),
+            "Escape" => (53, "\u{1b}", 0),
+            "Space" => (49, " ", 0),
+            "Up" => (126, "\u{f700}", ARROW),
+            "Down" => (125, "\u{f701}", ARROW),
+            "Left" => (123, "\u{f702}", ARROW),
+            "Right" => (124, "\u{f703}", ARROW),
+            "Home" => (115, "\u{f729}", FUNCTION),
+            "End" => (119, "\u{f72b}", FUNCTION),
+            _ => return Err(fault("QA_KEY", "没有这个按键。")),
+        };
+        if !window.is_focused().unwrap_or(false) {
+            window
+                .set_focus()
+                .map_err(logged("QA_KEY", "无法激活窗口。"))?;
+        }
+        let (done, ready) = mpsc::channel();
+        window
+            .with_webview(move |webview| {
+                let view = webview.inner().cast::<AnyObject>();
+                let host = webview.ns_window().cast::<AnyObject>();
+                let text = NSString::from_str(text);
+                // SAFETY: 主线程；两个指针来自仍打开的主窗口。
+                unsafe {
+                    let _: bool = msg_send![host, makeFirstResponder: view];
+                    let number: isize = msg_send![host, windowNumber];
+                    let process: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                    // 10 是按下，11 是抬起。
+                    for kind in [10usize, 11] {
+                        let time: f64 = msg_send![process, systemUptime];
+                        let event: *mut AnyObject = msg_send![
+                            class!(NSEvent),
+                            keyEventWithType: kind,
+                            location: NSPoint::ZERO,
+                            modifierFlags: flags,
+                            timestamp: time,
+                            windowNumber: number,
+                            context: null_mut::<AnyObject>(),
+                            characters: &*text,
+                            charactersIgnoringModifiers: &*text,
+                            isARepeat: false,
+                            keyCode: code
+                        ];
+                        let _: () = msg_send![host, sendEvent: event];
+                    }
+                }
+                let _ = done.send(());
+            })
+            .map_err(logged("QA_VIEW", "无法访问页面。"))?;
+        reply(ready)
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::{json, Value};
+
+    /// 进程内调用 WebView2 的 DevTools 协议，不开调试端口。
+    fn devtools(
+        window: &tauri::WebviewWindow,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, StepError> {
+        let (done, ready) = mpsc::channel();
+        let (method, params) = (method.to_owned(), params.to_string());
+        window
+            .with_webview(move |view| cdp::dispatch(view.controller(), method, params, done))
+            .map_err(logged("QA_VIEW", "无法访问页面。"))?;
+        let output = reply(ready)?.map_err(logged("QA_VIEW", "页面拒绝了这次操作。"))?;
+        serde_json::from_str(&output).map_err(logged("QA_VIEW", "页面返回了无法识别的内容。"))
+    }
+
+    pub(super) fn capture(window: &tauri::WebviewWindow, path: &Path) -> Result<(), StepError> {
+        let output = devtools(
+            window,
+            "Page.captureScreenshot",
+            json!({ "format": "png", "fromSurface": true }),
+        )?;
+        let image = output["data"]
+            .as_str()
+            .and_then(|data| STANDARD.decode(data).ok())
+            .ok_or(fault("QA_SHOT", "没有得到截图。"))?;
+        save(path, image)
+    }
+
+    pub(super) fn press(window: &tauri::WebviewWindow, name: &str) -> Result<(), StepError> {
+        let (key, code, number, shift, text) = match name {
+            "Tab" => ("Tab", "Tab", 9, 0, ""),
+            "ShiftTab" => ("Tab", "Tab", 9, 8, ""),
+            "Enter" => ("Enter", "Enter", 13, 0, "\r"),
+            "Escape" => ("Escape", "Escape", 27, 0, ""),
+            "Space" => (" ", "Space", 32, 0, " "),
+            "End" => ("End", "End", 35, 0, ""),
+            "Home" => ("Home", "Home", 36, 0, ""),
+            "Left" => ("ArrowLeft", "ArrowLeft", 37, 0, ""),
+            "Up" => ("ArrowUp", "ArrowUp", 38, 0, ""),
+            "Right" => ("ArrowRight", "ArrowRight", 39, 0, ""),
+            "Down" => ("ArrowDown", "ArrowDown", 40, 0, ""),
+            _ => return Err(fault("QA_KEY", "没有这个按键。")),
+        };
+        if !window.is_focused().unwrap_or(false) {
+            window
+                .set_focus()
+                .map_err(logged("QA_KEY", "无法激活窗口。"))?;
+        }
+        for kind in ["rawKeyDown", "char", "keyUp"] {
+            if kind == "char" && text.is_empty() {
+                continue;
+            }
+            let mut event = json!({
+                "type": kind,
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": number,
+                "nativeVirtualKeyCode": number,
+                "modifiers": shift,
+            });
+            if kind == "char" {
+                event["text"] = text.into();
+                event["unmodifiedText"] = text.into();
+            }
+            devtools(window, "Input.dispatchKeyEvent", event)?;
+        }
+        Ok(())
+    }
+}

@@ -1,21 +1,29 @@
+# 一次性验收分支专用：只能手动触发，跑 src-tauri/tests/sprint4.rs。
+# 平时的检查仍以 main 上的 check.yml 为准。
 name: Desktop checks
+run-name: Sprint 4 desktop QA ${{ inputs.only }}
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      only:
+        description: 只跑这些场景，逗号分隔，例如 s00,s61；留空跑全部
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  desktop:
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,13 +31,31 @@ jobs:
           node-version: 22
       - uses: pnpm/action-setup@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          components: rustfmt, clippy
+          workspaces: ./src-tauri -> target
+          shared-key: sprint4-qa
+          cache-on-failure: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm format:check
       - run: pnpm build
-      - run: pnpm test
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
-      - run: pnpm check:rust
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-      - run: pnpm tauri build --no-bundle
+      - name: Check the page scripts
+        shell: bash
+        run: |
+          for script in src-tauri/src/qa/lib.js src-tauri/src/qa/scenarios/*.js; do
+            node --check "$script"
+          done
+      - name: Run the scenarios
+        shell: bash
+        env:
+          TQ_QA_ONLY: ${{ inputs.only }}
+          TQ_QA_EVIDENCE: ${{ github.workspace }}/evidence
+        run: |
+          export TAURI_CONFIG="$(cat src-tauri/src/qa/tauri.json)"
+          cargo test --manifest-path src-tauri/Cargo.toml --locked -p tradequill --test sprint4 -- --nocapture
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sprint4-${{ runner.os }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
