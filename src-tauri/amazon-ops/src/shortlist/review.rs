@@ -48,7 +48,11 @@ pub(crate) struct RiskReview {
 
 impl RiskReview {
     pub(crate) fn allows_pricing(&self, candidate_id: &str) -> bool {
-        self.pending == 0 && !self.excluded.contains(candidate_id)
+        self.pending == 0 && !self.excludes(candidate_id)
+    }
+
+    pub(crate) fn excludes(&self, candidate_id: &str) -> bool {
+        self.excluded.contains(candidate_id)
     }
 }
 

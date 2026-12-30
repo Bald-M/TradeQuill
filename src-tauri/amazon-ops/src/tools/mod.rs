@@ -9,7 +9,7 @@ pub(crate) use cost::{estimate, Trial};
 mod package;
 mod playbook;
 mod query;
-mod report;
+pub(crate) mod report;
 mod rules;
 pub(crate) mod submit;
 mod work;

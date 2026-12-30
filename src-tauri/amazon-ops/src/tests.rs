@@ -27,6 +27,7 @@ fn test_database(rates: bool) -> Connection {
     migrate_shortlist(&tx).unwrap();
     migrate_uids(&tx).unwrap();
     migrate_usage_runs(&tx).unwrap();
+    migrate_reports(&tx).unwrap();
     tx.commit().unwrap();
     conn
 }
@@ -249,6 +250,75 @@ fn write_everything(conn: &mut Connection) {
     };
     shortlist::decide_p2(conn, &human(), judged, date("2026-06-01")).unwrap();
     tasks::finish_run(conn, &agent(), &run.id, 2, None).unwrap();
+    write_report(conn);
+}
+
+/// 另一个任务的报告、评审、结论、排雷清单和定款。
+fn write_report(conn: &mut Connection) {
+    let task_id = task(conn);
+    let candidate_id = candidate(conn, &task_id);
+    for stage in [
+        Stage::Screening,
+        Stage::Shortlisted,
+        Stage::Reporting,
+        Stage::Reviewing,
+    ] {
+        advance(conn, &agent(), &task_id, stage).unwrap();
+    }
+    let options = reports::ReportOptions {
+        ship_on: date("2026-06-01"),
+        channel: None,
+        daily_sales: None,
+        peak_start_on: None,
+    };
+    let report = reports::generate(conn, &human(), &candidate_id, &options).unwrap();
+    let review = |rating, version| reports::ReviewInput {
+        report_id: report.id.clone(),
+        reviewer: "甲".into(),
+        rating,
+        comment: String::new(),
+        version,
+    };
+    reports::review(conn, &human(), &review(4, None)).unwrap();
+    reports::review(conn, &human(), &review(5, Some(1))).unwrap();
+    let keep = reports::ConcludeInput {
+        report_id: report.id.clone(),
+        decision: reports::Verdict::Keep,
+        reason: "先拿样".into(),
+        task_version: tasks::get(conn, &task_id).unwrap().version,
+        owner_confirmed: true,
+    };
+    let tx = conn.transaction().unwrap();
+    reports::conclude_in(&tx, &human(), reports::Access::Unbound, &keep).unwrap();
+    tx.commit().unwrap();
+    let item: String = conn
+        .query_row("SELECT uid FROM ops_vetting_items LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let tick = reports::VettingInput {
+        id: item,
+        version: 1,
+        done: true,
+        note: "已观察".into(),
+    };
+    reports::update_vetting(conn, &human(), &tick).unwrap();
+    let money = |amount: i64| amazon_core::Money::new(amount.into(), amazon_core::Currency::Cny);
+    let plan = reports::FirstBatch {
+        calculation_id: conn
+            .query_row("SELECT uid FROM ops_calculations LIMIT 1", [], |r| r.get(0))
+            .unwrap(),
+        peak: money(100),
+        cap: money(200),
+        finalizable: true,
+        stale: false,
+        reasons: Vec::new(),
+        complete_per_unit: money(30),
+        lines: Vec::new(),
+    };
+    let tx = conn.transaction().unwrap();
+    reports::record_finalization(&tx, &human(), &report.id, &plan, &json!([]), "试卖").unwrap();
+    tx.commit().unwrap();
 }
 
 fn date(text: &str) -> chrono::NaiveDate {
@@ -260,7 +330,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 13);
+    assert_eq!(tables.len(), 18);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -710,14 +780,26 @@ fn stages_follow_the_board_and_humans_decide() {
             .unwrap_err()
             .contains("人确认"));
     }
+    // 排雷中还可以改结论。
     for stage in [
         Stage::Undecided,
         Stage::Kept,
         Stage::Vetting,
-        Stage::Finalized,
+        Stage::Undecided,
+        Stage::Kept,
+        Stage::Vetting,
     ] {
         advance(&mut conn, &human(), &id, stage).unwrap();
     }
+    // 单步推进到不了定款，只有报告模块核对后可以。
+    assert!(advance(&mut conn, &human(), &id, Stage::Finalized)
+        .unwrap_err()
+        .contains("选品报告"));
+    let version = tasks::get(&conn, &id).unwrap().version;
+    let mut finalize =
+        |actor: &Actor| write(&mut conn, |tx| tasks::finalize_in(tx, actor, &id, version));
+    assert!(finalize(&agent()).unwrap_err().contains("人确认"));
+    assert_eq!(finalize(&human()).unwrap().status, Stage::Finalized);
     assert!(act(&mut conn, &id, Action::Pause)
         .unwrap_err()
         .contains("已结束"));
@@ -981,7 +1063,11 @@ fn suggestions_need_basis_and_a_human_decision() {
 #[test]
 fn ops_tables_reference_only_ops_tables() {
     let tables = ops_tables(&db());
-    for &(child, _, parent, _) in LOGICAL_RELATIONS.iter().chain(SHORTLIST_RELATIONS) {
+    for &(child, _, parent, _) in LOGICAL_RELATIONS
+        .iter()
+        .chain(SHORTLIST_RELATIONS)
+        .chain(REPORT_RELATIONS)
+    {
         for table in [child, parent] {
             assert!(
                 table.starts_with("ops_") && tables.iter().any(|name| name == table),

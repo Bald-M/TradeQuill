@@ -112,8 +112,9 @@ impl Stage {
             Self::Reporting => &[Self::Reviewing],
             Self::Reviewing => &[Self::Kept, Self::Dropped, Self::Undecided],
             Self::Undecided => &[Self::Kept, Self::Dropped],
-            Self::Kept => &[Self::Vetting],
-            Self::Vetting => &[Self::Finalized, Self::Dropped],
+            Self::Kept => &[Self::Vetting, Self::Dropped],
+            // 排雷中可以改结论，都不再是「留」时回到待定或已砍。
+            Self::Vetting => &[Self::Finalized, Self::Dropped, Self::Undecided],
             Self::Dropped | Self::Finalized => &[],
         }
     }
@@ -663,7 +664,7 @@ pub fn act(conn: &mut Connection, actor: &Actor, input: TaskAction) -> Result<Ta
     })
 }
 
-/// Agent 或平台推进状态；留/砍/待定、排雷和定款只能由人决定。
+/// Agent 或平台推进状态；留/砍/待定和排雷只能由人决定。定款只走 [`finalize_in`]。
 pub fn advance(
     conn: &mut Connection,
     actor: &Actor,
@@ -684,6 +685,9 @@ pub(crate) fn advance_in(
     if to.decided_by_human() {
         actor.require_human("评审结论、排雷和定款")?;
     }
+    if to == Stage::Finalized {
+        return Err("定款须在选品报告里核对后提交。".into());
+    }
     change(tx, actor, id, version, |task| {
         require_running(task, "推进")?;
         if !task.status.next().contains(&to) {
@@ -691,6 +695,26 @@ pub(crate) fn advance_in(
         }
         Ok(Task {
             status: to,
+            ..task.clone()
+        })
+    })
+}
+
+/// 进入定款的唯一入口，由报告模块核对全部阻止项后调用。
+pub(crate) fn finalize_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    id: &str,
+    version: i64,
+) -> Result<Task, String> {
+    actor.require_human("定款")?;
+    change(tx, actor, id, version, |task| {
+        require_running(task, "定款")?;
+        if !task.status.next().contains(&Stage::Finalized) {
+            return Err("任务不能从当前状态直接进入该状态。".into());
+        }
+        Ok(Task {
+            status: Stage::Finalized,
             ..task.clone()
         })
     })

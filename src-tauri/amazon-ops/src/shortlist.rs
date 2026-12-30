@@ -12,6 +12,7 @@ mod legacy;
 mod product;
 mod review;
 pub use cost::{Options, Preview as CostPreview};
+pub(crate) use finance::{plan_key, sensitivity_input};
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
 pub(crate) use review::{report_exclusions, risk_reviews};
@@ -114,7 +115,7 @@ fn check_row(r: &Row<'_>) -> rusqlite::Result<Check> {
 
 const CHECK_COLUMNS: &str = "uid, code, passed, reason, version, updated_by, updated_at";
 
-fn review_reason(reason: &str, label: &str) -> Result<String, String> {
+pub(crate) fn review_reason(reason: &str, label: &str) -> Result<String, String> {
     let reason = required(reason, label)?;
     if !crate::tools::text_ok(&reason, 1000) {
         return Err(format!("{label}不能超过 1000 字或包含凭据。"));
@@ -203,7 +204,7 @@ pub struct NewRisk {
     pub note: Option<String>,
 }
 
-fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
+pub(crate) fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
     conn.query_row(
         "SELECT c.task_id FROM ops_candidates c JOIN ops_tasks t ON t.uid = c.task_id
          WHERE c.uid = ?1 AND c.deleted = 0 AND t.deleted = 0 AND t.module = 'selection'",
@@ -329,7 +330,7 @@ pub struct Override {
 }
 
 // 只比较放行所依据的输入和规则，避免其他列的刷新影响人工决定。
-fn review_key(basis: Value) -> String {
+pub(crate) fn review_key(basis: Value) -> String {
     format!("{:x}", Sha256::digest(basis.to_string()))
 }
 
@@ -752,7 +753,7 @@ pub struct LineView {
     pub params: Vec<ParamRefView>,
 }
 
-fn lines(breakdown: &Breakdown) -> Vec<LineView> {
+pub(crate) fn lines(breakdown: &Breakdown) -> Vec<LineView> {
     breakdown
         .lines
         .iter()
@@ -799,7 +800,7 @@ impl RuleCell {
 
     /// 放行后的结论。失效的放行不算。风险的放行只解除放行时的 P0/P1，已在规则里按放行
     /// 计算，新标记的风险和 P2 仍须处理，所以不再整体按通过计。
-    fn effective(&self, rule: &str) -> &'static str {
+    pub(crate) fn effective(&self, rule: &str) -> &'static str {
         match self.status {
             "review" | "exclude"
                 if rule != "risk" && self.override_.as_ref().is_some_and(|o| !o.stale) =>
@@ -949,7 +950,7 @@ pub struct ShortlistView {
     pub rows: Vec<ShortlistRow>,
 }
 
-const RULE_LABELS: [(&str, &str); 6] = [
+pub(crate) const RULE_LABELS: [(&str, &str); 6] = [
     ("market", "市场分层"),
     ("concentration", "垄断系数"),
     ("cpc", "CPC"),
@@ -1061,7 +1062,7 @@ fn usd(amount: Decimal) -> Money {
     Money::new(amount, Currency::Usd)
 }
 
-fn d(value: Decimal) -> String {
+pub(crate) fn d(value: Decimal) -> String {
     value.normalize().to_string()
 }
 

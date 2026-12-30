@@ -471,6 +471,38 @@ pub(crate) fn record_calculation_in<T: Serialize>(
     Ok(id)
 }
 
+/// 同一任务已有输入、明细和结果都相同的记录时直接引用，生成报告不重复留底。
+pub(crate) fn record_once_in<T: Serialize>(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    task_id: &str,
+    kind: &str,
+    input: &impl Serialize,
+    calculation: &Calculation<T>,
+) -> Result<String, String> {
+    let known: Option<String> = tx
+        .query_row(
+            "SELECT uid FROM ops_calculations
+             WHERE task_id = ?1 AND kind = ?2 AND as_of = ?3 AND input = ?4 AND output = ?5
+               AND breakdown = ?6 AND deleted = 0 ORDER BY id DESC LIMIT 1",
+            params![
+                task_id,
+                kind,
+                calculation.breakdown.as_of.to_string(),
+                serde_json::to_string(input).map_err(json_error)?,
+                serde_json::to_string(&calculation.result).map_err(json_error)?,
+                Value::from(lines(&calculation.breakdown)).to_string(),
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    match known {
+        Some(id) => Ok(id),
+        None => record_calculation_in(tx, actor, Some(task_id.into()), kind, input, calculation),
+    }
+}
+
 pub fn get_calculation(conn: &Connection, id: &str) -> Result<CalculationRecord, String> {
     let (mut record, [input, refs, output, breakdown]) = conn
         .query_row(

@@ -11,6 +11,7 @@ pub mod candidates;
 pub mod evidence;
 pub mod params;
 pub mod rates;
+pub mod reports;
 pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;
@@ -63,6 +64,45 @@ pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
         "ops_rule_overrides",
         "candidate_id",
         "ops_candidates",
+        "uid",
+    ),
+];
+
+/// schema 24 新增的关联：选品报告、评审、排雷清单与定款。
+pub const REPORT_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    ("ops_reports", "candidate_id", "ops_candidates", "uid"),
+    (
+        "ops_reports",
+        "cost_calculation_id",
+        "ops_calculations",
+        "uid",
+    ),
+    (
+        "ops_reports",
+        "scenario_calculation_id",
+        "ops_calculations",
+        "uid",
+    ),
+    ("ops_report_reviews", "report_id", "ops_reports", "uid"),
+    (
+        "ops_report_decisions",
+        "candidate_id",
+        "ops_candidates",
+        "uid",
+    ),
+    ("ops_report_decisions", "report_id", "ops_reports", "uid"),
+    (
+        "ops_vetting_items",
+        "decision_id",
+        "ops_report_decisions",
+        "uid",
+    ),
+    ("ops_finalizations", "candidate_id", "ops_candidates", "uid"),
+    ("ops_finalizations", "report_id", "ops_reports", "uid"),
+    (
+        "ops_finalizations",
+        "plan_calculation_id",
+        "ops_calculations",
         "uid",
     ),
 ];
@@ -144,6 +184,11 @@ pub fn migrate_uids(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 21：按请求发起时的运行编号结算。旧记录保留原值，不推测所属运行。
 pub fn migrate_usage_runs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("schema_21.sql"))
+}
+
+/// schema 24：选品报告、评审、排雷清单与定款（#68）。
+pub fn migrate_reports(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("reports/schema.sql"))
 }
 
 fn new_id() -> String {
