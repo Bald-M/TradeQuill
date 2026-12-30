@@ -1350,6 +1350,7 @@ async fn agent_overview(
             .map(|s| s.port)
             .unwrap_or(agents::server::DEFAULT_PORT);
         let conn = agents::store::open(&dir)?;
+        agents::registry::builtin(&conn)?;
         Ok(agents::AgentOverview {
             service,
             port,

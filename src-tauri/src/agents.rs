@@ -15,6 +15,8 @@ pub enum Client {
     ClaudeCode,
     Codex,
     Dsh,
+    /// 应用自己的身份，由平台登记，不发令牌。
+    Builtin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,7 @@ text_enum!(Client {
     Client::ClaudeCode => "claude-code",
     Client::Codex => "codex",
     Client::Dsh => "dsh",
+    Client::Builtin => "builtin",
 });
 text_enum!(Permission {
     Permission::Read => "read",
