@@ -25,7 +25,16 @@ async function play(work) {
   return { steps, notes: notes.join("\n") };
 }
 
+let listeners;
 beforeEach(() => {
+  // 没有接住的 Promise 失败，浏览器报给页面，Node 报给进程；这里改成浏览器的做法。
+  listeners = process.listeners("unhandledRejection");
+  process.removeAllListeners("unhandledRejection");
+  process.on("unhandledRejection", (reason) =>
+    window.dispatchEvent(
+      Object.assign(new Event("unhandledrejection"), { reason }),
+    ),
+  );
   vi.useFakeTimers();
   document.body.innerHTML =
     '<button data-tour="nav-overview">工作台</button><button>跳过</button>';
@@ -40,7 +49,12 @@ beforeEach(() => {
   document.getAnimations = () => [];
   window.scrollTo = () => {};
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  delete document.documentElement.scrollWidth;
+  process.removeAllListeners("unhandledRejection");
+  for (const listener of listeners) process.on("unhandledRejection", listener);
+});
 
 test("断言和截图都正常时以 finish 结束", async () => {
   const { steps } = await play(
@@ -50,22 +64,23 @@ test("断言和截图都正常时以 finish 结束", async () => {
   expect(steps.at(-1)).toBe("finish");
 });
 
-// 浏览器把漏写 await 的失败报成 unhandledrejection，把产品抛出的错误报成 error。
 test.each([
+  ["漏写 await 的断言", 'check(false, "feature-works");', "check"],
+  ["漏写 await 的标记", 'mark("计划已保存");', "步骤名不合法。"],
   [
-    "漏写 await 的断言",
-    'Object.assign(new Event("unhandledrejection"), { reason: Error("check") })',
-    "check",
+    "漏写 await 的最后一张截图",
+    `Object.defineProperty(document.documentElement, "scrollWidth", {
+      configurable: true, value: 5000 });
+    snap("late");`,
+    "page-overflow",
   ],
   [
     "产品未捕获的错误",
-    'new ErrorEvent("error", { message: "product crashed" })',
+    'dispatchEvent(new ErrorEvent("error", { message: "product crashed" }));',
     "product crashed",
   ],
-])("%s让场景失败，内容写进备注", async (_name, event, message) => {
-  const { steps, notes } = await play(
-    `await snap("home"); window.dispatchEvent(${event});`,
-  );
+])("%s让场景失败，内容写进备注", async (_name, last, message) => {
+  const { steps, notes } = await play(`await snap("home"); ${last}`);
   expect(steps.at(-1)).toBe("fail");
   expect(steps).toContain("shot-unexpected");
   expect(notes.split("\n")).toContain(message);

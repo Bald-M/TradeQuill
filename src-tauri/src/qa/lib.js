@@ -237,8 +237,8 @@ async function run(work) {
     await theme(false);
     await size(false);
     await work();
-    // 产品未捕获的错误和漏写 await 的断言只会进 pageErrors，不能算通过。
-    await pause(100);
+    // 产品未捕获的错误和漏写 await 的步骤只会进 pageErrors，不能算通过。snap 约 350 毫秒后才查完。
+    await pause(500);
     if (pageErrors.length) {
       stage = "page-error";
       throw Error("uncaught");

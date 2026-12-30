@@ -19,7 +19,7 @@ use std::{
 /// 应用自己的上限是 300 秒，见 qa/mod.rs。
 const LIMIT: Duration = Duration::from_secs(240);
 const STARTUP: Duration = Duration::from_secs(90);
-/// 内容正常的界面截图都比这大（最小的约 44 KB）；全白的大窗口约 20 KB。
+/// 内容正常的界面截图都比这大（最小的约 36 KB）；全白的大窗口约 20 KB。
 const SMALLEST_SHOT: u64 = 30_000;
 
 /// 无论怎样离开都结束自己启动的应用。
