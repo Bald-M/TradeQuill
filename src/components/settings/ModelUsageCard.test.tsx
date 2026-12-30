@@ -1,0 +1,509 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  UnsavedChangesProvider,
+  useGuardedNavigation,
+} from "@/components/ui/unsaved-changes";
+import {
+  getModelUsage,
+  saveModelPolicy,
+  saveModelPrice,
+  type ModelPrice,
+  type ModelUsage,
+} from "@/lib/model-usage";
+import { chooseSelectOption } from "@/test/select";
+import { ModelUsageCard } from "./ModelUsageCard";
+
+vi.mock("@/lib/model-usage", () => ({
+  getModelUsage: vi.fn(),
+  saveModelPolicy: vi.fn(),
+  saveModelPrice: vi.fn(),
+}));
+
+const empty: ModelUsage = {
+  policy: { monthlyCap: null, revision: 1 },
+  month: "2026-12",
+  used: "0",
+  pending: "0",
+  remaining: null,
+  unknownCount: 0,
+  unpricedCount: 0,
+  byModel: [],
+  prices: [],
+};
+const price: ModelPrice = {
+  id: "p1",
+  version: 1,
+  provider: "deepseek",
+  model: "sample-a",
+  input: "0.5",
+  output: "1.25",
+  effectiveFrom: "2026-12-01",
+  effectiveTo: null,
+  status: "active",
+};
+const used: ModelUsage = {
+  ...empty,
+  policy: { monthlyCap: "5", revision: 4 },
+  used: "0.0123",
+  pending: "0.004",
+  remaining: "4.9837",
+  unknownCount: 1,
+  unpricedCount: 2,
+  byModel: [
+    {
+      provider: "deepseek",
+      model: "sample-a",
+      requests: 3,
+      inputTokens: 1200,
+      outputTokens: 800,
+      used: "0.0123",
+      unknownCount: 1,
+      unpricedCount: 0,
+    },
+    {
+      provider: "anthropic",
+      model: "sample-b",
+      requests: 2,
+      inputTokens: 40,
+      outputTokens: 6,
+      used: "0",
+      unknownCount: 0,
+      unpricedCount: 2,
+    },
+  ],
+  prices: [
+    price,
+    {
+      ...price,
+      id: "p0",
+      input: "0.4",
+      output: "1",
+      effectiveFrom: "2026-10-01",
+      effectiveTo: "2026-12-01",
+      status: "expired",
+    },
+  ],
+};
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** 带未保存保护的页面，返回离开动作。 */
+function renderWithLeave() {
+  const leave = vi.fn();
+  function Leave() {
+    const guard = useGuardedNavigation();
+    return <button onClick={() => guard(leave)}>离开</button>;
+  }
+  render(
+    <UnsavedChangesProvider>
+      <ModelUsageCard />
+      <Leave />
+    </UnsavedChangesProvider>,
+  );
+  return leave;
+}
+
+beforeEach(() => {
+  vi.mocked(getModelUsage).mockResolvedValue(empty);
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.resetAllMocks();
+});
+
+it("shows loading, then a failure with retry, then an empty month", async () => {
+  const first = deferred<ModelUsage>();
+  vi.mocked(getModelUsage).mockReturnValueOnce(first.promise);
+  render(<ModelUsageCard />);
+  expect(screen.getByRole("status")).toHaveTextContent("正在读取模型用量");
+  await act(async () =>
+    first.reject({
+      code: "MODEL_USAGE_UNAVAILABLE",
+      message: "暂时读不到用量。",
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("暂时读不到用量。");
+  await userEvent.click(screen.getByRole("button", { name: "重试" }));
+  expect(await screen.findByText("本月还没有模型请求。")).toBeVisible();
+  expect(screen.getByText(/还没有填写单价/)).toBeVisible();
+  expect(screen.getByText(/未设上限/)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(/同一日期重填会更正原来那条/)).toBeVisible();
+  // 平台不带价格表，界面也不能暗示有默认值。
+  expect(screen.getByLabelText("输入单价")).toHaveValue("");
+  expect(screen.getByLabelText("输出单价")).toHaveValue("");
+});
+
+it("shows usage by model and never shows an unknown cost as zero", async () => {
+  vi.mocked(getModelUsage).mockResolvedValue(used);
+  render(<ModelUsageCard />);
+  const summary = await screen.findByRole("region", {
+    name: "本月用量 · 2026-12",
+  });
+  expect(summary).toHaveTextContent("估算已用 $0.0123");
+  expect(summary).toHaveTextContent("剩余 $4.9837");
+  expect(summary).toHaveTextContent(/预留 \$0.004/);
+  expect(summary).toHaveTextContent(/1 次请求待核实/);
+  expect(summary).toHaveTextContent(/2 次请求费用未知（未填单价）/);
+  const [priced, unpriced] = within(summary).getAllByRole("listitem");
+  expect(priced).toHaveTextContent("DeepSeek · sample-a");
+  expect(priced).toHaveTextContent("3 次 · 输入 1,200 · 输出 800 tokens");
+  expect(priced).toHaveTextContent("估算 $0.0123");
+  expect(unpriced).toHaveTextContent("Claude（Anthropic） · sample-b");
+  expect(unpriced).toHaveTextContent("费用未知（未填单价）");
+  expect(unpriced).not.toHaveTextContent("$0");
+  expect(screen.getByText(/按你填写的单价估算.*以厂商账单为准/)).toBeVisible();
+});
+
+it("shows requests that have not reported usage as unknown or unsettled", async () => {
+  const silent = {
+    ...used.byModel[0],
+    requests: 1,
+    inputTokens: 0,
+    outputTokens: 0,
+    used: "0",
+  };
+  vi.mocked(getModelUsage).mockResolvedValue({
+    ...used,
+    byModel: [
+      { ...silent, unknownCount: 1 },
+      { ...silent, model: "sample-running", unknownCount: 0 },
+    ],
+  });
+  render(<ModelUsageCard />);
+  const [unknown, running] = await screen.findAllByRole("listitem");
+  expect(unknown).toHaveTextContent("1 次 · 用量未知 · 1 次待核实");
+  expect(running).toHaveTextContent("1 次 · 用量未知 · 费用待结算");
+});
+
+it("warns when the monthly cap is used up", async () => {
+  vi.mocked(getModelUsage).mockResolvedValue({
+    ...used,
+    used: "4.999",
+    pending: "0.001",
+    remaining: "0",
+  });
+  render(<ModelUsageCard />);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /已达每月上限.*不再发送/,
+  );
+});
+
+it("keeps a cap draft when saving fails and blocks it after the cap changed elsewhere", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getModelUsage).mockResolvedValue(used);
+  vi.mocked(saveModelPolicy).mockRejectedValueOnce({
+    code: "MODEL_POLICY_CHANGED",
+    message: "上限已在其他窗口变更，请刷新后重试。",
+  });
+  render(<ModelUsageCard />);
+  const cap = await screen.findByLabelText("每月上限（美元）");
+  expect(cap).toHaveValue("5");
+  await user.clear(cap);
+  await user.type(cap, "8.5");
+  const save = screen.getByRole("button", { name: "保存上限" });
+  await user.click(save);
+  expect(saveModelPolicy).toHaveBeenCalledExactlyOnceWith({
+    monthlyCap: "8.5",
+    revision: 4,
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "上限已在其他窗口变更",
+  );
+  expect(cap).toHaveValue("8.5");
+
+  vi.mocked(getModelUsage).mockResolvedValue({
+    ...used,
+    policy: { monthlyCap: "6", revision: 5 },
+  });
+  await user.click(screen.getByRole("button", { name: "刷新用量" }));
+  expect(await screen.findByText(/请取消修改后按最新上限重填/)).toBeVisible();
+  expect(cap).toHaveValue("8.5");
+  await user.click(save);
+  expect(saveModelPolicy).toHaveBeenCalledOnce();
+  await user.click(screen.getByRole("button", { name: "取消修改" }));
+  expect(cap).toHaveValue("6");
+  expect(cap).toHaveFocus();
+});
+
+it("removes the cap with an empty field and refuses amounts that are not positive", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getModelUsage).mockResolvedValue(used);
+  vi.mocked(saveModelPolicy).mockResolvedValue({
+    ...used,
+    policy: { monthlyCap: null, revision: 5 },
+    remaining: null,
+  });
+  render(<ModelUsageCard />);
+  const cap = await screen.findByLabelText("每月上限（美元）");
+  const save = screen.getByRole("button", { name: "保存上限" });
+  for (const text of ["0", "-1", "abc", "1.0000001"]) {
+    await user.clear(cap);
+    await user.type(cap, text);
+    await user.click(save);
+    expect(screen.getByRole("alert")).toHaveTextContent(/大于 0/);
+    expect(cap).toHaveAttribute("aria-invalid", "true");
+  }
+  expect(saveModelPolicy).not.toHaveBeenCalled();
+  await user.clear(cap);
+  await user.keyboard("{Enter}");
+  expect(saveModelPolicy).toHaveBeenCalledExactlyOnceWith({
+    monthlyCap: null,
+    revision: 4,
+  });
+  expect(await screen.findByText("已取消每月上限。")).toBeVisible();
+  expect(screen.getByText(/未设上限/)).toBeVisible();
+});
+
+it("fills the price form from an unpriced model and records the new price", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getModelUsage).mockResolvedValue(used);
+  vi.mocked(saveModelPrice).mockResolvedValue({
+    ...used,
+    prices: [
+      ...used.prices,
+      {
+        ...price,
+        id: "p2",
+        provider: "anthropic",
+        model: "sample-b",
+        input: "3",
+        output: "15",
+        effectiveFrom: "2026-12-10",
+      },
+    ],
+  });
+  render(<ModelUsageCard />);
+  await user.click(
+    await screen.findByRole("button", { name: "为 sample-b 填写单价" }),
+  );
+  // 已有单价的模型不再提示填写。
+  expect(screen.queryByRole("button", { name: /为 sample-a/ })).toBeNull();
+  expect(screen.getByLabelText("输入单价")).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: "模型服务" })).toHaveTextContent(
+    "Claude（Anthropic）",
+  );
+  expect(screen.getByLabelText("模型 ID")).toHaveValue("sample-b");
+  await user.keyboard("3");
+  await user.type(screen.getByLabelText("输出单价"), "15");
+  const from = screen.getByRole("textbox", { name: "生效日期" });
+  await user.clear(from);
+  await user.type(from, "2026-12-10");
+  await user.click(screen.getByRole("button", { name: "保存单价" }));
+  expect(saveModelPrice).toHaveBeenCalledExactlyOnceWith({
+    provider: "anthropic",
+    model: "sample-b",
+    input: "3",
+    output: "15",
+    effectiveFrom: "2026-12-10",
+  });
+  expect(
+    await screen.findByText("sample-b 自 2026-12-10 起的单价已保存。"),
+  ).toBeVisible();
+  expect(screen.getByLabelText("输入单价")).toHaveValue("");
+  const table = screen.getByRole("table", { name: "当前单价" });
+  expect(
+    within(table).getByRole("row", { name: /sample-b.*3.*15.*2026-12-10/ }),
+  ).toBeVisible();
+});
+
+it("shows the current price and keeps earlier versions in the history", async () => {
+  vi.mocked(getModelUsage).mockResolvedValue({
+    ...used,
+    prices: [
+      { ...price, id: "p3", input: "0.6", effectiveFrom: "2027-01-01" },
+      ...used.prices,
+    ].map((item) =>
+      item.id === "p3" ? { ...item, status: "upcoming" as const } : item,
+    ),
+  });
+  render(<ModelUsageCard />);
+  const current = await screen.findByRole("table", { name: "当前单价" });
+  expect(within(current).getAllByRole("row")).toHaveLength(2);
+  expect(current).toHaveTextContent("0.5");
+  expect(current).toHaveTextContent("2026-12-01 起");
+  await userEvent.click(screen.getByText("历史与未生效单价（2）"));
+  const history = screen.getByRole("table", { name: "历史与未生效单价" });
+  expect(
+    within(history).getByRole("row", { name: /0\.6.*2027-01-01 起.*未生效/ }),
+  ).toBeVisible();
+  expect(
+    within(history).getByRole("row", {
+      name: /0\.4.*2026-10-01 至 2026-12-01（不含结束日）.*已结束/,
+    }),
+  ).toBeVisible();
+});
+
+it("checks the price form before sending and keeps it after a failed save", async () => {
+  const user = userEvent.setup();
+  vi.mocked(saveModelPrice).mockRejectedValueOnce({
+    code: "MODEL_PRICE_INVALID",
+    message: "该模型从 2026-12-05 起已有单价。",
+  });
+  render(<ModelUsageCard />);
+  const save = await screen.findByRole("button", { name: "保存单价" });
+  await chooseSelectOption("模型服务", "ChatGPT（OpenAI）");
+  await user.type(screen.getByLabelText("输入单价"), "2");
+  await user.type(screen.getByLabelText("输出单价"), "0");
+  await user.click(save);
+  expect(screen.getByRole("alert")).toHaveTextContent("请填写模型 ID");
+  await user.type(screen.getByLabelText("模型 ID"), " sample-c ");
+  await user.click(save);
+  expect(screen.getByRole("alert")).toHaveTextContent(/单价须为大于 0/);
+  expect(saveModelPrice).not.toHaveBeenCalled();
+  const output = screen.getByLabelText("输出单价");
+  await user.clear(output);
+  await user.type(output, "8");
+  await user.click(save);
+  expect(await screen.findByText(/已有单价/)).toBeVisible();
+  expect(saveModelPrice).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      provider: "openai",
+      model: "sample-c",
+      input: "2",
+      output: "8",
+    }),
+  );
+  expect(output).toHaveValue("8");
+});
+
+it("keeps the last usage when a refresh fails and disables saving", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getModelUsage).mockResolvedValueOnce(used).mockRejectedValueOnce({
+    code: "MODEL_USAGE_UNAVAILABLE",
+    message: "数据库正忙。",
+  });
+  render(<ModelUsageCard />);
+  await user.type(await screen.findByLabelText("每月上限（美元）"), "0");
+  await user.click(
+    screen.getByRole("button", { name: "为 sample-b 填写单价" }),
+  );
+  await user.keyboard("3");
+  await user.type(screen.getByLabelText("输出单价"), "15");
+  await user.click(screen.getByRole("button", { name: "刷新用量" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "刷新失败：数据库正忙。以下为上次读取结果。",
+  );
+  expect(screen.getByText(/估算已用 \$0.0123/)).toBeVisible();
+  expect(screen.getByLabelText("每月上限（美元）")).toHaveValue("50");
+  await user.click(screen.getByRole("button", { name: "保存上限" }));
+  await user.click(screen.getByRole("button", { name: "保存单价" }));
+  expect(saveModelPolicy).not.toHaveBeenCalled();
+  expect(saveModelPrice).not.toHaveBeenCalled();
+});
+
+it("keeps focus, sends once and ignores an older read while saving the cap", async () => {
+  const user = userEvent.setup();
+  const read = deferred<ModelUsage>();
+  const write = deferred<ModelUsage>();
+  vi.mocked(getModelUsage)
+    .mockResolvedValueOnce(used)
+    .mockReturnValueOnce(read.promise);
+  vi.mocked(saveModelPolicy).mockReturnValueOnce(write.promise);
+  render(<ModelUsageCard />);
+  await user.type(await screen.findByLabelText("每月上限（美元）"), "0");
+  await user.click(screen.getByRole("button", { name: "刷新用量" }));
+  const save = screen.getByRole("button", { name: "保存上限" });
+  save.focus();
+  await user.keyboard("{Enter}");
+  expect(save).toHaveTextContent("正在保存");
+  expect(save).toHaveAttribute("aria-disabled", "true");
+  expect(save).not.toBeDisabled();
+  await user.keyboard("{Enter}");
+  expect(saveModelPolicy).toHaveBeenCalledOnce();
+  await act(async () =>
+    write.resolve({ ...used, policy: { monthlyCap: "50", revision: 5 } }),
+  );
+  await act(async () => read.resolve(used));
+  expect(screen.getByLabelText("每月上限（美元）")).toHaveValue("50");
+  expect(screen.getByText("每月上限已保存。")).toBeVisible();
+  expect(save).toHaveFocus();
+});
+
+it("rereads usage every ten seconds without touching a draft", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  vi.mocked(getModelUsage).mockResolvedValueOnce(used);
+  render(<ModelUsageCard />);
+  await user.type(await screen.findByLabelText("输入单价"), "7");
+  vi.mocked(getModelUsage).mockResolvedValue({ ...used, used: "0.5" });
+  await act(async () => vi.advanceTimersByTimeAsync(10000));
+  expect(screen.getByText(/估算已用 \$0.5/)).toBeVisible();
+  expect(screen.getByLabelText("输入单价")).toHaveValue("7");
+});
+
+it("asks before leaving and saves both drafts on request", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getModelUsage).mockResolvedValue(used);
+  vi.mocked(saveModelPolicy).mockResolvedValue({
+    ...used,
+    policy: { monthlyCap: "50", revision: 5 },
+  });
+  vi.mocked(saveModelPrice).mockResolvedValue(used);
+  const leave = renderWithLeave();
+  await user.type(await screen.findByLabelText("每月上限（美元）"), "0");
+  await user.click(
+    screen.getByRole("button", { name: "为 sample-b 填写单价" }),
+  );
+  await user.keyboard("3");
+  await user.type(screen.getByLabelText("输出单价"), "15");
+  await user.click(screen.getByRole("button", { name: "离开" }));
+  expect(leave).not.toHaveBeenCalled();
+  await user.click(await screen.findByRole("button", { name: "保存后离开" }));
+  await waitFor(() => expect(leave).toHaveBeenCalledOnce());
+  expect(saveModelPolicy).toHaveBeenCalledOnce();
+  expect(saveModelPrice).toHaveBeenCalledOnce();
+});
+
+it("does not save from the leave dialog after a failed refresh", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getModelUsage).mockResolvedValueOnce(used).mockRejectedValue({
+    code: "MODEL_USAGE_UNAVAILABLE",
+    message: "数据库正忙。",
+  });
+  vi.mocked(saveModelPolicy).mockResolvedValue(used);
+  vi.mocked(saveModelPrice).mockResolvedValue(used);
+  const leave = renderWithLeave();
+  const leaveAndSave = async () => {
+    await user.click(screen.getByRole("button", { name: "离开" }));
+    await user.click(await screen.findByRole("button", { name: "保存后离开" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  };
+  const cap = await screen.findByLabelText("每月上限（美元）");
+  await user.type(cap, "0");
+  await user.click(screen.getByRole("button", { name: "刷新用量" }));
+  expect(await screen.findByText(/刷新失败/)).toBeVisible();
+  await leaveAndSave();
+  expect(cap).toHaveValue("50");
+  await user.click(screen.getByRole("button", { name: "取消修改" }));
+  await user.click(
+    screen.getByRole("button", { name: "为 sample-b 填写单价" }),
+  );
+  await user.keyboard("3");
+  await user.type(screen.getByLabelText("输出单价"), "15");
+  await leaveAndSave();
+  expect(screen.getByLabelText("输出单价")).toHaveValue("15");
+  expect(saveModelPolicy).not.toHaveBeenCalled();
+  expect(saveModelPrice).not.toHaveBeenCalled();
+  expect(leave).not.toHaveBeenCalled();
+});
