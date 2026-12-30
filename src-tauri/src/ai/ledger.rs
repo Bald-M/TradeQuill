@@ -8,7 +8,7 @@ use crate::{
 };
 use amazon_ops::model_prices::{self, NewPrice, Price, PriceView};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -143,7 +143,7 @@ impl Ledger {
         let Some(dir) = self.dir.clone() else {
             return Ok(Reservation(None));
         };
-        let limit = ["max_completion_tokens", "max_tokens"]
+        let limit = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
             .into_iter()
             .find_map(|name| body[name].as_u64());
         let request = Request {
@@ -507,28 +507,36 @@ fn reference(message: &Message) -> String {
     format!("{:x}", Sha256::digest(text))
 }
 
-/// 记下这次请求保存成了哪条回复。
-pub(super) fn link(dir: &Path, request: &str, message: &Message) -> Result<()> {
-    open(dir)?.execute(
-        "UPDATE model_requests SET reference=?2 WHERE uid=?1",
-        params![request, reference(message)],
-    )?;
+/// 记下这些请求保存成了哪条回复。要么全部记上，要么都不记，费用不会只合计一部分。
+pub(super) fn link(dir: &Path, requests: &[String], message: &Message) -> Result<()> {
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for request in requests {
+        tx.execute(
+            "UPDATE model_requests SET reference=?2 WHERE uid=?1",
+            params![request, reference(message)],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
-/// 给回复补上本机记录的估算费用。没有记录或用量待核实的保持未知。
+/// 给回复补上本机记录的估算费用，多次请求取合计，没有发出的不算。
+/// 任一次没有单价就是未填单价；没有记录，或任一次用量待核实的保持未知。
 pub fn attach_costs(dir: &Path, messages: &mut [Message]) -> Result<()> {
     let db = open(dir)?;
     let mut stmt = db.prepare(
-        "SELECT charged_micros,estimated_micros IS NULL FROM model_requests WHERE reference=?1",
+        "SELECT count(*),count(estimated_micros),count(charged_micros),sum(charged_micros)
+         FROM model_requests WHERE reference=?1 AND status!='released'",
     )?;
     for message in messages.iter_mut().filter(|m| m.role == "assistant") {
-        let row: Option<(Option<i64>, bool)> = stmt
-            .query_row([reference(message)], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        message.cost_usd = match row {
-            Some((Some(charged), _)) => Some(Some(usd(charged))),
-            Some((None, true)) => Some(None),
+        let (requests, priced, charged, total): (u32, u32, u32, Option<i64>) = stmt
+            .query_row([reference(message)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        message.cost_usd = match total {
+            _ if priced < requests => Some(None),
+            Some(total) if charged == requests => Some(Some(usd(total))),
             _ => None,
         };
     }

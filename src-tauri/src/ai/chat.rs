@@ -540,7 +540,7 @@ pub fn save_reply(
     let saved = save_outcome(connection, target, outcome)?;
     if let (Some(request), Some(message)) = (request, &saved.message) {
         // The reply is stored; without this record only its own cost stays unknown.
-        let _ = ledger::link(data_dir, &request, message);
+        let _ = ledger::link(data_dir, &[request], message);
     }
     Ok(saved)
 }
