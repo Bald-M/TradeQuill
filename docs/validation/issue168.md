@@ -10,7 +10,7 @@
 
 ### Rust 自动测试
 
-`cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops` 通过 127 项。应用库的 `storage::tests::workflow` 通过 5 项，`refusing_newer_databases` 通过 1 项。
+`cargo test --manifest-path src-tauri/Cargo.toml --locked` 通过 615 项，另有 3 项原有的测试按设置跳过。其中 `amazon-ops` 127 项，应用库 370 项。`cargo fmt --all --check` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过。
 
 - [流程规则与去重](../../src-tauri/amazon-ops/src/tests/workflow.rs)：四类样例都能查到来源、归属、触发时间、规则版本和因果链，重复回放不写入任何内容。同一事件重放、不同店铺、同一批次的两个来源、新对象版本、新规则版本和内容冲突各有用例。
 - 汇总：图片和文案先后完成、两个完成事件都已保存但还没处理、[两个连接同时完成](../../src-tauri/src/storage/tests/workflow.rs)，都只生成一个汇总任务。逐一核对缺少、未完成、暂停、取消和失败的原因。
