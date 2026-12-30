@@ -1,6 +1,7 @@
-// phases: 2
-// 商品档案（#170）。第一阶段从空库开始建档、关联、更正、停用和查询，再逐个触发异常。
-// 第二阶段核对重启后的内容，只用键盘操作一遍，最后完整备份与恢复。
+// phases: 3
+// 商品档案（#170）。第一阶段从空库开始建档、关联、更正、停用和查询。
+// 第二阶段核对重启后的内容，再逐个触发异常。
+// 第三阶段只用键盘操作一遍，最后完整备份与恢复。
 
 const STYLE = "SAMPLE-A";
 const RED = "SAMPLE-A-RED";
@@ -225,7 +226,33 @@ async function newVariant(code, color) {
   return enter("新建子款", { 名称: "颜色", 内容: color });
 }
 
+/** 列表的数量只算当前有效的编码；筛选能按编码找到款式，没有匹配时可以清除。 */
+async function list() {
+  await section("商品", "list-open");
+  const link = await wait(() => button(STYLE), "list-ready");
+  const cells = [...link.closest("tr").querySelectorAll("td")];
+  await check(
+    cells
+      .slice(0, 3)
+      .map((cell) => cell.textContent)
+      .join() === "2,4,1",
+    "list-counts-current-codes",
+  );
+  const filter = field("筛选款式");
+  fill(filter, "SAMPLE-NOTHING");
+  await wait(() => visible("没有匹配的款式。"), "filter-empty");
+  await snap("filter-empty");
+  await click("清除筛选", "filter-clear");
+  await wait(() => button(STYLE) && focused(filter), "filter-cleared");
+  fill(filter, ASIN);
+  await wait(() => visible("共 1 款") && button(STYLE), "filter-by-asin");
+  await check(filter.value === ASIN, "filter-finds-style-by-asin");
+  fill(filter, "");
+  await wait(() => button(STYLE), "filter-reset");
+}
+
 async function duplicates() {
+  await openStyle();
   const form = await newVariant(RED.toLowerCase(), "黄");
   await click("保存子款", "variant-again", form);
   const code = field("子款编号", form);
@@ -293,7 +320,7 @@ async function bindings() {
   await wait(() => !dialog(), "calendar-cancelled");
   await check(field("生效日期", form).value === TODAY, "cancel-keeps-date");
   await pickDay("生效日期", START);
-  await views("bind");
+  await views("bind", () => region("关联店铺 SKU"));
   await click("保存关联", "bind-save", form);
   await wait(() => visible("已保存关联。") && variant(RED), "bind-saved");
 
@@ -334,7 +361,7 @@ async function bindings() {
       sameName.join() === [`${STORE} ${RED}`, `${SECOND} ${BLUE}`].join(),
     "same-sku-in-two-stores-kept",
   );
-  await views("detail");
+  await views("detail", () => variant(RED));
 }
 
 /** 更正红色子款的 SKU，返回更正前后的映射编号。 */
@@ -346,7 +373,8 @@ async function correction() {
     field("SKU", form).value === SKU &&
       clean(field("店铺", form).textContent) === STORE &&
       field("生效日期", form).value === TODAY &&
-      visible(`对应 ${STYLE} / ${RED}，${START} 起。`, form),
+      clean(field("对应子款", form).textContent) === `${RED}（颜色：红）` &&
+      visible(START, form),
     "correct-form-starts-from-mapping",
   );
   await enter("更正店铺 SKU", {
@@ -354,7 +382,11 @@ async function correction() {
     来源: SOURCE,
     更正原因: "补录 ASIN",
   });
-  await views("correct");
+  await views("correct", () => region("更正店铺 SKU"));
+  await size(true);
+  button("保存更正", form).scrollIntoView({ block: "end" });
+  await snap("correct-bottom", false);
+  await size(false);
   await click("保存更正", "correct-save", form);
   await wait(() => visible("已保存更正。") && variant(RED), "corrected");
   const rows = (await history(RED)).filter((row) => row.text.includes(SKU));
@@ -408,7 +440,7 @@ async function endAndRebind() {
   await click(`停用 ${STORE} ${OTHER}`, "end-open");
   const form = await enter("停用店铺 SKU", { 停用原因: "合成停用" });
   await check(field("停用日期", form).value === TODAY, "end-defaults-to-today");
-  await views("end");
+  await views("end", () => region("停用店铺 SKU"));
   await click("确认停用", "end-save", form);
   await wait(() => visible("已停用映射。") && variant(BLUE), "ended");
   const [ended] = (await history(BLUE)).filter((r) => r.text.includes(OTHER));
@@ -423,14 +455,7 @@ async function endAndRebind() {
   const again = await bindForm(BLUE, "店铺 SKU", { 店铺: STORE, SKU: OTHER });
   await pickDay("生效日期", START);
   await click("保存关联", "rebind-overlap", again);
-  await wait(
-    () =>
-      blames(
-        field("生效日期", again),
-        `日期与历史映射重叠，请选择 ${TODAY} 或之后。`,
-      ),
-    "rebind-overlaps",
-  );
+  await wait(() => blames(field("生效日期", again), TODAY), "rebind-overlaps");
   await check(field("SKU", again).value === OTHER, "overlap-keeps-input");
   await snap("overlap", false);
   await pickDay("生效日期", TODAY);
@@ -497,6 +522,7 @@ async function lookup(store, sku) {
 }
 
 async function conflict() {
+  await openStyle();
   const before = await count("ops_store_skus");
   const form = await bindForm(BLUE, "店铺 SKU", {
     店铺: STORE,
@@ -515,7 +541,7 @@ async function conflict() {
     kept() && (await count("ops_store_skus")) === before,
     "same-store-duplicate-rejected",
   );
-  await views("conflict");
+  await views("conflict", () => region("关联店铺 SKU"));
   await click("查看现有映射", "conflict-open");
   await leave("继续编辑", "conflict-stay");
   await check(form.isConnected && kept(), "conflict-stay-keeps-input");
@@ -814,9 +840,14 @@ async function personalUntouched(name) {
 
 async function afterRestart() {
   await nav("ops-products");
-  await wait(() => button(STYLE), "restart-list");
+  const link = await wait(() => button(STYLE), "restart-list");
   await check(!(await changed("archive")).length, "archive-kept-after-restart");
-  await openStyle();
+  await held(async () => {
+    await press(link);
+    await wait(() => visible("正在读取款式…"), "detail-loading", 2000);
+    await snap("detail-loading");
+  });
+  await wait(() => variant(BLUE), "restart-detail");
   const { variants } = await saved();
   for (const { code, codes } of variants) {
     const shown = await history(code);
@@ -832,6 +863,7 @@ async function afterRestart() {
 /** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
 const unseen = new Set();
 async function tabTo(target, tag, step = "Tab") {
+  await wait(target, tag);
   for (let presses = 0; presses < 60; presses++) {
     if (focused(target())) return;
     await mark("key-" + step);
@@ -1037,21 +1069,23 @@ run(async () => {
     await emptyArchive();
     await owners();
     await styleAndVariants();
-    await duplicates();
     await bindings();
     const ids = await correction();
     await lookups(ids);
     await endAndRebind();
     await candidates();
+    await mark("keep-archive");
+  } else if (PHASE === 2) {
+    await afterRestart();
+    await list();
+    await duplicates();
     await conflict();
     await unsaved();
     await readFailures();
     await saveFailures();
     await longContent();
     await personalUntouched("after-edits");
-    await mark("keep-archive");
   } else {
-    await afterRestart();
     await keyboardOnly();
     await backupAndRestore();
     await personalUntouched("after-restore");
