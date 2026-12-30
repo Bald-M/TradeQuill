@@ -48,7 +48,9 @@ export type CitationSource =
       version: number;
       table: string;
       key: string;
-    };
+    }
+  /** Computed on the spot and not stored; the citation's `tool` and `at` say by what and when. */
+  | { kind: "tool" };
 
 /** A number in a reply, checked by the platform. Offsets are UTF-16, `end` exclusive. */
 export interface Citation {

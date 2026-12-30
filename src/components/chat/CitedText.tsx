@@ -6,9 +6,11 @@ import { toolLabels, type Citation, type CitationSource } from "@/lib/chat";
 function sourceFocus({
   text,
   tool,
+  at,
   source,
 }: Citation & { source: CitationSource }): Focus {
-  const label = tool ? `${text}（${toolLabels[tool] ?? tool}）` : text;
+  const toolLabel = tool && (toolLabels[tool] ?? tool);
+  const label = toolLabel ? `${text}（${toolLabel}）` : text;
   switch (source.kind) {
     case "evidence":
       return { kind: "evidence", label, evidenceId: source.id };
@@ -16,6 +18,8 @@ function sourceFocus({
       return { kind: "calculation", label, calculationId: source.id };
     case "parameter":
       return { kind: "parameter", label, parameter: source };
+    case "tool":
+      return { kind: "tool", label, tool: toolLabel ?? "", at: at ?? "" };
   }
 }
 
@@ -87,7 +91,7 @@ export function CitedText({
       )}
       {citations.some((c) => c.state === "sourced") && (
         <p className="text-xs leading-5 text-muted-foreground">
-          带下划线的数字与平台记录一致（可能经四舍五入），可点开看出处；不代表整句话正确。
+          带下划线的数字与平台给出的一致（可能经四舍五入），可点开看出处；不代表整句话正确。
         </p>
       )}
       {focus && <Provenance focus={focus} onClose={() => setFocus(null)} />}

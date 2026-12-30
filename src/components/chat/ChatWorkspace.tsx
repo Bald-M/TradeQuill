@@ -125,6 +125,8 @@ const toolErrors: Record<string, string> = {
   rate_unavailable: "没有适用的费率或汇率",
   cost_plan_unavailable: "缺少负责人确认的方案",
   storage_unavailable: "运营数据暂不可用",
+  too_many_calls: "一次要求的调用过多",
+  AGENT_DISABLED: "内置 Agent 已停用",
 };
 function toolText({ name, state, code }: ToolRun) {
   const label = toolLabels[name] ?? name;

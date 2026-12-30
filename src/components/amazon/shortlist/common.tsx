@@ -107,6 +107,7 @@ export type Focus =
       label: string;
       parameter: Pick<ParamRefView, "id" | "version" | "table" | "key">;
     }
+  | { kind: "tool"; label: string; tool: string; at: string }
   | { kind: "metric"; label: string; metric: Metric }
   | { kind: "rule"; label: string; cell: RuleCell; inputs: Metric[] }
   | { kind: "check"; label: string; check: Check }

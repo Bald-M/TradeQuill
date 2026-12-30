@@ -81,6 +81,11 @@ export function Provenance({
           {focus.kind === "parameter" && (
             <SourceDetail parameter={focus.parameter} />
           )}
+          {focus.kind === "tool" && (
+            <p>
+              {`平台工具当场计算：${focus.tool}，${shortTime(focus.at)}。没有单独存档，再次提问会重新计算。`}
+            </p>
+          )}
           {focus.kind === "metric" && <MetricSource metric={focus.metric} />}
           {focus.kind === "check" && (
             <>

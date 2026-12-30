@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { shortTime } from "@/components/amazon/shortlist/common";
 import * as ops from "@/lib/amazon-ops";
 import type { Citation } from "@/lib/chat";
 import { CitedText } from "./CitedText";
@@ -120,6 +121,37 @@ it("opens the source of a calculated number and returns focus when it closes", a
   expect(ops.getCalculationSource).toHaveBeenCalledWith("k1");
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(number).toHaveFocus();
+});
+
+it("says when a number was computed on the spot and is not stored", async () => {
+  const user = userEvent.setup();
+  render(
+    <CitedText
+      content="均价 13.91 USD"
+      citations={[
+        cite("均价 13.91 USD", "13.91 USD", {
+          state: "sourced",
+          source: { kind: "tool" },
+          tool: "metrics_summary",
+          at: "2026-12-30T08:00:00.000Z",
+        }),
+      ]}
+    />,
+  );
+  const number = screen.getByRole("button", { name: "13.91 USD：查看出处" });
+  await user.click(number);
+  const dialog = await screen.findByRole("dialog", {
+    name: "出处：13.91 USD（汇总指标）",
+  });
+  expect(dialog).toHaveTextContent(
+    `平台工具当场计算：汇总指标，${shortTime("2026-12-30T08:00:00.000Z")}。没有单独存档，再次提问会重新计算。`,
+  );
+  // There is no record to read.
+  expect(ops.getEvidence).not.toHaveBeenCalled();
+  expect(ops.getCalculationSource).not.toHaveBeenCalled();
+  expect(ops.listParams).not.toHaveBeenCalled();
+  await user.keyboard("{Escape}");
   expect(number).toHaveFocus();
 });
 

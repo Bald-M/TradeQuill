@@ -577,12 +577,14 @@ describe("ChatWorkspace", () => {
     expect(reply).toHaveTextContent("有 1 个数字没有平台出处，请勿直接采用。");
   });
 
-  it("explains every failure the read tools can return", async () => {
+  it("explains every failure the read tools and the reply limits can return", async () => {
     const failed: [string, string, string][] = [
       ["cache_lookup", "cache_policy_unavailable", "缓存天数参数不可用"],
       ["metrics_summary", "unit_mismatch", "指标单位不同，不能合并"],
       ["metrics_summary", "numeric_overflow", "汇总超出计算范围"],
       ["no_such_tool", "unknown_tool", "没有这个工具"],
+      ["rules_get", "too_many_calls", "一次要求的调用过多"],
+      ["quote_get", "AGENT_DISABLED", "内置 Agent 已停用"],
     ];
     vi.mocked(listChatMessages).mockResolvedValue([
       user(1, "汇总一下"),
