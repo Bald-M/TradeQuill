@@ -1104,3 +1104,26 @@ it("offers to continue on every page and asks before leaving a draft there", asy
   expect(invoke).toHaveBeenLastCalledWith("list_ops_flows", { page: 1 });
   expect(screen.queryByRole("button", { name: /继续处理/ })).toBeNull();
 });
+
+it("does not ask about a draft that stays on the first page", async () => {
+  const user = userEvent.setup();
+  invoke
+    .mockResolvedValueOnce(page([flow()], { pendingEvents: 1 }))
+    .mockResolvedValueOnce({ processed: 1, remaining: 0 })
+    .mockResolvedValueOnce(page([flow()]))
+    .mockResolvedValueOnce(receipt())
+    .mockResolvedValueOnce(
+      page([flow({ tasks: [images({ status: "done", version: 2 }), copy()] })]),
+    );
+  await renderGuarded();
+  await draftFailure(user, "文案准备", "缺卖点");
+  await press(user, "继续处理 1 条未完成事件");
+  expect(await screen.findByText("已处理 1 条未完成事件。")).toBeVisible();
+  await user.click(
+    actions("图片准备").getByRole("button", { name: "标记完成" }),
+  );
+  expect(await screen.findByText("「图片准备」已完成。")).toBeVisible();
+  expect(screen.getByRole("textbox", { name: /失败说明/ })).toHaveValue(
+    "缺卖点",
+  );
+});
