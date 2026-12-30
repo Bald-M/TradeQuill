@@ -65,12 +65,10 @@ fn fail(conn: &mut Connection, id: &str, note: &str) -> Result<tasks::Task, work
     )
 }
 
-fn sample(sample: SourceKind, store: Option<&str>, version: &str) -> SampleInput {
-    SampleInput {
-        sample,
-        store_id: store.map(Into::into),
-        object_version: version.into(),
-    }
+/// 从界面传入的 JSON 解析，字段名和取值与 `src/lib/workflow.ts` 一致。
+fn sample(sample: &str, store: Option<&str>, version: &str) -> SampleInput {
+    let input = json!({ "sample": sample, "storeId": store, "objectVersion": version });
+    serde_json::from_value(input).unwrap()
 }
 
 fn flows(conn: &Connection) -> Vec<Value> {
@@ -119,13 +117,9 @@ fn reconnect(conn: &Connection) {
 fn each_source_has_a_replayable_sample() {
     let mut conn = db();
     let replay = |conn: &mut Connection| {
-        [
-            SourceKind::Schedule,
-            SourceKind::ExternalMessage,
-            SourceKind::Manual,
-            SourceKind::UpstreamCompleted,
-        ]
-        .map(|source| workflow::replay_sample(conn, &human(), sample(source, None, "1")).unwrap())
+        ["schedule", "externalMessage", "manual", "upstreamCompleted"].map(|source| {
+            workflow::replay_sample(conn, &human(), sample(source, None, "1")).unwrap()
+        })
     };
     let first = replay(&mut conn);
     assert!(first.iter().all(|r| !r.duplicate && !r.pending));
@@ -219,7 +213,7 @@ fn manual_sample_replays_per_store_and_object_version() {
         ("sample-store-b", "1"),
         ("sample-store-a", "2"),
     ] {
-        let input = sample(SourceKind::Manual, Some(store), version);
+        let input = sample("manual", Some(store), version);
         let receipt = workflow::replay_sample(&mut conn, &human(), input).unwrap();
         assert_eq!((receipt.duplicate, receipt.created.len()), (false, 2));
     }
@@ -439,9 +433,9 @@ fn invalid_or_unsupported_events_write_nothing() {
         assert_eq!(error.code, code, "{}", error.message);
     }
     for input in [
-        sample(SourceKind::Manual, Some("sample-store-c"), "1"),
-        sample(SourceKind::UpstreamCompleted, Some("sample-store-b"), "1"),
-        sample(SourceKind::Schedule, None, "3"),
+        sample("manual", Some("sample-store-c"), "1"),
+        sample("upstreamCompleted", Some("sample-store-b"), "1"),
+        sample("schedule", None, "3"),
     ] {
         let error = workflow::replay_sample(&mut conn, &human(), input).unwrap_err();
         assert_eq!(error.code, "OPS_EVENT_INVALID");
