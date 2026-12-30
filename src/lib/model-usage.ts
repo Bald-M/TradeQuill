@@ -62,7 +62,7 @@ export interface ModelRequest extends ModelChoice {
   estimatedUsd: string | null;
   /** 收到用量后结算的费用。 */
   costUsd: string | null;
-  /** 依次为进行中、已收到用量、没有收到用量、未计费。 */
+  /** 依次为进行中、已收到用量、没有收到用量（含 15 分钟仍没有结果的）、未计费。 */
   status: "pending" | "settled" | "unknown" | "released";
 }
 

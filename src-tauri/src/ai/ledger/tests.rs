@@ -755,7 +755,7 @@ fn requests_are_listed_newest_first_across_months_in_pages_of_twenty() {
 #[test]
 fn a_listed_request_leaves_unknown_tokens_and_amounts_empty() {
     let device = Device::new();
-    let now = at("2026-12-10T12:00:00");
+    let now = Utc::now();
     let send = |purpose| {
         let request = Request {
             purpose,
@@ -765,7 +765,7 @@ fn a_listed_request_leaves_unknown_tokens_and_amounts_empty() {
     };
     let unpriced = send(Purpose::Test);
     unpriced.settle(&reported(20, 5)).unwrap();
-    device.price("1", "2", "2026-12-10");
+    device.price("1", "2", "2026-12-01");
     let settled = send(Purpose::Generation);
     let served = Reported {
         model: Some("served".into()),
@@ -810,6 +810,28 @@ fn a_listed_request_leaves_unknown_tokens_and_amounts_empty() {
             ),
         ])
     );
+}
+
+#[test]
+fn a_request_without_a_result_after_fifteen_minutes_is_listed_as_unverified() {
+    let device = Device::new();
+    device.price("1", "2", "2026-12-01");
+    let [_, left] = [14, 16].map(|minutes| {
+        let started = Utc::now() - TimeDelta::minutes(minutes);
+        reserve(device.path(), &request(100, 10), started).unwrap()
+    });
+    let listed = || -> Vec<_> {
+        let rows = requests(device.path(), 1).unwrap().entries;
+        rows.into_iter()
+            .map(|row| (row.status, row.estimated_usd))
+            .collect()
+    };
+    let row = |status: &str| (status.to_string(), Some("0.00012".to_string()));
+    assert_eq!(listed(), [row("pending"), row("unknown")]);
+    // 只影响列出的状态。账本不变，晚到的用量照常结算。
+    assert_eq!(device.rows()[1], "chat pending 120 - -/-");
+    left.settle(&reported(20, 5)).unwrap();
+    assert_eq!(listed(), [row("pending"), row("settled")]);
 }
 
 #[test]

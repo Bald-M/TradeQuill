@@ -515,6 +515,8 @@ pub fn save_price(dir: &Path, input: PriceInput) -> Result<ModelUsage> {
 /// 每页条数。页码从 1 开始。
 const PAGE_SIZE: i64 = 20;
 const MAX_PAGE: i64 = 1_000_000;
+/// 一次请求通常几分钟内结束。超过这个时长仍没有结果的，多半是应用异常退出留下的，列为待核实。
+const PENDING_MINUTES: i64 = 15;
 
 /// 一次请求。金额是美元文本，没有值时为空，不能当作 0。
 #[derive(Debug, Serialize)]
@@ -552,6 +554,7 @@ pub fn requests(dir: &Path, page: i64) -> Result<RequestPage> {
             format!("页码须为 1 至 {MAX_PAGE} 的整数。"),
         ));
     }
+    let overdue = stamp(Utc::now() - chrono::TimeDelta::minutes(PENDING_MINUTES));
     let mut db = open(dir)?;
     // 总数和这一页在同一个读事务里取，不会互相矛盾。
     let tx = db.transaction()?;
@@ -559,10 +562,11 @@ pub fn requests(dir: &Path, page: i64) -> Result<RequestPage> {
     let entries = tx
         .prepare(
             "SELECT uid,started_at,purpose,provider,model,reported_model,input_tokens,
-                    output_tokens,estimated_micros,charged_micros,status
+                    output_tokens,estimated_micros,charged_micros,
+                    CASE WHEN status='pending' AND started_at<?3 THEN 'unknown' ELSE status END
              FROM model_requests ORDER BY started_at DESC,id DESC LIMIT ?1 OFFSET ?2",
         )?
-        .query_map([PAGE_SIZE, (page - 1) * PAGE_SIZE], |r| {
+        .query_map(params![PAGE_SIZE, (page - 1) * PAGE_SIZE, overdue], |r| {
             Ok(RequestRow {
                 id: r.get(0)?,
                 started_at: r.get(1)?,
