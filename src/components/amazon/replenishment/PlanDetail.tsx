@@ -74,6 +74,10 @@ export function PlanDetail({
   }, [load]);
 
   const { options, errors } = readDraft(draft);
+  // 平台不返回上次保存的表单，空表单会让人工填写的项悄悄变回默认值，所以要提示。
+  const forgotten = sameDraft(draft, emptyDraft)
+    ? (detail?.latest?.inputs.filter(({ origin }) => origin === "manual") ?? [])
+    : [];
   useEffect(() => {
     if (attempts)
       form.current
@@ -93,7 +97,10 @@ export function PlanDetail({
         kind === "save" ? saveFirstBatch : previewFirstBatch
       )(candidateId, options);
       setShown({ result, draft });
-      if (kind === "save") setSavedDraft(draft);
+      if (kind === "save") {
+        setSavedDraft(draft);
+        setDetail((current) => current && { ...current, latest: result });
+      }
       setNotice(
         `${kind === "save" ? "方案已保存" : "试算完成"}，${result.finalizable ? "可定款" : "不可定款"}。结果在下方${kind === "save" ? "" : "，尚未保存"}。`,
       );
@@ -176,18 +183,31 @@ export function PlanDetail({
           {detail.missing.length > 0 ? (
             <Missing detail={detail} onLoaded={load} />
           ) : (
-            <PlanForm
-              form={form}
-              draft={draft}
-              defaults={detail.defaults}
-              errors={attempts ? errors : {}}
-              busy={busy}
-              notice={notice}
-              problem={problem}
-              onChange={setDraft}
-              onTry={() => void run("preview")}
-              onSave={() => void run("save")}
-            />
+            <>
+              {forgotten.length > 0 && (
+                <p className="rounded-lg bg-warning px-3 py-2 leading-6 text-warning-foreground">
+                  上次保存时人工填写了
+                  {forgotten
+                    .map(
+                      ({ label, value, unit }) => `${label} ${value} ${unit}`,
+                    )
+                    .join("、")}
+                  。表单不会带回这些值，要沿用请重新填写，否则按默认值计算。
+                </p>
+              )}
+              <PlanForm
+                form={form}
+                draft={draft}
+                defaults={detail.defaults}
+                errors={attempts ? errors : {}}
+                busy={busy}
+                notice={notice}
+                problem={problem}
+                onChange={setDraft}
+                onTry={() => void run("preview")}
+                onSave={() => void run("save")}
+              />
+            </>
           )}
           {shown ? (
             <PlanResult

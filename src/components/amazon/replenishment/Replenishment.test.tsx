@@ -904,6 +904,26 @@ it("does not call a stale saved plan ready and explains what changed", async () 
   expect(screen.queryByText("可定款")).toBeNull();
 });
 
+it("warns that a reopened plan does not bring its manual values back into the form", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [detail({ latest: saved({ stale: true }) })],
+    save_ops_first_batch: [saved({ inputs: [] })],
+  });
+  expect(screen.getByLabelText("下单件数（件）")).toHaveValue("");
+  const warning = screen.getByText(/上次保存时人工填写了/);
+  expect(warning).toHaveTextContent("下单件数 540 件");
+  // 只提示人工填写的项，证据和参数会按最新值重新取。
+  expect(warning).not.toHaveTextContent("生产天数");
+  await user.type(screen.getByLabelText("下单件数（件）"), "5");
+  expect(screen.queryByText(/上次保存时人工填写了/)).toBeNull();
+  await user.clear(screen.getByLabelText("下单件数（件）"));
+  expect(screen.getByText(/上次保存时人工填写了/)).toBeVisible();
+  // 确实改用默认值保存后，提示不再适用。
+  await user.click(button("保存方案"));
+  expect(await screen.findByText(/方案已保存/)).toBeVisible();
+  expect(screen.queryByText(/上次保存时人工填写了/)).toBeNull();
+});
+
 it("opens inputs with their evidence and parameter versions on demand", async () => {
   const user = await openPlan({
     get_ops_first_batch: [detail({ latest: saved() })],
