@@ -45,9 +45,10 @@ fn sprint4_native_desktop() {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("sprint4-evidence"));
     let mut failures = Vec::new();
-    for (name, phases) in selected() {
+    for plan in selected() {
+        let name = &plan.name;
         let start = Instant::now();
-        let result = scenario(&name, phases, &evidence.join(&name));
+        let result = scenario(&plan, &evidence.join(name));
         let seconds = start.elapsed().as_secs();
         match result {
             Ok(shots) => println!("QA {name} 通过：{shots} 张截图，{seconds} 秒"),
@@ -61,25 +62,45 @@ fn sprint4_native_desktop() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// 全部场景及其阶段数（脚本第一行的 `// phases: N`），按 `TQ_QA_ONLY` 过滤。
-fn selected() -> Vec<(String, u32)> {
+/// 一个场景，设置写在脚本开头的注释里。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Plan {
+    name: String,
+    /// `// phases: N`，不写就是 1。
+    phases: u32,
+    /// `// prepare N: <种子>`，第 N 次启动应用之前先执行，可以写多行。
+    prepare: Vec<(u32, String)>,
+}
+
+impl Plan {
+    fn read(path: &Path) -> Self {
+        let mut plan = Self {
+            name: path.file_stem().unwrap().to_string_lossy().into_owned(),
+            phases: 1,
+            prepare: Vec::new(),
+        };
+        let script = fs::read_to_string(path).unwrap();
+        for line in script.lines().take_while(|line| line.starts_with("//")) {
+            if let Some(count) = line.strip_prefix("// phases:") {
+                plan.phases = count.trim().parse().expect("阶段数");
+            } else if let Some(step) = line.strip_prefix("// prepare ") {
+                let (phase, seed) = step.split_once(':').expect("准备步骤");
+                plan.prepare
+                    .push((phase.trim().parse().expect("阶段"), seed.trim().into()));
+            }
+        }
+        plan
+    }
+}
+
+/// 全部场景，按 `TQ_QA_ONLY` 过滤。
+fn selected() -> Vec<Plan> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qa/scenarios");
-    let mut all: Vec<(String, u32)> = fs::read_dir(folder)
+    let mut all: Vec<Plan> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|kind| kind == "js"))
-        .map(|path| {
-            let script = fs::read_to_string(&path).unwrap();
-            let phases = script
-                .lines()
-                .next()
-                .and_then(|line| line.strip_prefix("// phases:"))
-                .map_or(1, |count| count.trim().parse().expect("阶段数"));
-            (
-                path.file_stem().unwrap().to_string_lossy().into_owned(),
-                phases,
-            )
-        })
+        .map(|path| Plan::read(&path))
         .collect();
     all.sort();
     let only = env::var("TQ_QA_ONLY").unwrap_or_default();
@@ -90,18 +111,20 @@ fn selected() -> Vec<(String, u32)> {
         .collect();
     for name in &wanted {
         assert!(
-            all.iter().any(|(known, _)| known == name),
+            all.iter().any(|plan| plan.name == *name),
             "没有场景 {name}，现有：{all:?}"
         );
     }
-    all.retain(|(name, _)| wanted.is_empty() || wanted.contains(&name.as_str()));
+    all.retain(|plan| wanted.is_empty() || wanted.contains(&plan.name.as_str()));
     all
 }
 
 /// 各阶段共用一个数据目录，第二阶段就是重启后的状态。
-fn scenario(name: &str, phases: u32, evidence: &Path) -> Result<usize, String> {
+fn scenario(plan: &Plan, evidence: &Path) -> Result<usize, String> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    // 用户选定的保存位置，在应用数据目录之外。
+    let files = tempfile::tempdir().unwrap();
     fs::write(root.join("isolated"), "synthetic").unwrap();
     let port = free_port();
     fs::write(
@@ -113,8 +136,13 @@ fn scenario(name: &str, phases: u32, evidence: &Path) -> Result<usize, String> {
 
     clear(evidence);
     let mut result = Ok(());
-    for phase in 1..=phases {
-        result = launch(name, phase, root, port, model)
+    for phase in 1..=plan.phases {
+        result = plan
+            .prepare
+            .iter()
+            .filter(|(at, _)| *at == phase)
+            .try_for_each(|(_, seed)| prepare(seed, root))
+            .and_then(|()| launch(&plan.name, phase, root, files.path(), port, model))
             .map_err(|reason| format!("第 {phase} 阶段{reason}"));
         if result.is_err() {
             break;
@@ -141,7 +169,30 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn launch(name: &str, phase: u32, root: &Path, port: u16, model: u16) -> Result<(), String> {
+/// 用同一个程序执行种子，执行完就退出，不打开窗口。
+fn prepare(seed: &str, root: &Path) -> Result<(), String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_tradequill"))
+        .env("TRADEQUILL_QA", root)
+        .env("TRADEQUILL_QA_PREPARE", seed)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    if output.status.success() {
+        return Ok(());
+    }
+    print!("{}", String::from_utf8_lossy(&output.stderr));
+    Err(format!("启动前的准备 {seed} 没有完成"))
+}
+
+fn launch(
+    name: &str,
+    phase: u32,
+    root: &Path,
+    files: &Path,
+    port: u16,
+    model: u16,
+) -> Result<(), String> {
     for file in ["last", "outcome"] {
         let _ = fs::remove_file(root.join(file));
     }
@@ -154,6 +205,7 @@ fn launch(name: &str, phase: u32, root: &Path, port: u16, model: u16) -> Result<
         .env("TRADEQUILL_QA_PHASE", phase.to_string())
         .env("TRADEQUILL_QA_PORT", port.to_string())
         .env("TRADEQUILL_QA_MODEL_PORT", model.to_string())
+        .env("TRADEQUILL_QA_FILES", files)
         .env(
             "WEBVIEW2_USER_DATA_FOLDER",
             root.join(format!("webview-{phase}")),
@@ -171,11 +223,16 @@ fn launch(name: &str, phase: u32, root: &Path, port: u16, model: u16) -> Result<
         command.env(variable, "127.0.0.1,localhost");
     }
 
+    let outcome = || fs::read_to_string(root.join("outcome")).unwrap_or_default();
     let mut app = App(command.spawn().unwrap());
     let start = Instant::now();
     let ended = loop {
         if let Some(status) = app.0.try_wait().unwrap() {
             break Ok(status);
+        }
+        // 步骤 crash：直接杀掉进程，不经过应用自己的退出流程。
+        if outcome() == "crash" {
+            app.0.kill().unwrap();
         }
         if start.elapsed() > STARTUP && !root.join("last").exists() {
             break Err("页面脚本没有开始，先用 node --check 检查脚本".to_owned());
@@ -183,13 +240,17 @@ fn launch(name: &str, phase: u32, root: &Path, port: u16, model: u16) -> Result<
         if start.elapsed() > LIMIT {
             break Err(format!("超过 {} 秒", LIMIT.as_secs()));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(20));
     };
     drop(app);
 
     print!("{}", fs::read_to_string(&output).unwrap_or_default());
     let last = fs::read_to_string(root.join("last")).unwrap_or_default();
-    let outcome = fs::read_to_string(root.join("outcome")).unwrap_or_default();
+    let outcome = outcome();
+    if let (Ok(status), "crash") = (&ended, outcome.as_str()) {
+        println!("QA {name} p{phase} 已强制结束（{status}）");
+        return Ok(());
+    }
     if ended.is_ok() && outcome == "finish" {
         return Ok(());
     }
