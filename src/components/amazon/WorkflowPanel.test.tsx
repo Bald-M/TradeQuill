@@ -621,6 +621,8 @@ it("returns focus to the trigger and drops the error when a failure report is ab
   await user.click(
     actions("图片准备").getByRole("button", { name: "报告失败" }),
   );
+  // 只填说明、不选原因也不能提交。
+  await user.type(screen.getByRole("textbox", { name: /失败说明/ }), "缺图");
   await user.click(screen.getByRole("button", { name: "确认失败" }));
   expect(screen.getByRole("alert")).toHaveTextContent("请选择失败原因。");
   await user.click(
