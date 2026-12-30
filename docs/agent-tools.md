@@ -6,7 +6,7 @@
 
 ## 哪些身份可以做什么
 
-MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用时会再次校验。业务工具和进程内调用共用 [amazon_ops::tools::TOOLS](../src-tauri/amazon-ops/src/tools/mod.rs)，不接受 Agent 编号或权限参数。内置对话入口由 #70 提供。
+MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用时会再次校验。业务工具和进程内调用共用 [amazon_ops::tools::TOOLS](../src-tauri/amazon-ops/src/tools/mod.rs)，不接受 Agent 编号或权限参数。业务工具统一经 [dispatch](../src-tauri/src/agents/dispatch.rs) 执行，由它核对身份、权限和额度并写审计。内置 Agent 的对话和后台任务将用同一入口，尚未实现（#70）。
 
 | 工具              | 主要参数和行为                                                                                                       |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------- |
