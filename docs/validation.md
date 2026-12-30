@@ -742,3 +742,52 @@ GitHub 发布于 2026-12-26 16:37 UTC，日期与变更记录一致。标签 [`v
 
 - Windows 的安装、启动和通知验证使用上述交互式虚拟机，未经实体 Windows 10/11 设备验证。未在 Intel Mac 或 macOS 10.14 实机运行。macOS 测试在弹出磁盘映像后直接运行包内程序，未覆盖浏览器下载后的 Gatekeeper 首次放行。Windows 未签名，macOS 仅临时签名、未公证。未做自动更新或商店分发。
 - 真实 Brave 搜索全流程、服务故障和离线、Windows 问答及竞品分析界面仍待专项验收（#128、#129、#130）。Windows 知识库与 PDF（#134）、客户与报价订单及统一控件（#135）、低空间与中断恢复（#136）不属于本次验收范围。
+
+## v0.2.0 发布与安装（#212）
+
+[发布页](https://github.com/Bald-M/TradeQuill/releases/tag/v0.2.0) · [校验文件](https://github.com/Bald-M/TradeQuill/releases/download/v0.2.0/SHA256SUMS.txt) · [发布单 #212](https://github.com/Bald-M/TradeQuill/issues/212)
+
+### 发布提交与安装包
+
+[PR #213](https://github.com/Bald-M/TradeQuill/pull/213) 合入的 [`849f0db`](https://github.com/Bald-M/TradeQuill/commit/849f0dbde6c2269f4e4436622db2cd8445bc30b8) 与审查提交 `c1bde6c` 的文件内容完全一致。[PR 检查](https://github.com/Bald-M/TradeQuill/actions/runs/52703948046)和[主分支检查](https://github.com/Bald-M/TradeQuill/actions/runs/52708765051)均在 Windows 和 macOS 通过。
+
+在 macOS 15.2 arm64 上，`pnpm set-version --check` 确认 12 处版本号一致。格式与类型检查、生产构建、Rust 格式与 Clippy、`pnpm tauri build --no-bundle` 均通过。前端 406 项、Rust 590 项及独立 PDF 子进程测试通过。真实模型、Claude Code 和系统钥匙串 3 项按默认设置忽略。Vite 仍提示部分分块较大。
+
+2026-12-30 09:28 UTC 公开发布。[标签 `v0.2.0`](https://github.com/Bald-M/TradeQuill/tree/v0.2.0) 指向 `849f0db`。用 `pnpm desktop:build:all --ref v0.2.0` 触发[打包 52708882717](https://github.com/Bald-M/TradeQuill/actions/runs/52708882717)。三个任务均成功。本地命令断开后，通过 GitHub API 取回同一次构建的三份归档，字节数和 SHA-256 均与 GitHub 记录相符。
+
+从公开链接重新下载四份安装包和校验文件，五个请求均返回 HTTP 200。五个文件与发布前副本逐字节相同，大小和 SHA-256 与 GitHub 记录一致。`shasum -a 256 -c SHA256SUMS.txt` 四项通过。
+
+| 目标                | 安装包                           | SHA-256                                                            |
+| ------------------- | -------------------------------- | ------------------------------------------------------------------ |
+| Windows x64 · MSI   | `TradeQuill_0.2.0_x64_en-US.msi` | `ffeb283d7af1942534b9a5846106306aa1abe10456d92904838b2c3a5b483384` |
+| Windows x64 · NSIS  | `TradeQuill_0.2.0_x64-setup.exe` | `30665ec02e3637b42535baa4b8cbfbb79283b93a466d33fcdb52b8d2a492a1ec` |
+| macOS Apple Silicon | `TradeQuill_0.2.0_aarch64.dmg`   | `1308978153b10ae0fdf05074498e5f289d8c860b20aec078b0b98787352ff74d` |
+| macOS Intel         | `TradeQuill_0.2.0_x64.dmg`       | `d623f6810df77ccc4207bbb5213f014f67c03b2ae47a09acbb835783de9f89db` |
+
+### 安装、升级与重启
+
+本轮在独立测试目录或临时虚拟机中操作，仅使用合成数据。升级测试先安装并启动 [v0.1.0 正式包](https://github.com/Bald-M/TradeQuill/releases/tag/v0.1.0)。退出旧版后写入一位测试客户、一个文本附件、一个带候选产品的选品任务，以及一个带审计记录的停用 Agent。
+
+- 全新安装均创建业务库 schema 21 和 Agent 接入库版本 3，初始无客户。写入合成客户和附件再启动，两项均保留。
+- 升级后业务库从 16 迁移到 21，接入库从 1 迁移到 3。退出再启动后，客户和附件内容不变，任务与候选、Agent 与审计的原业务编号和关联保留。两库的 `integrity_check` 均为 `ok`，卖家精灵联网保持关闭，未产生查询记录。
+- 升级前生成一份 `safety-backups/` 业务归档和一份 `agent-access-backups/` 接入库副本，重启没有重复生成。归档内文件的大小和 SHA-256 与清单相符。备份中的数据库仍为 16 和 1，原有关联和附件可读。
+
+### macOS 安装与回退
+
+在 macOS 15.2（24C2101）Apple Silicon 实机上原生运行 arm64 版，通过 Rosetta 运行 Intel 版。两份 DMG 均通过 `hdiutil verify`。将镜像只读挂载，复制应用到独立目录，卸载镜像后启动。
+
+- 核对进程架构、应用标识 `com.tradequill.desktop`、版本及构建号 `0.2.0`、临时签名和主程序摘要。重新下载并挂载公开 DMG 后，包内应用与实测版本的文件内容完全相同。
+- 两种架构分别在另一隔离目录还原升级前的业务库、附件和接入库副本，用 v0.1.0 启动，旧版可读取原有记录。
+- 两种架构均用 Escape 退出引导，在 900 × 600 窗口核对任务看板、选品简化表、物流费率库空状态及明暗切换。arm64 测试副本[缺少选品参数](assets/validation/issue212/macos-rules-missing.png)时，取消载入未写入规则。经桌面确认载入 V1.1 默认规则后，34 个键各有一个生效版本，重启后[候选记录和规则保留](assets/validation/issue212/macos-rules-active.png)。
+- arm64 故障测试在两个备份目录的位置创建同名文件。启动提示备份失败，两库及附件的字节未变。移除障碍后重启可完成升级。将隔离库版本模拟为 22 和 4，或用 v0.1.0 打开升级后的副本，应用均提示数据来自更高版本，原文件字节未变。
+
+### Windows x64 新装与升级
+
+测试环境为 Windows Server 2025 Datacenter（10.0.26100 x64）和 WebView2 158.0.4370.61。[标签构建产物测试](https://github.com/Bald-M/TradeQuill/actions/runs/52720744148)和[公开下载复测](https://github.com/Bald-M/TradeQuill/actions/runs/52721402060)各用四台独立的 GitHub 托管虚拟机，分别进行 MSI、NSIS 全新安装及同格式升级。每次先核对安装包摘要，再静默安装，从开始菜单启动，通过 Windows UI Automation 检查 900 × 600 的实际桌面窗口。
+
+- 两轮八个场景全部通过，安装和退出均返回 0。每次升级后只保留一项 0.2.0 安装记录。核对了 [MSI 升级后的工作台](assets/validation/issue212/windows-msi-upgrade.png)、任务看板、[NSIS 全新安装的选品空状态](assets/validation/issue212/windows-nsis-empty.png)、物流费率库和 Agent 与数据源页面。
+- 开始菜单快捷方式的 AppUserModelID 均为 `com.tradequill.desktop`，指向的 x86_64 主程序与从对应安装包提取的文件摘要一致。用 7-Zip 分别提取 MSI 中的 `Path` 和 NSIS 中的 `tradequill.exe`。两份主程序均为 32,226,304 字节，仅 Tauri 安装格式标记中的两个字节不同（`MSI` 和 `NSS`）。
+
+### 验证边界
+
+未在实体 Intel Mac 或个人 Windows 10/11 电脑上验证，未混用 MSI 和 NSIS 升级，未验证浏览器下载后的 Gatekeeper 或 SmartScreen 提示。Windows 安装包和应用未签名，macOS 应用仅临时签名，未经 Developer ID 签名或 Apple 公证。本轮未调用付费服务或使用真实产品数据。[真实成本对账 #208](https://github.com/Bald-M/TradeQuill/issues/208) 和[选品复核 #209](https://github.com/Bald-M/TradeQuill/issues/209)仍单独跟进。
