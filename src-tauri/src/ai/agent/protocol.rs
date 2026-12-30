@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
-use crate::ai::{redact, Provider, TestPlan, MAX_MODEL_LEN};
+use crate::ai::{chat::Reader, ledger::Reported, redact, Provider, TestPlan, MAX_MODEL_LEN};
 
 /// 一轮流式数据的上限，防止异常服务占满内存。正常回复受请求里的输出上限约束，远小于它。
 const MAX_ROUND_BYTES: usize = 16 * 1024 * 1024;
@@ -255,7 +255,7 @@ pub(super) struct Parser {
     stop: Option<Stop>,
     error: Option<String>,
     /// 已到结尾或已出错，不必再读。
-    pub finished: bool,
+    finished: bool,
 }
 
 /// 接收中的调用，参数是还没解析的 JSON 文本。
@@ -275,11 +275,10 @@ impl Parser {
             ..Self::default()
         }
     }
+}
 
-    /// 处理 `buffer` 里的完整行，没收完的一行留在原处；连接结束时由调用方补一个换行再调用。
-    /// 正文每到一段就交给 `on_text`。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn feed(&mut self, buffer: &mut Vec<u8>, on_text: &mut impl FnMut(&str)) {
+impl Reader for Parser {
+    fn feed(&mut self, buffer: &mut Vec<u8>, on_text: &mut impl FnMut(&str)) {
         if self.received + buffer.len() > MAX_ROUND_BYTES {
             self.fail("回复超过应用的长度上限，已停止接收。".into());
         }
@@ -300,6 +299,28 @@ impl Parser {
         }
     }
 
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn reported(&self) -> Reported {
+        let count = |name: &str| self.usage.get(name).copied();
+        Reported {
+            model: self.model.clone(),
+            // Anthropic 的 input_tokens 不含缓存部分。
+            input: count("input_tokens")
+                .or(count("prompt_tokens"))
+                .map(|input| {
+                    input
+                        .saturating_add(count("cache_creation_input_tokens").unwrap_or(0))
+                        .saturating_add(count("cache_read_input_tokens").unwrap_or(0))
+                }),
+            output: count("output_tokens").or(count("completion_tokens")),
+        }
+    }
+}
+
+impl Parser {
     /// 收尾。`error` 是网络层的错误，例如超时或手动停止。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn end(mut self, error: Option<String>) -> Round {
@@ -323,21 +344,14 @@ impl Parser {
         if stop == Ok(Stop::Refused) {
             self.text.clear();
         }
-        let count = |name: &str| self.usage.get(name).copied();
+        let reported = self.reported();
         Round {
             raw,
             stop,
-            // Anthropic 的 input_tokens 不含缓存部分。
-            input_tokens: count("input_tokens")
-                .or(count("prompt_tokens"))
-                .map(|input| {
-                    input
-                        .saturating_add(count("cache_creation_input_tokens").unwrap_or(0))
-                        .saturating_add(count("cache_read_input_tokens").unwrap_or(0))
-                }),
-            output_tokens: count("output_tokens").or(count("completion_tokens")),
+            input_tokens: reported.input,
+            output_tokens: reported.output,
             text: self.text,
-            model: self.model,
+            model: reported.model,
             calls: self
                 .calls
                 .into_values()

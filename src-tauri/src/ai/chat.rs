@@ -604,6 +604,17 @@ pub struct Outcome {
     pub request: Option<String>,
 }
 
+/// Parses one streamed reply as it arrives. Chat and the tool loop use different
+/// protocols but share the sending and reading below.
+pub(super) trait Reader {
+    /// Feeds complete lines from `buffer`, leaving any partial line in place.
+    fn feed(&mut self, buffer: &mut Vec<u8>, on_text: &mut impl FnMut(&str));
+    /// Whether the reply ended, so nothing more needs to be read.
+    fn finished(&self) -> bool;
+    /// What the vendor has reported so far, to settle the request with.
+    fn reported(&self) -> Reported;
+}
+
 /// Accumulates one streamed reply from server-sent event lines.
 struct Stream {
     key: String,
@@ -710,8 +721,9 @@ impl Stream {
             self.reply.reported_model = Some(model.to_string());
         }
     }
+}
 
-    /// Feeds complete lines from `buffer`, leaving any partial line in place.
+impl Reader for Stream {
     fn feed(&mut self, buffer: &mut Vec<u8>, on_text: &mut impl FnMut(&str)) {
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=end).collect();
@@ -736,6 +748,20 @@ impl Stream {
         }
     }
 
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn reported(&self) -> Reported {
+        Reported {
+            model: self.reply.reported_model.clone(),
+            input: self.reply.input_tokens,
+            output: self.reply.output_tokens,
+        }
+    }
+}
+
+impl Stream {
     fn end(mut self, error: Option<String>) -> Outcome {
         let error = error.or(self.error.take());
         if !self.finished && error.is_none() {
@@ -744,10 +770,7 @@ impl Stream {
         if error.is_none() && self.reply.text.is_empty() {
             return Outcome {
                 reply: None,
-                error: Some(
-                    "模型没有返回可显示的内容（可能输出额度用在了推理上，或被服务过滤），可重新生成或换用其他模型。"
-                        .into(),
-                ),
+                error: Some(EMPTY.into()),
                 request: None,
             };
         }
@@ -767,10 +790,46 @@ impl Stream {
 }
 
 const STOPPED: &str = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
+pub(super) const EMPTY: &str = "模型没有返回可显示的内容（可能输出额度用在了推理上，或被服务过滤），可重新生成或换用其他模型。";
+
+/// What ends a reply early: a stop request, and a time limit if there is one.
+pub(super) struct Interrupt<'a> {
+    pub cancelled: &'a mut oneshot::Receiver<()>,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+impl Interrupt<'_> {
+    const EXPIRED: &'static str = "已达到单次回复的时间上限，已收到的内容已保留。";
+
+    /// The reason to end the reply now, if there is one.
+    pub fn check(&mut self) -> Option<&'static str> {
+        if self.cancelled.try_recv().is_ok() {
+            return Some(STOPPED);
+        }
+        let now = tokio::time::Instant::now();
+        self.deadline
+            .is_some_and(|deadline| deadline <= now)
+            .then_some(Self::EXPIRED)
+    }
+
+    /// Waits for a reason to end the reply. Must not be awaited again once it returned.
+    async fn wait(&mut self) -> &'static str {
+        let expired = async {
+            match self.deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut *self.cancelled => STOPPED,
+            _ = expired => Self::EXPIRED,
+        }
+    }
+}
 
 /// Sends the request and streams the reply, keeping whatever text arrived when the user
-/// stops, the connection drops or a limit is reached. The highest possible cost is
-/// reserved first, so a request over the monthly cap is never sent.
+/// stops, the connection drops or a limit is reached.
 async fn stream(
     plan: &TestPlan,
     turns: &[Turn],
@@ -783,9 +842,31 @@ async fn stream(
         Provider::Anthropic => "/v1/messages",
         Provider::Openai | Provider::Deepseek => "/chat/completions",
     };
+    let mut interrupt = Interrupt {
+        cancelled,
+        deadline: None,
+    };
+    let (request, error) = send(plan, path, &body, &mut state, &mut interrupt, on_text).await;
+    Outcome {
+        request,
+        ..state.end(error)
+    }
+}
+
+/// Sends one request and feeds the streamed reply to `reader`. Returns its ledger entry, if
+/// it was sent, and the error that ended it, if one did. The highest possible cost is
+/// reserved first, so a request over the monthly cap is never sent.
+pub(super) async fn send(
+    plan: &TestPlan,
+    path: &str,
+    body: &serde_json::Value,
+    reader: &mut impl Reader,
+    interrupt: &mut Interrupt<'_>,
+    on_text: &mut impl FnMut(&str),
+) -> (Option<String>, Option<String>) {
     let client = match client() {
         Ok(client) => client,
-        Err(error) => return state.end(Some(error)),
+        Err(error) => return (None, Some(error)),
     };
     let request = authorize(
         client.post(format!("{}{path}", plan.endpoint)),
@@ -796,57 +877,51 @@ async fn stream(
     .header("accept", "text/event-stream")
     .body(body.to_string());
 
-    let reserved = plan.ledger.reserve(plan.provider, &plan.model, &body).await;
+    let reserved = plan.ledger.reserve(plan.provider, &plan.model, body).await;
     // A stop requested while preparing takes effect here, before anything is sent.
-    if cancelled.try_recv().is_ok() {
+    if let Some(reason) = interrupt.check() {
         if let Ok(reservation) = reserved {
             reservation.release().await;
         }
-        return state.end(Some(STOPPED.into()));
+        return (None, Some(reason.into()));
     }
     let reservation = match reserved {
         Ok(reservation) => reservation,
-        Err(error) => return state.end(Some(error.message)),
+        Err(error) => return (None, Some(error.message)),
     };
     let sent = tokio::select! {
         biased;
-        _ = &mut *cancelled => None,
-        sent = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => Some(sent),
+        reason = interrupt.wait() => Err(reason),
+        sent = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => Ok(sent),
     };
     let error = match sent {
-        None => Some(STOPPED.into()),
-        Some(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
-        Some(Ok(Err(error))) if error.is_connect() => {
+        Err(reason) => Some(reason.into()),
+        Ok(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
+        Ok(Ok(Err(error))) if error.is_connect() => {
             // Never connected, so nothing was sent or billed.
             reservation.release().await;
-            return state.end(Some(classify_transport(&error)));
+            return (None, Some(classify_transport(&error)));
         }
-        Some(Ok(Err(error))) => Some(classify_transport(&error)),
-        Some(Ok(Ok(response))) => receive(&mut state, response, cancelled, on_text).await,
+        Ok(Ok(Err(error))) => Some(classify_transport(&error)),
+        Ok(Ok(Ok(response))) => receive(plan, response, reader, interrupt, on_text).await,
     };
     let request = reservation.id();
+    let reported = reader.reported();
     reservation
         .settle(Reported {
-            model: state
-                .reply
-                .reported_model
-                .as_deref()
-                .map(|model| redact(model, Some(&plan.key))),
-            input: state.reply.input_tokens,
-            output: state.reply.output_tokens,
+            model: reported.model.map(|model| redact(&model, Some(&plan.key))),
+            ..reported
         })
         .await;
-    Outcome {
-        request,
-        ..state.end(error)
-    }
+    (request, error)
 }
 
-/// Reads the reply into `state`. Returns the error that ended it, if one did.
+/// Reads the reply into `reader`. Returns the error that ended it, if one did.
 async fn receive(
-    state: &mut Stream,
+    plan: &TestPlan,
     mut response: reqwest::Response,
-    cancelled: &mut oneshot::Receiver<()>,
+    reader: &mut impl Reader,
+    interrupt: &mut Interrupt<'_>,
     on_text: &mut impl FnMut(&str),
 ) -> Option<String> {
     let status = response.status();
@@ -862,14 +937,14 @@ async fn receive(
             body.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&body);
-        return Some(classify_status(status.as_u16(), &body, Some(&state.key)));
+        return Some(classify_status(status.as_u16(), &body, Some(&plan.key)));
     }
 
     let mut buffer = Vec::new();
     loop {
         let chunk = tokio::select! {
             biased;
-            _ = &mut *cancelled => return Some(STOPPED.into()),
+            reason = interrupt.wait() => return Some(reason.into()),
             chunk = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()) => chunk,
         };
         match chunk {
@@ -877,13 +952,13 @@ async fn receive(
             Ok(Err(error)) => return Some(classify_transport(&error)),
             Ok(Ok(None)) => {
                 buffer.push(b'\n');
-                state.feed(&mut buffer, on_text);
+                reader.feed(&mut buffer, on_text);
                 return None;
             }
             Ok(Ok(Some(chunk))) => {
                 buffer.extend_from_slice(&chunk);
-                state.feed(&mut buffer, on_text);
-                if state.finished {
+                reader.feed(&mut buffer, on_text);
+                if reader.finished() {
                     return None;
                 }
             }
