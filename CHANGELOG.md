@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+### Added
+
+- [首款刊登与开售核验](docs/research/amazon-us-first-listing.md)（#169）按步骤列出匹配已有 ASIN、新建商品、提交报价和回读可售状态所用的接口、角色、限额与恢复办法。写明提交超时先回读、FBA 货在途就可能开卖，也写明没有找到能保证买家看不到的官方做法。只核对了公开资料，写入功能（#179）仍待账号授权。
+
 ## [0.2.0] - 2026-12-30
 
 Sprint 3（[#212](https://github.com/Bald-M/TradeQuill/issues/212)），发布日期按 GitHub Release 的 UTC 日期记录。可在本机比较候选产品、核对物流报价和试算成本。外部 Agent 可按授权从卖家精灵取证，提交报告草稿后停在待评审。
