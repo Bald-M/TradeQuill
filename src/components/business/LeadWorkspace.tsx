@@ -880,6 +880,7 @@ export function LeadWorkspace() {
                       <RenameLead
                         candidate={candidate}
                         changedRef={renameChanged}
+                        blocked={busyDomain !== null}
                         onSave={(name) => rename(candidate, name)}
                         onClose={() => setRenaming(null)}
                       />
@@ -1011,11 +1012,13 @@ function RestoreWithName({
 function RenameLead({
   candidate,
   changedRef,
+  blocked,
   onSave,
   onClose,
 }: {
   candidate: LeadCandidate;
   changedRef: RefObject<boolean>;
+  blocked: boolean;
   onSave: (name: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -1098,7 +1101,8 @@ function RenameLead({
           ref={input}
           value={name}
           maxLength={120}
-          readOnly={saving}
+          // 状态写入成功会关闭表单，这时输入的内容会丢。
+          readOnly={saving || blocked}
           onChange={(e) => setName(e.target.value)}
         />
       </Field>

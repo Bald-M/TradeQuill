@@ -723,6 +723,33 @@ it("locks lead input and prevents repeated ignore or collapse while status is be
   expect(screen.getByRole("dialog")).toBeVisible();
 });
 
+it("locks the rename input while the lead status is being written", async () => {
+  const user = userEvent.setup();
+  let reject!: (reason: string) => void;
+  vi.mocked(leads.listLeadCandidates).mockResolvedValue([candidate]);
+  vi.mocked(leads.setLeadCandidateStatus).mockReturnValueOnce(
+    new Promise((_, fail) => {
+      reject = fail;
+    }),
+  );
+  render(
+    <UnsavedChangesProvider>
+      <LeadWorkspace />
+    </UnsavedChangesProvider>,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: `修改名称：${candidate.name}` }),
+  );
+  const input = screen.getByLabelText("企业名称");
+  await user.click(screen.getByRole("button", { name: "忽略" }));
+  expect(leads.setLeadCandidateStatus).toHaveBeenCalledOnce();
+  await user.type(input, "新");
+  expect(input).toHaveValue(candidate.name);
+  await act(async () => reject("状态保存失败"));
+  await user.type(input, "新");
+  expect(input).toHaveValue(`${candidate.name}新`);
+});
+
 function profileReview(
   id: number,
   profile: leads.LeadCriteria,
