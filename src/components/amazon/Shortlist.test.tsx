@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import * as api from "@/lib/amazon-ops";
@@ -14,6 +21,7 @@ import {
   UnsavedChangesProvider,
   useGuardedNavigation,
 } from "@/components/ui/unsaved-changes";
+import { chooseSelectOption } from "@/test/select";
 import { Shortlist } from "./Shortlist";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -964,4 +972,53 @@ it("recovers an evidence lookup in the dialog without refreshing the table", asy
   expect(await dialog.findByText(/sellersprite · asin_detail/)).toBeVisible();
   expect(api.getEvidence).toHaveBeenCalledTimes(2);
   expect(api.getShortlist).toHaveBeenCalledOnce();
+});
+
+it("tells the chat which task is in view, and hands over one candidate on request", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([
+    task,
+    { ...task, id: "t2", title: "关键词：mat" },
+  ]);
+  vi.mocked(api.getShortlist).mockImplementation(async (taskId) =>
+    view({ taskId }),
+  );
+  const wholeTask = {
+    taskId: "t1",
+    taskTitle: "类目节点：Kitchen",
+    candidateId: null,
+    candidateAsin: null,
+    candidateTitle: null,
+  };
+  const onSelect = vi.fn();
+  const onAsk = vi.fn();
+  render(<Shortlist onSelect={onSelect} onAsk={onAsk} />);
+  const ask = await screen.findByRole("button", {
+    name: "在对话里问「硅胶烘焙垫」",
+  });
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(wholeTask);
+  await user.click(ask);
+  expect(onAsk).toHaveBeenCalledWith(
+    {
+      ...wholeTask,
+      candidateId: "c1",
+      candidateAsin: "B0TEST0001",
+      candidateTitle: "硅胶烘焙垫",
+    },
+    ask,
+  );
+
+  // 重新读取同一任务，不能把正在问的候选改回整个任务。
+  await user.click(screen.getByRole("button", { name: "刷新" }));
+  await waitFor(() => expect(api.getShortlist).toHaveBeenCalledTimes(2));
+  expect(onSelect).toHaveBeenCalledOnce();
+
+  await chooseSelectOption("选品任务", "关键词：mat（1 个候选）");
+  await waitFor(() =>
+    expect(onSelect).toHaveBeenLastCalledWith({
+      ...wholeTask,
+      taskId: "t2",
+      taskTitle: "关键词：mat",
+    }),
+  );
 });

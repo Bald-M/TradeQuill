@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "@/lib/amazon-ops";
 import type { BoardCard } from "@/lib/amazon-ops";
+import { listTaskConversations } from "@/lib/chat";
 import { chooseSelectOption } from "@/test/select";
 import { TaskBoard } from "./TaskBoard";
 
@@ -14,6 +15,10 @@ vi.mock("@/lib/amazon-ops", async (original) => ({
   estimateQuota: vi.fn(),
   createSelectionTask: vi.fn(),
   actOnTask: vi.fn(),
+}));
+vi.mock("@/lib/chat", async (original) => ({
+  ...(await original<typeof import("@/lib/chat")>()),
+  listTaskConversations: vi.fn(),
 }));
 
 function card(overrides: Partial<BoardCard> = {}): BoardCard {
@@ -298,4 +303,39 @@ it("assigns an owner and agent, and shows a stale-version error on the card", as
   expect(form.getByLabelText("指定 Agent")).toHaveValue("claude");
   await user.click(form.getByRole("button", { name: "取消" }));
   expect(screen.getByRole("button", { name: "指派" })).toHaveFocus();
+});
+
+it("hands a task to the chat, and opens the chats attached to it", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([card()]);
+  vi.mocked(listTaskConversations).mockResolvedValue([]);
+  const onAsk = vi.fn();
+  const user = userEvent.setup();
+  render(<TaskBoard onAsk={onAsk} />);
+  const actions = within(
+    await screen.findByRole("group", {
+      name: "操作：类目节点：Kitchen（待领取）",
+    }),
+  );
+  const ask = actions.getByRole("button", { name: "在对话里问" });
+  await user.click(ask);
+  expect(onAsk).toHaveBeenCalledWith(
+    {
+      taskId: "t1",
+      taskTitle: "类目节点：Kitchen",
+      candidateId: null,
+      candidateAsin: null,
+      candidateTitle: null,
+    },
+    ask,
+  );
+
+  const attached = actions.getByRole("button", { name: "已附对话" });
+  await user.click(attached);
+  expect(
+    await screen.findByRole("dialog", { name: "已附对话：类目节点：Kitchen" }),
+  ).toBeVisible();
+  expect(listTaskConversations).toHaveBeenCalledWith("t1");
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(attached).toHaveFocus();
 });
