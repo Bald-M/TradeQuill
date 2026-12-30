@@ -15,6 +15,8 @@ const PAGE_SIZE: u32 = 30;
 pub struct FlowPage {
     pub entries: Vec<Flow>,
     pub total: i64,
+    /// 全部未完成事件数，不限于当前页。
+    pub pending_events: i64,
     pub page: u32,
     pub page_size: u32,
 }
@@ -98,13 +100,14 @@ pub fn flows(conn: &Connection, page: u32) -> Result<FlowPage> {
     if page == 0 {
         return Err("页码应从 1 开始。".to_string().into());
     }
-    let total = conn.query_row(
+    let (total, pending_events) = conn.query_row(
         &format!(
-            "SELECT count(*) FROM
-             (SELECT 1 FROM ops_events WHERE deleted = 0 GROUP BY {CHAIN_COLUMNS})"
+            "SELECT count(*), coalesce(sum(pending), 0) FROM
+             (SELECT sum(status = 'pending') AS pending FROM ops_events WHERE deleted = 0
+              GROUP BY {CHAIN_COLUMNS})"
         ),
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let chains: Vec<Chain> = conn
         .prepare(&format!(
@@ -122,6 +125,7 @@ pub fn flows(conn: &Connection, page: u32) -> Result<FlowPage> {
             .map(|chain| flow(conn, chain))
             .collect::<Result<_>>()?,
         total,
+        pending_events,
         page,
         page_size: PAGE_SIZE,
     })

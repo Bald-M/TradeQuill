@@ -77,6 +77,8 @@ export interface Flow {
 export interface FlowPage {
   entries: Flow[];
   total: number;
+  /** 全部未完成事件数，不限于当前页。 */
+  pendingEvents: number;
   page: number;
   pageSize: number;
 }

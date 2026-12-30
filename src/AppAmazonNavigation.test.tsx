@@ -125,7 +125,13 @@ it("opens selection tasks first and asks before leaving a draft for flow tasks",
   invoke.mockImplementation(async (command: string) => {
     if (command === "list_ops_board") return [];
     if (command === "list_ops_flows")
-      return { entries: [], total: 0, page: 1, pageSize: 30 };
+      return {
+        entries: [],
+        total: 0,
+        pendingEvents: 0,
+        page: 1,
+        pageSize: 30,
+      };
     throw new Error("需要桌面环境");
   });
   render(<App />);
