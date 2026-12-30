@@ -1,0 +1,308 @@
+//! 首批备货规则的默认值和读取校验。取值不合法时报出键名，不用默认值顶替。
+use std::rc::Rc;
+
+use chrono::{Datelike, NaiveDate};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::SalesPhase;
+use crate::cost::detail::{
+    ascending, bad, checked, fraction, invalid, number, table, Figure, Rate, Result,
+};
+use crate::{
+    Breakdown, BreakdownLine, Calculation, ParamKey, ParamRecord, ParamRef, ParamSnapshot,
+    ParamSource, ParamStatus, ParamValue,
+};
+
+/// 首批备货规则所在的参数表。
+pub const REPLENISH_RULE_TABLE: &str = "replenish_rule";
+
+/// 逐日模拟的上限，两年卖不完按无法测算处理。
+pub(super) const HORIZON: usize = 730;
+pub(super) const MAX_DAYS: u32 = 365;
+const MAX_BATCHES: usize = 6;
+const MAX_SPLITS: usize = 10;
+
+/// 首批备货的默认参数（需求-04 第 1–7 节）。
+///
+/// 每条参数 id 为 `replenish_rule.<键>`、版本 1、已生效、长期有效；负责人之后按生效期修改。
+pub fn default_replenish_rules(effective_from: NaiveDate, source: ParamSource) -> Vec<ParamRecord> {
+    let numbers = [
+        // 总览第 1 节启动资金。5 万与选品风险上限 7 万的关系仍【待确认】，先做成参数。
+        ("funding_cap_cny", "50000"),
+        // 04 第 4.2、3 节【建议】
+        ("safety_days", "7"),
+        ("receive_days", "7"),
+        ("receive_days_peak", "14"),
+        // 04 第 1 节手册例子；质检 3–7 天取上限【建议】
+        ("production_days", "7"),
+        ("qc_days", "7"),
+        // 文档没有给出天数，先按【建议】值
+        ("own_warehouse_days", "3"),
+        ("handover_days", "1"),
+        // 04 第 7 节【建议】
+        ("labeling_units_per_day", "200"),
+        ("labeling_margin_days", "1"),
+        // 04 第 2 节；旺季上限 45 天为【建议】
+        ("fba_cover_min_days", "28"),
+        ("fba_cover_max_days", "60"),
+        ("fba_cover_max_days_peak", "45"),
+        // 04 第 1、4.3 节：上架后 3 个月内卖完
+        ("batch_sell_out_max_days", "90"),
+        // 首单按 90 天销量【建议】
+        ("first_order_cover_days", "90"),
+        // 04 第 6 节示例、第 4.5 节
+        ("deposit_share", "0.3"),
+        ("payout_days", "14"),
+        // 单件广告费占售价的比例【建议】，有人工或选品阶段的广告费时不用
+        ("ad_cost_share", "0.2"),
+    ];
+    let jsons = [
+        // 04 第 2、4.4 节
+        ("peak_months", json!([10, 11, 12])),
+        // 1–4 批四种拆法【建议】
+        (
+            "split_options",
+            json!([
+                ["1"],
+                ["0.3", "0.7"],
+                ["0.2", "0.3", "0.5"],
+                ["0.1", "0.2", "0.3", "0.4"]
+            ]),
+        ),
+        // 由 04 第 6 节示例（日均 3–6 单，再到 10 单）换算【建议】
+        (
+            "sales_ramp",
+            json!([
+                {"fromDay": 0, "share": "0.3"},
+                {"fromDay": 14, "share": "0.6"},
+                {"fromDay": 28, "share": "1"}
+            ]),
+        ),
+    ];
+    numbers
+        .into_iter()
+        .map(|(key, value)| {
+            let value = value.parse().expect("默认值是合法小数");
+            (key, ParamValue::Number(value))
+        })
+        .chain(
+            jsons
+                .into_iter()
+                .map(|(key, value)| (key, ParamValue::Json(value))),
+        )
+        .map(|(key, value)| ParamRecord {
+            id: format!("{REPLENISH_RULE_TABLE}.{key}"),
+            version: 1,
+            key: ParamKey::new(REPLENISH_RULE_TABLE, key),
+            value,
+            effective_from,
+            effective_to: None,
+            status: ParamStatus::Active,
+            source: source.clone(),
+        })
+        .collect()
+}
+
+/// 已校验为整数的参数。人工改过的取值没有出处，`refs` 为空。
+#[derive(Clone)]
+pub(super) struct Whole {
+    pub n: u32,
+    pub refs: Vec<Rc<ParamRef>>,
+}
+
+impl Whole {
+    pub fn figure(&self) -> Figure {
+        Figure::input(self.n).with(&self.refs)
+    }
+}
+
+fn whole(params: &ParamSnapshot, key: &str, min: u32, max: u32) -> Result<Whole> {
+    let Figure { value, refs } = number(params, ParamKey::new(REPLENISH_RULE_TABLE, key))?;
+    let n = u32::try_from(value)
+        .ok()
+        .filter(|n| value.fract().is_zero() && (min..=max).contains(n))
+        .ok_or_else(|| {
+            bad(
+                &refs[0],
+                &format!("须为 {min}–{max} 的整数，实际为 {value}"),
+            )
+        })?;
+    Ok(Whole { n, refs })
+}
+
+pub(super) struct Rules {
+    pub funding_cap: Figure,
+    pub safety_days: Whole,
+    receive_days: Whole,
+    receive_days_peak: Whole,
+    pub peak_months: Vec<u32>,
+    pub peak_months_ref: ParamRef,
+    pub production_days: Whole,
+    pub qc_days: Whole,
+    pub own_warehouse_days: Whole,
+    pub handover_days: Whole,
+    pub labeling_units_per_day: Whole,
+    pub labeling_margin_days: Whole,
+    pub cover_min_days: Whole,
+    pub cover_max_days: Whole,
+    pub cover_max_days_peak: Whole,
+    pub sell_out_max_days: Whole,
+    pub first_order_cover_days: Whole,
+    pub deposit_share: Figure,
+    pub payout_days: Whole,
+    pub ad_cost_share: Figure,
+    pub splits: Vec<Vec<Decimal>>,
+    pub splits_ref: ParamRef,
+}
+
+impl Rules {
+    pub fn read(params: &ParamSnapshot) -> Result<Self> {
+        let days = |key| whole(params, key, 0, MAX_DAYS);
+        let some_days = |key| whole(params, key, 1, MAX_DAYS);
+
+        let funding_cap = number(
+            params,
+            ParamKey::new(REPLENISH_RULE_TABLE, "funding_cap_cny"),
+        )?;
+        if funding_cap.value.is_zero() {
+            return Err(bad(&funding_cap.refs[0], "资金上限须为正数"));
+        }
+        let (peak_months, peak_months_ref): (Vec<u32>, _) =
+            table(params, REPLENISH_RULE_TABLE, "peak_months")?;
+        if !ascending(&peak_months, |m| *m) || peak_months.iter().any(|m| !(1..=12).contains(m)) {
+            return Err(bad(&peak_months_ref, "旺季月份须为 1–12，从小到大且不重复"));
+        }
+        let cover_min_days = days("fba_cover_min_days")?;
+        let ceiling = |key| {
+            let max = some_days(key)?;
+            if max.n < cover_min_days.n {
+                return Err(bad(
+                    &max.refs[0],
+                    &format!("不能小于供货下限 {} 天", cover_min_days.n),
+                ));
+            }
+            Ok(max)
+        };
+        let (splits, splits_ref): (Vec<Vec<Rate>>, _) =
+            table(params, REPLENISH_RULE_TABLE, "split_options")?;
+        // 先确认每份都不超过 1，再求和，求和不会溢出。
+        let broken = |shares: &Vec<Rate>| {
+            shares.is_empty()
+                || shares.len() > MAX_BATCHES
+                || shares.iter().any(|s| s.0.is_zero() || s.0 > Decimal::ONE)
+                || shares.iter().map(|s| s.0).sum::<Decimal>() != Decimal::ONE
+        };
+        if splits.is_empty() || splits.len() > MAX_SPLITS || splits.iter().any(broken) {
+            return Err(bad(
+                &splits_ref,
+                &format!(
+                    "须有 1–{MAX_SPLITS} 种拆法，每种 1–{MAX_BATCHES} 批，每批份额为正且合计为 1"
+                ),
+            ));
+        }
+        Ok(Self {
+            funding_cap,
+            safety_days: days("safety_days")?,
+            receive_days: days("receive_days")?,
+            receive_days_peak: days("receive_days_peak")?,
+            peak_months,
+            peak_months_ref,
+            production_days: days("production_days")?,
+            qc_days: days("qc_days")?,
+            own_warehouse_days: days("own_warehouse_days")?,
+            handover_days: days("handover_days")?,
+            labeling_units_per_day: whole(params, "labeling_units_per_day", 1, 1_000_000)?,
+            labeling_margin_days: days("labeling_margin_days")?,
+            cover_max_days: ceiling("fba_cover_max_days")?,
+            cover_max_days_peak: ceiling("fba_cover_max_days_peak")?,
+            cover_min_days,
+            sell_out_max_days: some_days("batch_sell_out_max_days")?,
+            first_order_cover_days: some_days("first_order_cover_days")?,
+            deposit_share: fraction(params, REPLENISH_RULE_TABLE, "deposit_share")?,
+            payout_days: some_days("payout_days")?,
+            ad_cost_share: fraction(params, REPLENISH_RULE_TABLE, "ad_cost_share")?,
+            splits: splits
+                .into_iter()
+                .map(|shares| shares.into_iter().map(|s| s.0).collect())
+                .collect(),
+            splits_ref,
+        })
+    }
+
+    fn is_peak(&self, day: NaiveDate) -> bool {
+        self.peak_months.contains(&day.month())
+    }
+
+    /// 签收后几天能上架，旺季月份签收的按旺季天数。
+    pub fn receive_days(&self, arrive_on: NaiveDate) -> &Whole {
+        if self.is_peak(arrive_on) {
+            &self.receive_days_peak
+        } else {
+            &self.receive_days
+        }
+    }
+
+    /// 上架当天供货天数的上限，旺季月份上架的按旺季上限。
+    pub fn cover_max(&self, shelf_on: NaiveDate) -> &Whole {
+        if self.is_peak(shelf_on) {
+            &self.cover_max_days_peak
+        } else {
+            &self.cover_max_days
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RampPhase {
+    from_day: u32,
+    share: Rate,
+}
+
+/// 目标日销按 `sales_ramp` 的爬坡比例换成分段日销，作为正常线。
+pub fn ramp_sales(
+    daily_units: Decimal,
+    params: &ParamSnapshot,
+) -> Result<Calculation<Vec<SalesPhase>>> {
+    if daily_units <= Decimal::ZERO {
+        return Err(invalid("daily_units", "目标日销须为正数"));
+    }
+    let (ramp, source): (Vec<RampPhase>, _) = table(params, REPLENISH_RULE_TABLE, "sales_ramp")?;
+    if ramp.first().is_none_or(|p| p.from_day != 0)
+        || !ascending(&ramp, |p| p.from_day)
+        || ramp
+            .iter()
+            .any(|p| p.share.0.is_zero() || p.share.0 > Decimal::ONE)
+    {
+        return Err(bad(
+            &source,
+            "须从第 0 天起分段，天数递增，每段比例大于 0 且不超过 1",
+        ));
+    }
+    let (mut sales, mut lines) = (Vec::new(), Vec::new());
+    for RampPhase { from_day, share } in ramp {
+        let units = checked(daily_units.checked_mul(share.0))?;
+        lines.push(BreakdownLine {
+            item: format!(
+                "上架后第 {from_day} 天起正常日销 = 目标日销 {daily_units} × {}",
+                share.0
+            ),
+            value: units,
+            unit: "件".into(),
+            params: vec![source.clone()],
+        });
+        sales.push(SalesPhase {
+            from_day,
+            daily_units: units,
+        });
+    }
+    Ok(Calculation {
+        result: sales,
+        breakdown: Breakdown {
+            as_of: params.as_of(),
+            lines,
+        },
+    })
+}

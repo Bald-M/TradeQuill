@@ -1,9 +1,9 @@
 //! 需求 02 第 3–6 节。用计划发货日的同一份快照并排试算淡、旺季，
 //! 两列都按各自渠道的到仓日期计算实际跨过的仓储月份。
 
-mod detail;
+pub(crate) mod detail;
 mod fba;
-mod freight;
+pub(crate) mod freight;
 mod storage;
 use detail::{fraction, invalid, table, Detail, Figure};
 use std::collections::BTreeSet;
@@ -121,12 +121,14 @@ pub struct Seller {
     pub supply_days_90: Decimal,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Inventory {
     /// 每件均按预计在库天数计算。
     HoldDays(u16),
     /// 从到仓日开始按日销逐日扣减，直至售罄。
     SellThrough,
+    /// 从到仓日起，每天开始时这批货的在库件数。
+    Daily(Vec<Decimal>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -172,7 +174,7 @@ pub struct Cost {
     pub purchase_ceiling: Money,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Billed {
     Kg(Decimal),
     M3(Decimal),
@@ -206,10 +208,7 @@ impl Season {
     }
 }
 
-fn validate(input: &CostInput, params: &ParamSnapshot) -> Result<(), CoreError> {
-    if input.ship_on != params.as_of() {
-        return Err(invalid("ship_on", "参数快照日期必须与计划发货日期一致"));
-    }
+pub(crate) fn validate(input: &CostInput) -> Result<(), CoreError> {
     let mut seen = BTreeSet::new();
     if input.channels.is_empty()
         || input
@@ -278,17 +277,60 @@ struct Plan<'a> {
     purchase_share: Figure,
 }
 
-impl Plan<'_> {
+impl<'a> Plan<'a> {
+    /// 矩阵和单批共用。公共明细按计算顺序写出，另返回箱规提醒。
+    fn new(
+        input: &'a CostInput,
+        params: &'a ParamSnapshot,
+        detail: &mut Detail,
+    ) -> Result<(Self, Vec<String>), CoreError> {
+        let product = &input.product;
+        detail.line("快照汇率", &detail.fx.clone(), "CNY/USD");
+        let package = fba::classify(product.dimensions, product.weight, params, detail)?;
+        let commission = Figure::input(product.price.amount).times(&fraction(
+            params,
+            "referral_rate",
+            &product.category,
+        )?)?;
+        detail.money("佣金 = 售价 × 类目佣金率", &commission, Currency::Usd)?;
+        let mut handling = Figure::input(product.boxing.amount);
+        if !product.factory_labeled {
+            handling = handling.plus(&Figure::input(product.labeling_and_packing.amount))?;
+        }
+        let domestic = handling.plus(&Figure::input(product.purchase.amount))?;
+        let handling = detail.money(
+            "国内处理费 = 装箱 + 非工厂代贴标时的贴标包装",
+            &handling,
+            Currency::Cny,
+        )?;
+        let (units, warnings) = freight::check_cartons(&input.cartons, params, detail)?;
+        let plan = Self {
+            input,
+            params,
+            units,
+            placement: fba::weight_fee(&package, "inbound_placement", &input.placement, params)?,
+            package,
+            handling,
+            domestic,
+            commission,
+            monthly_rate: fraction(params, "cost_rule", "capital_monthly_rate")?,
+            purchase_share: fraction(params, "cost_rule", "purchase_share")?,
+        };
+        Ok((plan, warnings))
+    }
+
+    /// 头程按发货日所在时段，FBA 配送费按上架日所在时段。
     fn calculate(
         &self,
         channel: &str,
-        season: Season,
+        freight: Season,
+        sale: Season,
         detail: &mut Detail,
     ) -> Result<Cost, CoreError> {
         let input = self.input;
         let product = &input.product;
-        let shipment = freight::ship(input, self.units, channel, season, self.params, detail)?;
-        let fees = fba::fees(product, &self.package, season, self.params, detail)?;
+        let shipment = freight::ship(input, self.units, channel, freight, self.params, detail)?;
+        let fees = fba::fees(product, &self.package, sale, self.params, detail)?;
         let low_inventory = fba::low_inventory(
             input,
             self.units,
@@ -434,7 +476,7 @@ impl Plan<'_> {
 
     fn cell(&self, channel: &str, season: Season, detail: &mut Detail) -> Result<Cost, CoreError> {
         let start = detail.lines.len();
-        let calc = self.calculate(channel, season, detail);
+        let calc = self.calculate(channel, season, season, detail);
         if let Err(error) = &calc {
             // 不保留半算出的数字；无效报价不能被当成有效参数写入计算记录。
             detail.lines.truncate(start);
@@ -457,8 +499,10 @@ pub fn cost_matrix(
     input: &CostInput,
     params: &ParamSnapshot,
 ) -> Result<Calculation<CostMatrix>, CoreError> {
-    validate(input, params)?;
-    let product = &input.product;
+    if input.ship_on != params.as_of() {
+        return Err(invalid("ship_on", "参数快照日期必须与计划发货日期一致"));
+    }
+    validate(input)?;
     let (planned_season, season_ref): (Season, _) = table(params, "cost_rule", "season")?;
     let mut detail = Detail::new(params)?;
     detail.line(
@@ -466,37 +510,7 @@ pub fn cost_matrix(
         &Figure::sourced(u32::from(planned_season == Season::Peak), &season_ref),
         "是=1",
     );
-    detail.line("快照汇率", &detail.fx.clone(), "CNY/USD");
-    let package = fba::classify(product.dimensions, product.weight, params, &mut detail)?;
-    let commission = Figure::input(product.price.amount).times(&fraction(
-        params,
-        "referral_rate",
-        &product.category,
-    )?)?;
-    detail.money("佣金 = 售价 × 类目佣金率", &commission, Currency::Usd)?;
-    let mut handling = Figure::input(product.boxing.amount);
-    if !product.factory_labeled {
-        handling = handling.plus(&Figure::input(product.labeling_and_packing.amount))?;
-    }
-    let domestic = handling.plus(&Figure::input(product.purchase.amount))?;
-    let handling = detail.money(
-        "国内处理费 = 装箱 + 非工厂代贴标时的贴标包装",
-        &handling,
-        Currency::Cny,
-    )?;
-    let (units, warnings) = freight::check_cartons(&input.cartons, params, &mut detail)?;
-    let plan = Plan {
-        input,
-        params,
-        units,
-        placement: fba::weight_fee(&package, "inbound_placement", &input.placement, params)?,
-        package,
-        handling,
-        domestic,
-        commission,
-        monthly_rate: fraction(params, "cost_rule", "capital_monthly_rate")?,
-        purchase_share: fraction(params, "cost_rule", "purchase_share")?,
-    };
+    let (plan, warnings) = Plan::new(input, params, &mut detail)?;
     let rows = input
         .channels
         .iter()
@@ -517,6 +531,41 @@ pub fn cost_matrix(
             lines: detail.lines,
         },
     })
+}
+
+/// 一批货的成本。后续批次在下单日之后才发，报价和规则仍取下单日的快照。
+pub fn batch_cost(
+    input: &CostInput,
+    channel: &str,
+    freight: Season,
+    sale: Season,
+    params: &ParamSnapshot,
+) -> Result<Calculation<Cost>, CoreError> {
+    let mut detail = Detail::new(params)?;
+    let result = price_batch(input, channel, freight, sale, params, &mut detail)?;
+    Ok(Calculation {
+        result,
+        breakdown: Breakdown {
+            as_of: params.as_of(),
+            lines: detail.lines,
+        },
+    })
+}
+
+pub(crate) fn price_batch(
+    input: &CostInput,
+    channel: &str,
+    freight: Season,
+    sale: Season,
+    params: &ParamSnapshot,
+    detail: &mut Detail,
+) -> Result<Cost, CoreError> {
+    if input.ship_on < params.as_of() {
+        return Err(invalid("ship_on", "发货日期不能早于参数快照日期"));
+    }
+    validate(input)?;
+    let (plan, _) = Plan::new(input, params, detail)?;
+    plan.calculate(channel, freight, sale, detail)
 }
 
 #[derive(Debug, Clone, Copy)]
