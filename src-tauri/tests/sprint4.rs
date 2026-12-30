@@ -19,8 +19,8 @@ use std::{
 /// 应用自己的上限是 300 秒，见 qa/mod.rs。
 const LIMIT: Duration = Duration::from_secs(240);
 const STARTUP: Duration = Duration::from_secs(90);
-/// 内容正常的界面截图都比这大；更小说明是空白页。
-const SMALLEST_SHOT: u64 = 15_000;
+/// 内容正常的界面截图都比这大（最小的约 36 KB）；全白的大窗口约 20 KB。
+const SMALLEST_SHOT: u64 = 30_000;
 
 /// 无论怎样离开都结束自己启动的应用。
 struct App(Child);
@@ -89,6 +89,11 @@ impl Plan {
                     .push((phase.trim().parse().expect("阶段"), seed.trim().into()));
             }
         }
+        assert!(
+            plan.phases > 1 || !script.contains("PHASE"),
+            "{} 用到了 PHASE，但开头的注释里没有 // phases: N",
+            plan.name
+        );
         plan
     }
 }
@@ -251,7 +256,7 @@ fn launch(
         println!("QA {name} p{phase} 已强制结束（{status}）");
         return Ok(());
     }
-    if ended.is_ok() && outcome == "finish" {
+    if matches!(&ended, Ok(status) if status.success()) && outcome == "finish" {
         return Ok(());
     }
     print!("{}", fs::read_to_string(&errors).unwrap_or_default());
@@ -261,6 +266,7 @@ fn launch(
         .find_map(|line| line.split(' ').find(|word| word.starts_with("failed-")))
         .unwrap_or(&last);
     Err(match ended {
+        Ok(status) if outcome == "finish" => format!("场景跑完后应用异常退出（{status}）"),
         Ok(_) if !outcome.is_empty() => format!("停在 {failed}"),
         Ok(status) => format!("应用提前退出（{status}），停在 {failed}"),
         Err(reason) => format!("{reason}，停在 {failed}"),

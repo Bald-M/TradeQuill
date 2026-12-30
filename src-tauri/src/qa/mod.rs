@@ -254,7 +254,7 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
                 .ok_or(fault("QA_WINDOW", "窗口高度修正值不合法。"))?;
             resize(&window, which == "large", gap)?;
         }
-        "shot" => native::capture(&window, &dir.join(format!("{step}.png")))?,
+        "shot" => native::capture(&window, &unused(dir, step))?,
         "key" => native::press(&window, rest)?,
         "hold" => {
             let db = connect(dir, DATABASES[0])?;
@@ -321,6 +321,15 @@ fn chosen() -> Result<PathBuf, StepError> {
 fn json(result: Result<impl Serialize, String>) -> Result<Option<String>, StepError> {
     let value = result.map_err(logged("QA_BACKUP", "备份或恢复准备失败。"))?;
     Ok(Some(serde_json::json!(value).to_string()))
+}
+
+/// 同名截图不覆盖前一张，后面的依次加 -2、-3。
+fn unused(dir: &Path, step: &str) -> PathBuf {
+    std::iter::once(step.to_owned())
+        .chain((2..).map(|n| format!("{step}-{n}")))
+        .map(|name| dir.join(format!("{name}.png")))
+        .find(|path| !path.exists())
+        .unwrap()
 }
 
 /// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用 `gap` 补上。

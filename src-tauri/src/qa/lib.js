@@ -14,7 +14,11 @@ function mark(step, note) {
   return invoke("checkpoint", { step, note });
 }
 const pageErrors = [];
-window.addEventListener("error", (event) => pageErrors.push(event.message));
+window.addEventListener("error", (event) => {
+  // 浏览器自己的布局提示，不是产品错误。
+  if (!/^ResizeObserver loop/.test(event.message))
+    pageErrors.push(event.message);
+});
 window.addEventListener("unhandledrejection", (event) =>
   pageErrors.push(String(event.reason?.message ?? event.reason)),
 );
@@ -37,10 +41,10 @@ async function wait(read, tag, limit = 30000) {
   throw reason ?? Error("timeout");
 }
 
-/** 断言，通过时在日志里留下 ok-<tag>。 */
+/** 断言，通过时在日志里留下 ok-<tag>。ok 可以是 Promise。 */
 async function check(ok, tag) {
   stage = tag;
-  if (!ok) throw Error("check");
+  if (!(await ok)) throw Error("check");
   await mark("ok-" + tag);
 }
 
@@ -176,6 +180,7 @@ async function size(small) {
 /** 截图，同时检查页面没有横向溢出、弹窗没有超出视口。top 为 false 时保持滚动位置。 */
 async function snap(name, top = true) {
   stage = "shot-" + name;
+  if (!document.body.innerText.trim()) throw Error("blank");
   if (top) window.scrollTo(0, 0);
   await pause(250);
   // 窗口在后台时 WebKit 会暂停过渡动画，先结束它们再截图。
@@ -232,17 +237,25 @@ async function run(work) {
     await theme(false);
     await size(false);
     await work();
+    // 产品未捕获的错误和漏写 await 的步骤只会进 pageErrors，不能算通过。snap 约 350 毫秒后才查完。
+    await pause(500);
+    if (pageErrors.length) {
+      stage = "page-error";
+      throw Error("uncaught");
+    }
     await mark("finish");
   } catch (error) {
     const reason = String(error?.code ?? error?.message ?? error);
-    const failed = `failed-${stage}-${reason.replace(/[^A-Za-z0-9_-]/g, "")}`;
+    const reached = `${stage} ${reason}`;
+    // 标签不合法时这一步也要能记下来，否则应用会一直等到超时。
+    const failed = `failed-${stage}-${reason}`.replace(/[^A-Za-z0-9_-]/g, "");
     await mark("shot-unexpected").catch(() => {});
     await mark(
-      failed.slice(0, 100),
-      [failed, error?.message, ...pageErrors, document.body.innerText].join(
+      failed.slice(0, 90),
+      [reached, error?.message, ...pageErrors, document.body.innerText].join(
         "\n",
       ),
-    );
+    ).catch(() => {});
     await mark("fail");
   }
 }
