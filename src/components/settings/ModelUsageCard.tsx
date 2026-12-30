@@ -205,7 +205,8 @@ function MonthSummary({
         </p>
         {!isZero(usage.pending) && (
           <p>
-            预留 ${usage.pending}：请求进行中或用量待核实，已从剩余额度扣除。
+            预留 ${usage.pending}：请求进行中或用量待核实
+            {usage.remaining !== null && "，已从剩余额度扣除"}。
           </p>
         )}
         {usage.unknownCount > 0 && (
@@ -524,7 +525,11 @@ function Prices({ usage, stale, writing, write }: FormProps) {
             {error}
           </p>
         )}
-        {saved && <p role="status">{saved}</p>}
+        {saved && (
+          <p role="status" className="break-words">
+            {saved}
+          </p>
+        )}
         <Button
           type="submit"
           variant="outline"

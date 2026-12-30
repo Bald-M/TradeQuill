@@ -162,7 +162,7 @@ it("shows usage by model and never shows an unknown cost as zero", async () => {
   });
   expect(summary).toHaveTextContent("估算已用 $0.0123");
   expect(summary).toHaveTextContent("剩余 $4.9837");
-  expect(summary).toHaveTextContent(/预留 \$0.004/);
+  expect(summary).toHaveTextContent(/预留 \$0.004.*已从剩余额度扣除/);
   expect(summary).toHaveTextContent(/1 次请求待核实/);
   expect(summary).toHaveTextContent(/2 次请求费用未知（未填单价）/);
   const [priced, unpriced] = within(summary).getAllByRole("listitem");
@@ -272,6 +272,8 @@ it("removes the cap with an empty field and refuses amounts that are not positiv
     revision: 4,
   });
   expect(await screen.findByText("已取消每月上限。")).toBeVisible();
+  // 没有上限就没有剩余额度可扣。
+  expect(screen.getByText(/预留 \$0.004/)).not.toHaveTextContent("剩余额度");
   expect(screen.getByText(/未设上限/)).toBeVisible();
 });
 
