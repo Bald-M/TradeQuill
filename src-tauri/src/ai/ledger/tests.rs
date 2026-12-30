@@ -9,7 +9,7 @@ use crate::{
     catalog::answers::GenerationContext,
     storage::{backup, restore},
 };
-use chrono::{NaiveDateTime, TimeZone};
+use chrono::{NaiveDateTime, TimeDelta, TimeZone};
 use serde_json::json;
 use std::{
     io::{ErrorKind, Read, Write},
@@ -619,6 +619,14 @@ fn rejected_requests_do_not_use_up_the_cap() {
         usage(device.path()).unwrap().remaining.as_deref(),
         Some("0.012")
     );
+    // 每一次仍列出来，没有用量和费用，状态说明未计费。
+    let listed = requests(device.path(), 1).unwrap().entries;
+    assert_eq!(listed.len(), 9);
+    for row in listed {
+        assert_eq!(row.status, "released");
+        assert_eq!((row.input_tokens, row.output_tokens), (None, None));
+        assert_eq!(row.cost_usd, None);
+    }
 
     // 换成正确的 Key 后照常发送和计费。
     let (url, server) = serve_once(stream(500, 400));
@@ -700,6 +708,108 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
     server.join().unwrap();
     assert_eq!(outcome.reply.unwrap().text, "part");
     assert_eq!(device.rows()[2], "chat unknown - - -/-");
+}
+
+#[test]
+fn requests_are_listed_newest_first_across_months_in_pages_of_twenty() {
+    let device = Device::new();
+    assert_eq!(
+        serde_json::to_value(requests(device.path(), 1).unwrap()).unwrap(),
+        json!({"entries":[],"total":0,"page":1,"pageSize":20})
+    );
+    // 登记顺序与时间先后不同，跨三个月。
+    let first = at("2026-11-15T12:00:00");
+    for n in 0..41 {
+        let day = n * 7 % 41;
+        let request = Request {
+            model: format!("day-{day}"),
+            ..request(1, 1)
+        };
+        reserve(device.path(), &request, first + TimeDelta::days(day)).unwrap();
+    }
+    let models = |page| -> Vec<String> {
+        let listed = requests(device.path(), page).unwrap();
+        assert_eq!(
+            (listed.total, listed.page, listed.page_size),
+            (41, page, 20)
+        );
+        listed.entries.into_iter().map(|row| row.model).collect()
+    };
+    let expected: Vec<_> = (0..41).rev().map(|day| format!("day-{day}")).collect();
+    assert_eq!(models(1), expected[..20]);
+    assert_eq!(models(2), expected[20..40]);
+    assert_eq!(models(3), expected[40..]);
+    assert!(models(4).is_empty());
+    assert!(models(1_000_000).is_empty());
+
+    for page in [0, -1, 1_000_001, i64::MIN, i64::MAX] {
+        let error = requests(device.path(), page).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            json!({"code":"MODEL_PAGE_INVALID","message":"页码须为 1 至 1000000 的整数。"}),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn a_listed_request_leaves_unknown_tokens_and_amounts_empty() {
+    let device = Device::new();
+    let now = at("2026-12-10T12:00:00");
+    let send = |purpose| {
+        let request = Request {
+            purpose,
+            ..request(100, 10)
+        };
+        reserve(device.path(), &request, now).unwrap()
+    };
+    let unpriced = send(Purpose::Test);
+    unpriced.settle(&reported(20, 5)).unwrap();
+    device.price("1", "2", "2026-12-10");
+    let settled = send(Purpose::Generation);
+    let served = Reported {
+        model: Some("served".into()),
+        ..reported(20, 5)
+    };
+    settled.settle(&served).unwrap();
+    let partial = send(Purpose::Chat);
+    partial.settle(&reported(20, None)).unwrap();
+    let running = send(Purpose::Chat);
+    let released = send(Purpose::Chat);
+    released
+        .close("released", None, &Reported::default())
+        .unwrap();
+
+    let row = |entry: &Entry, purpose: &str, status: &str, rest: Value| {
+        let mut row = json!({"id":entry.uid,"startedAt":stamp(now),"purpose":purpose,
+            "provider":"deepseek","model":MODEL,"reportedModel":null,"inputTokens":null,
+            "outputTokens":null,"estimatedUsd":"0.00012","costUsd":null,"status":status});
+        let fields = rest.as_object().unwrap().clone();
+        row.as_object_mut().unwrap().extend(fields);
+        row
+    };
+    // 同一时刻的请求按登记先后，后登记的在前。
+    assert_eq!(
+        serde_json::to_value(requests(device.path(), 1).unwrap().entries).unwrap(),
+        json!([
+            row(&released, "chat", "released", json!({})),
+            row(&running, "chat", "pending", json!({})),
+            row(&partial, "chat", "unknown", json!({"inputTokens":20})),
+            row(
+                &settled,
+                "generation",
+                "settled",
+                json!({"reportedModel":"served","inputTokens":20,"outputTokens":5,
+                    "costUsd":"0.00003"})
+            ),
+            row(
+                &unpriced,
+                "test",
+                "settled",
+                json!({"inputTokens":20,"outputTokens":5,"estimatedUsd":null})
+            ),
+        ])
+    );
 }
 
 #[test]

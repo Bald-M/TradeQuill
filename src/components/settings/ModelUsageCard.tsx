@@ -28,6 +28,7 @@ import {
   type ModelUsage,
   type ModelUsageRow,
 } from "@/lib/model-usage";
+import { ModelRequests } from "./ModelRequests";
 
 const UNPRICED = "费用未知（未填单价）";
 const field = "grid min-w-0 content-start gap-1.5";
@@ -164,6 +165,7 @@ export function ModelUsageCard() {
                 if (!writing) void refresh();
               }}
             />
+            <ModelRequests usage={form.usage} />
             <Separator />
             <CapForm {...form} />
             <Separator />

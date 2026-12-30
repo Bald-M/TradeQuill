@@ -510,6 +510,82 @@ pub fn save_price(dir: &Path, input: PriceInput) -> Result<ModelUsage> {
     Ok(result)
 }
 
+// ---- 逐次列出 ----
+
+/// 每页条数。页码从 1 开始。
+const PAGE_SIZE: i64 = 20;
+const MAX_PAGE: i64 = 1_000_000;
+
+/// 一次请求。金额是美元文本，没有值时为空，不能当作 0。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRow {
+    pub id: String,
+    pub started_at: String,
+    pub purpose: String,
+    pub provider: String,
+    pub model: String,
+    pub reported_model: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// 发送前预留的最高可能费用。
+    pub estimated_usd: Option<String>,
+    /// 收到用量后结算的费用。
+    pub cost_usd: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPage {
+    pub entries: Vec<RequestRow>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+/// 全部请求，不限本月，新的在前。
+pub fn requests(dir: &Path, page: i64) -> Result<RequestPage> {
+    if !(1..=MAX_PAGE).contains(&page) {
+        return Err(Error::new(
+            "MODEL_PAGE_INVALID",
+            format!("页码须为 1 至 {MAX_PAGE} 的整数。"),
+        ));
+    }
+    let mut db = open(dir)?;
+    // 总数和这一页在同一个读事务里取，不会互相矛盾。
+    let tx = db.transaction()?;
+    let total = tx.query_row("SELECT count(*) FROM model_requests", [], |r| r.get(0))?;
+    let entries = tx
+        .prepare(
+            "SELECT uid,started_at,purpose,provider,model,reported_model,input_tokens,
+                    output_tokens,estimated_micros,charged_micros,status
+             FROM model_requests ORDER BY started_at DESC,id DESC LIMIT ?1 OFFSET ?2",
+        )?
+        .query_map([PAGE_SIZE, (page - 1) * PAGE_SIZE], |r| {
+            Ok(RequestRow {
+                id: r.get(0)?,
+                started_at: r.get(1)?,
+                purpose: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                reported_model: r.get(5)?,
+                input_tokens: r.get(6)?,
+                output_tokens: r.get(7)?,
+                estimated_usd: r.get::<_, Option<i64>>(8)?.map(usd),
+                cost_usd: r.get::<_, Option<i64>>(9)?.map(usd),
+                status: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(RequestPage {
+        entries,
+        total,
+        page,
+        page_size: PAGE_SIZE,
+    })
+}
+
 // ---- 每条对话回复的费用 ----
 
 /// 恢复旧备份后回复编号会重新使用，加上保存时间才能确定是同一条。
