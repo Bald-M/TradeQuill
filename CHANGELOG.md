@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-## [0.2.0] - 2026-12-29
+## [0.2.0] - 2026-12-30
 
 Sprint 3（[#212](https://github.com/Bald-M/TradeQuill/issues/212)），发布日期按 GitHub Release 的 UTC 日期记录。可在本机比较候选产品、核对物流报价和试算成本。外部 Agent 可按授权从卖家精灵取证，提交报告草稿后停在待评审。
 
