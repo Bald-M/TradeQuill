@@ -6,6 +6,7 @@
 #[cfg(windows)]
 mod cdp;
 mod seed;
+mod snapshot;
 
 use std::{
     collections::BTreeMap,
@@ -19,6 +20,8 @@ use std::{
 use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{webview::PageLoadEvent, Manager};
+
+use crate::storage::{backup, restore::RestoreRuntime};
 
 pub(crate) const IDENTIFIER: &str = "com.tradequill.sprint4.qa";
 const DATABASES: [&str; 2] = ["tradequill.sqlite3", "agent-access.sqlite3"];
@@ -160,6 +163,9 @@ pub(crate) fn driver(
         eprintln!("QA 超过运行上限，自动退出。");
         std::process::exit(3);
     });
+    if let Ok(seed) = std::env::var("TRADEQUILL_QA_PREPARE") {
+        std::process::exit(prepare(&seed));
+    }
     |view, payload| {
         if payload.event() != PageLoadEvent::Finished {
             return;
@@ -167,6 +173,21 @@ pub(crate) fn driver(
         let started = script().and_then(|js| view.eval(js).map_err(|error| error.to_string()));
         if let Err(message) = started {
             eprintln!("QA {message}");
+        }
+    }
+}
+
+/// 启动前的准备：只执行一个种子。此时没有窗口，应用也还没有打开业务库。返回退出码。
+fn prepare(seed: &str) -> i32 {
+    println!("QA prepare {seed}");
+    let done = dir()
+        .map_err(logged("QA_DISABLED", "当前不是验收环境。"))
+        .and_then(|dir| seed::run(seed, &dir));
+    match done {
+        Ok(_) => 0,
+        Err(StepError { code, message }) => {
+            eprintln!("QA prepare {seed} {code}: {message}");
+            4
         }
     }
 }
@@ -258,6 +279,16 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             return Ok(Some(count.to_string()));
         }
         "seed" => return seed::run(rest, dir),
+        "keep" => snapshot::keep(dir, rest)?,
+        "compare" => {
+            let kept = snapshot::kept(dir, rest);
+            return json(Ok(snapshot::compare(&kept, &dir.join(DATABASES[0]))?));
+        }
+        "backup" => return json(backup::create_backup(dir, &chosen()?)),
+        "restore" => {
+            let runtime = app.state::<RestoreRuntime>();
+            return json(runtime.prepare_restore(dir, &chosen()?));
+        }
         "finish" | "fail" => {
             drop(locked(&HOLD).take());
             let healthy = DATABASES.iter().try_fold(true, |healthy, name| {
@@ -275,6 +306,19 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
         _ => {}
     }
     Ok(None)
+}
+
+/// 代替系统文件对话框：备份和恢复都固定选这个文件，它在应用数据目录之外。
+fn chosen() -> Result<PathBuf, StepError> {
+    std::env::var_os("TRADEQUILL_QA_FILES")
+        .map(|dir| Path::new(&dir).join("qa.tqbackup"))
+        .ok_or(fault("QA_FILE", "没有可以选择的目录。"))
+}
+
+/// 产品函数的返回值，内容和对应的 IPC 命令一样。
+fn json(result: Result<impl Serialize, String>) -> Result<Option<String>, StepError> {
+    let value = result.map_err(logged("QA_BACKUP", "备份或恢复准备失败。"))?;
+    Ok(Some(serde_json::json!(value).to_string()))
 }
 
 /// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用 `gap` 补上。
@@ -403,6 +447,18 @@ mod native {
         const SHIFT: usize = 1 << 17;
         const FUNCTION: usize = 1 << 23;
         const ARROW: usize = FUNCTION | 1 << 21;
+        const DIGITS: [(u16, &str); 10] = [
+            (29, "0"),
+            (18, "1"),
+            (19, "2"),
+            (20, "3"),
+            (21, "4"),
+            (23, "5"),
+            (22, "6"),
+            (26, "7"),
+            (28, "8"),
+            (25, "9"),
+        ];
         let (code, text, flags): (u16, &str, usize) = match name {
             "Tab" => (48, "\t", 0),
             "ShiftTab" => (48, "\u{19}", SHIFT),
@@ -415,7 +471,11 @@ mod native {
             "Right" => (124, "\u{f703}", ARROW),
             "Home" => (115, "\u{f729}", FUNCTION),
             "End" => (119, "\u{f72b}", FUNCTION),
-            _ => return Err(fault("QA_KEY", "没有这个按键。")),
+            digit => {
+                let key = digit.parse().ok().and_then(|n: usize| DIGITS.get(n));
+                let (code, text) = *key.ok_or(fault("QA_KEY", "没有这个按键。"))?;
+                (code, text, 0)
+            }
         };
         if !window.is_focused().unwrap_or(false) {
             window
@@ -494,6 +554,7 @@ mod native {
     }
 
     pub(super) fn press(window: &tauri::WebviewWindow, name: &str) -> Result<(), StepError> {
+        let digit = format!("Digit{name}");
         let (key, code, number, shift, text) = match name {
             "Tab" => ("Tab", "Tab", 9, 0, ""),
             "ShiftTab" => ("Tab", "Tab", 9, 8, ""),
@@ -506,7 +567,10 @@ mod native {
             "Up" => ("ArrowUp", "ArrowUp", 38, 0, ""),
             "Right" => ("ArrowRight", "ArrowRight", 39, 0, ""),
             "Down" => ("ArrowDown", "ArrowDown", 40, 0, ""),
-            _ => return Err(fault("QA_KEY", "没有这个按键。")),
+            _ => match name.as_bytes() {
+                [key @ b'0'..=b'9'] => (name, digit.as_str(), i32::from(*key), 0, name),
+                _ => return Err(fault("QA_KEY", "没有这个按键。")),
+            },
         };
         if !window.is_focused().unwrap_or(false) {
             window
