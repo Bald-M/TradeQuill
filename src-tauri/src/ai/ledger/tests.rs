@@ -128,6 +128,26 @@ fn context() -> GenerationContext {
     }
 }
 
+/// 连接测试、内容生成和对话依次各发一次，都应失败，返回各自的错误。
+fn fail_each(device: &Device, store: &MemoryStore, url: impl Fn() -> String) -> [String; 3] {
+    let runtime = AiRuntime::default();
+    let plan = to(&url(), plan_test(device.path(), store));
+    let test = block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err();
+    let settings = load_settings(device.path()).unwrap();
+    let plan = to(&url(), generation::plan(device.path(), store, &settings));
+    let generated =
+        block_on(generation::run(&runtime, async { Ok((plan, context())) })).unwrap_err();
+    let plan = to(&url(), chat::plan(device.path(), store, choice()));
+    let (outcome, ()) = block_on(chat::run(
+        &runtime,
+        async { Ok((plan, turns(), ())) },
+        |_| {},
+    ))
+    .unwrap();
+    assert!(outcome.reply.is_none());
+    [test, generated, outcome.error.unwrap()]
+}
+
 /// 只监听、不应答，用来确认有没有连接进来。
 fn silent() -> (String, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -530,63 +550,95 @@ fn a_second_message_is_refused_once_the_first_used_the_cap() {
 }
 
 #[test]
-fn only_requests_that_never_connected_are_released() {
+fn only_requests_that_were_not_sent_or_were_rejected_are_released() {
     let device = Device::new();
     let store = device.enable();
     device.price("1", "1", "2026-12-01");
-    let runtime = AiRuntime::default();
-    let test = |url: &str| {
-        let plan = to(url, plan_test(device.path(), &store));
-        block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err()
+    let check = |response: Option<String>, reason: &str, status: &str| {
+        let before = device.rows().len();
+        let errors = fail_each(&device, &store, || match &response {
+            Some(response) => serve_once(response.clone()).0,
+            None => "http://127.0.0.1:1".into(),
+        });
+        for error in errors {
+            assert!(error.contains(reason), "{error}");
+        }
+        let rows: Vec<_> = device.rows()[before..]
+            .iter()
+            .map(|row| row.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect();
+        let expected = ["test", "generation", "chat"].map(|purpose| format!("{purpose} {status}"));
+        assert_eq!(rows, expected, "{reason}");
     };
-    let chat = |url: &str| {
-        let plan = to(url, chat::plan(device.path(), &store, choice()));
-        let (outcome, ()) = block_on(chat::run(
-            &runtime,
-            async { Ok((plan, turns(), ())) },
-            |_| {},
-        ))
-        .unwrap();
-        outcome.error.unwrap()
+    let answer = |status: u16| {
+        let body = r#"{"error":{"message":"synthetic"}}"#;
+        Some(http(&format!("{status} Synthetic"), body))
     };
-    let closed = "http://127.0.0.1:1";
-    assert!(test(closed).contains("无法连接"));
-    assert!(chat(closed).contains("无法连接"));
 
-    // 已经连上就可能计费。没有收到用量的都保留预留金额，不自动退回。
-    let denied = || http("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
-    let (url, server) = serve_once(denied());
-    assert!(test(&url).contains("凭据无效"));
-    server.join().unwrap();
-    let (url, server) = serve_once(denied());
-    assert!(chat(&url).contains("凭据无效"));
-    server.join().unwrap();
-    // 对方收下请求后断开，没有给出任何响应。
-    let (url, server) = serve_once(String::new());
-    assert!(test(&url).contains("网络请求失败"));
-    server.join().unwrap();
-    let (url, server) = serve_once(String::new());
-    assert!(chat(&url).contains("网络请求失败"));
-    server.join().unwrap();
-
-    let status: Vec<_> = device
-        .rows()
-        .iter()
-        .map(|row| row.split(' ').take(2).collect::<Vec<_>>().join(" "))
-        .collect();
+    check(None, "无法连接", "released");
+    // 4xx 表示厂商拒绝了请求，没有生成内容。
+    for status in [400, 401, 402, 403, 404, 408, 413, 422, 429] {
+        check(answer(status), &format!("HTTP {status}"), "released");
+    }
+    // 收到状态码就能确定，错误说明没有收全也一样。
+    let cut = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 99\r\n\r\n{";
+    check(Some(cut.into()), "", "released");
+    let released = usage(device.path()).unwrap();
     assert_eq!(
-        status,
-        [
-            "test released",
-            "chat released",
-            "test unknown",
-            "chat unknown",
-            "test unknown",
-            "chat unknown",
-        ]
+        (released.used.as_str(), released.pending.as_str()),
+        ("0", "0")
     );
-    let usage = usage(device.path()).unwrap();
-    assert_eq!((usage.used.as_str(), usage.unknown_count), ("0", 4));
+    assert_eq!((released.unknown_count, released.by_model.len()), (0, 0));
+
+    // 其余情况厂商可能已经处理。没有收到用量的都保留预留金额，不自动退回。
+    for status in [500, 502, 503, 529] {
+        check(answer(status), &format!("HTTP {status}"), "unknown");
+    }
+    check(answer(302), "重定向", "unknown");
+    check(Some(http("200 OK", "{}")), "", "unknown");
+    // 对方收下请求后断开，没有给出任何响应。
+    check(Some(String::new()), "网络请求失败", "unknown");
+    let kept = usage(device.path()).unwrap();
+    assert_eq!((kept.used.as_str(), kept.unknown_count), ("0", 21));
+}
+
+#[test]
+fn rejected_requests_do_not_use_up_the_cap() {
+    let device = Device::new();
+    let store = device.enable();
+    // 上限不够同时预留两次对话或内容生成，被拒后退回才能接着发。
+    device.price("1", "1", "2026-12-01");
+    device.cap("0.012");
+    let denied = http("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+    for _ in 0..3 {
+        for error in fail_each(&device, &store, || serve_once(denied.clone()).0) {
+            assert!(error.contains("凭据无效"), "{error}");
+        }
+    }
+    assert_eq!(
+        usage(device.path()).unwrap().remaining.as_deref(),
+        Some("0.012")
+    );
+
+    // 换成正确的 Key 后照常发送和计费。
+    let (url, server) = serve_once(stream(500, 400));
+    let plan = to(&url, chat::plan(device.path(), &store, choice()));
+    let (outcome, ()) = block_on(chat::run(
+        &AiRuntime::default(),
+        async { Ok((plan, turns(), ())) },
+        |_| {},
+    ))
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        (outcome.error, outcome.reply.unwrap().text),
+        (None, "Hi".into())
+    );
+    let sent = usage(device.path()).unwrap();
+    assert_eq!(
+        (sent.used.as_str(), sent.remaining.as_deref()),
+        ("0.0009", Some("0.0111"))
+    );
 }
 
 #[test]

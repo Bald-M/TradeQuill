@@ -283,7 +283,18 @@ impl Reservation {
         }
     }
 
-    /// 只在没有连上服务、内容没有发出时调用。
+    /// 收到响应状态后、读正文前调用。4xx 表示厂商拒绝了请求，没有生成内容，退回预留，
+    /// 之后的结算不再生效。按未计费处理是推断，仍以厂商账单为准。
+    /// 其他状态厂商可能已经处理，留到结算。
+    pub(super) async fn release_if_rejected(self, status: reqwest::StatusCode) -> Self {
+        if !status.is_client_error() {
+            return self;
+        }
+        self.release().await;
+        Self(None)
+    }
+
+    /// 只在没有连上服务、内容没有发出，或请求被拒绝时调用。
     pub(super) async fn release(mut self) {
         if let Some(entry) = self.0.take() {
             let _ =

@@ -804,7 +804,7 @@ async fn stream(
         }
         return state.end(Some(STOPPED.into()));
     }
-    let reservation = match reserved {
+    let mut reservation = match reserved {
         Ok(reservation) => reservation,
         Err(error) => return state.end(Some(error.message)),
     };
@@ -822,7 +822,10 @@ async fn stream(
             return state.end(Some(classify_transport(&error)));
         }
         Some(Ok(Err(error))) => Some(classify_transport(&error)),
-        Some(Ok(Ok(response))) => receive(&mut state, response, cancelled, on_text).await,
+        Some(Ok(Ok(response))) => {
+            reservation = reservation.release_if_rejected(response.status()).await;
+            receive(&mut state, response, cancelled, on_text).await
+        }
     };
     let request = reservation.id();
     reservation

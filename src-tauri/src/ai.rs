@@ -574,14 +574,17 @@ async fn send_body(
     .header("content-type", "application/json")
     .timeout(timeout)
     .body(body.to_string());
-    let reservation = plan
+    let mut reservation = plan
         .ledger
         .reserve(plan.provider, &plan.model, &body)
         .await
         .map_err(|error| error.message)?;
     let started = Instant::now();
     let result = match request.send().await {
-        Ok(response) => read(response, started, &plan.key, MAX_RESPONSE_BYTES).await,
+        Ok(response) => {
+            reservation = reservation.release_if_rejected(response.status()).await;
+            read(response, started, &plan.key, MAX_RESPONSE_BYTES).await
+        }
         Err(error) => {
             let message = classify_transport(&error);
             if error.is_connect() {
