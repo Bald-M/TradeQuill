@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { LoaderCircle, Search } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -86,6 +92,8 @@ export function LeadWorkspace() {
   const [profileBuyer, setProfileBuyer] = useState<BuyerType | "">("");
   const [expanded, setExpanded] = useState<number | null>(null);
   const [renaming, setRenaming] = useState<number | null>(null);
+  // 打开的改名表单有没有改动；没有改动时关掉它不用确认。
+  const renameChanged = useRef(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const searchRequest = useRef(0);
@@ -104,8 +112,10 @@ export function LeadWorkspace() {
   const criteriaKey = JSON.stringify(currentCriteria);
 
   const listRequest = useRef(0);
+  const renames = useRef(0);
   const refreshLists = useCallback(async () => {
     const request = ++listRequest.current;
+    const renamesBefore = renames.current;
     const [nextHistory, nextPool, nextReviews] = await Promise.all([
       listLeadSearches(),
       listLeadCandidates(),
@@ -117,6 +127,11 @@ export function LeadWorkspace() {
     ]);
     // A slower, older refresh must not replace newer lists or a just-saved evaluation.
     if (request !== listRequest.current) return;
+    // 读取期间改过名称，读到的可能还是旧名称，重新读取。
+    if (renamesBefore !== renames.current) {
+      await refreshLists();
+      return;
+    }
     setHistory(nextHistory);
     setPool(nextPool);
     setReviewsLoaded(nextReviews.value !== null);
@@ -287,6 +302,7 @@ export function LeadWorkspace() {
     setError("");
     try {
       const next = await renameLeadCandidate(candidate.id, name);
+      renames.current++;
       setPool((current) =>
         (current ?? []).map((c) => (c.id === next.id ? next : c)),
       );
@@ -401,7 +417,7 @@ export function LeadWorkspace() {
       )}
       <ErrorNotice message={error} />
       {message && (
-        <p role="status" className="text-sm text-muted-foreground">
+        <p role="status" className="break-words text-sm text-muted-foreground">
           {message}
         </p>
       )}
@@ -596,7 +612,8 @@ export function LeadWorkspace() {
                       if (
                         (status === "ignored" &&
                           group.pool?.candidateId === expanded) ||
-                        group.pool?.candidateId === renaming
+                        (renameChanged.current &&
+                          group.pool?.candidateId === renaming)
                       )
                         guard(action);
                       else action();
@@ -828,9 +845,9 @@ export function LeadWorkspace() {
                               disabled={busyDomain !== null}
                               onClick={() => {
                                 const open = () => setRenaming(candidate.id);
-                                // 同时只改一条；关掉另一条的表单前先确认。
-                                if (renaming === null) open();
-                                else guard(open);
+                                // 同时只改一条；另一条有未保存的改动时先确认。
+                                if (renameChanged.current) guard(open);
+                                else open();
                               }}
                             >
                               修改名称
@@ -862,6 +879,7 @@ export function LeadWorkspace() {
                     {renaming === candidate.id && (
                       <RenameLead
                         candidate={candidate}
+                        changedRef={renameChanged}
                         onSave={(name) => rename(candidate, name)}
                         onClose={() => setRenaming(null)}
                       />
@@ -992,10 +1010,12 @@ function RestoreWithName({
 
 function RenameLead({
   candidate,
+  changedRef,
   onSave,
   onClose,
 }: {
   candidate: LeadCandidate;
+  changedRef: RefObject<boolean>;
   onSave: (name: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -1003,7 +1023,8 @@ function RenameLead({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const waiting = useNavigationSaving();
-  const changed = name.trim() !== candidate.name;
+  // 早期名称按 120 字符截取，可能以空格结尾，两边都去掉空格再比较。
+  const changed = name.trim() !== candidate.name.trim();
   const disabled = waiting || !changed || !name.trim();
   const id = `lead-name-edit-${candidate.id}`;
 
@@ -1019,6 +1040,13 @@ function RenameLead({
       (button ?? document.getElementById("lead-pool-filter"))?.focus();
     };
   }, [candidate.id]);
+
+  useEffect(() => {
+    changedRef.current = changed;
+    return () => {
+      changedRef.current = false;
+    };
+  }, [changedRef, changed]);
 
   const close = (focus: boolean) => {
     returnFocus.current = focus;

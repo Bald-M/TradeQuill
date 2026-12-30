@@ -1047,6 +1047,21 @@ describe("renaming a pool lead", { timeout: 15_000 }, () => {
     domain: "beta.example",
     name: "Beta",
   };
+  const preview: leads.ConversionPreview = {
+    candidate,
+    draft: {
+      id: null,
+      name: "联系人未知",
+      company: candidate.name,
+      email: "",
+      phone: "",
+      country: "Germany",
+      source: "线索智搜",
+      notes: "网站：alpha-trading.de",
+    },
+    duplicates: [],
+    link: null,
+  };
   const renameButton = (name: string) =>
     screen.getByRole("button", { name: `修改名称：${name}` });
   const field = () => screen.getByLabelText("企业名称");
@@ -1088,11 +1103,12 @@ describe("renaming a pool lead", { timeout: 15_000 }, () => {
       9,
       "Alpha Handels GmbH",
     );
-    expect(
-      await screen.findByText(
-        "已将 alpha-trading.de 的企业名称改为「Alpha Handels GmbH」。",
-      ),
-    ).toBeVisible();
+    const saved = await screen.findByText(
+      "已将 alpha-trading.de 的企业名称改为「Alpha Handels GmbH」。",
+    );
+    expect(saved).toBeVisible();
+    // 名称可以是很长的连续字母，提示不换行会撑宽整页。
+    expect(saved).toHaveClass("break-words");
     expect(screen.getByText("Alpha Handels GmbH")).toBeVisible();
     expect(screen.queryByText("Alpha Trading GmbH")).not.toBeInTheDocument();
     expect(screen.getByRole("note")).toHaveTextContent(
@@ -1332,21 +1348,7 @@ describe("renaming a pool lead", { timeout: 15_000 }, () => {
   });
 
   it("uses the new name in an open conversion preview without asking about it", async () => {
-    vi.mocked(leads.previewLeadConversion).mockResolvedValue({
-      candidate,
-      draft: {
-        id: null,
-        name: "联系人未知",
-        company: candidate.name,
-        email: "",
-        phone: "",
-        country: "Germany",
-        source: "线索智搜",
-        notes: "网站：alpha-trading.de",
-      },
-      duplicates: [],
-      link: null,
-    });
+    vi.mocked(leads.previewLeadConversion).mockResolvedValue(preview);
     const user = await edit(candidate);
     await user.click(screen.getByRole("button", { name: "评估与转为客户" }));
     await user.click(
@@ -1364,6 +1366,93 @@ describe("renaming a pool lead", { timeout: 15_000 }, () => {
     await user.click(screen.getByRole("button", { name: "收起评估" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("公司名称")).not.toBeInTheDocument();
+  });
+
+  it("keeps the new name when a list refresh that started earlier ends later", async () => {
+    vi.mocked(leads.previewLeadConversion).mockResolvedValue(preview);
+    const user = await edit(candidate);
+    await user.type(screen.getByLabelText("产品或服务"), "flask");
+    await user.click(screen.getByRole("button", { name: "生成搜索语句" }));
+    await user.click(screen.getByRole("button", { name: "评估与转为客户" }));
+    await user.click(
+      await screen.findByRole("button", { name: "预览转为客户" }),
+    );
+    expect(await screen.findByLabelText("公司名称")).toHaveValue(
+      "Alpha Trading GmbH",
+    );
+
+    // 搜索结束后的刷新已读到旧名称，评估还没有返回。
+    let finish!: (value: leads.LeadReview[]) => void;
+    vi.mocked(leads.listLeadReviews).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "搜索公开企业" }));
+    await screen.findByText("搜索结果 · 1 个网站");
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([renamed]);
+    vi.mocked(leads.listLeadSearches).mockResolvedValue([
+      { id: 3, query: "flask", retrievedAt: result.retrievedAt, domains: 1 },
+    ]);
+    await user.clear(field());
+    await user.type(field(), "Alpha Handels GmbH{Enter}");
+    expect(await screen.findByText(/的企业名称改为/)).toBeVisible();
+    await act(async () => finish([]));
+
+    expect(renameButton("Alpha Handels GmbH")).toBeVisible();
+    expect(screen.getByLabelText("公司名称")).toHaveValue("Alpha Handels GmbH");
+    // 这次刷新要带回的搜索历史没有丢。
+    expect(screen.getByRole("button", { name: /^flask · 1/ })).toBeVisible();
+  });
+
+  it("does not ask about other drafts while the open form has no changes", async () => {
+    vi.mocked(leads.searchLeads).mockResolvedValue({
+      ...result,
+      groups: [
+        {
+          ...result.groups[0],
+          domain: "beta.example",
+          pool: { candidateId: 10, status: "saved", name: "Beta" },
+        },
+      ],
+    });
+    // 早期按 120 字符截取的名称可能以空格结尾，打开表单不算改动。
+    const legacy = { ...candidate, name: "Alpha Trading GmbH " };
+    const user = await edit(beta, legacy);
+    await user.type(screen.getByLabelText("产品或服务"), "flask");
+    await user.click(screen.getByRole("button", { name: "生成搜索语句" }));
+    await user.click(
+      await screen.findByRole("button", { name: "搜索公开企业" }),
+    );
+    await screen.findByText("搜索结果 · 1 个网站");
+    await user.click(
+      screen.getAllByRole("button", { name: "评估与转为客户" })[1],
+    );
+    const note = await screen.findByLabelText("人工备注");
+    await user.type(note, "展会认识");
+
+    await user.click(renameButton("Alpha Trading GmbH"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(field()).toHaveValue("Alpha Trading GmbH ");
+    expect(save()).toBeDisabled();
+    await user.click(renameButton("Beta"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    // 放弃过的改动不影响之后打开的表单。
+    await user.type(field(), "!{Escape}");
+    await user.click(renameButton("Alpha Trading GmbH"));
+    await user.click(renameButton("Beta"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(field()).toHaveValue("Beta");
+
+    // 在搜索结果中忽略正在改名（未改动）的线索时也不询问。
+    const ignored = { ...beta, status: "ignored" as const };
+    vi.mocked(leads.markLeadCandidate).mockResolvedValue(ignored);
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([ignored, legacy]);
+    await user.click(screen.getAllByRole("button", { name: "忽略" })[0]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(await screen.findByText(/^已忽略 beta\.example/)).toBeVisible();
+    expect(form()).not.toBeInTheDocument();
+    expect(note).toHaveValue("展会认识");
   });
 
   it("opens beside unsaved review notes without asking and waits for the panel to finish", async () => {
