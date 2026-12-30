@@ -353,6 +353,7 @@ mod tests {
         .unwrap();
         amazon_ops::migrate_uids(&tx).unwrap();
         amazon_ops::migrate_usage_runs(&tx).unwrap();
+        amazon_ops::migrate_products(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
         assert_eq!(detail["paramRefs"][0]["version"], 3);
