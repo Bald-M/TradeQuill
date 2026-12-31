@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getWorkspaceStatus } from "@/lib/workspace";
@@ -158,6 +164,52 @@ it("opens selection tasks first and asks before leaving a draft for flow tasks",
 
   await user.click(selection);
   expect(await screen.findByText(/还没有选品任务/)).toBeVisible();
+});
+
+it("opens the report of the task chosen on the board", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getWorkspaceStatus).mockResolvedValue({
+    databasePath: "/tmp/tradequill.sqlite3",
+    attachmentsPath: "/tmp/attachments",
+    safetyBackupsPath: "/tmp/safety-backups",
+    hasRestorePrevious: false,
+    schemaVersion: 24,
+    interruptedRestore: false,
+  });
+  const card = (id: string, status: string) => ({
+    id,
+    title: `示例任务 ${id}`,
+    input: { source: "category", value: "SAMPLE-NODE" },
+    status,
+    hold: null,
+    exception: null,
+    holdNote: null,
+    assignee: null,
+    agent: null,
+    version: 1,
+    updatedBy: "human:local",
+    updatedAt: "2026-12-10T08:00:00.000Z",
+    candidates: 1,
+    p2Pending: 0,
+  });
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "list_ops_board")
+      return [card("first", "reviewing"), card("second", "vetting")];
+    throw new Error("需要桌面环境");
+  });
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "任务看板" }));
+  const open = await screen.findAllByRole("button", { name: "打开报告" });
+  expect(open).toHaveLength(2);
+  await user.click(open[1]);
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
+    "选品报告",
+  );
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("get_ops_report_overview", {
+      taskId: "second",
+    }),
+  );
 });
 
 it("keeps the report page unavailable until the desktop workspace connects", async () => {
