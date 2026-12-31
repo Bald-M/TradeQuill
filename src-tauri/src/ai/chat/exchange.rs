@@ -29,10 +29,9 @@ impl ReplyChoice {
     }
 }
 
-fn check_workspace(dir: &Path, workspace: Workspace) -> Result<std::fs::File, Error> {
-    let (current, guard) = Workspace::read(dir).map_err(failed)?;
-    if workspace == current {
-        return Ok(guard);
+fn check_workspace(current: Workspace, expected: Workspace) -> Result<(), Error> {
+    if current == expected {
+        return Ok(());
     }
     Err(Error::new(
         "CHAT_WORKSPACE_CHANGED",
@@ -102,20 +101,20 @@ pub async fn respond(
     let prepare = async move {
         // 资料已经不能用时，不必读取密钥。
         let shown = choice.clone();
-        let workspace = access(data_dir.clone(), move |dir, db| {
-            let (workspace, _guard) = Workspace::read(dir).map_err(failed)?;
+        let workspace = access(data_dir.clone(), move |dir, db, workspace| {
             shown.check(dir, db, session_id)?;
             Ok(workspace)
         })
         .await?;
         let (dir, planned) = (data_dir.clone(), choice.model.clone());
-        let plan = tauri::async_runtime::spawn_blocking(move || plan(&dir, planned))
+        let mut plan = tauri::async_runtime::spawn_blocking(move || plan(&dir, planned))
             .await
             .map_err(|_| failed("服务设置任务未完成，请重试。"))?
             .map_err(failed)?;
-        let (turns, material, target) = access(data_dir, move |dir, db| {
+        plan.ledger.bind(workspace);
+        let (turns, material, target) = access(data_dir, move |dir, db, current| {
             // 等待密钥期间可能已换库，或在另一个窗口改动了附带的资料。
-            let _guard = check_workspace(dir, workspace)?;
+            check_workspace(current, workspace)?;
             let session = choice.check(dir, db, session_id)?;
             let choice = choice.model;
             let scope = json!({ "taskId": session.task_id, "candidateId": session.candidate_id });
@@ -142,8 +141,8 @@ pub async fn respond(
         Ok((plan, turns, material, (target, workspace)))
     };
     let (outcome, (target, workspace)) = run(runtime, prepare, on_event).await?;
-    access(dir, move |dir, db| {
-        let _guard = check_workspace(dir, workspace)?;
+    access(dir, move |dir, db, current| {
+        check_workspace(current, workspace)?;
         save_reply(dir, db, target, outcome).map_err(failed)
     })
     .await

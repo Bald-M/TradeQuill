@@ -19,14 +19,14 @@ impl Workspace {
         let mut file = crate::sources::access::open_lock(dir, LOCK).map_err(|_| BUSY)?;
         fs2::FileExt::try_lock_shared(&file).map_err(|_| BUSY)?;
         let mut id = [0; 16];
-        if file.metadata().map_err(|_| BUSY)?.len() != 0 {
-            file.read_exact(&mut id).map_err(|_| BUSY)?;
-        }
+        // 首次写入中断时库还没移动。短编号以零补齐，下次替换将写入完整的新编号。
+        let len = file.metadata().map_err(|_| BUSY)?.len().min(16) as usize;
+        file.read_exact(&mut id[..len]).map_err(|_| BUSY)?;
         Ok((Self(id), file))
     }
 
     /// 恢复和手动加载在移动文件前换代。即使中途回滚，旧请求也不再提交。
-    pub(super) fn replacing(dir: &Path) -> Result<File, String> {
+    pub(crate) fn replacing(dir: &Path) -> Result<File, String> {
         let mut file = crate::sources::access::open_lock(dir, LOCK).map_err(|_| BUSY)?;
         fs2::FileExt::try_lock_exclusive(&file).map_err(|_| BUSY)?;
         file.write_all(uuid::Uuid::now_v7().as_bytes())
@@ -39,6 +39,15 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_first_write_does_not_block_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LOCK), [1, 2]).unwrap();
+        let incomplete = Workspace::read(dir.path()).unwrap().0;
+        drop(Workspace::replacing(dir.path()).unwrap());
+        assert!(incomplete != Workspace::read(dir.path()).unwrap().0);
+    }
 
     #[test]
     fn readers_share_one_workspace_and_block_replacement_until_they_finish() {

@@ -232,7 +232,7 @@ impl ScopedHost {
                 .peekable();
             if originals.peek().is_some() {
                 let _access = storage::shared_access()?;
-                let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
+                let _guard = dispatch::workspace_guard(&dir, workspace)?;
                 let db = storage::open((*dir).clone())?;
                 for item in originals {
                     let id = item["evidenceId"].as_str().unwrap_or_default();
@@ -287,14 +287,9 @@ impl ToolHost for ScopedHost {
         let started = Instant::now();
         match self.admit(name, &mut arguments).await {
             Ok(identity) => {
-                let result = dispatch::call_in(
-                    self.dir.clone(),
-                    &identity,
-                    name,
-                    arguments,
-                    Some(self.workspace),
-                )
-                .await?;
+                let result =
+                    dispatch::call_in(self.dir.clone(), &identity, name, arguments, self.workspace)
+                        .await?;
                 self.narrow(result).await
             }
             Err(error) => {
