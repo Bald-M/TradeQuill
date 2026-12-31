@@ -40,6 +40,10 @@ export function CitedText({
     opener.current = null;
   }, [focus]);
 
+  // Stopped before any text came, but after tools ran.
+  if (!content)
+    return <p className="text-sm text-muted-foreground">没有收到正文</p>;
+
   const parts: ReactNode[] = [];
   let end = 0;
   for (const citation of [...citations].sort((a, b) => a.start - b.start)) {

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -159,26 +160,32 @@ const contextName = (context: ChatContext | ChatSession) =>
 function contextOffers(suggestion: ChatContext | null, session: ChatSession) {
   if (!suggestion) return [];
   const task = taskContext(suggestion.taskId, suggestion.taskTitle);
-  return (suggestion.candidateId ? [suggestion, task] : [task]).filter(
-    (offer) =>
-      session.contextMissing ||
-      offer.taskId !== session.taskId ||
-      offer.candidateId !== session.candidateId,
-  );
+  const offers = suggestion.candidateId ? [suggestion, task] : [task];
+  if (!session.taskId || session.contextMissing) return offers;
+  // One row has room for what is attached and one other choice.
+  return offers
+    .filter(
+      (offer) =>
+        offer.taskId !== session.taskId ||
+        offer.candidateId !== session.candidateId,
+    )
+    .slice(0, 1);
 }
 
 /** What the next message sends, and to whom. Must match what the platform tools really return. */
-function disclosure(session: ChatSession, messages: ChatMessage[]) {
+function disclosure(session: ChatSession, messages: Load<ChatMessage[]>) {
   if (session.contextMissing)
     return "重新选择或移除附带的资料之前，不会发送任何内容。";
   const vendor = providerLabels[session.provider];
   if (session.taskId) {
     const scope = session.candidateId
-      ? `任务「${session.taskTitle}」中候选 ${session.candidateAsin} 的资料：`
-      : `任务「${session.taskTitle}」的资料：候选、`;
-    return `本次会附带${scope}指标、证据原文、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 ${vendor}。不附带客户、询盘、客户报价、样品和订单。`;
+      ? `任务「${session.taskTitle}」中候选 ${session.candidateAsin} 的资料：指标、证据原文（还包含其他商品的只附编号、来源、工具和时间）`
+      : `任务「${session.taskTitle}」的资料：候选、指标、证据原文`;
+    return `本次会附带${scope}、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 ${vendor}。不附带客户、询盘、客户报价、样品和订单。`;
   }
-  if (messages.some((message) => message.tools.length > 0))
+  if (messages.kind !== "ready")
+    return `本会话的历史会一起发送，其中可能包含之前回复里的平台数据；发往 ${vendor}。`;
+  if (messages.data.some((message) => message.tools.length > 0))
     return `已不附带任务资料，但之前的回复会随本会话历史一起发往 ${vendor}。不附带客户、询盘、客户报价、样品和订单。`;
   return `只发送你输入的内容和本会话历史，不附带客户、报价等业务数据；发往 ${vendor}。`;
 }
@@ -234,9 +241,16 @@ export function ChatWorkspace({
   const [copied, setCopied] = useState<number | null>(null);
   /** The reply whose attach dialog is open. */
   const [attaching, setAttaching] = useState<number | null>(null);
-  const [attached, setAttached] = useState<{ sessionId: number; to: string }>();
+  const [attached, setAttached] = useState<{
+    sessionId: number;
+    replyId: number;
+    to: string;
+  }>();
   const attachOpener = useRef<HTMLElement | null>(null);
-  const logRef = useRef<HTMLDivElement>(null);
+  /** Holds the messages and the notices after them. */
+  const scrollRef = useRef<HTMLDivElement>(null);
+  /** False while the user reads further up; new content then leaves the position alone. */
+  const atEnd = useRef(true);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const selectedRef = useRef<number | null>(null);
@@ -327,6 +341,7 @@ export function ChatWorkspace({
 
   useEffect(() => {
     if (selectedId === null) return;
+    atEnd.current = true;
     setMessages({ kind: "loading" });
     void refreshMessages(selectedId);
   }, [selectedId, refreshMessages]);
@@ -338,10 +353,11 @@ export function ChatWorkspace({
       void loadModels(sessionProvider);
   }, [active, ready, sessionProvider, models, loadModels]);
 
-  useEffect(() => {
-    const log = logRef.current;
-    if (log) log.scrollTop = log.scrollHeight;
-  }, [messages, pending?.text, pending?.tools, layout]);
+  // After every render: a taller input area moves the end as much as a new message does.
+  useLayoutEffect(() => {
+    const area = scrollRef.current;
+    if (area && atEnd.current) area.scrollTop = area.scrollHeight;
+  });
 
   if (status.kind === "loading")
     return (
@@ -398,12 +414,17 @@ export function ChatWorkspace({
     );
 
   const settings = status.data.settings;
+  /** The error shows after the messages, so it is brought into view: the user just acted. */
+  const failAction = (message: string) => {
+    atEnd.current = true;
+    setActionError(message);
+  };
   const defaultModel = async (provider: AiProvider): Promise<string | null> => {
     if (provider === settings.provider) return settings.model;
     const list = models[provider];
     const loaded = list?.kind === "ready" ? list : await loadModels(provider);
     if (loaded.kind === "ready") return loaded.models[0]?.id ?? null;
-    setActionError(
+    failAction(
       `获取 ${providerLabels[provider]} 模型列表失败：${loaded.message}`,
     );
     return null;
@@ -415,7 +436,7 @@ export function ChatWorkspace({
     try {
       await operation();
     } catch (error) {
-      setActionError(errorText(error));
+      failAction(errorText(error));
     } finally {
       setBusy(false);
     }
@@ -520,6 +541,7 @@ export function ChatWorkspace({
     user: string | null,
     request: (onEvent: (event: ChatEvent) => void) => Promise<SendResult>,
   ) => {
+    atEnd.current = true;
     setPending({ sessionId, user, text: "", tools: [] });
     setAttached(undefined);
     setErrors((current) => without(current, sessionId));
@@ -567,6 +589,8 @@ export function ChatWorkspace({
 
   const regenerate = () => {
     if (!session || running || background) return;
+    // The button that was clicked disappears; from the input, Escape still stops the reply.
+    inputRef.current?.focus();
     const choice = { provider: session.provider, model: session.model };
     void reply(session.id, null, (onEvent) =>
       regenerateChatReply(session.id, choice, onEvent),
@@ -581,6 +605,7 @@ export function ChatWorkspace({
   };
 
   const copy = async (message: ChatMessage) => {
+    setActionError("");
     try {
       await writeText(message.content);
       setCopied(message.id);
@@ -589,7 +614,7 @@ export function ChatWorkspace({
         2000,
       );
     } catch (error) {
-      setActionError(`复制失败：${errorText(error)}`);
+      failAction(`复制失败：${errorText(error)}`);
     }
   };
 
@@ -618,7 +643,6 @@ export function ChatWorkspace({
     pending && pending.sessionId === selectedId ? pending : null;
   const last = list[list.length - 1] as ChatMessage | undefined;
   const sessionError = selectedId !== null ? errors[selectedId] : undefined;
-  const errorMessage = sessionError?.message ?? actionError;
   const modelList = session ? models[session.provider] : undefined;
   const modelOptions: ModelOption[] = [
     ...(modelList?.kind === "ready" ? modelList.models : []),
@@ -862,7 +886,9 @@ export function ChatWorkspace({
               )}
               <SelectField
                 aria-label="模型服务"
-                className={panel ? "flex-1" : "w-auto min-w-36 flex-none"}
+                className={
+                  panel ? "flex-1 basis-32" : "w-auto min-w-36 flex-none"
+                }
                 value={session.provider}
                 disabled={busy || running}
                 options={providers.map((provider) => ({
@@ -879,7 +905,9 @@ export function ChatWorkspace({
               <SelectField
                 aria-label="模型"
                 className={
-                  panel ? "flex-1" : "w-auto min-w-44 flex-none basis-48"
+                  panel
+                    ? "flex-1 basis-32"
+                    : "w-auto min-w-44 flex-none basis-48"
                 }
                 value={session.model}
                 disabled={busy || running}
@@ -916,104 +944,88 @@ export function ChatWorkspace({
             )}
 
             <div
-              ref={logRef}
-              role="log"
-              aria-label="对话消息"
-              aria-busy={running}
-              className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 dark:scheme-dark"
+              ref={scrollRef}
+              className="min-h-32 flex-1 space-y-4 overflow-y-auto p-3 dark:scheme-dark"
+              onScroll={({ currentTarget: area }) => {
+                atEnd.current =
+                  area.scrollHeight - area.scrollTop - area.clientHeight < 4;
+              }}
             >
-              {messages.kind === "loading" && (
-                <p role="status" className="text-sm text-muted-foreground">
-                  正在读取消息…
-                </p>
-              )}
-              {messages.kind === "error" && (
-                <div className="space-y-2">
-                  <p role="alert" className="text-sm text-destructive">
-                    读取消息失败：{messages.message}
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void refreshMessages(session.id)}
-                  >
-                    重试
-                  </Button>
-                </div>
-              )}
-              {messages.kind === "ready" &&
-                list.length === 0 &&
-                !shownPending && (
-                  <p className="text-sm leading-6 text-muted-foreground">
-                    在下方输入第一条消息。对话记录只保存在本机，不会同步。
+              <div
+                role="log"
+                aria-label="对话消息"
+                aria-busy={running}
+                className="space-y-4"
+              >
+                {messages.kind === "loading" && (
+                  <p role="status" className="text-sm text-muted-foreground">
+                    正在读取消息…
                   </p>
                 )}
-              {list.map((message) => (
-                <MessageItem
-                  key={message.id}
-                  message={message}
-                  copied={copied === message.id}
-                  onCopy={() => void copy(message)}
-                  onRegenerate={
-                    message === last &&
-                    message.role === "assistant" &&
-                    !running &&
-                    !missing
-                      ? regenerate
-                      : undefined
-                  }
-                  onAttach={
-                    running
-                      ? undefined
-                      : (opener) => {
-                          attachOpener.current = opener;
-                          setAttaching(message.id);
-                        }
-                  }
-                />
-              ))}
-              {shownPending?.user !== null && shownPending && (
-                <div className="ml-auto max-w-[85%] rounded-lg bg-secondary px-3 py-2 text-sm leading-6 break-words whitespace-pre-wrap">
-                  {shownPending.user}
-                </div>
-              )}
-              {shownPending && (
-                <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">
-                    {providerLabels[session.provider]} · {session.model}
-                  </p>
-                  {shownPending.text && (
-                    <div className="text-sm leading-6 break-words whitespace-pre-wrap">
-                      {shownPending.text}
-                    </div>
-                  )}
-                  {shownPending.tools.length > 0 && (
-                    <ul
-                      aria-label="工具执行状态"
-                      aria-live="polite"
-                      className="text-xs leading-5 text-muted-foreground"
+                {messages.kind === "error" && (
+                  <div className="space-y-2">
+                    <p role="alert" className="text-sm text-destructive">
+                      读取消息失败：{messages.message}
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void refreshMessages(session.id)}
                     >
-                      {shownPending.tools.map((tool, index) => (
-                        <li key={index}>{toolText(tool)}</li>
-                      ))}
-                    </ul>
+                      重试
+                    </Button>
+                  </div>
+                )}
+                {messages.kind === "ready" &&
+                  list.length === 0 &&
+                  !shownPending && (
+                    <p className="text-sm leading-6 text-muted-foreground">
+                      在下方输入第一条消息。对话记录只保存在本机，不会同步。
+                    </p>
                   )}
-                  <p
-                    role="status"
-                    className="flex items-center gap-2 text-xs text-muted-foreground"
-                  >
-                    <LoaderCircle
-                      className="size-3.5 animate-spin motion-reduce:animate-none"
-                      aria-hidden="true"
-                    />
-                    正在生成…按 Esc 停止
-                    {session.taskId && "。数字在生成完成后核对出处"}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2 border-t p-3">
+                {list.map((message) => (
+                  <MessageItem
+                    key={message.id}
+                    message={message}
+                    copied={copied === message.id}
+                    attached={attached?.replyId === message.id}
+                    onCopy={() => void copy(message)}
+                    onRegenerate={
+                      message === last &&
+                      message.role === "assistant" &&
+                      !running &&
+                      !missing
+                        ? regenerate
+                        : undefined
+                    }
+                    onAttach={
+                      running
+                        ? undefined
+                        : (opener) => {
+                            attachOpener.current = opener;
+                            setAttaching(message.id);
+                          }
+                    }
+                  />
+                ))}
+                {shownPending?.user !== null && shownPending && (
+                  <div className="ml-auto max-w-[85%] rounded-lg bg-secondary px-3 py-2 text-sm leading-6 break-words whitespace-pre-wrap">
+                    {shownPending.user}
+                  </div>
+                )}
+                {shownPending && (
+                  <div className="space-y-1">
+                    <p className="text-xs text-muted-foreground">
+                      {providerLabels[session.provider]} · {session.model}
+                    </p>
+                    {shownPending.text && (
+                      <div className="text-sm leading-6 break-words whitespace-pre-wrap">
+                        {shownPending.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
               {background && !running && (
                 <div
                   role="status"
@@ -1032,13 +1044,13 @@ export function ChatWorkspace({
                   </Button>
                 </div>
               )}
-              {errorMessage && (
+              {sessionError && (
                 <div
                   role="alert"
                   className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
                 >
-                  <span className="min-w-0 flex-1">{errorMessage}</span>
-                  {sessionError?.retry && last && !running && !missing && (
+                  <span className="min-w-0 flex-1">{sessionError.message}</span>
+                  {sessionError.retry && last && !running && !missing && (
                     <Button size="sm" variant="outline" onClick={regenerate}>
                       <RefreshCw aria-hidden="true" />
                       {last.role === "user" ? "重试" : "重新生成"}
@@ -1046,20 +1058,71 @@ export function ChatWorkspace({
                   )}
                 </div>
               )}
-              {attached && attached.sessionId === session.id && (
+              {actionError && (
                 <p
-                  role="status"
-                  className="rounded-md border px-3 py-2 text-sm leading-6"
+                  role="alert"
+                  className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
                 >
-                  已附到任务「{attached.to}
-                  」。可在任务看板该任务的「已附对话」里查看或撤回。
+                  {actionError}
                 </p>
               )}
+              {attached && attached.sessionId === session.id && (
+                <div className="flex items-start gap-1 rounded-md border py-1 pr-1 pl-3 text-sm">
+                  <p role="status" className="min-w-0 flex-1 py-1 leading-6">
+                    已附到任务「{attached.to}
+                    」。可在任务看板该任务的「已附对话」里查看或撤回。
+                  </p>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label="关闭提示"
+                    onClick={() => {
+                      setAttached(undefined);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    <X aria-hidden="true" />
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Always there, and outside the busy log: a screen reader may hold back what a busy
+                region says, and may miss a region that appears together with its text. */}
+            <div aria-live="polite" className="shrink-0">
+              {shownPending && (
+                <div className="space-y-1 border-t p-3 text-xs text-muted-foreground">
+                  {shownPending.tools.length > 0 && (
+                    // Reversed, so it rests on the latest entry.
+                    <div className="flex max-h-10 flex-col-reverse overflow-y-auto dark:scheme-dark">
+                      <ul aria-label="工具执行状态" className="leading-5">
+                        {shownPending.tools.map((tool, index) => (
+                          <li key={index}>{toolText(tool)}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <p className="flex items-center gap-2">
+                    <LoaderCircle
+                      className="size-3.5 animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                    正在生成…按 Esc 停止
+                    {session.taskId && "。数字在生成完成后核对出处"}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* The first to give way in a low window: it scrolls, the messages keep their room. */}
+            <div className="min-h-0 space-y-2 overflow-y-auto border-t p-3 dark:scheme-dark">
               {(session.taskId || offers.length > 0) && (
-                <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className={`flex items-center gap-2 ${session.taskId && !missing ? "" : "flex-wrap"}`}
+                >
                   {session.taskId && (
                     <span
-                      className={`flex max-w-full min-w-0 items-center gap-1 rounded-md pl-2 text-xs ${
+                      className={`flex min-w-0 items-center gap-1 rounded-md pl-2 text-xs ${
                         missing
                           ? "border border-destructive/40 bg-destructive/5 text-destructive"
                           : "bg-secondary"
@@ -1067,7 +1130,7 @@ export function ChatWorkspace({
                     >
                       <span
                         role={missing ? "alert" : undefined}
-                        className="min-w-0 py-1 wrap-anywhere"
+                        className={`min-w-0 py-1 ${missing ? "wrap-anywhere" : "truncate"}`}
                       >
                         {missing
                           ? "附带的资料已失效，请重新选择或移除"
@@ -1090,7 +1153,7 @@ export function ChatWorkspace({
                       key={offer.candidateId ?? offer.taskId}
                       size="xs"
                       variant="outline"
-                      className="max-w-full aria-disabled:opacity-50"
+                      className="max-w-full min-w-30 shrink-9 aria-disabled:opacity-50"
                       aria-disabled={busy || running}
                       onClick={() => changeContext(offer)}
                     >
@@ -1140,7 +1203,7 @@ export function ChatWorkspace({
                 </Button>
               </div>
               <p id={disclosureId} className="text-xs text-muted-foreground">
-                {disclosure(session, list)}
+                {disclosure(session, messages)}
               </p>
               <p className="text-xs text-muted-foreground">
                 费用按你在设置页填写的单价估算，未计缓存优惠，以厂商账单为准。
@@ -1158,7 +1221,7 @@ export function ChatWorkspace({
           returnFocus={attachOpener}
           onClose={() => setAttaching(null)}
           onAttached={(to) => {
-            setAttached({ sessionId: session.id, to });
+            setAttached({ sessionId: session.id, replyId: attaching, to });
             setAttaching(null);
           }}
         />
@@ -1170,12 +1233,14 @@ export function ChatWorkspace({
 function MessageItem({
   message,
   copied,
+  attached,
   onCopy,
   onRegenerate,
   onAttach,
 }: {
   message: ChatMessage;
   copied: boolean;
+  attached: boolean;
   onCopy: () => void;
   onRegenerate?: () => void;
   onAttach?: (opener: HTMLElement) => void;
@@ -1221,26 +1286,28 @@ function MessageItem({
         </span>
         <span>{costText(message)}</span>
         <span className="flex gap-1">
-          <Button
-            size="xs"
-            variant="ghost"
-            aria-label={copied ? "已复制" : "复制回复"}
-            onClick={onCopy}
-          >
-            {copied ? (
-              <Check aria-hidden="true" />
-            ) : (
-              <Copy aria-hidden="true" />
-            )}
-            {copied ? "已复制" : "复制"}
-          </Button>
+          {message.content && (
+            <Button
+              size="xs"
+              variant="ghost"
+              aria-label={copied ? "已复制" : "复制回复"}
+              onClick={onCopy}
+            >
+              {copied ? (
+                <Check aria-hidden="true" />
+              ) : (
+                <Copy aria-hidden="true" />
+              )}
+              {copied ? "已复制" : "复制"}
+            </Button>
+          )}
           {onRegenerate && (
             <Button size="xs" variant="ghost" onClick={onRegenerate}>
               <RefreshCw aria-hidden="true" />
               重新生成
             </Button>
           )}
-          {onAttach && (
+          {onAttach && message.content && (
             <Button
               size="xs"
               variant="ghost"
@@ -1250,7 +1317,7 @@ function MessageItem({
               }}
             >
               <Paperclip aria-hidden="true" />
-              附到任务
+              {attached ? "已附到任务" : "附到任务"}
             </Button>
           )}
         </span>
