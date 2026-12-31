@@ -254,7 +254,7 @@ export function CodeLookup({
                 <p
                   role="alert"
                   tabIndex={-1}
-                  className="rounded-md bg-destructive/10 p-3 text-destructive"
+                  className="rounded-md bg-destructive/10 p-3"
                 >
                   {error.message}
                 </p>
