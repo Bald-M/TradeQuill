@@ -21,6 +21,7 @@ import {
   type ReportOverview,
   type ReportView,
 } from "@/lib/amazon-reports";
+import type { ChatContext } from "@/lib/chat";
 import { fillingOutside } from "@/lib/focus";
 import type { FirstBatchTarget } from "@/lib/first-batch";
 import type { ShortlistPreset } from "./Shortlist";
@@ -83,11 +84,14 @@ const pickCandidate = (list: CandidateReports[], wanted: string | null) =>
 
 export function Reports({
   initialTaskId,
+  onSelect,
   onOpenShortlist,
   onOpenFirstBatch,
 }: {
   /** 从任务看板打开时指定的任务。 */
   initialTaskId?: string;
+  /** 正在看的任务和产品，供对话栏提示附带。 */
+  onSelect?: (context: ChatContext) => void;
   onOpenShortlist: (preset: ShortlistPreset) => void;
   onOpenFirstBatch: (target: FirstBatchTarget) => void;
 }) {
@@ -228,6 +232,22 @@ export function Reports({
         item.candidateId === (selection?.candidateId ?? loaded?.candidateId),
     ) ?? null;
   const reportId = selection?.reportId ?? candidate?.versions[0]?.id ?? null;
+  const task =
+    tasks.kind === "ready"
+      ? tasks.tasks.find((item) => item.id === selection?.taskId)
+      : undefined;
+  const { id: taskId, title: taskTitle } = task ?? {};
+  const { candidateId = null, asin = null, title = null } = candidate ?? {};
+  useEffect(() => {
+    if (taskId && taskTitle)
+      onSelect?.({
+        taskId,
+        taskTitle,
+        candidateId,
+        candidateAsin: asin,
+        candidateTitle: title,
+      });
+  }, [taskId, taskTitle, candidateId, asin, title, onSelect]);
   const report =
     loaded?.report?.version.id === reportId ? loaded!.report : null;
   const readOnly = loading || !!loadError;
@@ -770,6 +790,7 @@ function Report({
         onOpenPlan={() =>
           onOpenFirstBatch({
             candidateId: report.candidateId,
+            taskId: task.id,
             asin: content.candidate.asin,
             title: content.candidate.title,
             taskTitle: task.title,
