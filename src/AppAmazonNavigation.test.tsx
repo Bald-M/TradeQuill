@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getWorkspaceStatus } from "@/lib/workspace";
 import { amazonPages } from "@/components/amazon/pages";
+import * as sample from "@/test/report-fixtures";
 import App from "./App";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -207,6 +208,76 @@ it("opens the first-batch plan instead of a placeholder and waits for the deskto
   );
   expect(screen.getByText(/需要桌面环境/)).toBeVisible();
   expect(screen.queryByRole("region", { name: "首批备货方案" })).toBeNull();
+});
+
+it("opens the first batch of the report's product and asks about unsaved input first", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getWorkspaceStatus).mockResolvedValue({
+    databasePath: "/tmp/tradequill.sqlite3",
+    attachmentsPath: "/tmp/attachments",
+    safetyBackupsPath: "/tmp/safety-backups",
+    hasRestorePrevious: false,
+    schemaVersion: 24,
+    interruptedRestore: false,
+  });
+  const report = sample.kept();
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "list_ops_board") return [sample.card()];
+    if (command === "get_ops_report_overview")
+      return sample.overview({ task: report.task });
+    if (command === "get_ops_report") return report;
+    if (command === "get_ops_first_batch")
+      return {
+        entry: {
+          candidateId: "c1",
+          taskId: "t1",
+          taskTitle: "类目节点：Kitchen",
+          stage: "vetting",
+          asin: "B0TEST0001",
+          title: "硅胶烘焙垫",
+          latest: null,
+        },
+        canLoadRules: false,
+        missing: ["缺少单件重量的证据"],
+        latest: null,
+      };
+    if (command === "list_ops_first_batches")
+      return { entries: [], total: 0, page: 1, pageSize: 30 };
+    throw new Error("需要桌面环境");
+  });
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "选品报告" }));
+  const panel = within(await screen.findByRole("region", { name: "定款交接" }));
+  await user.click(panel.getByRole("button", { name: "定款" }));
+  const reason = panel.getByLabelText("定款理由（必填）");
+  await user.type(reason, "清单已完成");
+  await user.click(panel.getByRole("button", { name: "打开补货计划" }));
+  const dialog = screen.getByRole("dialog", { name: "有未保存的内容" });
+  await user.click(within(dialog).getByRole("button", { name: "继续编辑" }));
+  expect(reason).toHaveValue("清单已完成");
+  expect(invoke).not.toHaveBeenCalledWith(
+    "get_ops_first_batch",
+    expect.anything(),
+  );
+
+  await user.click(panel.getByRole("button", { name: "打开补货计划" }));
+  await user.click(screen.getByRole("button", { name: "放弃并离开" }));
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
+    "补货计划",
+  );
+  expect(await screen.findByText("缺少单件重量的证据")).toBeVisible();
+  expect(
+    screen.getByRole("heading", { level: 2, name: "硅胶烘焙垫" }),
+  ).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("get_ops_first_batch", {
+    candidateId: "c1",
+  });
+  expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
+
+  // 从导航再进入时仍是列表，不停在上次的候选。
+  await user.click(screen.getByRole("button", { name: "运营总览" }));
+  await user.click(screen.getByRole("button", { name: "补货计划" }));
+  expect(await screen.findByText(/还没有可以测算的候选产品/)).toBeVisible();
 });
 
 it.each(

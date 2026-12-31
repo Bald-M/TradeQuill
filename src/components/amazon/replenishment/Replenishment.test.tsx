@@ -20,6 +20,7 @@ import type {
   FirstBatchDetail,
   FirstBatchEntry,
   FirstBatchPage,
+  FirstBatchTarget,
   PlanBatch,
   PlanInput,
 } from "@/lib/first-batch";
@@ -366,11 +367,11 @@ function Leave({ onLeave }: { onLeave: () => void }) {
   return <button onClick={() => guard(onLeave)}>去其他页面</button>;
 }
 
-function mount(onLeave = () => {}) {
+function mount(onLeave = () => {}, target?: FirstBatchTarget) {
   render(
     <UnsavedChangesProvider>
       <Leave onLeave={onLeave} />
-      <Replenishment />
+      <Replenishment initialTarget={target} />
     </UnsavedChangesProvider>,
   );
   return userEvent.setup();
@@ -1485,6 +1486,80 @@ it("retries a candidate that could not be opened and can go back", async () => {
   expect(button("返回列表")).toBeVisible();
   await user.click(button("重试"));
   expect(await screen.findByLabelText("下单件数（件）")).toBeVisible();
+});
+
+/** 选品报告带过来的候选。 */
+const target: FirstBatchTarget = {
+  candidateId: "c1",
+  asin: "B0TEST0001",
+  title: "硅胶烘焙垫",
+  taskTitle: "类目节点：Kitchen",
+  stage: "vetting",
+};
+
+it("opens the candidate that a report asked for, then goes back to the list", async () => {
+  const pending = deferred<FirstBatchDetail>();
+  serve({
+    list_ops_first_batches: [list([entry({ latest: summary })])],
+    get_ops_first_batch: [pending.promise],
+  });
+  const user = mount(undefined, target);
+  // 读到方案之前就写明是哪个候选，焦点在这一页的内容上。
+  expect(
+    screen.getByRole("heading", { level: 2, name: "硅胶烘焙垫" }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 排雷中"),
+  ).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("正在读取首批方案");
+  expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
+  await act(async () => pending.resolve(detail({ latest: saved() })));
+  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+  expect(calls("get_ops_first_batch")).toEqual([{ candidateId: "c1" }]);
+  // 列表没有显示，不提前读取。
+  expect(calls("list_ops_first_batches")).toEqual([]);
+
+  await user.click(button("返回列表"));
+  expect(await screen.findByRole("table")).toBeVisible();
+  expect(calls("list_ops_first_batches")).toEqual([{ page: 1 }]);
+  expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "返回列表" })).toBeNull();
+});
+
+it("shows the usual notice when a candidate from a report cannot be read", async () => {
+  serve({
+    list_ops_first_batches: [list([])],
+    get_ops_first_batch: [fail("没有找到这个候选。", "candidate_missing")],
+  });
+  const user = mount(undefined, target);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "读取首批方案失败：没有找到这个候选。",
+  );
+  await user.click(button("返回列表"));
+  expect(await screen.findByText(/还没有可以测算的候选产品/)).toBeVisible();
+});
+
+it("keeps a finished task's plan readable and passes on why it cannot be saved", async () => {
+  serve({
+    get_ops_first_batch: [
+      detail({ entry: entry({ stage: "finalized" }), latest: saved() }),
+    ],
+    save_ops_first_batch: [
+      fail("任务已定款或已淘汰，不能再保存首批方案。", "task_closed"),
+    ],
+  });
+  const user = mount(undefined, { ...target, stage: "finalized" });
+  expect(
+    await screen.findByRole("heading", { name: "已保存的方案" }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 定款"),
+  ).toBeVisible();
+  await user.click(button("保存方案"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "保存失败：任务已定款或已淘汰，不能再保存首批方案。输入已保留。",
+  );
+  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
 });
 
 it("keeps the last trial when the next one fails and ignores answers after leaving", async () => {

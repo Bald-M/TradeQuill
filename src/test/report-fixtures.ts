@@ -9,10 +9,10 @@ import type {
   Competitor,
   CostCell,
   Figure,
-  FirstBatch,
   GateView,
   ReportContent,
   ReportDiff,
+  ReportFirstBatch,
   ReportOverview,
   ReportVersion,
   ReportView,
@@ -599,7 +599,7 @@ export function report(overrides: Partial<ReportView> = {}): ReportView {
       competitorMin: 3,
       competitorMax: 7,
       plan: null,
-      planReason: "尚未保存首批备货方案。",
+      planReason: "还没有人保存过首批方案。",
     },
     finalization: null,
     blockers: [{ code: "notKept", message: "还没有给出「留」的结论。" }],
@@ -623,15 +623,21 @@ export function scored(overrides: Partial<ReportView> = {}): ReportView {
   });
 }
 
-export function plan(overrides: Partial<FirstBatch> = {}): FirstBatch {
+export function plan(
+  overrides: Partial<ReportFirstBatch> = {},
+): ReportFirstBatch {
   return {
     calculationId: "calc-plan",
-    peak: { amount: "42300", currency: "CNY" },
-    cap: { amount: "50000", currency: "CNY" },
+    savedAt: at,
+    savedBy: "human:local",
+    units: 1540,
+    batches: 2,
+    peak: { value: "42300", unit: "CNY" },
+    cap: { value: "50000", unit: "CNY" },
+    completePerUnit: { value: "5.31", unit: "USD" },
     finalizable: true,
     stale: false,
     reasons: [],
-    completePerUnit: { amount: "5.31", currency: "USD" },
     lines: [line("资金占用最高点", "42300", "CNY", param("funding_cap_cny"))],
     ...overrides,
   };
