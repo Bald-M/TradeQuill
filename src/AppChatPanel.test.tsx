@@ -27,6 +27,12 @@ import {
   type SendResult,
 } from "@/lib/chat";
 import { getCommerceSnapshot } from "@/lib/commerce";
+import {
+  getProduct,
+  listProducts,
+  saveOwner,
+  saveStyle,
+} from "@/lib/product-archive";
 import { listFlows } from "@/lib/workflow";
 import { getWorkspaceStatus, importDatabase } from "@/lib/workspace";
 import App from "./App";
@@ -55,6 +61,13 @@ vi.mock("@/lib/ai", async (original) => ({
 vi.mock("@/lib/amazon-ops", async (original) => ({
   ...(await original<typeof import("@/lib/amazon-ops")>()),
   listBoard: vi.fn(),
+}));
+vi.mock("@/lib/product-archive", async (original) => ({
+  ...(await original<typeof import("@/lib/product-archive")>()),
+  getProduct: vi.fn(),
+  listProducts: vi.fn(),
+  saveOwner: vi.fn(),
+  saveStyle: vi.fn(),
 }));
 vi.mock("@/lib/workflow", async (original) => ({
   ...(await original<typeof import("@/lib/workflow")>()),
@@ -314,6 +327,88 @@ it("keeps a flow task's draft and the unsent message whichever way the panel clo
   expect(note).not.toBeInTheDocument();
   expect(await input()).toBe(box);
   expect(box).toHaveValue("下一条");
+});
+
+it("lets a message be typed on while a save in the product archive returns", async () => {
+  const owners = {
+    stores: [{ id: "s1", version: 1, name: "示例店铺 A" }],
+    factories: [],
+  };
+  vi.mocked(listProducts).mockResolvedValue({
+    items: [],
+    page: 1,
+    pageSize: 30,
+    total: 0,
+    today: "2026-12-31",
+    ...owners,
+  });
+  vi.mocked(getProduct).mockResolvedValue({
+    style: {
+      id: "p1",
+      version: 1,
+      code: "SAMPLE-01",
+      name: "垫",
+      notes: "",
+      updatedBy: "human:local",
+      updatedAt: "2026-12-31T00:00:00.000Z",
+    },
+    variants: [],
+    earlier: {},
+    ...owners,
+  });
+  // Focus moves a frame after the save returns.
+  const settled = () =>
+    act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(nav("商品档案"));
+  await user.click(await screen.findByRole("button", { name: "店铺与厂家" }));
+  await user.click(toggle());
+  const box = await input();
+
+  let reject!: (error: unknown) => void;
+  vi.mocked(saveOwner).mockReturnValue(
+    new Promise((_, fail) => {
+      reject = fail;
+    }),
+  );
+  await user.type(
+    screen.getByRole("textbox", { name: "店铺名称" }),
+    "示例店铺 A{Enter}",
+  );
+  await user.type(box, "这个产品的");
+  await act(async () =>
+    reject({ code: "x", message: "店铺名称已存在。", field: "name" }),
+  );
+  expect(screen.getByText("店铺名称已存在。")).toBeVisible();
+  await settled();
+  await user.keyboard("成本");
+  expect(box).toHaveValue("这个产品的成本");
+  expect(saveOwner).toHaveBeenCalledOnce();
+
+  await user.clear(screen.getByRole("textbox", { name: "店铺名称" }));
+  await user.click(screen.getByRole("button", { name: "商品" }));
+  await user.click(await screen.findByRole("button", { name: "新建款式" }));
+  let resolve!: (saved: { id: string; version: number }) => void;
+  vi.mocked(saveStyle).mockReturnValue(
+    new Promise((done) => {
+      resolve = done;
+    }),
+  );
+  await user.type(
+    screen.getByRole("textbox", { name: "款式编号" }),
+    "SAMPLE-01",
+  );
+  await user.type(
+    screen.getByRole("textbox", { name: "款式名称" }),
+    "垫{Enter}",
+  );
+  await user.type(box, "是");
+  await act(async () => resolve({ id: "p1", version: 1 }));
+  expect(await screen.findByText("已新建款式。")).toBeVisible();
+  await settled();
+  await user.keyboard("多少");
+  expect(box).toHaveValue("这个产品的成本是多少");
 });
 
 it("stops the reply with the first Escape and closes the panel with the next", async () => {

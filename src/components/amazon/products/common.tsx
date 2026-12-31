@@ -21,6 +21,7 @@ import {
   type CodeRow,
   type ProductError,
 } from "@/lib/product-archive";
+import { fillingOutside } from "../focus";
 
 export const specText = (attributes: Attribute[]) =>
   attributes.map(({ name, value }) => name + "：" + value).join("，") ||
@@ -172,12 +173,16 @@ export function ReadButton({
 }
 
 let revealing = 0;
-/** 切换视图后，把焦点移到新内容。它的开头被滚出窗口时滚回来。 */
+/**
+ * 切换视图后，把焦点移到新内容。它的开头被滚出窗口时滚回来。
+ * 保存完成也会切换视图，那时用户可能已经在对话栏里输入，不移动。
+ */
 export function reveal(
   container: RefObject<HTMLElement | null>,
   variantId?: string,
 ) {
   cancelAnimationFrame(revealing);
+  if (fillingOutside(container.current)) return;
   revealing = requestAnimationFrame(() => {
     const variant =
       variantId &&
@@ -215,7 +220,7 @@ export function canMoveFocus(area: HTMLElement | null) {
 /**
  * 错误显示出来、表单恢复可用之后，把焦点移到出错的字段；没有对应字段时移到错误说明。
  * 由错误本身触发，不能只等一帧：平台返回得快时，那一帧常早于错误的渲染。
- * 焦点已经在另一张表单里时不移动，否则接着输入的内容会进到出错的字段，按回车就存下去了。
+ * 焦点已经在另一张表单或对话栏的输入框里时不移动，否则接着输入的内容会进到出错的字段，按回车就存下去了。
  * 选“保存后离开”（leaving）时，焦点可能是对话框放回另一张表单的，仍要移动。
  */
 export function useErrorFocus(
@@ -226,8 +231,10 @@ export function useErrorFocus(
 ) {
   useEffect(() => {
     if (!error || busy) return;
-    const focused = document.activeElement?.closest("form");
-    if (focused && focused !== form.current && !leaving?.current) return;
+    const other = document.activeElement?.closest("form");
+    const elsewhere =
+      (other && other !== form.current) || fillingOutside(form.current);
+    if (elsewhere && !leaving?.current) return;
     const find = (selector: string) =>
       form.current?.querySelector<HTMLElement>(selector);
     focusOn(
