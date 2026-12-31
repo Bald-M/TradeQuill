@@ -1157,12 +1157,15 @@ async function correct(sku, values, from) {
   await click("保存更正", "fix-save", form);
   await wait(() => visible("已保存更正。") && variant(RED), "fixed");
 }
-/** 平台保存的某个 SKU 在示例一店的全部映射，先录入的在前。 */
-async function mappings(sku) {
+/** 平台保存的某个 SKU 或厂家款号在 owner 名下的全部映射，先录入的在前。 */
+async function mappings(wanted, owner = STORE) {
   const { variants } = await saved();
   return variants
     .flatMap(({ code, codes }) => codes.map((row) => ({ ...row, on: code })))
-    .filter(({ code }) => code.sku === sku && code.ownerName === STORE)
+    .filter(
+      ({ code }) =>
+        (code.sku ?? code.articleNo) === wanted && code.ownerName === owner,
+    )
     .sort((a, b) => (a.enteredAt < b.enteredAt ? -1 : 1));
 }
 const TO_BLUE = { 对应子款: `${BLUE}（颜色：蓝）` };
@@ -1406,6 +1409,12 @@ async function lookupMismatch() {
   await views("mismatch", () => region("编码查询").querySelector("h2"));
 }
 
+/** 查询结果列出的候选子款，按页面上的顺序。 */
+const offered = () =>
+  find("button", region("编码查询"))
+    .filter((el) => el.getAttribute("aria-label")?.startsWith("选择此子款 "))
+    .map((el) => clean(el.closest("li").innerText));
+
 /** 停用留下的历史排在更正留下的前面，两种依据写法不同。 */
 async function candidateOrder() {
   const [code, typo] = ["SAMPLE-SKU-11", "SAMPLE-SKU-12"];
@@ -1420,9 +1429,7 @@ async function candidateOrder() {
   await wait(() => visible("已停用映射。") && variant(RED), "order-ended");
   await section("编码查询", "order-lookup");
   await ask({ 店铺: STORE, SKU: code });
-  const listed = find("button", region("编码查询"))
-    .filter((el) => el.getAttribute("aria-label")?.startsWith("选择此子款 "))
-    .map((el) => clean(el.closest("li").innerText));
+  const listed = offered();
   const past = "同店铺的 SKU 曾关联此子款，";
   await check(
     listed.length === 2 &&
@@ -1469,6 +1476,82 @@ async function factoryCodes() {
     "other-factory-specs-listed",
   );
   await views("factory-lookup", () => region("编码查询").querySelector("h2"));
+}
+
+/** 厂家款号也能更正和停用：旧映射留在历史里，按日期各查各的，今天查不到时列为候选。 */
+async function factoryHistory() {
+  const [number, color] = ["F-200", "红"];
+  const code = {
+    厂家: FACTORY,
+    厂家款号: number,
+    "厂家规格（选填）": color,
+  };
+  const name = `${FACTORY} ${number} / ${color}`;
+  await openStyle();
+  await bind(RED, "厂家款号", code, START);
+  await click("更正 " + name, "factory-fix");
+  const fix = await enter("更正厂家款号", {
+    ...TO_BLUE,
+    来源: SOURCE,
+    更正原因: "合成更正",
+  });
+  await pickDay("生效日期", day(-3));
+  await views("factory-correct", () => region("更正厂家款号"));
+  await click("保存更正", "factory-fix-save", fix);
+  await wait(() => visible("已保存更正。") && variant(BLUE), "factory-fixed");
+  await click("停用 " + name, "factory-end");
+  const end = await enter("停用厂家款号", { 停用原因: "合成停用" });
+  await views("factory-end", () => region("停用厂家款号"));
+  await click("确认停用", "factory-end-save", end);
+  await wait(() => visible("已停用映射。") && variant(BLUE), "factory-ended");
+
+  const [first, last, ...more] = await mappings(number, FACTORY);
+  await check(
+    !more.length &&
+      first.on === RED &&
+      first.effectiveFrom === START &&
+      first.effectiveTo === day(-3) &&
+      last.on === BLUE &&
+      last.code.spec === color &&
+      last.effectiveFrom === day(-3) &&
+      last.effectiveTo === TODAY &&
+      last.replacesId === first.id,
+    "factory-code-corrected-then-ended",
+  );
+  const red = (await history(RED)).find((row) => row.id === first.id).text;
+  const blue = (await history(BLUE)).find((row) => row.id === last.id).text;
+  await check(
+    red.includes(`${START} 至 ${day(-3)}（不含结束日）`) &&
+      red.includes("结束原因：合成更正") &&
+      blue.includes(`${day(-3)} 至 ${TODAY}（不含结束日）`) &&
+      blue.includes("结束原因：合成停用"),
+    "factory-history-keeps-both",
+  );
+
+  await section("编码查询", "factory-days");
+  const on = (date) => ask({ 编码类型: "厂家款号", ...code, 日期: date });
+  const before = await on(day(-4));
+  const after = await on(day(-3));
+  await check(
+    before.includes(`${day(-4)} 对应 ${STYLE} / ${RED}。`) &&
+      before.includes(first.id) &&
+      after.includes(`${day(-3)} 对应 ${STYLE} / ${BLUE}。`) &&
+      after.includes(last.id),
+    "factory-days-follow-the-correction",
+  );
+  const none = await on(TODAY);
+  const listed = offered();
+  const past = "同厂家的款号曾关联此子款，";
+  await check(
+    none.includes(`${TODAY} 没有映射。`) &&
+      listed.length === 2 &&
+      listed[0].startsWith(`${STYLE} / ${BLUE}`) &&
+      listed[0].includes(`${past}${TODAY} 起停用`) &&
+      listed[1].startsWith(`${STYLE} / ${RED}`) &&
+      listed[1].includes(`${past}${day(-3)} 起已更正`),
+    "past-factory-codes-are-candidates",
+  );
+  await views("factory-past", () => region("编码查询").querySelector("h2"));
 }
 
 /** 更正表单里查找另一个款式，选定它的子款。 */
@@ -1893,6 +1976,7 @@ run(async () => {
     await lookupMismatch();
     await candidateOrder();
     await factoryCodes();
+    await factoryHistory();
     await otherStyle();
     await editText();
   } else {
