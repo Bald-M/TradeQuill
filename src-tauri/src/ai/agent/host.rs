@@ -7,7 +7,9 @@ use std::{
 };
 
 use amazon_ops::{
-    candidates, tasks,
+    candidates::{self, Candidate},
+    evidence::{self, Evidence},
+    tasks,
     tools::{Caller, ToolError, TOOLS},
 };
 use chrono::Local;
@@ -66,7 +68,7 @@ pub(crate) struct ScopedHost {
     /// 任务里的全部候选。
     candidates: Vec<String>,
     /// 只附带任务时为空。
-    candidate: Option<String>,
+    candidate: Option<Candidate>,
     system: String,
     tools: Vec<ToolSpec>,
 }
@@ -147,7 +149,7 @@ impl ScopedHost {
             tools: tools.collect(),
             allowed,
             task: task.id,
-            candidate: candidate.map(|c| c.id.clone()),
+            candidate: candidate.cloned(),
             candidates: candidates.into_iter().map(|c| c.id).collect(),
             system: format!("{PROMPT}\n附带资料：{context}"),
         })
@@ -188,7 +190,7 @@ impl ScopedHost {
             }
         };
         match (&self.candidate, arguments.get("candidateId")) {
-            (Some(candidate), _) => pin(arguments, "candidateId", candidate),
+            (Some(candidate), _) => pin(arguments, "candidateId", &candidate.id),
             (None, None | Some(Value::Null)) => Ok(()),
             (None, Some(given)) if self.candidates.iter().any(|id| given == id) => Ok(()),
             (None, Some(_)) => Err(out_of_scope()),
@@ -208,6 +210,55 @@ impl ScopedHost {
         self.confine(name, arguments)?;
         Ok(identity)
     }
+
+    /// 证据按查询保存，列表和批量详情的原文里还有别的商品。只附带一个候选时，
+    /// 只给单独查它得到的原文和它自己的 1688 报价，其余留下编号和出处。
+    /// 按结果里有没有原文来找，不看模型怎么写参数。
+    async fn narrow(&self, mut result: Value) -> Result<Value, ToolError> {
+        let Some(candidate) = self.candidate.clone() else {
+            return Ok(result);
+        };
+        let dir = self.dir.clone();
+        let narrowed = tokio::task::spawn_blocking(move || {
+            let items = result.get_mut("items").and_then(Value::as_array_mut);
+            let mut originals = items
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("response").is_some())
+                .peekable();
+            if originals.peek().is_some() {
+                let _access = storage::shared_access()?;
+                let db = storage::open((*dir).clone())?;
+                for item in originals {
+                    let id = item["evidenceId"].as_str().unwrap_or_default();
+                    let evidence = evidence::get(&db, id)?;
+                    if !only_about(&evidence, &candidate) {
+                        *item = json!({
+                            "evidenceId": evidence.id, "source": evidence.source,
+                            "tool": evidence.tool, "fetchedAt": evidence.fetched_at,
+                            "note": "这条证据还包含其他商品，原文没有提供。",
+                        });
+                    }
+                }
+            }
+            Ok(result)
+        });
+        narrowed.await.map_err(|_| ToolError::unavailable())?
+    }
+}
+
+/// 查询参数写明只查这一个商品。看不出来的一律不算。
+fn only_about(evidence: &Evidence, candidate: &Candidate) -> bool {
+    let arguments = &evidence.arguments;
+    match evidence.source.as_str() {
+        "1688" => arguments["candidateId"] == *candidate.id,
+        "sellersprite" => match (&arguments["asin"], &arguments["asins"]) {
+            (one, Value::Null) => *one == *candidate.asin,
+            (Value::Null, many) => *many == json!([candidate.asin]),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 impl ToolHost for ScopedHost {
@@ -226,7 +277,10 @@ impl ToolHost for ScopedHost {
     ) -> Result<Value, ToolError> {
         let started = Instant::now();
         match self.admit(name, &mut arguments).await {
-            Ok(identity) => dispatch::call(self.dir.clone(), &identity, name, arguments).await,
+            Ok(identity) => {
+                let result = dispatch::call(self.dir.clone(), &identity, name, arguments).await?;
+                self.narrow(result).await
+            }
             Err(error) => {
                 let (dir, agent) = (self.dir.clone(), self.agent.clone());
                 dispatch::audit(dir, agent, name, started, Some(&error)).await;

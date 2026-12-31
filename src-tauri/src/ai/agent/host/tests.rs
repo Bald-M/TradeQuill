@@ -15,6 +15,13 @@ use crate::{
         Provider, TestPlan,
     },
 };
+use amazon_ops::{
+    candidates::{MetricInput, Provenance},
+    evidence::{self, NewEvidence},
+    params,
+    suggestions::{self, Basis, NewSuggestion},
+    Actor,
+};
 use tauri::async_runtime::block_on;
 use tokio::sync::oneshot;
 
@@ -245,6 +252,200 @@ fn the_attached_task_and_candidate_are_filled_in_and_cannot_be_changed() {
             "cache_lookup denied scope_denied"
         ]
     );
+}
+
+#[test]
+fn an_original_is_given_only_when_the_query_was_about_the_attached_product() {
+    let mut desk = Desk::new();
+    let task = desk.platform.task.clone();
+    let candidate = desk.platform.candidate.clone();
+    let mut record = |source: &str, arguments: Value| {
+        let input = NewEvidence {
+            task_id: Some(task.clone()),
+            source: source.into(),
+            tool: "asin_detail".into(),
+            arguments,
+            response: json!({ "items": [{ "asin": "B0TEST0001" }] }).to_string(),
+            device: "fixture".into(),
+            quota_used: 0,
+        };
+        let id = evidence::record(&mut desk.platform.db, &Actor::Platform, input).unwrap();
+        // 有指标引用，才算和候选有关。
+        let input = MetricInput {
+            candidate_id: candidate.clone(),
+            name: format!("sample_{id}"),
+            value: 1.into(),
+            unit: "件".into(),
+            provenance: Provenance::Evidence(id.clone()),
+        };
+        candidates::set_metric(&mut desk.platform.db, &Actor::Platform, input).unwrap();
+        id
+    };
+    let (this, other) = ("B0TEST0001", "B0TEST0002");
+    let own = [
+        json!({ "marketplace": "US", "asin": this, "size": 100 }),
+        json!({ "marketplace": "US", "asins": [this], "includeFields": ["asin", "title"] }),
+    ];
+    let shared = [
+        json!({ "marketplace": "US", "asins": [this, other] }),
+        json!({ "marketplace": "US", "asin": this, "asins": [this, other] }),
+        json!({ "marketplace": "US", "asin": other }),
+        json!({ "marketplace": "US", "keyword": this }),
+        json!({ "marketplace": "US" }),
+    ];
+    let own = own.map(|arguments| record("sellersprite", arguments));
+    let mut shared = shared
+        .map(|arguments| record("sellersprite", arguments))
+        .to_vec();
+    shared.push(record("elsewhere", json!({ "asin": this })));
+
+    // `kind` 写成对象，工具一样认。
+    for kind in [json!("evidence"), json!({ "evidence": null })] {
+        let query = json!({ "kind": kind, "pageSize": 50 });
+        let given = ask(&desk.candidate(), "data_query", query.clone()).unwrap();
+        let find = |id: &String| {
+            let mut items = given["items"].as_array().unwrap().iter();
+            items.find(|item| item["evidenceId"] == **id).unwrap()
+        };
+        for id in &own {
+            assert_eq!(find(id)["response"]["trust"], "untrusted");
+        }
+        for id in &shared {
+            let item = find(id);
+            assert_eq!(
+                *item,
+                json!({
+                    "evidenceId": id, "source": item["source"], "tool": "asin_detail",
+                    "fetchedAt": item["fetchedAt"],
+                    "note": "这条证据还包含其他商品，原文没有提供。",
+                })
+            );
+            assert!(item["source"].is_string() && item["fetchedAt"].is_string());
+        }
+        // 附带整个任务时，原文都在选定的范围里。
+        let whole = ask(&desk.task(), "data_query", query).unwrap();
+        let whole = whole["items"].as_array().unwrap();
+        assert!(whole.iter().all(|item| item["response"].is_object()));
+    }
+    // 其他结果原样返回。
+    let rules = |host: &ScopedHost| ask(host, "rules_get", json!({})).unwrap();
+    assert_eq!(rules(&desk.candidate()), rules(&desk.task()));
+}
+
+/// 两个候选的资料一样齐全，证据也是同一份。附带其中一个时，每种查询都不带出另一个。
+#[test]
+fn no_query_about_one_candidate_returns_its_sibling() {
+    let mut desk = Desk::new();
+    let task = desk.platform.task.clone();
+    let candidate = desk.platform.candidate.clone();
+    let sibling = desk.sibling.clone();
+    let owner = Actor::local_human();
+    let db = &mut desk.platform.db;
+    let costs: Value = serde_json::from_str(include_str!(
+        "../../../../amazon-ops/src/tests/fixtures/agent_cost.json"
+    ))
+    .unwrap();
+    let plan = params::ParamInput {
+        id: None,
+        version: 1,
+        table: "selection.costPlan".into(),
+        key: "US/B0TEST0002".into(),
+        content: params::Content::Json(costs["selection.costPlan"]["US/B0TEST0001"].clone()),
+        effective_from: "2026-01-01".into(),
+        effective_to: None,
+        status: params::Status::Active,
+        document: Some("合成样本".into()),
+    };
+    params::save(db, &owner, plan).unwrap();
+    let quote = NewEvidence {
+        task_id: Some(task.clone()),
+        source: "1688".into(),
+        tool: "price_1688_submit".into(),
+        arguments: json!({ "candidateId": sibling }),
+        response: json!({ "priceCny": "8.0077" }).to_string(),
+        device: "fixture".into(),
+        quota_used: 0,
+    };
+    let quote = evidence::record(db, &owner, quote).unwrap();
+    // 另一个候选的指标都以 0077 结尾，认得出来。
+    let rows = candidates::list(db, &task).unwrap();
+    let metrics = rows
+        .into_iter()
+        .find(|c| c.id == candidate)
+        .unwrap()
+        .metrics;
+    let list = metrics.iter().find(|metric| metric.name == "price");
+    let list = list.unwrap().evidence_id.clone().unwrap();
+    for metric in metrics {
+        let shared = metric.evidence_id.unwrap();
+        let bought = metric.name == "purchase_price";
+        let input = MetricInput {
+            candidate_id: sibling.clone(),
+            name: metric.name,
+            value: format!("{}.0077", metric.value.split('.').next().unwrap())
+                .parse()
+                .unwrap(),
+            unit: metric.unit,
+            provenance: Provenance::Evidence(if bought { quote.clone() } else { shared }),
+        };
+        candidates::set_metric(db, &owner, input).unwrap();
+    }
+    for id in [&candidate, &sibling] {
+        let section = NewSuggestion {
+            task_id: Some(task.clone()),
+            kind: "selection.reportSection".into(),
+            params: json!({ "candidateId": id, "section": "product", "analysis": "合成分析" }),
+            basis: Basis {
+                evidence: vec![list.clone()],
+                calculations: Vec::new(),
+            },
+        };
+        suggestions::create(db, &owner, section).unwrap();
+    }
+    let (whole, one) = (desk.task(), desk.candidate());
+    let cost = |id: &str| {
+        let arguments = json!({ "candidateId": id, "shipOn": "2026-05-01" });
+        let mut cost = ask(&whole, "cost_estimate", arguments).unwrap();
+        cost["calculationId"].take()
+    };
+    let (own, other) = (cost(&candidate), cost(&sibling));
+
+    let hidden = [&sibling, "B0TEST0002", ".0077", other.as_str().unwrap()];
+    let found = |result: &Value| {
+        let text = result.to_string();
+        hidden.into_iter().find(|hidden| text.contains(hidden))
+    };
+    let kinds = [
+        "snapshots",
+        "metrics",
+        "evidence",
+        "costs",
+        "reports",
+        "usage",
+    ];
+    for kind in kinds {
+        let query = json!({ "kind": kind, "pageSize": 50 });
+        let all = ask(&whole, "data_query", query.clone()).unwrap();
+        let given = ask(&one, "data_query", query).unwrap();
+        assert!(!given["items"].as_array().unwrap().is_empty(), "{kind}");
+        assert_eq!(found(&given), None, "{kind}");
+        // 用量里只有数据源和次数，没有商品。
+        assert_eq!(found(&all).is_some(), kind != "usage", "{kind}");
+    }
+    for (name, arguments) in [
+        (
+            "data_query",
+            json!({ "kind": "costLines", "calculationId": own }),
+        ),
+        ("metrics_summary", json!({ "metric": "price" })),
+        ("rules_evaluate", json!({ "rule": "market" })),
+        ("cost_estimate", json!({ "shipOn": "2026-05-01" })),
+    ] {
+        assert_eq!(found(&ask(&one, name, arguments).unwrap()), None, "{name}");
+    }
+    let lines = json!({ "kind": "costLines", "calculationId": other });
+    let lines = ask(&one, "data_query", lines).unwrap();
+    assert_eq!(lines["items"], json!([]));
 }
 
 #[test]

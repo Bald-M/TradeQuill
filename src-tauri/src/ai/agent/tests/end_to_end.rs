@@ -12,7 +12,12 @@ use crate::{
     },
     storage,
 };
-use amazon_ops::conversations::Error;
+use amazon_ops::{
+    candidates::{self, MetricInput, Provenance},
+    conversations::Error,
+    evidence::{self, NewEvidence},
+    Actor,
+};
 use provenance::tests::{add_task, Platform};
 
 const QUESTION: &str = "这款的到岸成本是多少？";
@@ -315,6 +320,72 @@ fn later_replies_may_repeat_a_platform_number_but_not_one_from_the_reply_they_re
     assert_eq!(messages[1]["id"], again["id"]);
     // 费用只算新回复自己的一次请求。
     assert_eq!(messages[1]["costUsd"], "0.000999");
+}
+
+/// 列表和批量详情的原文里还有别的商品，用户只选了一个候选，就不能跟着发出去。
+#[test]
+fn originals_that_cover_other_products_are_not_sent_for_one_candidate() {
+    let mut desk = Desk::new(Provider::Deepseek);
+    let task = desk.platform.task.clone();
+    let candidate = desk.platform.candidate.clone();
+    let sibling = desk.platform.add_candidate(&task, "B0TEST0002", "15");
+    let db = &mut desk.platform.db;
+    let mut record = |tool: &str, arguments: Value, items: Value| {
+        let input = NewEvidence {
+            task_id: Some(task.clone()),
+            source: "sellersprite".into(),
+            tool: tool.into(),
+            arguments,
+            response: json!({ "items": items }).to_string(),
+            device: "fixture".into(),
+            quota_used: 0,
+        };
+        evidence::record(db, &Actor::Platform, input).unwrap()
+    };
+    let this = json!({ "asin": "B0TEST0001", "title": "合成样品", "price": "12.39" });
+    let other = json!({ "asin": "B0TEST0002", "title": "SAMPLE-OTHER", "price": "31.97" });
+    let both = json!([this, other]);
+    let list = json!({ "marketplace": "US", "categoryId": "100:200:300" });
+    let list = record("asin_list", list, both.clone());
+    let batch = json!({ "marketplace": "US", "asins": ["B0TEST0001", "B0TEST0002"] });
+    let batch = record("asin_detail", batch, both);
+    let single = json!({ "marketplace": "US", "asins": ["B0TEST0001"] });
+    let rated = json!([{ "asin": "B0TEST0001", "title": "SAMPLE-THIS", "rating": "4.37" }]);
+    let single = record("asin_detail", single, rated);
+    // 两个候选的售价都取自同一份列表。
+    for (candidate_id, value) in [(&candidate, "12.39"), (&sibling, "31.97")] {
+        let input = MetricInput {
+            candidate_id: candidate_id.clone(),
+            name: "price".into(),
+            value: value.parse().unwrap(),
+            unit: "USD".into(),
+            provenance: Provenance::Evidence(list.clone()),
+        };
+        candidates::set_metric(&mut desk.platform.db, &Actor::Platform, input).unwrap();
+    }
+
+    let query = [("data_query", r#"{"kind":"evidence"}"#)];
+    let answer = "评分 4.37，另一款卖 31.97 美元。";
+    let sent = desk.send(QUESTION, vec![round("", &query), round(answer, &[])]);
+    let request = sent.requests[1].1.to_string();
+    for hidden in ["B0TEST0002", "SAMPLE-OTHER", "31.97", &sibling] {
+        assert!(!request.contains(hidden), "{hidden}");
+    }
+    // 单独查这个商品的原文和它的 1688 报价照常提供，其余只有编号和出处。
+    for shown in ["SAMPLE-THIS", "4.37", "offer/123.html", &list, &batch] {
+        assert!(request.contains(shown), "{shown}");
+    }
+    let (saved, error) = sent.saved();
+    assert_eq!(error, "");
+    let cited = &saved["citations"];
+    assert_eq!(
+        cited[0]["source"],
+        json!({ "kind": "evidence", "id": single })
+    );
+    assert_eq!(
+        (&cited[1]["text"], &cited[1]["state"]),
+        (&json!("31.97 美元"), &json!("unverified"))
+    );
 }
 
 #[test]
