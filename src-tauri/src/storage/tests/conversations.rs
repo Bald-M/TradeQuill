@@ -58,19 +58,6 @@ fn converse(root: &TempData) -> (i64, String) {
     .unwrap();
     let question = chat::add_user_message(&mut db, id, "公开的提问", &choice).unwrap();
     let (_, target) = chat::history(&db, id, false).unwrap();
-    let outcome = chat::Outcome {
-        reply: Some(chat::Reply {
-            provider: Provider::Deepseek,
-            model: "sample-chat".into(),
-            text: "私有的回复 12.50".into(),
-            status: chat::Status::Complete,
-            reported_model: None,
-            input_tokens: None,
-            output_tokens: None,
-        }),
-        error: None,
-        request: None,
-    };
     let call = |tool: &str, error: Option<&str>| ToolCall {
         tool: tool.into(),
         ok: error.is_none(),
@@ -84,7 +71,20 @@ fn converse(root: &TempData) -> (i64, String) {
             call("cost_estimate", Some("rate_unavailable")),
         ],
     };
-    chat::save_outcome(&mut db, target, outcome, trail).unwrap();
+    let outcome = chat::Outcome {
+        reply: Some(chat::Reply {
+            provider: Provider::Deepseek,
+            model: "sample-chat".into(),
+            text: "私有的回复 12.50".into(),
+            status: chat::Status::Complete,
+            reported_model: None,
+            input_tokens: None,
+            output_tokens: None,
+        }),
+        trail,
+        ..chat::Outcome::default()
+    };
+    chat::save_outcome(&mut db, target, outcome).unwrap();
     context::attach(&mut db, id, &task, &[question.id]).unwrap();
     (id, task)
 }

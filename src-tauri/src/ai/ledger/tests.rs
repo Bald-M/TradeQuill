@@ -406,12 +406,12 @@ fn every_kind_of_request_is_recorded_under_its_own_purpose() {
     let plan = to(&url, chat::plan(device.path(), &store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| {},
     ))
     .unwrap();
     server.join().unwrap();
-    assert!(outcome.request.is_some());
+    assert_eq!(outcome.requests.len(), 1);
 
     assert_eq!(
         device.rows(),
@@ -448,11 +448,11 @@ fn requests_that_cannot_be_budgeted_never_reach_the_network() {
         let plan = to(&url, chat::plan(device.path(), &store, choice()));
         let (outcome, ()) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns(), ())) },
+            async { Ok((plan, turns(), None, ())) },
             |_| {},
         ))
         .unwrap();
-        assert!(outcome.reply.is_none() && outcome.request.is_none());
+        assert!(outcome.reply.is_none() && outcome.requests.is_empty());
         for error in [test, generated, outcome.error.unwrap()] {
             assert!(error.contains(reason), "{error}");
             assert!(error.ends_with("未发送任何请求。"), "{error}");
@@ -496,7 +496,7 @@ fn a_second_message_is_refused_once_the_first_used_the_cap() {
         let plan = to(url, chat::plan(device.path(), &store, choice()));
         let (outcome, target) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns, target)) },
+            async { Ok((plan, turns, None, target)) },
             |_| {},
         ))
         .unwrap();
@@ -543,7 +543,7 @@ fn only_requests_that_never_connected_are_released() {
         let plan = to(url, chat::plan(device.path(), &store, choice()));
         let (outcome, ()) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns(), ())) },
+            async { Ok((plan, turns(), None, ())) },
             |_| {},
         ))
         .unwrap();
@@ -602,7 +602,7 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
         &runtime,
         async {
             assert!(runtime.cancel());
-            Ok((plan, turns(), ()))
+            Ok((plan, turns(), None, ()))
         },
         |_| {},
     ))
@@ -640,7 +640,7 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
     let plan = to(&url, chat::plan(device.path(), &store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| assert!(runtime.cancel()),
     ))
     .unwrap();
@@ -673,8 +673,8 @@ fn a_reply_shows_its_own_cost_and_never_that_of_another_message() {
                 input_tokens: None,
                 output_tokens: None,
             }),
-            error: None,
-            request,
+            requests: request.into_iter().collect(),
+            ..chat::Outcome::default()
         };
         let saved = chat::save_reply(device.path(), &mut db, target, outcome).unwrap();
         saved.message.unwrap().id
@@ -752,10 +752,9 @@ fn a_reply_that_took_several_requests_shows_their_total() {
                 input_tokens: None,
                 output_tokens: None,
             }),
-            error: None,
-            request: None,
+            ..chat::Outcome::default()
         };
-        let saved = chat::save_outcome(&mut db, target, outcome, chat::Trail::default()).unwrap();
+        let saved = chat::save_outcome(&mut db, target, outcome).unwrap();
         let mut message = saved.message.unwrap();
         link(device.path(), &requests, &message).unwrap();
         attach_costs(device.path(), std::slice::from_mut(&mut message)).unwrap();

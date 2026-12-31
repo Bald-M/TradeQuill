@@ -71,11 +71,17 @@ pub(crate) struct ScopedHost {
     tools: Vec<ToolSpec>,
 }
 
-/// 取得内置 Agent 的只读身份，停用时返回错误。
-fn identity(dir: &Path) -> Result<Identity, ToolError> {
-    let local = store::open(dir)?;
-    let id = registry::builtin(&local)?.id;
-    let Some((AgentStatus::Active, token_hash)) = store::agent_auth(&local, &id)? else {
+/// 取得内置 Agent 的只读身份，停用时返回错误。更换资料、发送前和每次调用工具前都用它判断。
+pub(in crate::ai) fn identity(dir: &Path) -> Result<Identity, ToolError> {
+    let read = || {
+        let local = store::open(dir)?;
+        let id = registry::builtin(&local)?.id;
+        let auth = store::agent_auth(&local, &id)?;
+        Ok::<_, String>((id, auth))
+    };
+    let (id, auth) = read()
+        .map_err(|_| ToolError::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
+    let Some((AgentStatus::Active, token_hash)) = auth else {
         return Err(ToolError::new(
             AGENT_DISABLED,
             "内置 Agent 已停用，不能使用任务资料。请在设置的「接入与数据源设置」中启用，或移除附带的资料。",
@@ -93,7 +99,6 @@ fn identity(dir: &Path) -> Result<Identity, ToolError> {
 
 impl ScopedHost {
     /// 核对内置 Agent 和附带的资料。要读两个本机库，在阻塞线程里调用。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open(
         dir: &Path,
         task_id: &str,

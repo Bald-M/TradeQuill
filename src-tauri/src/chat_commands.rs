@@ -2,7 +2,7 @@
 
 use crate::{
     ai::chat::{context, Session},
-    amazon_ops_commands, app_data_dir, storage, ChatRuntime,
+    amazon_ops_commands, app_data_dir, ChatRuntime,
 };
 pub(crate) use amazon_ops::conversations::Error;
 use amazon_ops::{
@@ -14,27 +14,12 @@ use tauri::Manager;
 
 type Response<T> = Result<T, Error>;
 
-fn unavailable() -> Error {
-    Error::new(
-        "CHAT_UNAVAILABLE",
-        "无法访问本地对话数据，请重试。仍然失败时请重启应用。",
-    )
-}
-
 async fn task<T: Send + 'static>(
     app: &tauri::AppHandle,
     operation: impl FnOnce(&Path, &mut rusqlite::Connection) -> Response<T> + Send + 'static,
 ) -> Response<T> {
-    let dir = app_data_dir(app).map_err(|_| unavailable())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        // 正在备份、恢复或需要重启时，原因可以直接告诉用户。
-        let _access =
-            storage::shared_access().map_err(|reason| Error::new("CHAT_UNAVAILABLE", reason))?;
-        let mut db = storage::open(dir.clone()).map_err(|_| unavailable())?;
-        operation(&dir, &mut db)
-    })
-    .await
-    .map_err(|_| unavailable())?
+    let dir = app_data_dir(app).map_err(|_| context::unavailable())?;
+    context::access(dir, operation).await
 }
 
 fn check_id(id: &str) -> Response<()> {
@@ -50,14 +35,6 @@ fn check_attach(task_id: &str, confirmed: bool) -> Response<()> {
         ));
     }
     Ok(())
-}
-
-/// 发送前确认会话附带的资料仍然可用，不可用时不保存也不发送。
-pub(crate) async fn check_context(app: &tauri::AppHandle, session_id: i64) -> Response<()> {
-    task(app, move |dir, db| {
-        context::ready(dir, db, session_id).map(drop)
-    })
-    .await
 }
 
 #[tauri::command]

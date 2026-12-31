@@ -122,6 +122,29 @@ impl Platform {
         candidate
     }
 
+    /// 写入带有可辨认文字的客户、询盘、报价和订单，返回这些文字。发给模型的内容里都不该有。
+    pub fn add_personal_records(&self) -> [&'static str; 5] {
+        self.db
+            .execute_batch(
+                "INSERT INTO customers(name,company,email,phone,country,source,notes)
+                    VALUES('SAMPLE-CUSTOMER','SAMPLE-COMPANY','','','US','','');
+                 INSERT INTO inquiries(customer_id,received_on,content,source,country,products_json,stage)
+                    VALUES(1,'2026-12-01','SAMPLE-INQUIRY','','US','[]','new');
+                 INSERT INTO quote_records(customer_id,quoted_on,content,amount_minor,currency,notes)
+                    VALUES(1,'2026-12-01','SAMPLE-QUOTE',1,'USD','');
+                 INSERT INTO orders(source_quote_id,series_id,customer_id,ordered_on,status,version,data)
+                    VALUES(1,1,1,'2026-12-01','draft',1,'SAMPLE-ORDER');",
+            )
+            .unwrap();
+        [
+            "SAMPLE-CUSTOMER",
+            "SAMPLE-COMPANY",
+            "SAMPLE-INQUIRY",
+            "SAMPLE-QUOTE",
+            "SAMPLE-ORDER",
+        ]
+    }
+
     fn call(&mut self, name: &str, args: Value) -> Value {
         let caller = Caller {
             id: "a1".into(),

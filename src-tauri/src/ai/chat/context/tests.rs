@@ -1,5 +1,8 @@
 use super::*;
-use crate::{agents::registry::TokenIndex, storage};
+use crate::agents::{
+    registry::{self, TokenIndex},
+    store, AgentStatus,
+};
 use amazon_ops::{audit, candidates, tasks};
 use serde_json::{json, Value};
 
@@ -95,10 +98,10 @@ impl Desk {
                 input_tokens: None,
                 output_tokens: None,
             }),
-            error: None,
-            request: None,
+            trail,
+            ..Outcome::default()
         };
-        Ok(save_outcome(&mut self.db, target, outcome, trail)?.message)
+        Ok(save_outcome(&mut self.db, target, outcome)?.message)
     }
 
     fn attach(&mut self, ids: &[i64]) -> Result<TaskConversation> {
@@ -322,17 +325,11 @@ fn a_reply_keeps_its_numbers_and_tools_until_it_is_replaced_or_deleted() {
     // 没有收到文字时，旧回复和它的记录都不动。
     let (_, target) = history(&desk.db, desk.session, true).unwrap();
     let failed = Outcome {
-        reply: None,
         error: Some("凭据无效".into()),
-        request: None,
+        trail: trail(vec![call("rules_get", None)]),
+        ..Outcome::default()
     };
-    save_outcome(
-        &mut desk.db,
-        target,
-        failed,
-        trail(vec![call("rules_get", None)]),
-    )
-    .unwrap();
+    save_outcome(&mut desk.db, target, failed).unwrap();
     assert_eq!(messages(&desk.db, desk.session).unwrap()[1].tools, calls);
 
     let again = vec![call("rules_get", None)];

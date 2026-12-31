@@ -46,8 +46,7 @@ fn reply(text: &str, status: Status) -> Outcome {
             input_tokens: Some(12),
             output_tokens: None,
         }),
-        error: None,
-        request: None,
+        ..Outcome::default()
     }
 }
 
@@ -187,7 +186,6 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
         &mut db,
         first.clone(),
         reply("first answer", Status::Complete),
-        Trail::default(),
     )
     .unwrap()
     .message
@@ -206,11 +204,9 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
         &mut db,
         again.clone(),
         Outcome {
-            reply: None,
             error: Some("凭据无效".into()),
-            request: None,
+            ..Outcome::default()
         },
-        Trail::default(),
     )
     .unwrap();
     assert!(failed.message.is_none());
@@ -218,7 +214,7 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
     assert_eq!(messages(&db, session.id).unwrap().len(), 3);
 
     let interrupted = reply("second", Status::Interrupted);
-    let partial = save_outcome(&mut db, again, interrupted, Trail::default())
+    let partial = save_outcome(&mut db, again, interrupted)
         .unwrap()
         .message
         .unwrap();
@@ -232,7 +228,7 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
     // A reply to a deleted session is refused.
     delete_session(&mut db, session.id).unwrap();
     let late = reply("late", Status::Complete);
-    assert!(save_outcome(&mut db, first, late, Trail::default()).is_err());
+    assert!(save_outcome(&mut db, first, late).is_err());
 }
 
 #[test]
@@ -396,8 +392,11 @@ fn sends_only_session_turns_and_streams_the_reply() {
     let mut seen = Vec::new();
     let (outcome, ()) = tauri::async_runtime::block_on(run(
         &runtime,
-        std::future::ready(Ok((plan(Provider::Openai, &url), turns, ()))),
-        |text| seen.push(text.to_string()),
+        std::future::ready(Ok((plan(Provider::Openai, &url), turns, None, ()))),
+        |event| match event {
+            Event::Text { text } => seen.push(text),
+            Event::Tool { .. } => panic!("{event:?}"),
+        },
     ))
     .unwrap();
     assert_eq!(seen, ["Hi", "!"]);
@@ -458,6 +457,7 @@ fn http_errors_are_classified_without_the_key() {
                 role: "user",
                 content: "hi".into(),
             }],
+            None,
             (),
         ))),
         |_| {},
@@ -484,6 +484,7 @@ fn stopping_while_preparing_sends_nothing_and_frees_the_slot() {
                     role: "user",
                     content: "hi".into(),
                 }],
+                None,
                 (),
             ))
         },
@@ -537,7 +538,6 @@ fn history_keeps_the_newest_turns_within_the_budget() {
             &mut db,
             target,
             reply(&format!("a{round}"), Status::Complete),
-            Trail::default(),
         )
         .unwrap();
     }
@@ -564,7 +564,7 @@ fn a_reply_is_not_saved_into_a_replaced_database() {
     // Same id in another database: its creation time differs.
     target.created_at = "2020-01-01T00:00:00+00:00".into();
     let late = reply("late", Status::Complete);
-    let error = save_outcome(&mut db, target, late, Trail::default()).unwrap_err();
+    let error = save_outcome(&mut db, target, late).unwrap_err();
     assert!(error.contains("已被替换"));
     assert_eq!(messages(&db, session.id).unwrap().len(), 1);
 }

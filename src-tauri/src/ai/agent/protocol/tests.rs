@@ -168,11 +168,12 @@ pub(in crate::ai::agent) fn ending(provider: Provider, reason: &str) -> String {
             json!({ "type": "message_stop" }),
         ]),
         Provider::Openai if reason.is_empty() => sse(&[
-            json!({ "type": "response.completed", "response": { "incomplete_details": null,
+            json!({ "type": "response.completed", "response": { "model": "reported-model",
+                "incomplete_details": null,
                 "usage": { "input_tokens": 123, "output_tokens": 42 } } }),
         ]),
         Provider::Openai => sse(&[json!({ "type": "response.incomplete", "response": {
-            "incomplete_details": { "reason": reason },
+            "model": "reported-model", "incomplete_details": { "reason": reason },
             "usage": { "input_tokens": 123, "output_tokens": 42 } } })]),
         Provider::Deepseek => {
             sse(&[json!({ "model": "reported-model",

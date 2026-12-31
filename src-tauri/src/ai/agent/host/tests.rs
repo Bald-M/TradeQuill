@@ -360,20 +360,7 @@ fn talk(
 #[test]
 fn a_reply_reads_the_attached_candidate_and_sends_nothing_else() {
     let desk = Desk::new();
-    // 个人业务数据写上能认出的文字。
-    desk.platform
-        .db
-        .execute_batch(
-            "INSERT INTO customers(name,company,email,phone,country,source,notes)
-                VALUES('SAMPLE-CUSTOMER','SAMPLE-COMPANY','','','US','','');
-             INSERT INTO inquiries(customer_id,received_on,content,source,country,products_json,stage)
-                VALUES(1,'2026-12-01','SAMPLE-INQUIRY','','US','[]','new');
-             INSERT INTO quote_records(customer_id,quoted_on,content,amount_minor,currency,notes)
-                VALUES(1,'2026-12-01','SAMPLE-QUOTE',1,'USD','');
-             INSERT INTO orders(source_quote_id,series_id,customer_id,ordered_on,status,version,data)
-                VALUES(1,1,1,'2026-12-01','draft',1,'SAMPLE-ORDER');",
-        )
-        .unwrap();
+    let personal = desk.platform.add_personal_records();
     let calls = [
         ("rules_get", json!({})),
         ("rules_evaluate", json!({ "rule": "market" })),
@@ -411,20 +398,16 @@ fn a_reply_reads_the_attached_candidate_and_sends_nothing_else() {
 
     assert_eq!(requests.len(), 2);
     assert!(requests[1].contains("B0TEST0001") && requests[1].contains("chat-ops-1"));
+    let elsewhere = [
+        "B0TEST0002",
+        "B0TEST0009",
+        "98.76",
+        &desk.sibling,
+        &desk.other_task,
+        &desk.stranger,
+    ];
     for request in requests {
-        for private in [
-            "SAMPLE-CUSTOMER",
-            "SAMPLE-COMPANY",
-            "SAMPLE-INQUIRY",
-            "SAMPLE-QUOTE",
-            "SAMPLE-ORDER",
-            "B0TEST0002",
-            "B0TEST0009",
-            "98.76",
-            &desk.sibling,
-            &desk.other_task,
-            &desk.stranger,
-        ] {
+        for private in personal.iter().chain(&elsewhere) {
             assert!(!request.contains(private), "{private}");
         }
     }

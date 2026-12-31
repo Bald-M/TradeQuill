@@ -784,57 +784,31 @@ async fn list_chat_messages(
     .await
 }
 
-/// Sends `content` (or, without it, regenerates the last reply) with `choice`, streaming
-/// visible text to `on_text`. An error means nothing was stored or sent, as when the task or
-/// candidate the session carries is gone; once the user message is stored, failures come
-/// back in the result with any partial reply saved.
+/// Sends `content` (or, without it, regenerates the last reply) with `choice`, reporting
+/// visible text and tool calls to `on_event` as they happen. An error means nothing was
+/// stored or sent, as when the task or candidate the session carries is gone; once the user
+/// message is stored, failures come back in the result with any partial reply saved.
 async fn chat_reply(
     app: tauri::AppHandle,
     runtime: &ChatRuntime,
     session_id: i64,
     content: Option<String>,
     choice: ai::chat::ModelChoice,
-    on_text: tauri::ipc::Channel<String>,
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
 ) -> Result<ai::chat::SendResult, chat_commands::Error> {
-    chat_commands::check_context(&app, session_id).await?;
-    let failed = |message| chat_commands::Error::new("CHAT_REQUEST_FAILED", message);
-    let handle = app.clone();
-    let (outcome, target) = ai::chat::run(
+    let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable())?;
+    ai::chat::exchange::respond(
         &runtime.0,
-        async move {
-            let planned = choice.clone();
-            let plan = settings_blocking(&handle, move |dir| {
-                ai::chat::plan(&dir, &ai::KeyringStore, planned)
-            })
-            .await?;
-            let (turns, target) = chat_task(&handle, move |db| {
-                let regenerate = match content {
-                    Some(content) => {
-                        ai::chat::add_user_message(db, session_id, &content, &choice)?;
-                        false
-                    }
-                    None => {
-                        ai::chat::set_session_model(db, session_id, choice)?;
-                        true
-                    }
-                };
-                ai::chat::history(db, session_id, regenerate)
-            })
-            .await?;
-            Ok((plan, turns, target))
-        },
-        |text| {
-            let _ = on_text.send(text.to_string());
+        dir,
+        |dir, choice| ai::chat::plan(dir, &ai::KeyringStore, choice),
+        session_id,
+        content,
+        choice,
+        |event| {
+            let _ = on_event.send(event);
         },
     )
     .await
-    .map_err(failed)?;
-    let dir = app_data_dir(&app).map_err(failed)?;
-    chat_task(&app, move |db| {
-        ai::chat::save_reply(&dir, db, target, outcome)
-    })
-    .await
-    .map_err(failed)
 }
 
 #[derive(serde::Deserialize)]
@@ -850,7 +824,7 @@ async fn send_chat_message(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatSendInput,
-    on_text: tauri::ipc::Channel<String>,
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
 ) -> Result<ai::chat::SendResult, chat_commands::Error> {
     chat_reply(
         app,
@@ -858,7 +832,7 @@ async fn send_chat_message(
         input.session_id,
         Some(input.content),
         input.choice,
-        on_text,
+        on_event,
     )
     .await
 }
@@ -875,9 +849,17 @@ async fn regenerate_chat_reply(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatRegenerateInput,
-    on_text: tauri::ipc::Channel<String>,
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
 ) -> Result<ai::chat::SendResult, chat_commands::Error> {
-    chat_reply(app, &runtime, input.session_id, None, input.choice, on_text).await
+    chat_reply(
+        app,
+        &runtime,
+        input.session_id,
+        None,
+        input.choice,
+        on_event,
+    )
+    .await
 }
 
 #[tauri::command]

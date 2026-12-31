@@ -73,7 +73,6 @@ pub(crate) enum ToolState {
 }
 
 /// 一次工具调用的记录，按执行顺序排列。参数和结果不保存，耗时在审计里。
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct ToolRun {
     pub tool: String,
@@ -83,7 +82,6 @@ pub(crate) struct ToolRun {
 }
 
 /// 一次回复的全部结果，供保存。
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct Answer {
     /// 正文、状态、模型和合计用量。没有收到正文，或模型拒绝时为空。
@@ -99,7 +97,6 @@ pub(crate) struct Answer {
 
 impl Answer {
     /// 核对正文里的数字。`earlier` 是同一会话之前回复的核对结果，`turns` 是这次发送的对话。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn citations(&self, earlier: Vec<Citation>, turns: &[Turn]) -> Vec<Citation> {
         let Some(reply) = &self.reply else {
             return Vec::new();
@@ -114,7 +111,6 @@ impl Answer {
 
 /// 附带资料的一次回复。模型要求工具时执行并交回结果，直到作答或到达上限。
 /// 停止、出错和到达上限时保留已收到的正文。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn reply(
     plan: &TestPlan,
     turns: &[Turn],

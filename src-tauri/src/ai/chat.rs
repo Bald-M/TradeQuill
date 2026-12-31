@@ -1,14 +1,19 @@
 //! General-purpose AI chat: local sessions and messages, streamed replies.
 //!
 //! A request carries only what the user typed in this session and the session's earlier
-//! messages; no customer, quote or knowledge data is attached. Sessions and messages live
-//! in the local SQLite database and are never synced. Keys are read from the credential
-//! store per request and never written to the database.
+//! messages; no customer, quote or knowledge data is attached. In a session that carries a
+//! task or candidate, the model can also read that record's data through read-only platform
+//! tools (`agent`). Sessions and messages live in the local SQLite database and are never
+//! synced; the messages a user attaches to a task are copied (`context`). Keys are read from
+//! the credential store per request and never written to the database.
 
 use super::*;
+use amazon_ops::conversations::Error;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 pub mod context;
+pub(crate) mod exchange;
+pub(crate) use super::agent::Event;
 
 pub const DEFAULT_TITLE: &str = "新对话";
 const MAX_TITLE: usize = 80;
@@ -537,14 +542,13 @@ pub struct Reply {
     pub output_tokens: Option<u64>,
 }
 
-/// Stores the outcome of a request: a reply with text replaces `replace` (the previous
-/// last reply when regenerating) together with its `trail`. Without text nothing changes,
-/// so a failed regenerate keeps the old reply.
+/// Stores how a reply ended: one with text replaces `replace` (the previous last reply when
+/// regenerating) together with its trail. Without text nothing changes, so a failed
+/// regenerate keeps the old reply.
 pub fn save_outcome(
     connection: &mut Connection,
     target: Target,
     outcome: Outcome,
-    trail: Trail,
 ) -> Result<SendResult, String> {
     let Target {
         session_id,
@@ -595,12 +599,12 @@ pub fn save_outcome(
                 tokens(reply.input_tokens),
                 tokens(reply.output_tokens),
                 at,
-                serde_json::Value::Array(trail.citations).to_string()
+                serde_json::Value::Array(outcome.trail.citations).to_string()
             ],
         )
         .map_err(db_error)?;
     let id = transaction.last_insert_rowid();
-    for (position, call) in (0_i64..).zip(&trail.tools) {
+    for (position, call) in (0_i64..).zip(&outcome.trail.tools) {
         transaction
             .execute(
                 "INSERT INTO chat_tool_calls(message_id, position, tool, ok, error_code, called_at)
@@ -629,18 +633,18 @@ pub fn save_outcome(
     })
 }
 
-/// Stores the reply and records in the ledger which request it came from.
+/// Stores the reply and records in the ledger which requests it came from.
 pub fn save_reply(
     data_dir: &Path,
     connection: &mut Connection,
     target: Target,
     mut outcome: Outcome,
 ) -> Result<SendResult, String> {
-    let request = outcome.request.take();
-    let saved = save_outcome(connection, target, outcome, Trail::default())?;
-    if let (Some(request), Some(message)) = (request, &saved.message) {
+    let requests = std::mem::take(&mut outcome.requests);
+    let saved = save_outcome(connection, target, outcome)?;
+    if let Some(message) = &saved.message {
         // The reply is stored; without this record only its own cost stays unknown.
-        let _ = ledger::link(data_dir, &[request], message);
+        let _ = ledger::link(data_dir, &requests, message);
     }
     Ok(saved)
 }
@@ -695,13 +699,14 @@ fn request_body(plan: &TestPlan, turns: &[Turn]) -> serde_json::Value {
     }
 }
 
-/// How a request ended: the text received so far, if any, and the error that ended it.
-#[derive(Debug)]
+/// How a reply ended: the text received so far, if any, and the error that ended it.
+#[derive(Debug, Default)]
 pub struct Outcome {
     pub reply: Option<Reply>,
     pub error: Option<String>,
-    /// The ledger entry of the request, if one was sent.
-    pub request: Option<String>,
+    /// The ledger entries of the requests that were sent.
+    pub requests: Vec<String>,
+    pub trail: Trail,
 }
 
 /// Parses one streamed reply as it arrives. Chat and the tool loop use different
@@ -869,9 +874,8 @@ impl Stream {
         }
         if error.is_none() && self.reply.text.is_empty() {
             return Outcome {
-                reply: None,
                 error: Some(EMPTY.into()),
-                request: None,
+                ..Outcome::default()
             };
         }
         if error.is_some() && self.reply.status == Status::Complete {
@@ -884,7 +888,7 @@ impl Stream {
         Outcome {
             reply: (!self.reply.text.is_empty()).then_some(self.reply),
             error,
-            request: None,
+            ..Outcome::default()
         }
     }
 }
@@ -948,7 +952,7 @@ async fn stream(
     };
     let (request, error) = send(plan, path, &body, &mut state, &mut interrupt, on_text).await;
     Outcome {
-        request,
+        requests: request.into_iter().collect(),
         ..state.end(error)
     }
 }
@@ -1066,23 +1070,38 @@ async fn receive(
     }
 }
 
-/// Runs one chat request through the chat slot. `prepare` stores the user's message and
-/// reads the history; its errors mean nothing was stored or sent. It is short and runs to
-/// completion even if stopped meanwhile, so a stored message is never reported as unsent;
-/// the stop then takes effect before anything is sent. `on_text` receives each piece of
-/// visible text as it arrives.
+/// Why a message was not sent, or its reply not stored. The text is shown as it is.
+fn failed(message: impl Into<String>) -> Error {
+    Error::new("CHAT_REQUEST_FAILED", message)
+}
+
+/// Generates one reply through the chat slot. `prepare` stores the user's message and reads
+/// the history and the material the session carries; its errors mean nothing was stored or
+/// sent. It is short and runs to completion even if stopped meanwhile, so a stored message is
+/// never reported as unsent; the stop then takes effect before anything is sent. `on_event`
+/// receives each piece of visible text as it arrives and, with material, each tool call.
 pub async fn run<C>(
     runtime: &AiRuntime,
-    prepare: impl std::future::Future<Output = Result<(TestPlan, Vec<Turn>, C), String>>,
-    mut on_text: impl FnMut(&str),
-) -> Result<(Outcome, C), String> {
-    let (id, mut cancelled) = runtime.begin()?;
+    prepare: impl std::future::Future<
+        Output = Result<(TestPlan, Vec<Turn>, Option<exchange::Material>, C), Error>,
+    >,
+    mut on_event: impl FnMut(Event),
+) -> Result<(Outcome, C), Error> {
+    let (id, mut cancelled) = runtime.begin().map_err(failed)?;
     let result = async {
-        let (plan, turns, context) = prepare.await?;
-        Ok((
-            stream(&plan, &turns, &mut cancelled, &mut on_text).await,
-            context,
-        ))
+        let (plan, turns, material, context) = prepare.await?;
+        let outcome = match material {
+            Some(material) => {
+                let on_event = &mut on_event;
+                let reply = material.reply(&plan, &turns, &mut cancelled, on_event);
+                reply.await
+            }
+            None => {
+                let mut on_text = |text: &str| on_event(Event::Text { text: text.into() });
+                stream(&plan, &turns, &mut cancelled, &mut on_text).await
+            }
+        };
+        Ok((outcome, context))
     }
     .await;
     runtime.finish(id);

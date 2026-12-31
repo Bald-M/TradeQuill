@@ -4,7 +4,7 @@
 //! 清单也不得列入。对话内容只有经 [`attach`] 由成员选定、确认后，才以副本进入运营表。
 
 use super::*;
-use crate::agents::{registry, store, AgentStatus};
+use crate::{ai::agent::host::identity, storage};
 use amazon_ops::{
     conversations::{self, AttachedMessage, Error, NewConversation, TaskConversation},
     Actor,
@@ -37,6 +37,29 @@ pub fn migrate(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
     )
 }
 
+pub(crate) fn unavailable() -> Error {
+    Error::new(
+        "CHAT_UNAVAILABLE",
+        "无法访问本地对话数据，请重试。仍然失败时请重启应用。",
+    )
+}
+
+/// 在阻塞线程里打开业务库并执行 `operation`。
+pub(crate) async fn access<T: Send + 'static>(
+    dir: PathBuf,
+    operation: impl FnOnce(&Path, &mut Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // 正在备份、恢复或需要重启时，原因可以直接告诉用户。
+        let _access =
+            storage::shared_access().map_err(|reason| Error::new("CHAT_UNAVAILABLE", reason))?;
+        let mut db = storage::open(dir.clone()).map_err(|_| unavailable())?;
+        operation(&dir, &mut db)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
 fn missing() -> Error {
     Error::new(
         "CONTEXT_NOT_FOUND",
@@ -51,20 +74,6 @@ fn found(connection: &Connection, id: i64) -> Result<Session> {
             "该会话不存在或已删除，请刷新会话列表。",
         )
     })
-}
-
-/// 附带资料的对话以内置 Agent 的身份读取平台数据，停用后不能再用。
-fn agent_enabled(data_dir: &Path) -> Result<()> {
-    let agent = store::open(data_dir)
-        .and_then(|conn| registry::builtin(&conn))
-        .map_err(|_| Error::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
-    if agent.status != AgentStatus::Active {
-        return Err(Error::new(
-            "AGENT_DISABLED",
-            "内置 Agent 已停用，不能使用任务资料。请在设置的「接入与数据源设置」中启用，或移除附带的资料。",
-        ));
-    }
-    Ok(())
 }
 
 /// 更换会话附带的任务或候选，都为空表示移除。只影响之后的消息，生成回复期间拒绝。
@@ -96,7 +105,7 @@ fn save(
     candidate_id: Option<&str>,
 ) -> Result<Session> {
     if task_id.is_some() {
-        agent_enabled(data_dir)?;
+        identity(data_dir)?;
     } else if candidate_id.is_some() {
         return Err(missing());
     }
@@ -121,7 +130,7 @@ pub fn ready(data_dir: &Path, connection: &Connection, session_id: i64) -> Resul
         return Err(missing());
     }
     if session.task_id.is_some() {
-        agent_enabled(data_dir)?;
+        identity(data_dir)?;
     }
     Ok(session)
 }

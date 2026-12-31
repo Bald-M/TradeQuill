@@ -7,7 +7,11 @@ use rusqlite::{params, types::Type, Connection, Row, Transaction, TransactionBeh
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{audit, new_id, now, tools::contains_credential, Actor};
+use crate::{
+    audit, new_id, now,
+    tools::{contains_credential, ToolError},
+    Actor,
+};
 
 /// 一次附上的总量，按存入的 JSON 计。
 const MAX_BYTES: usize = 256 * 1024;
@@ -38,6 +42,12 @@ impl Error {
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {
         Self::storage()
+    }
+}
+
+impl From<ToolError> for Error {
+    fn from(error: ToolError) -> Self {
+        Self::new(error.code, error.message)
     }
 }
 

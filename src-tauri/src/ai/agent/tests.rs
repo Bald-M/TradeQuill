@@ -11,6 +11,8 @@ use protocol::tests::{call_chunk, calls_tools, chunk, ending, finished, one_call
 use std::{cell::RefCell, net::TcpStream, path::Path, thread};
 use tauri::async_runtime::block_on;
 
+mod end_to_end;
+
 const KEY: &str = "sk-agent-secret";
 const ARGUMENTS: &str = r#"{"candidateId":"SAMPLE-1"}"#;
 
@@ -232,6 +234,16 @@ fn run(setup: Setup, answer: impl Fn(&str) -> Result<Value, ToolError>) -> Talk 
             block_on(converse(&plan, &turns, &host, interrupt, &mut on_event))
         }
     };
+    Talk {
+        answer,
+        events,
+        requests: received(&url, server),
+        calls: host.calls.into_inner(),
+    }
+}
+
+/// 假服务收到的请求：路径和请求体。
+fn received(url: &str, server: thread::JoinHandle<Vec<String>>) -> Vec<(String, Value)> {
     // 循环少发了请求时，用空连接让服务线程结束，由请求数的断言报错。
     let address = url.trim_start_matches("http://").trim_end_matches("/v1");
     while !server.is_finished() {
@@ -245,12 +257,7 @@ fn run(setup: Setup, answer: impl Fn(&str) -> Result<Value, ToolError>) -> Talk 
         let path = head.split(' ').nth(1).unwrap().to_string();
         Some((path, serde_json::from_str(body).unwrap()))
     });
-    Talk {
-        answer,
-        events,
-        requests: requests.collect(),
-        calls: host.calls.into_inner(),
-    }
+    requests.collect()
 }
 
 #[test]
