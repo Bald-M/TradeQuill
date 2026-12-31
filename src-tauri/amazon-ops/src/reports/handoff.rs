@@ -1,50 +1,75 @@
-//! 读取 04 模块（#61）保存的首批备货方案。定款只通过这里取方案，规则见 [`super::verdict`]。
+//! 把补货模块（#61）保存的首批方案整理成报告和交接记录的内容。
+//! 方案能不能用、为什么不能用，只由 [`replenish::require_finalizable`] 判断，这里不另立规则。
 
-use amazon_core::Money;
+use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::shortlist::LineView;
-use crate::tools::cost::money;
+use super::verdict::Blocker;
+use super::{Error, Result};
+use crate::params as param_store;
+use crate::replenish::{self, Amount, Standing};
 
-pub(super) const MISSING: &str = "尚未保存首批备货方案。";
-
-/// 首批备货方案里定款要用的部分。
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FirstBatch {
-    pub(crate) calculation_id: String,
-    /// 资金占用最高点。
-    pub(crate) peak: Money,
-    /// 首批资金上限。
-    pub(crate) cap: Money,
-    pub(crate) finalizable: bool,
-    /// 方案保存后数据或参数有变化。
-    pub(crate) stale: bool,
-    pub(crate) reasons: Vec<String>,
-    /// 按推荐分批方案算出的单件完整成本。
-    pub(crate) complete_per_unit: Money,
-    pub(crate) lines: Vec<LineView>,
-}
-
-impl FirstBatch {
-    pub(super) fn view(&self) -> Value {
-        json!({
-            "calculationId": self.calculation_id,
-            "peak": money(self.peak),
-            "cap": money(self.cap),
-            "finalizable": self.finalizable,
-            "stale": self.stale,
-            "reasons": self.reasons,
-            "completePerUnit": money(self.complete_per_unit),
-            "lines": self.lines,
-        })
+impl From<replenish::Error> for Error {
+    fn from(error: replenish::Error) -> Self {
+        let message = error.message;
+        match error.code {
+            // 按当天重算后不能用，原因不带句号。
+            "first_batch_blocked" => {
+                Self::new("OPS_FINALIZE_BLOCKED", format!("还不能定款：{message}。"))
+            }
+            "first_batch_changed" => Self::new("OPS_REPORT_CHANGED", message),
+            _ => Self::new("OPS_REPORT_UNAVAILABLE", message),
+        }
     }
 }
 
-/// 首批备货方案还没有接入，定款因此保持阻止状态。
-pub(crate) fn first_batch(
-    _conn: &Connection,
-    _candidate_id: &str,
-) -> Result<Option<FirstBatch>, String> {
-    Ok(None)
+fn figure(money: &Amount) -> Value {
+    json!({ "value": money.amount, "unit": money.currency })
+}
+
+/// 最近一次由人保存的方案，以及它现在不能用于定款的原因。
+/// 界面类型是 `src/lib/amazon-reports.ts` 的 `ReportFirstBatch`。
+pub(super) fn first_batch(
+    conn: &Connection,
+    task_id: &str,
+    candidate_id: &str,
+    today: NaiveDate,
+) -> Result<(Option<Value>, Option<Blocker>)> {
+    let Some(standing) = replenish::require_finalizable(conn, task_id, candidate_id, today)? else {
+        let missing = Blocker {
+            code: "planMissing",
+            message: format!("{}。", replenish::MISSING),
+        };
+        return Ok((None, Some(missing)));
+    };
+    let blocker = standing.refusal().map(|reason| Blocker {
+        code: if standing.stale {
+            "planStale"
+        } else {
+            "planNotFinalizable"
+        },
+        message: format!("{reason}。"),
+    });
+    let Standing {
+        saved,
+        stale,
+        reasons,
+    } = standing;
+    let plan = &saved.outcome.plan;
+    let view = json!({
+        "calculationId": saved.id,
+        "savedAt": saved.at,
+        "savedBy": saved.by,
+        "units": plan.units,
+        "batches": plan.batches.len(),
+        "peak": figure(&plan.peak),
+        "cap": figure(&saved.outcome.cap),
+        "completePerUnit": figure(&plan.complete_per_unit),
+        "finalizable": saved.outcome.finalizable,
+        "stale": stale,
+        "reasons": reasons,
+        "lines": param_store::get_calculation(conn, &saved.id)?.breakdown,
+    });
+    Ok((Some(view), blocker))
 }

@@ -463,9 +463,11 @@ fn stage_database(source: &Path, staging: &Path) -> Result<(), String> {
 
 /// Swaps the staged database and attachments into place. Caller holds the exclusive gate.
 fn replace_with(data_dir: &Path, staged: &Path, id: &str, fault: Fault<'_>) -> Result<(), String> {
-    if data_dir.join(format!("{DATABASE}-journal")).exists() {
+    // 首字节为 0 的残留日志可以留在原处：换上去的库同样忽略它，下一次写入时清掉。
+    if backup::unfinished_write(data_dir) {
         return Err("本机数据库有未完成的写入，请重启应用后重试".into());
     }
+    backup::refuse_other_writer(data_dir)?;
     if fs::symlink_metadata(data_dir.join(JOURNAL)).is_ok() {
         return Err("本机有未处理的恢复日志，请重启应用后重试".into());
     }

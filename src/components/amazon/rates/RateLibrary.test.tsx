@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
@@ -539,6 +539,44 @@ it("keeps the last filtered list visible but read-only after a refresh failure",
   await user.click(button("重试"));
   expect(button("查看详情")).toBeEnabled();
   expect(screen.getByLabelText("筛选")).toHaveValue("快船");
+});
+
+it("leaves what is being typed beside the page alone when a slow save returns", async () => {
+  let settle!: (outcome: () => unknown) => void;
+  invoke
+    .mockResolvedValueOnce({ ...empty, entries: [entry], access: "member" })
+    .mockResolvedValue(original);
+  render(<input aria-label="旁边的输入框" />);
+  const user = mount();
+  const beside = screen.getByLabelText("旁边的输入框");
+  await user.click(await screen.findByRole("button", { name: /待确认/ }));
+  await user.click(button("核对报价"));
+  await user.click(button("修订草稿"));
+  await user.type(screen.getByLabelText("目的地"), "南");
+  const save = async (outcome: () => unknown) => {
+    invoke.mockImplementationOnce(() =>
+      new Promise((resolve) => {
+        settle = resolve;
+      }).then((run) => (run as () => unknown)()),
+    );
+    await user.click(button("保存修订"));
+    await user.type(beside, "甲");
+    await act(async () => settle(outcome));
+    // Focus moves a frame after the save returns.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    await user.keyboard("乙");
+  };
+
+  await save(() => {
+    throw { code: "rate_changed", message: "记录已变更" };
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("记录已变更");
+  expect(beside).toHaveValue("甲乙");
+
+  invoke.mockResolvedValue({ ...empty, access: "member" });
+  await save(() => undefined);
+  expect(screen.queryByRole("button", { name: "保存修订" })).toBeNull();
+  expect(beside).toHaveValue("甲乙甲乙");
 });
 
 it("saves corrections against the pending revision without replacing the source", async () => {

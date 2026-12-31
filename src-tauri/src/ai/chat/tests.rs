@@ -8,6 +8,12 @@ fn database() -> Connection {
         .unwrap();
     let transaction = connection.transaction().unwrap();
     migrate(&transaction).unwrap();
+    // Sessions read the names of the task and candidate they carry.
+    amazon_ops::migrate(&transaction).unwrap();
+    amazon_ops::migrate_board(&transaction).unwrap();
+    amazon_ops::migrate_shortlist(&transaction).unwrap();
+    amazon_ops::migrate_uids(&transaction).unwrap();
+    context::migrate(&transaction).unwrap();
     transaction.commit().unwrap();
     connection
 }
@@ -25,6 +31,7 @@ fn plan(provider: Provider, endpoint: &str) -> TestPlan {
         endpoint: endpoint.into(),
         model: "test-model".into(),
         key: "sk-chat-secret".into(),
+        ledger: Ledger::untracked(),
     }
 }
 
@@ -39,7 +46,7 @@ fn reply(text: &str, status: Status) -> Outcome {
             input_tokens: Some(12),
             output_tokens: None,
         }),
-        error: None,
+        ..Outcome::default()
     }
 }
 
@@ -197,8 +204,8 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
         &mut db,
         again.clone(),
         Outcome {
-            reply: None,
             error: Some("凭据无效".into()),
+            ..Outcome::default()
         },
     )
     .unwrap();
@@ -206,7 +213,8 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
     assert_eq!(failed.error.as_deref(), Some("凭据无效"));
     assert_eq!(messages(&db, session.id).unwrap().len(), 3);
 
-    let partial = save_outcome(&mut db, again, reply("second", Status::Interrupted))
+    let interrupted = reply("second", Status::Interrupted);
+    let partial = save_outcome(&mut db, again, interrupted)
         .unwrap()
         .message
         .unwrap();
@@ -219,7 +227,8 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
 
     // A reply to a deleted session is refused.
     delete_session(&mut db, session.id).unwrap();
-    assert!(save_outcome(&mut db, first, reply("late", Status::Complete)).is_err());
+    let late = reply("late", Status::Complete);
+    assert!(save_outcome(&mut db, first, late).is_err());
 }
 
 #[test]
@@ -280,6 +289,16 @@ data: {"type":"message_stop"}"#;
         (reply.input_tokens, reply.output_tokens),
         (Some(21), Some(7))
     );
+
+    // Cached input is billed too, but Anthropic reports it separately.
+    let (outcome, _) = feed_all(
+        &plan,
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":21,"cache_creation_input_tokens":4,"cache_read_input_tokens":5}}}
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}
+data: {"type":"message_stop"}"#,
+    );
+    assert_eq!(outcome.reply.unwrap().input_tokens, Some(30));
 
     let (outcome, _) = feed_all(
         &plan,
@@ -373,8 +392,11 @@ fn sends_only_session_turns_and_streams_the_reply() {
     let mut seen = Vec::new();
     let (outcome, ()) = tauri::async_runtime::block_on(run(
         &runtime,
-        std::future::ready(Ok((plan(Provider::Openai, &url), turns, ()))),
-        |text| seen.push(text.to_string()),
+        std::future::ready(Ok((plan(Provider::Openai, &url), turns, None, ()))),
+        |event| match event {
+            Event::Text { text } => seen.push(text),
+            Event::Tool { .. } => panic!("{event:?}"),
+        },
     ))
     .unwrap();
     assert_eq!(seen, ["Hi", "!"]);
@@ -397,8 +419,27 @@ fn sends_only_session_turns_and_streams_the_reply() {
             {"role":"user","content":"again"}
         ])
     );
+    assert_eq!(body["max_completion_tokens"], 8192);
     // Only the turns go out: no system prompt, tools or other data.
-    assert_eq!(body.as_object().unwrap().len(), 4);
+    assert_eq!(body.as_object().unwrap().len(), 5);
+}
+
+#[test]
+fn every_vendor_gets_an_explicit_output_limit() {
+    for (provider, field) in [
+        (Provider::Deepseek, "max_tokens"),
+        (Provider::Openai, "max_completion_tokens"),
+        (Provider::Anthropic, "max_tokens"),
+    ] {
+        let body = request_body(&plan(provider, "http://127.0.0.1:1"), &[]);
+        let limits: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name.starts_with("max_"))
+            .collect();
+        assert_eq!(limits, [(&field.to_string(), &serde_json::json!(8192))]);
+    }
 }
 
 #[test]
@@ -416,6 +457,7 @@ fn http_errors_are_classified_without_the_key() {
                 role: "user",
                 content: "hi".into(),
             }],
+            None,
             (),
         ))),
         |_| {},
@@ -442,6 +484,7 @@ fn stopping_while_preparing_sends_nothing_and_frees_the_slot() {
                     role: "user",
                     content: "hi".into(),
                 }],
+                None,
                 (),
             ))
         },
@@ -520,7 +563,8 @@ fn a_reply_is_not_saved_into_a_replaced_database() {
     let (_, mut target) = history(&db, session.id, false).unwrap();
     // Same id in another database: its creation time differs.
     target.created_at = "2020-01-01T00:00:00+00:00".into();
-    let error = save_outcome(&mut db, target, reply("late", Status::Complete)).unwrap_err();
+    let late = reply("late", Status::Complete);
+    let error = save_outcome(&mut db, target, late).unwrap_err();
     assert!(error.contains("已被替换"));
     assert_eq!(messages(&db, session.id).unwrap().len(), 1);
 }

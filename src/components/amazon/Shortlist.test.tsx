@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import * as api from "@/lib/amazon-ops";
@@ -14,6 +21,7 @@ import {
   UnsavedChangesProvider,
   useGuardedNavigation,
 } from "@/components/ui/unsaved-changes";
+import { chooseSelectOption } from "@/test/select";
 import { Shortlist } from "./Shortlist";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -182,6 +190,7 @@ function row(overrides: Partial<ShortlistRow> = {}): ShortlistRow {
       status: "exclude",
       reasons: ["垄断系数：品牌口径超过上限", "CPC：CPC × 倍数不低于售价"],
     },
+    firstBatch: null,
     ...overrides,
   };
 }
@@ -813,6 +822,106 @@ it("renders F2 fields, seasonal costs, expiry and scoped source details", async 
   expect(screen.getByRole("dialog")).toHaveTextContent("2026-05-02 过期");
 });
 
+const firstBatchLabel = "首批方案单件完整成本（含预计在库仓储费）";
+
+async function openCost(
+  firstBatch: ShortlistRow["firstBatch"],
+  status = task.status,
+) {
+  const user = userEvent.setup();
+  const data = costView();
+  data.rows[0].firstBatch = firstBatch;
+  vi.mocked(api.listBoard).mockResolvedValue([{ ...task, status }]);
+  vi.mocked(api.getShortlist).mockResolvedValue(data);
+  vi.mocked(api.getEvidence).mockReturnValue(new Promise(() => {}));
+  // 报价过期、算不出成本时也能看到这一行。
+  render(<Shortlist />);
+  await user.click(
+    await screen.findByRole("button", { name: /旺季 到岸成本/ }),
+  );
+  const box = within(screen.getByRole("group", { name: firstBatchLabel }));
+  return { user, box };
+}
+
+const firstBatch: NonNullable<ShortlistRow["firstBatch"]> = {
+  calculationId: "plan1",
+  calculatedAt: "2026-12-31T08:00:00.000Z",
+  units: 2620,
+  batches: 4,
+  peak: { amount: "23288.8", currency: "CNY" },
+  completePerUnit: {
+    amount: "7.453067796301681196159612187",
+    currency: "USD",
+  },
+  finalizable: true,
+  stale: false,
+};
+
+it("adds the saved plan's complete cost to the cost details and reads its source on request", async () => {
+  invoke
+    .mockRejectedValueOnce({
+      code: "OPS_CALCULATION_UNAVAILABLE",
+      message: "找不到该计算记录。",
+    })
+    .mockResolvedValueOnce({
+      id: "plan1",
+      kind: "replenish.firstBatch",
+      asOf: "2026-12-31",
+      paramRefs: [{ ...param, table: "replenish_rule", key: "safety_days" }],
+      calculatedBy: "human:local",
+      calculatedAt: "2026-12-31T08:00:00.000Z",
+    });
+  const { user, box } = await openCost(firstBatch);
+  expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+  expect(box.getByText(/2,620 件，分 4 批/)).toBeVisible();
+  expect(box.queryByText(/已过期|不可定款/)).toBeNull();
+  expect(invoke).not.toHaveBeenCalled();
+  await user.click(box.getByRole("button", { name: "查看方案出处" }));
+  expect(await box.findByRole("alert")).toHaveTextContent("找不到该计算记录");
+  await user.click(box.getByRole("button", { name: "重试" }));
+  expect(
+    await box.findByText(/平台计算（replenish\.firstBatch/),
+  ).toHaveTextContent("replenish_rule/safety_days 第 1 版");
+  expect(invoke).toHaveBeenLastCalledWith("get_ops_calculation_source", {
+    calculationId: "plan1",
+  });
+});
+
+it("says when the saved plan is out of date instead of presenting its cost as current", async () => {
+  const { box } = await openCost({ ...firstBatch, stale: true });
+  expect(box.getByText(/已过期/)).toHaveTextContent(
+    /「补货计划」查看原因并重新测算/,
+  );
+  expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+});
+
+it("says when the saved plan cannot be finalized so its cost is not read as approved", async () => {
+  const { box } = await openCost({ ...firstBatch, finalizable: false });
+  expect(box.getByText(/不可定款/)).toHaveTextContent(/原因见「补货计划」/);
+  expect(box.queryByText(/已过期/)).toBeNull();
+});
+
+it.each([
+  ["finalized", true, "任务已结束，这是最后保存的方案。"],
+  ["dropped", false, "任务已结束，这是最后保存的方案，不可定款。"],
+] as const)(
+  "presents the plan of a %s task as the last one without asking for another",
+  async (status, finalizable, text) => {
+    const { box } = await openCost({ ...firstBatch, finalizable }, status);
+    expect(box.getByText(text)).toBeVisible();
+    // 补货计划不列已结束任务的候选，不能指过去。
+    expect(box.queryByText(/补货计划|重新测算/)).toBeNull();
+    expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+  },
+);
+
+it("says no plan has been calculated yet and never shows zero for it", async () => {
+  const { box } = await openCost(null);
+  expect(box.getByText("尚未测算首批方案")).toBeVisible();
+  expect(box.queryByText(/USD|\d/)).toBeNull();
+  expect(box.queryByRole("button")).toBeNull();
+});
+
 it("recalculates with a positive daily target and prevents acting on stale results", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);
@@ -875,6 +984,64 @@ it.each([
       "reviewed-source",
       { ownerConfirmed: level === "P0", accessoryConfirmed: level === "P1" },
     );
+  },
+);
+
+it("leaves what is being typed beside the page alone when an override is slow to save", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view());
+  let saved!: () => void;
+  vi.mocked(api.overrideRule).mockReturnValue(
+    new Promise((resolve) => {
+      saved = () => resolve(undefined as never);
+    }),
+  );
+  const user = userEvent.setup();
+  render(
+    <>
+      <Shortlist />
+      <input aria-label="旁边的输入框" />
+    </>,
+  );
+  await user.click(await screen.findByRole("button", { name: "放行" }));
+  await user.type(screen.getByLabelText(/放行理由/), "已复核");
+  await user.click(screen.getByRole("button", { name: "确认放行" }));
+  await user.type(screen.getByLabelText("旁边的输入框"), "甲");
+  await act(async () => saved());
+  expect(screen.queryByRole("button", { name: "确认放行" })).toBeNull();
+  await user.keyboard("乙");
+  expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
+});
+
+it.each(["放行", "判定"])(
+  "opens the %s form without taking over what is being typed beside the page",
+  async (next) => {
+    vi.mocked(api.listBoard).mockResolvedValue([task]);
+    vi.mocked(api.getShortlist).mockResolvedValue(view());
+    let saved!: () => void;
+    const slow = new Promise<never>((resolve) => {
+      saved = () => resolve(undefined as never);
+    });
+    vi.mocked(api.overrideRule).mockReturnValue(slow);
+    vi.mocked(api.decideP2).mockReturnValue(slow);
+    const user = userEvent.setup();
+    renderGuardedPage();
+    render(<input aria-label="旁边的输入框" />);
+    const override = await screen.findByRole("button", { name: "放行" });
+    const decide = screen.getByRole("button", { name: /去判定.*液体/ });
+    await user.click(next === "放行" ? decide : override);
+    if (next === "放行") await user.click(screen.getByLabelText("有条件继续"));
+    await user.type(screen.getByLabelText(/(放行|判定)理由/), "已复核");
+    await user.click(next === "放行" ? override : decide);
+    await user.click(screen.getByRole("button", { name: "保存后离开" }));
+    const beside = screen.getByLabelText("旁边的输入框");
+    await user.type(beside, "甲");
+    await act(async () => saved());
+    expect(
+      await screen.findByLabelText(`${next}理由`, { exact: false }),
+    ).toHaveValue("");
+    await user.keyboard("乙");
+    expect(beside).toHaveValue("甲乙");
   },
 );
 
@@ -987,4 +1154,53 @@ it("recovers an evidence lookup in the dialog without refreshing the table", asy
   expect(await dialog.findByText(/sellersprite · asin_detail/)).toBeVisible();
   expect(api.getEvidence).toHaveBeenCalledTimes(2);
   expect(api.getShortlist).toHaveBeenCalledOnce();
+});
+
+it("tells the chat which task is in view, and hands over one candidate on request", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listBoard).mockResolvedValue([
+    task,
+    { ...task, id: "t2", title: "关键词：mat" },
+  ]);
+  vi.mocked(api.getShortlist).mockImplementation(async (taskId) =>
+    view({ taskId }),
+  );
+  const wholeTask = {
+    taskId: "t1",
+    taskTitle: "类目节点：Kitchen",
+    candidateId: null,
+    candidateAsin: null,
+    candidateTitle: null,
+  };
+  const onSelect = vi.fn();
+  const onAsk = vi.fn();
+  render(<Shortlist onSelect={onSelect} onAsk={onAsk} />);
+  const ask = await screen.findByRole("button", {
+    name: "在对话里问「硅胶烘焙垫」",
+  });
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(wholeTask);
+  await user.click(ask);
+  expect(onAsk).toHaveBeenCalledWith(
+    {
+      ...wholeTask,
+      candidateId: "c1",
+      candidateAsin: "B0TEST0001",
+      candidateTitle: "硅胶烘焙垫",
+    },
+    ask,
+  );
+
+  // 重新读取同一任务，不能把正在问的候选改回整个任务。
+  await user.click(screen.getByRole("button", { name: "刷新" }));
+  await waitFor(() => expect(api.getShortlist).toHaveBeenCalledTimes(2));
+  expect(onSelect).toHaveBeenCalledOnce();
+
+  await chooseSelectOption("选品任务", "关键词：mat（1 个候选）");
+  await waitFor(() =>
+    expect(onSelect).toHaveBeenLastCalledWith({
+      ...wholeTask,
+      taskId: "t2",
+      taskTitle: "关键词：mat",
+    }),
+  );
 });

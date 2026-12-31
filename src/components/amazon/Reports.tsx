@@ -21,6 +21,9 @@ import {
   type ReportOverview,
   type ReportView,
 } from "@/lib/amazon-reports";
+import type { ChatContext } from "@/lib/chat";
+import { fillingOutside } from "@/lib/focus";
+import type { FirstBatchTarget } from "@/lib/first-batch";
 import type { ShortlistPreset } from "./Shortlist";
 import { shortTime, type Focus } from "./shortlist/common";
 import { Provenance } from "./shortlist/Provenance";
@@ -81,11 +84,16 @@ const pickCandidate = (list: CandidateReports[], wanted: string | null) =>
 
 export function Reports({
   initialTaskId,
+  onSelect,
   onOpenShortlist,
+  onOpenFirstBatch,
 }: {
   /** 从任务看板打开时指定的任务。 */
   initialTaskId?: string;
+  /** 正在看的任务和产品，供对话栏提示附带。 */
+  onSelect?: (context: ChatContext) => void;
   onOpenShortlist: (preset: ShortlistPreset) => void;
+  onOpenFirstBatch: (target: FirstBatchTarget) => void;
 }) {
   const [tasks, setTasks] = useState<Tasks>({ kind: "loading" });
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -204,6 +212,14 @@ export function Reports({
     restoreFocus.current = false;
     if (document.activeElement === document.body) heading.current?.focus();
   }, [loaded]);
+  const staleNote = useRef<HTMLParagraphElement>(null);
+  // 写入后没有读到新内容时，说明在页面顶部，把焦点带过去，免得以为没有保存。
+  // 用户已经在别处输入时不移动，说明照常播报。
+  useEffect(() => {
+    if (!loadError || !restoreFocus.current || !staleNote.current) return;
+    restoreFocus.current = false;
+    if (!fillingOutside()) staleNote.current.focus();
+  }, [loadError]);
 
   // 旧内容只在与当前选择一致时显示，避免把上一个产品的数字当成这一个的。
   const overview =
@@ -216,6 +232,22 @@ export function Reports({
         item.candidateId === (selection?.candidateId ?? loaded?.candidateId),
     ) ?? null;
   const reportId = selection?.reportId ?? candidate?.versions[0]?.id ?? null;
+  const task =
+    tasks.kind === "ready"
+      ? tasks.tasks.find((item) => item.id === selection?.taskId)
+      : undefined;
+  const { id: taskId, title: taskTitle } = task ?? {};
+  const { candidateId = null, asin = null, title = null } = candidate ?? {};
+  useEffect(() => {
+    if (taskId && taskTitle)
+      onSelect?.({
+        taskId,
+        taskTitle,
+        candidateId,
+        candidateAsin: asin,
+        candidateTitle: title,
+      });
+  }, [taskId, taskTitle, candidateId, asin, title, onSelect]);
   const report =
     loaded?.report?.version.id === reportId ? loaded!.report : null;
   const readOnly = loading || !!loadError;
@@ -240,7 +272,9 @@ export function Reports({
     },
     close: () => {
       setForm("");
-      formOpener.current?.focus();
+      const opener = formOpener.current;
+      // 保存较慢时，用户可能已经在对话栏里输入，不抢焦点。
+      if (!fillingOutside(opener?.closest("section"))) opener?.focus();
     },
     saved: (nextReportId) => {
       editor.close();
@@ -318,7 +352,12 @@ export function Reports({
         </p>
       )}
       {loadError && report && (
-        <p role="alert" className="text-sm text-destructive">
+        <p
+          ref={staleNote}
+          tabIndex={-1}
+          role="alert"
+          className="rounded-sm text-sm text-destructive outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
           {unread
             ? "已保存，但刷新失败。点「刷新」重新读取，不用再次提交。"
             : `刷新失败：${loadError.replace(/。$/, "")}。`}
@@ -341,6 +380,7 @@ export function Reports({
           heading={heading}
           onSelectLatest={() => select({ ...selection, reportId: null }, true)}
           onOpenShortlist={onOpenShortlist}
+          onOpenFirstBatch={onOpenFirstBatch}
           onMessage={setMessage}
           onFocus={openFocus}
         />
@@ -590,6 +630,7 @@ function Report({
   heading,
   onSelectLatest,
   onOpenShortlist,
+  onOpenFirstBatch,
   onMessage,
   onFocus,
 }: {
@@ -602,6 +643,7 @@ function Report({
   heading: React.RefObject<HTMLHeadingElement | null>;
   onSelectLatest: () => void;
   onOpenShortlist: (preset: ShortlistPreset) => void;
+  onOpenFirstBatch: (target: FirstBatchTarget) => void;
   onMessage: (text: string) => void;
   onFocus: (focus: Focus) => void;
 }) {
@@ -745,6 +787,16 @@ function Report({
         report={report}
         title={title}
         editor={editor}
+        onOpenPlan={() =>
+          onOpenFirstBatch({
+            candidateId: report.candidateId,
+            taskId: task.id,
+            asin: content.candidate.asin,
+            title: content.candidate.title,
+            taskTitle: task.title,
+            stage: task.stage,
+          })
+        }
         onFocus={onFocus}
       />
     </>

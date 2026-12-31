@@ -13,14 +13,16 @@ import { errorText, type LineView } from "@/lib/amazon-ops";
 import type {
   Band,
   Figure,
-  FirstBatch,
   Gate,
   GateStatus,
   GateView,
   ReportContent,
+  ReportFirstBatch,
   ReportVersion,
   Verdict,
 } from "@/lib/amazon-reports";
+import { fillingOutside } from "@/lib/focus";
+import { decimal, units } from "../replenishment/format";
 import {
   count,
   displayMoney,
@@ -163,20 +165,30 @@ export function FigureValue({
   );
 }
 
-/** 首批备货方案里的一个金额，点开看方案的计算记录。 */
-export function PlanMoney({
+type PlanField = "units" | "batches" | "peak" | "cap" | "completePerUnit";
+
+/** 首批备货方案里的一个数字，取位与补货计划页一致。 */
+export function planText(plan: ReportFirstBatch, field: PlanField) {
+  if (field === "units") return units(plan.units);
+  if (field === "batches") return `${plan.batches} 批`;
+  const { value, unit } = plan[field];
+  return `${decimal(value)} ${unit}`;
+}
+
+/** 点开看方案的计算记录，金额在那里给出完整数值。 */
+export function PlanFigure({
   plan,
   field,
   label,
   onFocus,
 }: {
-  plan: FirstBatch;
-  field: "peak" | "cap" | "completePerUnit";
+  plan: ReportFirstBatch;
+  field: PlanField;
   label: string;
   onFocus: OpenFocus;
 }) {
-  const { amount, currency } = plan[field];
-  const text = displayMoney(plan[field]);
+  const figure = plan[field];
+  const text = planText(plan, field);
   return (
     <span className="tabular-nums">
       <NumberButton
@@ -186,7 +198,10 @@ export function PlanMoney({
             kind: "calculation",
             label: `首批备货方案 · ${label}`,
             calculationId: plan.calculationId,
-            value: `${amount} ${currency}`,
+            value:
+              typeof figure === "number"
+                ? text
+                : `${figure.value} ${figure.unit}`,
             lines: plan.lines,
           })
         }
@@ -278,6 +293,8 @@ interface Problem {
   message: string;
   /** 出错输入框的 id，用 FieldProblem 把原因写在它下面；没有指明时写在表单底部。 */
   field?: string;
+  /** 等平台回答之后才知道，用户可能已经在对话栏里输入，那时不移动焦点。 */
+  late?: boolean;
 }
 
 /** 报告页各表单共用的提交：校验、写入、收起并重读。 */
@@ -298,6 +315,8 @@ export function useReportForm<T>({
   const errorId = useId();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
+  // 选“保存后离开”时，要等上一张表单存完才打开这一张，用户可能已经在别处输入。
+  const [autoFocus] = useState(() => !fillingOutside());
   /** 有问题时显示并返回 false。 */
   const valid = () => {
     const found = check();
@@ -305,14 +324,18 @@ export function useReportForm<T>({
     setProblem(next.message ? next : null);
     return !next.message;
   };
-  const save = async () => {
+  /**
+   * leaving 表示选了“保存后离开”。没有存下时总要移到问题上：WebKit 会先把焦点还给
+   * 上一个输入框，不代表用户在那里输入。
+   */
+  const save = async (leaving = false) => {
     if (busy || !valid()) return false;
     setBusy(true);
     let result: T;
     try {
       result = await submit();
     } catch (failure) {
-      setProblem({ message: errorText(failure) });
+      setProblem({ message: errorText(failure), late: !leaving });
       setBusy(false);
       return false;
     }
@@ -328,6 +351,8 @@ export function useReportForm<T>({
     busy,
     dirty,
     problem,
+    /** 打开时能不能把焦点移进表单。 */
+    autoFocus,
     errorId,
     invalid,
     valid,
@@ -365,26 +390,28 @@ export function ReportForm({
   submitLabel: string;
   /** 需要二次确认的表单改为先打开确认框，关闭后焦点回到 submitRef。 */
   submitRef?: RefObject<HTMLButtonElement | null>;
-  onSubmit?: () => Promise<boolean>;
+  onSubmit?: (leaving?: boolean) => Promise<boolean>;
   children: ReactNode;
 }) {
   const id = useId();
+  const area = useRef<HTMLFormElement>(null);
   const alert = useRef<HTMLParagraphElement>(null);
   const { problem } = form;
   // 保存时输入框会禁用而失去焦点，出错后要把人带回问题所在。
   useEffect(() => {
-    if (!problem) return;
+    if (!problem || (problem.late && fillingOutside(area.current))) return;
     const field = problem.field && document.getElementById(problem.field);
     (field || alert.current)?.focus();
   }, [problem]);
   useUnsavedChanges({
     dirty: form.dirty,
     busy: form.busy,
-    save: onSubmit,
+    save: () => onSubmit(true),
     discard: form.discard,
   });
   return (
     <form
+      ref={area}
       aria-labelledby={id}
       noValidate
       className="space-y-3 rounded-md border bg-muted/30 p-4"

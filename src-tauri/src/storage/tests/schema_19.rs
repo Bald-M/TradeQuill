@@ -33,7 +33,7 @@ fn business_tables_have_autoincrement_ids_and_only_indexed_logical_links() {
         assert!(!row.get::<_, bool>(3).unwrap(), "{table} has a foreign key");
         checked += 1;
     }
-    assert_eq!(checked, 32);
+    assert_eq!(checked, 33);
     for (table, column, _, _) in relations::for_version(SCHEMA_VERSION) {
         if !table.starts_with("ops_") {
             let indexed = db

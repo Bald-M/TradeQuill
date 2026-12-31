@@ -1,21 +1,30 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   actorLabel,
   errorText,
   getCalculationSource,
   getEvidence,
+  listParams,
   type Evidence,
   type CalculationSource,
   type LineView,
   type Metric,
   type P2Decision,
+  type ParamVersion,
   type RuleCell,
+  type ShortlistRow,
 } from "@/lib/amazon-ops";
 import {
   statusLabels,
   p2Labels,
+  count,
   riskStatus,
   shortTime,
   type Focus,
@@ -26,13 +35,18 @@ type Source =
   | { kind: "loading" }
   | { kind: "failed"; message: string }
   | { kind: "evidence"; evidence: Evidence }
-  | { kind: "calculation"; calculation: CalculationSource };
+  | { kind: "calculation"; calculation: CalculationSource }
+  | { kind: "parameter"; parameter: ParamVersion | undefined };
+type ParameterFocus = Extract<Focus, { kind: "parameter" }>["parameter"];
 
 export function Provenance({
   focus,
+  closed = false,
   onClose,
 }: {
   focus: Focus;
+  /** 任务已定款或已砍，不能再测算首批方案。只有成本的出处用得到。 */
+  closed?: boolean;
   onClose: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -71,6 +85,14 @@ export function Provenance({
           </div>
           {focus.kind === "evidence" && (
             <SourceDetail evidenceId={focus.evidenceId} />
+          )}
+          {focus.kind === "parameter" && (
+            <SourceDetail parameter={focus.parameter} />
+          )}
+          {focus.kind === "tool" && (
+            <p>
+              {`平台工具当场计算：${focus.tool}，${shortTime(focus.at)}。没有单独存档，再次提问会重新计算。`}
+            </p>
           )}
           {focus.kind === "metric" && <MetricSource metric={focus.metric} />}
           {focus.kind === "check" && (
@@ -123,7 +145,7 @@ export function Provenance({
               {focus.calculationId && (
                 <SourceDetail calculationId={focus.calculationId} />
               )}
-              <Breakdown lines={focus.lines} />
+              <Breakdown lines={focus.lines ?? []} />
             </>
           )}
           {focus.kind === "gate" && (
@@ -177,6 +199,7 @@ export function Provenance({
                   ))}
                 </div>
               )}
+              <FirstBatchCost plan={focus.row.firstBatch} closed={closed} />
               <InputSources
                 inputs={[
                   "weight",
@@ -195,6 +218,64 @@ export function Provenance({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+/** 按推荐的分批方案算出，和上面这次试算的渠道、发货日无关，所以单列并附自己的出处。 */
+function FirstBatchCost({
+  plan,
+  closed,
+}: {
+  plan: ShortlistRow["firstBatch"];
+  closed: boolean;
+}) {
+  const id = useId();
+  return (
+    <div
+      role="group"
+      aria-labelledby={id}
+      className="space-y-1 rounded-lg border p-3"
+    >
+      <p id={id} className="font-medium">
+        首批方案单件完整成本（含预计在库仓储费）
+      </p>
+      {plan ? (
+        <>
+          <p className="tabular-nums">
+            {plan.completePerUnit.amount} {plan.completePerUnit.currency}
+          </p>
+          <p className="text-muted-foreground">
+            {count(String(plan.units))} 件，分 {plan.batches} 批 ·{" "}
+            {shortTime(plan.calculatedAt)} 保存
+          </p>
+          {closed ? (
+            // 补货计划不列已结束任务的候选，不指过去。
+            <p>
+              任务已结束，这是最后保存的方案
+              {plan.finalizable ? "" : "，不可定款"}。
+            </p>
+          ) : plan.stale ? (
+            <p className="rounded bg-warning p-2 text-warning-foreground">
+              方案已过期，请到「补货计划」查看原因并重新测算。
+            </p>
+          ) : (
+            !plan.finalizable && <p>这个方案不可定款，原因见「补货计划」。</p>
+          )}
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button variant="outline" size="sm">
+                查看方案出处
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-2">
+              <SourceDetail calculationId={plan.calculationId} />
+            </CollapsibleContent>
+          </Collapsible>
+        </>
+      ) : (
+        <p className="text-muted-foreground">尚未测算首批方案</p>
+      )}
+    </div>
   );
 }
 
@@ -261,19 +342,23 @@ function MetricSource({ metric }: { metric: Metric }) {
   );
 }
 
-function SourceDetail({
+export function SourceDetail({
   evidenceId = null,
   calculationId = null,
+  parameter = null,
 }: {
   evidenceId?: string | null;
   calculationId?: string | null;
+  parameter?: ParameterFocus | null;
 }) {
   const [source, setSource] = useState<Source | null>(null);
   const [attempt, retry] = useState(0);
+  const parameterId = parameter?.id;
+  const parameterVersion = parameter?.version;
 
   useEffect(() => {
     let active = true;
-    if (!evidenceId && !calculationId) {
+    if (!evidenceId && !calculationId && !parameterId) {
       setSource(null);
       return;
     }
@@ -282,9 +367,19 @@ function SourceDetail({
       ? getEvidence(evidenceId).then(
           (evidence) => ({ kind: "evidence", evidence }) as Source,
         )
-      : getCalculationSource(calculationId!).then(
-          (calculation) => ({ kind: "calculation", calculation }) as Source,
-        );
+      : calculationId
+        ? getCalculationSource(calculationId).then(
+            (calculation) => ({ kind: "calculation", calculation }) as Source,
+          )
+        : listParams().then(
+            (all) =>
+              ({
+                kind: "parameter",
+                parameter: all.find(
+                  (p) => p.id === parameterId && p.version === parameterVersion,
+                ),
+              }) as Source,
+          );
     fetch
       .then((next) => active && setSource(next))
       .catch(
@@ -294,7 +389,7 @@ function SourceDetail({
     return () => {
       active = false;
     };
-  }, [evidenceId, calculationId, attempt]);
+  }, [evidenceId, calculationId, parameterId, parameterVersion, attempt]);
 
   if (source?.kind === "loading")
     return (
@@ -336,12 +431,45 @@ function SourceDetail({
         {source.calculation.paramRefs.map(paramText).join("；") || "未引用参数"}
       </p>
     );
+  if (source?.kind === "parameter" && parameter) {
+    const record = source.parameter;
+    const name = `${parameter.table}/${parameter.key}`;
+    if (!record)
+      return (
+        <p className="text-muted-foreground">
+          找不到这个参数版本（{name} 第 {parameter.version} 版）。
+        </p>
+      );
+    return (
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+        <dt className="text-muted-foreground">参数</dt>
+        <dd>{name}</dd>
+        <dt className="text-muted-foreground">版本</dt>
+        <dd>
+          第 {record.version} 版{record.status === "voided" && "（已作废）"}
+        </dd>
+        <dt className="text-muted-foreground">生效期</dt>
+        <dd>
+          {record.effectiveFrom} 起
+          {record.effectiveTo && `，至 ${record.effectiveTo} 前`}
+        </dd>
+        <dt className="text-muted-foreground">录入</dt>
+        <dd>{actorLabel(record.enteredBy)}</dd>
+        <dt className="text-muted-foreground">确认</dt>
+        <dd>
+          {record.confirmedBy && record.confirmedAt
+            ? `${actorLabel(record.confirmedBy)} · ${shortTime(record.confirmedAt)}`
+            : "未确认"}
+        </dd>
+      </dl>
+    );
+  }
   return !evidenceId && !calculationId ? (
     <p className="text-muted-foreground">没有关联的证据或计算记录。</p>
   ) : null;
 }
 
-function paramText(param: LineView["params"][number]) {
+export function paramText(param: LineView["params"][number]) {
   return `${param.table}/${param.key} 第 ${param.version} 版（${param.effectiveFrom} 起${param.effectiveTo ? `，至 ${param.effectiveTo} 前` : ""}）`;
 }
 
@@ -362,7 +490,7 @@ function RuleDetail({ cell }: { cell: RuleCell }) {
   );
 }
 
-function Breakdown({ lines }: { lines: LineView[] }) {
+export function Breakdown({ lines }: { lines: LineView[] }) {
   const versions = [
     ...new Map(
       lines

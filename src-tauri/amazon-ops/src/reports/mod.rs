@@ -18,10 +18,7 @@ pub use verdict::{
     Verdict, VettingInput,
 };
 #[cfg(test)]
-pub(crate) use {
-    handoff::FirstBatch,
-    verdict::{conclude_in, finalize_in, record_finalization},
-};
+pub(crate) use verdict::{conclude_in, finalize_in, record_finalization};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -321,7 +318,8 @@ fn risks(conn: &Connection, task_id: &str, today: NaiveDate) -> Result<RiskRevie
     Ok(reviews.remove(task_id).unwrap_or_default())
 }
 
-/// 任务进入评审时，为每个未被排除的候选生成一版。发货日取成本段落引用的试算。
+/// 任务进入评审时，为每个未被排除的候选生成一版。发货日取成本段落引用的最近一份成本试算，
+/// 同时引用的首批方案按下单日计算，不能当发货日。
 pub(crate) fn generate_for_review(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -335,13 +333,20 @@ pub(crate) fn generate_for_review(
         }
         let drafts = tools::report::drafts(tx, task_id, &candidate.id, round)
             .map_err(|error| error.message.to_string())?;
-        let cited = drafts
+        let mut trial = None;
+        for id in drafts
             .get("cost")
-            .and_then(|draft| draft.basis.calculations.iter().max())
-            .ok_or_else(|| not_generated("成本段落没有引用试算。"))?;
+            .into_iter()
+            .flat_map(|d| &d.basis.calculations)
+        {
+            let cited = param_store::get_calculation(tx, id)?;
+            if cited.kind == "cost.estimate" {
+                trial = trial.max(Some((cited.id, cited.as_of)));
+            }
+        }
+        let (_, ship_on) = trial.ok_or_else(|| not_generated("成本段落没有引用试算。"))?;
         let options = ReportOptions {
-            ship_on: param_store::get_calculation(tx, cited)?
-                .as_of
+            ship_on: ship_on
                 .parse()
                 .map_err(|_| not_generated("成本试算的发货日无效。"))?,
             channel: None,
@@ -452,7 +457,7 @@ fn task_lock(task: &Task) -> Option<&'static str> {
     }
 }
 
-fn finalized(conn: &Connection, candidate_id: &str) -> Result<bool> {
+pub(crate) fn finalized(conn: &Connection, candidate_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM ops_finalizations WHERE candidate_id = ?1 AND deleted = 0)",
         [candidate_id],
@@ -1230,8 +1235,16 @@ pub fn get(
     let target = Target::read(&tx, report_id)?;
     let score = scored(&tx, &target.task.id, report_id)?;
     let state = verdict::State::read(&tx, &target, score.as_ref(), today)?;
-    let plan = handoff::first_batch(&tx, &target.report.candidate_id)?;
-    let blockers = state.blockers(plan.as_ref());
+    let candidate_id = &target.report.candidate_id;
+    let finalization = verdict::finalization(&tx, candidate_id)?;
+    // 定款后显示当时交接的方案，之后参数和证据再变也不影响它。
+    let (plan, plan_blocker) = match &finalization {
+        Some(done) => (Some(done["plan"].clone()), None),
+        None => handoff::first_batch(&tx, &target.task.id, candidate_id, today)?,
+    };
+    let missing = plan_blocker.as_ref().filter(|_| plan.is_none());
+    let plan_reason = missing.map(|blocker| blocker.message.clone());
+    let blockers = state.blockers(plan_blocker);
     let (dimensions, dimensions_reason) = match dimensions(&target.snapshot(&tx)?) {
         Ok(dimensions) => (dimensions, None),
         Err(reason) => (Vec::new(), Some(reason)),
@@ -1272,10 +1285,10 @@ pub fn get(
         handoff: json!({
             "competitorMin": template.competitor_min,
             "competitorMax": template.competitor_max,
-            "plan": plan.as_ref().map(handoff::FirstBatch::view),
-            "planReason": plan.is_none().then_some(handoff::MISSING),
+            "plan": plan,
+            "planReason": plan_reason,
         }),
-        finalization: verdict::finalization(&tx, &target.report.candidate_id)?,
+        finalization,
         blockers,
         gates: state.gates,
         decision: state.decision,

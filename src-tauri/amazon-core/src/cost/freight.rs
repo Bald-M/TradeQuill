@@ -15,7 +15,7 @@ struct Limits {
     max_side_in: Rate,
 }
 
-pub(super) fn check_cartons(
+pub(crate) fn check_cartons(
     cartons: &[Carton],
     params: &ParamSnapshot,
     detail: &mut Detail,
@@ -119,12 +119,60 @@ pub(super) fn validate_quote(value: &serde_json::Value) -> std::result::Result<(
     Ok(())
 }
 
+fn quote(channel: &str, season: Season, params: &ParamSnapshot) -> Result<(Quote, ParamRef)> {
+    table(
+        params,
+        "freight_quote",
+        &format!("{channel}/{}", season.key()),
+    )
+}
+
+/// 报价的时效。时效有误的报价不能拿来排期。
+pub(crate) fn transit_days(
+    channel: &str,
+    season: Season,
+    params: &ParamSnapshot,
+) -> Result<(u32, ParamRef)> {
+    let (q, source) = quote(channel, season, params)?;
+    if !(1..=3650).contains(&q.transit_days) {
+        return Err(bad(&source, "时效须为 1–3650 整天"));
+    }
+    Ok((q.transit_days, source))
+}
+
+/// 一批货在某张报价下的计费量和起运量，供检查使用。
+pub(crate) struct Terms {
+    /// 与起运量比较之前的计费量。
+    pub measured: Decimal,
+    pub minimum: Decimal,
+    pub unit: &'static str,
+    pub source: ParamRef,
+}
+
+pub(crate) fn terms(
+    cartons: &[Carton],
+    channel: &str,
+    season: Season,
+    quotes: &ParamSnapshot,
+    params: &ParamSnapshot,
+) -> Result<Terms> {
+    let (q, source) = quote(channel, season, quotes)?;
+    let (measured, _, unit) = measure(cartons, &q, &source, &mut Detail::quiet(params)?)?;
+    Ok(Terms {
+        measured,
+        minimum: q.minimum.0,
+        unit,
+        source,
+    })
+}
+
+/// 返回与起运量比较前后的计费量和单位。
 fn measure(
     cartons: &[Carton],
     quote: &Quote,
     source: &ParamRef,
     detail: &mut Detail,
-) -> Result<Figure> {
+) -> Result<(Decimal, Figure, &'static str)> {
     // 同一张报价共用除数。先累计分子再换算，避免循环小数把整批计费量压到降价档以下。
     let (divisor, unit) = match quote.billing {
         Billing::ActualKg => (Decimal::ONE, "kg"),
@@ -171,7 +219,7 @@ fn measure(
         &billed,
         unit,
     );
-    Ok(billed)
+    Ok((sum, billed, unit))
 }
 
 pub(super) struct Shipment {
@@ -180,22 +228,23 @@ pub(super) struct Shipment {
     pub duty: Figure,
 }
 
+/// 报价取自 `quotes`，税率等其余参数取自 `params`。
 pub(super) fn ship(
     input: &CostInput,
     units: u32,
     channel: &str,
     season: Season,
+    quotes: &ParamSnapshot,
     params: &ParamSnapshot,
     detail: &mut Detail,
 ) -> Result<Shipment> {
-    let key = format!("{channel}/{}", season.key());
-    let (q, source): (Quote, _) = table(params, "freight_quote", &key)?;
+    let (q, source) = quote(channel, season, quotes)?;
     let currency = match q.currency.as_str() {
         "CNY" => Currency::Cny,
         "USD" => Currency::Usd,
         _ => return Err(bad(&source, "头程报价币种须为 CNY 或 USD")),
     };
-    let billed = measure(&input.cartons, &q, &source, detail)?;
+    let (_, billed, _) = measure(&input.cartons, &q, &source, detail)?;
     if !ascending(&q.bands, |b| b.from) {
         return Err(bad(&source, "头程档位起点须严格递增"));
     }
