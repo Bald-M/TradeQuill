@@ -860,7 +860,11 @@ function Workspace() {
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <TaskBoard key={attempt} onAsk={askInChat} />
+            <TaskBoard
+              key={attempt}
+              onAsk={askInChat}
+              onOpenSettings={setPage}
+            />
           )}
 
           {page === "ops-shortlist" && storage.kind === "ready" && (
@@ -871,7 +875,7 @@ function Workspace() {
             />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
-            <RateLibrary key={attempt} />
+            <RateLibrary key={attempt} onOpenSettings={setPage} />
           )}
 
           {page === "ops-agents" && <AgentAccessCard />}

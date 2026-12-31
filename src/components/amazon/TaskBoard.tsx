@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type RefObject,
 } from "react";
 import { Plus, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -16,6 +17,7 @@ import {
   useGuardedNavigation,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
+import { jobResult } from "@/lib/agent-jobs";
 import {
   STAGES,
   actOnTask,
@@ -34,10 +36,31 @@ import {
   type TaskAction,
 } from "@/lib/amazon-ops";
 import { taskContext, type ChatContext } from "@/lib/chat";
+import type { SettingsPage } from "./AgentJobDialog";
+import { AgentReadError } from "./AgentProgress";
+import { HandOverDialog, TaskRun, claimable } from "./TaskAgent";
 import { TaskConversations } from "./TaskConversations";
+import { useAgentJobs } from "./useAgentJobs";
 
 /** 在对话栏里提供这个任务；`opener` 是关闭对话栏后取回焦点的按钮。 */
 type OnAsk = (context: ChatContext, opener: HTMLElement) => void;
+
+/** 看板交给卡片的内置 Agent 状态和操作。 */
+interface BoardAgent {
+  jobs: ReturnType<typeof useAgentJobs>;
+  handOver: (card: BoardCard) => void;
+  /** 按钮消失或卡片重建后，要取回焦点的任务。 */
+  focus: RefObject<string>;
+  /** 卡片里有没写完的表单或打开的对话框时调用，返回值在关闭时调用。 */
+  hold: () => () => void;
+}
+
+/** 键盘焦点在哪个任务的卡片里。 */
+function focusedTask() {
+  const item =
+    document.activeElement?.closest<HTMLElement>("li[data-task]") ?? null;
+  return item?.dataset.task ?? "";
+}
 
 const BEFORE_DECISION: readonly Stage[] = [
   "pending",
@@ -99,7 +122,13 @@ function distinct(values: (string | null)[]) {
   );
 }
 
-export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
+export function TaskBoard({
+  onAsk,
+  onOpenSettings,
+}: {
+  onAsk?: OnAsk;
+  onOpenSettings: (page: SettingsPage) => void;
+}) {
   const [cards, setCards] = useState<BoardCard[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -110,29 +139,76 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
   const guard = useGuardedNavigation();
   const createButton = useRef<HTMLButtonElement>(null);
   const focusCreate = useRef(false);
+  const request = useRef(0);
+  const focusTask = useRef("");
+  const holds = useRef(0);
+  const waiting = useRef(false);
+  const [handing, setHanding] = useState<BoardCard | null>(null);
+  const [notes, setNotes] = useState({ taskId: "", text: "" });
+  const [announcement, setAnnouncement] = useState("");
 
   useEffect(() => {
     if (!creating && focusCreate.current) {
       focusCreate.current = false;
       createButton.current?.focus();
     }
+    // 卡片的 effect 先执行。这时还没被取走的，说明卡片不在页面上，不留到以后再抢焦点。
+    focusTask.current = "";
   });
 
-  const load = useCallback(async () => {
+  // 内置 Agent 推进任务时自动重读。重读会重建换列的卡片，所以等卡片里的表单和对话框关闭再读，
+  // 并记下焦点原来在哪个任务里。
+  const load = useCallback(async (automatic = false) => {
+    waiting.current = automatic && holds.current > 0;
+    if (waiting.current) return;
+    const current = ++request.current;
     setLoading(true);
     setLoadError("");
     try {
-      setCards(await listBoard());
+      const next = await listBoard();
+      if (current !== request.current) return;
+      if (automatic && holds.current > 0) {
+        waiting.current = true;
+        return;
+      }
+      if (automatic) focusTask.current ||= focusedTask();
+      setCards(next);
     } catch (error) {
-      setLoadError(errorText(error));
+      if (current === request.current) setLoadError(errorText(error));
     } finally {
-      setLoading(false);
+      if (current === request.current) setLoading(false);
     }
   }, []);
+  const hold = useCallback(() => {
+    holds.current++;
+    return () => {
+      holds.current--;
+      if (holds.current === 0 && waiting.current) void load(true);
+    };
+  }, [load]);
 
   useEffect(() => {
     void load();
+    return () => {
+      request.current++;
+      waiting.current = false;
+    };
   }, [load]);
+
+  const jobs = useAgentJobs(
+    cards?.length ? cards.map((card) => card.id) : null,
+    (job) => {
+      const card = cards?.find((card) => card.id === job.taskId);
+      if (!card) return;
+      setAnnouncement(
+        job.stage
+          ? `「${card.title}」进入${stageLabels[job.stage]}。`
+          : `「${card.title}」：${jobResult(job)}。`,
+      );
+      focusTask.current ||= focusedTask();
+      void load(true);
+    },
+  );
 
   const options = useMemo(() => {
     const list = cards ?? [];
@@ -168,9 +244,21 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
 
   const visible = (cards ?? []).filter((card) => matches(card, filters));
   const filtered = Object.values(filters).some((value) => value !== ALL);
+  const running = jobs.running;
+  const runningCard = cards?.find((card) => card.id === running?.taskId);
+  const runningShown = !!runningCard && visible.includes(runningCard);
+
+  function handOver(card: BoardCard) {
+    // 换了任务就不带上一个任务的资料。
+    if (notes.taskId !== card.id) setNotes({ taskId: card.id, text: "" });
+    setHanding(card);
+  }
 
   return (
     <div className="space-y-5">
+      <p aria-live="polite" className="sr-only">
+        {announcement}
+      </p>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
           选品任务按状态分列。人可以新建、指派、暂停、取消和重跑；状态由 Agent
@@ -248,6 +336,7 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
               刷新失败：{loadError.replace(/。$/, "")}。下面是上次读取的内容。
             </p>
           )}
+          {!runningShown && <AgentReadError jobs={jobs} />}
           <div
             role="group"
             aria-label="筛选任务"
@@ -274,6 +363,26 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
               />
             ))}
           </div>
+          {runningCard && !runningShown && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
+              <p className="min-w-0 flex-1 wrap-anywhere">
+                内置 Agent 正在处理「{runningCard.title}
+                」，不在当前筛选结果里。
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  guard(() => {
+                    focusTask.current = runningCard.id;
+                    setFilters(noFilters);
+                  })
+                }
+              >
+                显示全部任务
+              </Button>
+            </div>
+          )}
           {visible.length === 0 ? (
             <div className="space-y-3 rounded-md border border-dashed p-6 text-sm text-muted-foreground">
               <p>没有符合筛选条件的任务。</p>
@@ -290,9 +399,41 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
               filtered={filtered}
               onChanged={load}
               onAsk={onAsk}
+              agent={{ jobs, handOver, focus: focusTask, hold }}
             />
           )}
         </>
+      )}
+      {handing && (
+        <HandOverDialog
+          card={handing}
+          notes={notes.text}
+          onNotes={(text) => setNotes({ taskId: handing.id, text })}
+          blocked={
+            !running
+              ? ""
+              : running.kind === "quote"
+                ? "内置 Agent 正在识别报价。"
+                : `内置 Agent 正在处理「${runningCard?.title ?? "另一个任务"}」。`
+          }
+          onStarted={(job) => {
+            jobs.started(job);
+            setNotes({ taskId: "", text: "" });
+            setAnnouncement(`内置 Agent 已开始处理「${handing.title}」。`);
+            focusTask.current = handing.id;
+            setHanding(null);
+            void load(true);
+          }}
+          onFailed={() => {
+            void jobs.refresh();
+            void load(true);
+          }}
+          onOpenSettings={onOpenSettings}
+          onClose={() => {
+            focusTask.current = handing.id;
+            setHanding(null);
+          }}
+        />
       )}
     </div>
   );
@@ -330,11 +471,13 @@ function Columns({
   filtered,
   onChanged,
   onAsk,
+  agent,
 }: {
   cards: BoardCard[];
   filtered: boolean;
   onChanged: () => Promise<void>;
   onAsk?: OnAsk;
+  agent: BoardAgent;
 }) {
   const columns = COLUMNS.map((column) => ({
     ...column,
@@ -370,13 +513,14 @@ function Columns({
               ) : (
                 <ul className="space-y-2">
                   {column.cards.map((card) => (
-                    <li key={card.id}>
+                    <li key={card.id} data-task={card.id}>
                       {/* Keyed by version so a refresh clears a stale card error. */}
                       <TaskCard
                         key={card.version}
                         card={card}
                         onChanged={onChanged}
                         onAsk={onAsk}
+                        agent={agent}
                       />
                     </li>
                   ))}
@@ -396,10 +540,12 @@ function TaskCard({
   card,
   onChanged,
   onAsk,
+  agent: { jobs, handOver, focus, hold },
 }: {
   card: BoardCard;
   onChanged: () => Promise<void>;
   onAsk?: OnAsk;
+  agent: BoardAgent;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -419,6 +565,25 @@ function TaskCard({
     if (confirming || assigning || !returnTo.current) return;
     triggers[returnTo.current].current?.focus();
     returnTo.current = null;
+  });
+
+  const occupied = busy || confirming !== null || assigning || showingChats;
+  useEffect(() => (occupied ? hold() : undefined), [occupied, hold]);
+
+  const stopButton = useRef<HTMLButtonElement>(null);
+  const handOverButton = useRef<HTMLButtonElement>(null);
+  const result = useRef<HTMLParagraphElement>(null);
+  // 有焦点的按钮随运行开始、结束或卡片重建而消失时，把焦点留在这个任务里。
+  useEffect(() => {
+    if (focus.current !== card.id) return;
+    focus.current = "";
+    if (document.activeElement !== document.body) return;
+    const target =
+      stopButton.current ??
+      handOverButton.current ??
+      result.current ??
+      triggers.assign.current;
+    target?.focus();
   });
 
   function close() {
@@ -496,6 +661,13 @@ function TaskCard({
           </dd>
         </dl>
 
+        <TaskRun
+          card={card}
+          jobs={jobs}
+          stopRef={stopButton}
+          resultRef={result}
+        />
+
         {error && (
           <p role="alert" className="text-xs leading-5 text-destructive">
             {error}
@@ -544,6 +716,19 @@ function TaskCard({
             aria-label={`操作：${label}`}
             role="group"
           >
+            {claimable(card) && jobs.running?.taskId !== card.id && (
+              <div className="basis-full">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  ref={handOverButton}
+                  disabled={busy}
+                  onClick={() => handOver(card)}
+                >
+                  交给内置 Agent
+                </Button>
+              </div>
+            )}
             <Button
               size="sm"
               variant="outline"
