@@ -98,6 +98,20 @@ fn a_task_whose_products_are_all_excluded_waits_until_the_owner_drops_them() {
 }
 
 #[test]
+fn a_verdict_counts_only_while_its_version_is_the_latest() {
+    let mut case = reviewing();
+    conclude(&mut case, 0, Verdict::Drop).unwrap();
+    // 换发货日另存一版后，旧版上的「砍」不再计入，要在新版上重新确认。
+    let candidate = case.candidates[0].clone();
+    let next = reports::generate(&mut case.db, &human(), &candidate, &options("2026-05-02"));
+    assert!(next.unwrap().created);
+    conclude(&mut case, 1, Verdict::Drop).unwrap();
+    assert_eq!(now_at(&case), Stage::Reviewing);
+    conclude(&mut case, 0, Verdict::Drop).unwrap();
+    assert_eq!(now_at(&case), Stage::Dropped);
+}
+
+#[test]
 fn products_ruled_out_by_people_do_not_end_the_task_without_a_verdict() {
     let mut case = reviewing();
     exclude(&mut case, 0);
