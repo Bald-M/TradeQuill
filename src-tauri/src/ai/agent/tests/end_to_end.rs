@@ -572,6 +572,38 @@ fn a_second_round_over_the_cap_is_not_sent_and_the_first_is_kept() {
 }
 
 #[test]
+fn a_refusal_suggests_removing_the_material_only_where_it_helps() {
+    // 附带资料时只算输出就要预留 0.24 美元，普通对话是 0.12288 美元。
+    for (cap, fits, advice) in [
+        (
+            "0.2",
+            true,
+            "附带资料的对话要预留更多，可以调高上限，或移除附带的资料后发送。",
+        ),
+        ("0.12", false, "请在设置页核对用量或调高上限。"),
+    ] {
+        let mut desk = Desk::new(Provider::Deepseek);
+        let policy = Policy {
+            monthly_cap: Some(cap.into()),
+            revision: 1,
+        };
+        save_policy(desk.dir(), policy).unwrap();
+        let sent = desk.send(QUESTION, Vec::new());
+        assert!(sent.requests.is_empty());
+        let (_, error) = sent.saved();
+        let expected = format!("每月上限只剩 ${cap}。{advice}未发送任何请求。");
+        assert!(error.ends_with(&expected), "{error}");
+
+        // 照提示移除资料后，同样的额度能发出；没有这样提示时确实发不出。
+        desk.carry(false, None);
+        let replies = Vec::from_iter(fits.then(|| plain(Provider::Deepseek, "好。")));
+        let sent = desk.send(QUESTION, replies);
+        assert_eq!(sent.requests.len(), usize::from(fits));
+        assert_eq!(sent.saved().1.is_empty(), fits);
+    }
+}
+
+#[test]
 fn nothing_is_stored_or_sent_while_the_attached_data_cannot_be_used() {
     let gone = |dir: &Path| {
         let db = storage::open(dir.into()).unwrap();

@@ -201,19 +201,27 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
         };
         let left = remaining(cap, spent(&tx, today)?);
         if estimate > left {
-            // 会话里的历史会一起发送，要新建会话才能缩短。只算输出也不够时，再短也发不出。
-            let output = price.and_then(|price| price.cost(0, request.max_output));
-            let shorter = matches!(request.purpose, Purpose::Chat)
-                && output.is_some_and(|output| output <= left);
-            let advice = if shorter {
-                "，也可以新建会话发送更短的内容"
-            } else {
-                ""
+            let fits = |body_bytes, max_output| {
+                let cost = price.as_ref().and_then(|p| p.cost(body_bytes, max_output));
+                cost.is_some_and(|cost| cost <= left)
+            };
+            let plain = chat::MAX_OUTPUT_TOKENS.into();
+            let attached = request.max_output > plain;
+            let advice = match request.purpose {
+                // 普通对话的请求体只会更小，按现在的大小算，照做就一定发得出。
+                Purpose::Chat if attached && fits(request.body_bytes, plain) => {
+                    "附带资料的对话要预留更多，可以调高上限，或移除附带的资料后发送。"
+                }
+                // 会话里的历史会一起发送，要新建会话才能缩短。只算输出也不够时，再短也发不出。
+                Purpose::Chat if !attached && fits(0, request.max_output) => {
+                    "请在设置页核对用量或调高上限，也可以新建会话发送更短的内容。"
+                }
+                _ => "请在设置页核对用量或调高上限。",
             };
             return Err(Error::new(
                 "MODEL_BUDGET_EXCEEDED",
                 format!(
-                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。请在设置页核对用量或调高上限{advice}。",
+                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。{advice}",
                     usd(estimate),
                     usd(left)
                 ),
