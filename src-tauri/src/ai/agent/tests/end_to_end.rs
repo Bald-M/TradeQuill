@@ -481,7 +481,7 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
         (
             vec![asks(), rules()],
             Some(disabled),
-            "内置 Agent 已停用",
+            "请在「Agent 与数据源」中启用",
             "interrupted",
             vec![ok, ("rules_get", Some("AGENT_DISABLED"))],
             Some("0.001998"),

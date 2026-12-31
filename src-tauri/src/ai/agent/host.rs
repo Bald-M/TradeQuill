@@ -84,7 +84,7 @@ pub(in crate::ai) fn identity(dir: &Path) -> Result<Identity, ToolError> {
     let Some((AgentStatus::Active, token_hash)) = auth else {
         return Err(ToolError::new(
             AGENT_DISABLED,
-            "内置 Agent 已停用，不能使用任务资料。请在设置的「接入与数据源设置」中启用，或移除附带的资料。",
+            "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。",
         ));
     };
     Ok(Identity {
