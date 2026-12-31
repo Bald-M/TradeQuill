@@ -21,9 +21,9 @@
 
 ### 合并 #168 之后
 
-2026-12-31 合并 #168 到提交 `81c27f4`，商品档案的迁移由 schema 22 改为 23，排在事件与流程任务之后。代码为提交 `f0fdb37`，之后只改了文档。Rust 检查在提交 `24f3154` 上运行，此后 Rust 代码没有变化。环境与合并之前相同。
+2026-12-31 合并 #168 到提交 `7d72949`，商品档案的迁移由 schema 22 改为 23，排在事件与流程任务之后。代码为提交 `aa61d09`，之后只改了文档。环境与合并之前相同。
 
-- `cargo test --manifest-path src-tauri/Cargo.toml --locked --workspace` 通过 670 项，包括上表列出的全部 Rust 用例。`amazon-ops` 有 166 项，其中商品档案 38 项、事件与流程任务 21 项。另有 3 项原本就默认跳过。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked --workspace` 通过 674 项，包括上表列出的全部 Rust 用例。`amazon-ops` 有 166 项，其中商品档案 38 项、事件与流程任务 21 项。另有 3 项原本就默认跳过。
 - `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 通过，`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings` 没有警告。
 - `pnpm typecheck`、`pnpm format:check` 通过。前端全量测试用 3 个 worker、按默认时限运行，41 个文件共 514 项全部通过，其中商品档案页面 40 项、流程任务 52 项。
 - 升级测试从 v0.2.0 的 schema 21、schema 22 和全新安装三种起点得到相同的运营表结构。schema 22 的库由 #168 的迁移和业务函数生成，含已汇总的流程、失败的任务和未处理的事件。从 21 或 22 升级时让最后一张表创建失败，库文件逐字节不变，重试后旧数据保留，未处理的事件可以接着处理。
