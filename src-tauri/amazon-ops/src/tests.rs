@@ -313,21 +313,12 @@ fn write_report(conn: &mut Connection) {
         note: "已观察".into(),
     };
     reports::update_vetting(conn, &human(), &tick).unwrap();
-    let money = |amount: i64| amazon_core::Money::new(amount.into(), amazon_core::Currency::Cny);
-    let plan = reports::FirstBatch {
-        calculation_id: conn
-            .query_row("SELECT uid FROM ops_calculations LIMIT 1", [], |r| r.get(0))
-            .unwrap(),
-        peak: money(100),
-        cap: money(200),
-        finalizable: true,
-        stale: false,
-        reasons: Vec::new(),
-        complete_per_unit: money(30),
-        lines: Vec::new(),
-    };
+    let plan: String = conn
+        .query_row("SELECT uid FROM ops_calculations LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let (report, shown, none) = (&report.id, json!({}), json!([]));
     let tx = conn.transaction().unwrap();
-    reports::record_finalization(&tx, &human(), &report.id, &plan, &json!([]), "试卖").unwrap();
+    reports::record_finalization(&tx, &human(), report, &plan, &shown, &none, "试卖").unwrap();
     tx.commit().unwrap();
 }
 
