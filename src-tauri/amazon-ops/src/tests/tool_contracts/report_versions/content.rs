@@ -710,6 +710,135 @@ fn a_comparison_lists_finance_numbers_gate_reasons_and_renewed_parameters() {
     assert_eq!(diff["identical"], false);
 }
 
+/// 三档情景里利润和净利率的变化，依次为键和两版的参数。
+fn profit_changes(diff: &Value) -> Vec<(&str, &Value, &Value)> {
+    array(&diff["figures"])
+        .iter()
+        .map(|f| (f["key"].as_str().unwrap(), &f["before"], &f["after"]))
+        .filter(|(key, ..)| key.contains(".base.") || key.contains(".stressed."))
+        .collect()
+}
+
+/// 一版列出的参数，写成「表/键 第几版」。
+fn versions(side: &Value) -> Vec<String> {
+    array(&side["params"])
+        .iter()
+        .map(|p| {
+            let text = |name: &str| p[name].as_str().unwrap();
+            format!("{}/{} v{}", text("table"), text("key"), p["version"])
+        })
+        .collect()
+}
+
+#[test]
+fn monthly_profit_names_the_factor_behind_its_units() {
+    let mut case = reviewing();
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    renew(&mut case, "screen_rule/top5_target_factor", |content| {
+        *content = Content::Number("1.1".into());
+    });
+    let (second, _) = generate(&mut case, &options(SHIP));
+    let diff = compare(&mut case, &first, &second);
+    let factor = |version: u32| vec![format!("screen_rule/top5_target_factor v{version}")];
+    let changes: Vec<_> = profit_changes(&diff)
+        .into_iter()
+        .map(|(key, before, after)| (key, versions(before), versions(after)))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("scenario.target.base.monthlyProfit", factor(1), factor(2)),
+            (
+                "scenario.target.stressed.monthlyProfit",
+                factor(1),
+                factor(2)
+            ),
+        ]
+    );
+}
+
+/// 改成早期版本的样子：情景没有记下成本试算，也没有单件成本和月销量用到的参数版本。
+fn predate(case: &Case, report: &str) {
+    let select = "SELECT content FROM ops_reports WHERE uid=?1";
+    let text: String = case.db.query_row(select, [report], |r| r.get(0)).unwrap();
+    let mut content: Value = serde_json::from_str(&text).unwrap();
+    content["templateVersion"] = json!(1);
+    for row in content["scenarios"]["rows"].as_array_mut().unwrap() {
+        for side in ["base", "stressed"] {
+            for figure in row[side].as_array_mut().unwrap() {
+                let source = figure["source"].as_object_mut().unwrap();
+                source.remove("costCalculationId");
+                let lines = source["lines"].as_array_mut().unwrap();
+                lines.retain(|line| !line["item"].as_str().unwrap().starts_with("成本试算："));
+                for line in lines {
+                    if line["item"].as_str().unwrap().ends_with("基准月销量") {
+                        line["params"] = json!([]);
+                    }
+                }
+            }
+        }
+    }
+    case.db
+        .execute_batch("DROP TRIGGER IF EXISTS ops_reports_no_update;")
+        .unwrap();
+    let update = "UPDATE ops_reports SET content=?1 WHERE uid=?2";
+    let values = [content.to_string(), report.into()];
+    assert_eq!(case.db.execute(update, values).unwrap(), 1);
+}
+
+#[test]
+fn versions_without_cost_parameters_say_so_instead_of_no_change() {
+    let mut case = reviewing();
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    predate(&case, &first);
+    // 早期版本照常打开。
+    let early = view(&mut case.db, &first)["content"].clone();
+    assert_eq!(early["templateVersion"], 1);
+    let fee = "fba_fulfillment_fee/general/standard/off_peak_usd";
+    let plan = "selection.microPlan/US/B0TEST0001";
+    renew(&mut case, fee, |content| {
+        let Content::Json(bands) = content else {
+            unreachable!()
+        };
+        bands[0]["regular_usd"] = json!("5.20");
+    });
+    renew(&mut case, plan, |content| {
+        let Content::Json(plan) = content else {
+            unreachable!()
+        };
+        plan["adCostUsd"] = json!("1.2");
+    });
+    let (second, _) = generate(&mut case, &options(SHIP));
+    let diff = compare(&mut case, &first, &second);
+    let changes = profit_changes(&diff);
+    assert_eq!(changes.len(), 18);
+    for (key, before, after) in changes {
+        // 旧版没有写配送费，只能说没有记录；不能写成没有变化，也不能写成新版才开始引用。
+        assert_eq!(before["paramsRecorded"], false, "{key}");
+        assert_eq!(after["paramsRecorded"], true, "{key}");
+        // 两版都写明的财务假设照常对比。
+        assert_eq!(versions(before), [format!("{plan} v1")], "{key}");
+        assert_eq!(versions(after), [format!("{plan} v2")], "{key}");
+    }
+    let cost = array(&diff["figures"])
+        .iter()
+        .find(|f| f["key"] == "cost.air.offPeak.fulfillment")
+        .unwrap();
+    for (side, version) in [("before", 1), ("after", 2)] {
+        assert_eq!(cost[side]["paramsRecorded"], true);
+        assert_eq!(versions(&cost[side]), [format!("{fee} v{version}")]);
+    }
+    // 生成新版和对比之后，旧版的内容一字不改。
+    assert_eq!(view(&mut case.db, &first)["content"], early);
+
+    predate(&case, &second);
+    for (key, before, after) in profit_changes(&compare(&mut case, &first, &second)) {
+        assert_eq!(before["paramsRecorded"], false, "{key}");
+        assert_eq!(after["paramsRecorded"], false, "{key}");
+        assert_eq!(versions(after), [format!("{plan} v2")], "{key}");
+    }
+}
+
 #[test]
 fn a_comparison_names_the_season_the_plan_falls_into() {
     let mut case = reviewing();

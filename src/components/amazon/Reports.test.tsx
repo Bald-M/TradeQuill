@@ -40,6 +40,34 @@ vi.mock("@/lib/amazon-reports", async (original) => ({
   finalizeCandidate: vi.fn(),
 }));
 
+/** jsdom 不排版，也没有 ResizeObserver：记下各滚动区的回调，宽度由测试给出。 */
+const watched = new Map<Element, () => void>();
+vi.stubGlobal(
+  "ResizeObserver",
+  class {
+    seen: Element[] = [];
+    changed: () => void;
+    constructor(changed: () => void) {
+      this.changed = changed;
+    }
+    observe(target: Element) {
+      this.seen.push(target);
+      watched.set(target, this.changed);
+    }
+    disconnect() {
+      for (const target of this.seen) watched.delete(target);
+    }
+  },
+);
+function layOut(area: HTMLElement, content: number, visible: number) {
+  for (const [name, value] of [
+    ["scrollWidth", content],
+    ["clientWidth", visible],
+  ] as const)
+    Object.defineProperty(area, name, { configurable: true, value });
+  act(() => watched.get(area)!());
+}
+
 const openShortlist = vi.fn();
 const openFirstBatch = vi.fn();
 
@@ -473,6 +501,66 @@ it("shows three scenarios with all seven shocks applied at once", async () => {
   expect(cost).toHaveTextContent("退货率 +2 个百分点");
 });
 
+it("names the cost trial and the rates behind a scenario profit", async () => {
+  const user = await show();
+  await user.click(
+    press("目标 基准 单件利润 2.1 USD：查看出处", "三档销售情景"),
+  );
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("单件成本取自成本试算 calc-cost");
+  expect(dialog).toHaveTextContent(
+    "成本试算：示例空运/peak/单件完整成本：5.88 USD",
+  );
+  expect(dialog).toHaveTextContent(
+    "screen_rule/cost_rule 第 3 版（2026-01-01 起）",
+  );
+  await user.keyboard("{Escape}");
+  // 冲击幅度不是由成本算出来的，不写成本试算。
+  await user.click(press(/^冲击 售价/, "2. 成本结构"));
+  expect(screen.getByRole("dialog")).not.toHaveTextContent("成本试算");
+});
+
+it("says when an early version did not record where the unit cost came from", async () => {
+  const { scenarios } = sample.content();
+  // 早期版本的情景没有成本试算编号，明细里也没有单件成本用到的参数。
+  const early = (figures: Figure[]) =>
+    figures.map((figure) =>
+      figure.state === "ready" && figure.source.kind === "calculation"
+        ? {
+            ...figure,
+            source: {
+              kind: figure.source.kind,
+              calculationId: figure.source.calculationId,
+              lines: figure.source.lines.slice(0, 1),
+            },
+          }
+        : figure,
+    );
+  const user = await show(
+    sample.report({
+      content: sample.content({
+        templateVersion: 1,
+        scenarios: {
+          ...scenarios,
+          rows: scenarios.rows.map((row) => ({
+            ...row,
+            base: early(row.base),
+            stressed: early(row.stressed),
+          })),
+        },
+      }),
+    }),
+  );
+  await user.click(
+    press(/^目标 七项同时冲击 单件利润 0\.64 USD/, "三档销售情景"),
+  );
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("目标/压力单件利润：0.64 USD");
+  expect(dialog).toHaveTextContent(
+    "这一版没有记录单件成本取自哪次成本试算和用到的参数版本",
+  );
+});
+
 it("names every gate status and opens the rules behind a gate", async () => {
   const user = await show();
   const gates = within(region("门禁 G1–G9")).getAllByRole("listitem");
@@ -480,6 +568,10 @@ it("names every gate status and opens the rules behind a gate", async () => {
   expect(gates[3]).toHaveTextContent("G4竞品未通过");
   expect(gates[7]).toHaveTextContent("G8综合评分待处理");
   expect(gates[8]).toHaveTextContent("G9测品未开始");
+  // 列数只看自己的宽度。窗口断点会随滚动条出现和隐藏变化，打开弹窗时整页会重新排版。
+  expect(gates[0].parentElement!.className).not.toMatch(
+    /(^|\s)(sm|md|lg|xl|2xl):/,
+  );
   await user.click(press("G4 竞品 未通过：查看依据", "门禁 G1–G9"));
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent("垄断系数：品牌口径超过上限");
@@ -761,6 +853,66 @@ it("compares two versions and names the parameter versions that changed", async 
   expect(screen.getByRole("dialog")).toHaveTextContent("回款周期");
 });
 
+it("says which version left out the cost parameters instead of no change", async () => {
+  twoVersions();
+  const user = await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  const side = (
+    value: string,
+    paramsRecorded: boolean,
+    params: api.DiffValue["params"] = [],
+  ): api.DiffValue => ({
+    value,
+    unit: "USD",
+    state: "ready",
+    reason: null,
+    params,
+    paramsRecorded,
+  });
+  const profit = (
+    label: string,
+    before: api.DiffValue,
+    after: api.DiffValue,
+  ) => ({
+    key: `scenario.target.base.${label}`,
+    label,
+    group: "三档情景 · 目标 · 基准",
+    before,
+    after,
+  });
+  const microPlan = (version: number) => [sample.param("microPlan", version)];
+  vi.mocked(api.compareReports).mockResolvedValue(
+    sample.diff({
+      figures: [
+        profit("早新", side("2.1", false), side("1.1", true)),
+        profit(
+          "都早",
+          side("2.1", false, microPlan(1)),
+          side("1.1", false, microPlan(2)),
+        ),
+        profit("都新", side("2.1", true), side("1.1", true)),
+      ],
+    }),
+  );
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  const panel = within(region("版本对比"));
+  const missing = "没有记录单件成本用到的参数版本，不能对比";
+  const same = "参数版本没有变化";
+  const early = await panel.findByRole("row", { name: /早新/ });
+  expect(early).toHaveTextContent(`第 1 版${missing}`);
+  expect(early).not.toHaveTextContent(same);
+  // 两版都写明的参数照常列出变化。
+  const both = panel.getByRole("row", { name: /都早/ });
+  expect(both).toHaveTextContent(`第 1、2 版${missing}`);
+  expect(both).toHaveTextContent(
+    "screen_rule/microPlan 第 1 版（2026-01-01 起） → 第 2 版（2026-01-01 起）",
+  );
+  const recorded = panel.getByRole("row", { name: /都新/ });
+  expect(recorded).toHaveTextContent(same);
+  expect(recorded).not.toHaveTextContent(missing);
+});
+
 it("never calls two versions the same while their basis differs", async () => {
   twoVersions();
   const user = await show(
@@ -784,6 +936,28 @@ it("never calls two versions the same while their basis differs", async () => {
   expect(
     await within(panel).findByText("两版的数字、门禁和文字都相同。"),
   ).toBeVisible();
+});
+
+it("says a table scrolls only while it is wider than its box", async () => {
+  twoVersions();
+  const user = await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  vi.mocked(api.compareReports).mockResolvedValue(sample.diff());
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  await screen.findByRole("region", { name: "有变化的数字" });
+  // 只有两个渠道，放不下时也要提示。
+  for (const name of [
+    "各渠道淡旺季成本与利润",
+    "三档销售情景",
+    "有变化的数字",
+  ]) {
+    expect(screen.queryByText(/可左右滚动/)).not.toBeInTheDocument();
+    layOut(region(name), 564, 561);
+    expect(screen.getByText(/可左右滚动/)).toBeVisible();
+    layOut(region(name), 561, 561);
+  }
+  expect(screen.queryByText(/可左右滚动/)).not.toBeInTheDocument();
 });
 
 it("reads the comparison again once the open report changed", async () => {
@@ -1288,6 +1462,23 @@ it("collects self-declared ratings and edits one with its version", async () => 
   });
   expect(press("修改评审人甲的评分", "团队评审")).toHaveFocus();
 });
+
+it.each([
+  ["团队评审", "添加评分", "1", "2"],
+  ["负责人结论", "给出结论", "待定", "砍"],
+])(
+  "keeps a focus ring in %s when an arrow key moves the choice",
+  async (part, open, from, to) => {
+    const user = await show();
+    await user.click(press(open, part));
+    await user.click(screen.getByRole("radio", { name: from }));
+    await user.keyboard("{ArrowRight}");
+    const chosen = screen.getByRole("radio", { name: to });
+    expect(chosen).toHaveFocus();
+    // WebKit 不把方向键移来的焦点当作 :focus-visible，不会画浏览器自带的焦点框。
+    expect(chosen).toHaveClass("focus:outline-2");
+  },
+);
 
 it("asks before an unsaved rating is lost to another selection", async () => {
   twoVersions();

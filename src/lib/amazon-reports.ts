@@ -43,7 +43,13 @@ export interface ReportMoney {
 export type FigureSource =
   | { kind: "metric"; metric: Metric }
   | { kind: "rule"; rule: RuleKey }
-  | { kind: "calculation"; calculationId: string; lines: LineView[] }
+  | {
+      kind: "calculation";
+      calculationId: string;
+      /** 三档情景的利润另记单件成本取自哪次成本试算，早期版本没有。 */
+      costCalculationId?: string;
+      lines: LineView[];
+    }
   | { kind: "evidence"; evidenceId: string };
 
 /** 报告里的一个数字。`key` 稳定，也是版本对比的键；算得出的数字必有出处。 */
@@ -345,6 +351,8 @@ export interface DiffValue {
   state: Figure["state"];
   reason: string | null;
   params: ParamRefView[];
+  /** 为 false 表示这一版没有记录单件成本用到的参数，不能说参数没有变化。 */
+  paramsRecorded: boolean;
 }
 
 export interface ReportDiff {
