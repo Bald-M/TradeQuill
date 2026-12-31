@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 use self::render::{Board, Draft};
 use crate::params as param_store;
 use crate::rates::{self, OwnerStore};
-use crate::shortlist::{self, d, review_reason, ParamRefView};
+use crate::shortlist::{self, d, review_reason, ParamRefView, RiskReview};
 use crate::tasks::{self, Hold, Stage, Task};
 use crate::{audit, candidates, db_error, expect_current, new_id, now, tools, Actor};
 
@@ -120,16 +120,23 @@ impl Origin {
     }
 }
 
+/// 一版报告的列和内容里常用的几项。完整内容较大，要显示或对比时才用 [`content`] 读取。
 struct Stored {
     id: String,
     candidate_id: String,
     report_no: i64,
     origin: String,
     options: ReportOptions,
-    content: Value,
+    title: Option<String>,
+    /// 生成时的 G1–G7。
+    gates: Vec<GateView>,
     content_hash: String,
     created_by: String,
     created_at: String,
+}
+
+fn unreadable() -> Error {
+    "报告内容无法读取，请核对数据库或备份。".to_string().into()
 }
 
 fn stored(conn: &Connection, filter: &str, key: &str) -> Result<Option<Stored>> {
@@ -137,16 +144,17 @@ fn stored(conn: &Connection, filter: &str, key: &str) -> Result<Option<Stored>> 
         .query_row(
             &format!(
                 "SELECT uid, candidate_id, report_no, origin, ship_on, channel, daily_sales,
-                        content, content_hash, updated_by, updated_at
+                        json_extract(content, '$.peakStartOn'), json_extract(content, '$.gates'),
+                        json_extract(content, '$.candidate.title'), content_hash, updated_by,
+                        updated_at
                  FROM ops_reports WHERE deleted = 0 AND {filter} ORDER BY report_no DESC LIMIT 1"
             ),
             [key],
             |r| {
-                let ship_on: String = r.get(4)?;
-                let content: String = r.get(7)?;
                 Ok((
-                    ship_on,
-                    content,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
                     Stored {
                         id: r.get(0)?,
                         candidate_id: r.get(1)?,
@@ -158,26 +166,34 @@ fn stored(conn: &Connection, filter: &str, key: &str) -> Result<Option<Stored>> 
                             daily_sales: r.get(6)?,
                             peak_start_on: None,
                         },
-                        content: Value::Null,
-                        content_hash: r.get(8)?,
-                        created_by: r.get(9)?,
-                        created_at: r.get(10)?,
+                        title: r.get(9)?,
+                        gates: Vec::new(),
+                        content_hash: r.get(10)?,
+                        created_by: r.get(11)?,
+                        created_at: r.get(12)?,
                     },
                 ))
             },
         )
         .optional()?;
-    let Some((ship_on, content, mut report)) = row else {
+    let Some((ship_on, peak_start_on, gates, mut report)) = row else {
         return Ok(None);
     };
-    let invalid = || Error::from("报告内容无法读取，请核对数据库或备份。".to_string());
-    report.content = serde_json::from_str(&content).map_err(|_| invalid())?;
-    report.options.ship_on = ship_on.parse().map_err(|_| invalid())?;
-    report.options.peak_start_on = report.content["peakStartOn"]
-        .as_str()
-        .map(|day| day.parse().map_err(|_| invalid()))
+    report.options.ship_on = ship_on.parse().map_err(|_| unreadable())?;
+    report.options.peak_start_on = peak_start_on
+        .map(|day| day.parse().map_err(|_| unreadable()))
         .transpose()?;
+    report.gates = serde_json::from_str(&gates).map_err(|_| unreadable())?;
     Ok(Some(report))
+}
+
+fn content(conn: &Connection, report_id: &str) -> Result<Value> {
+    let text: String = conn.query_row(
+        "SELECT content FROM ops_reports WHERE uid = ?1 AND deleted = 0",
+        [report_id],
+        |r| r.get(0),
+    )?;
+    serde_json::from_str(&text).map_err(|_| unreadable())
 }
 
 fn find(conn: &Connection, id: &str) -> Result<Stored> {
@@ -186,12 +202,6 @@ fn find(conn: &Connection, id: &str) -> Result<Stored> {
 
 fn latest(conn: &Connection, candidate_id: &str) -> Result<Option<Stored>> {
     stored(conn, "candidate_id = ?1", candidate_id)
-}
-
-impl Stored {
-    fn gates(&self) -> Vec<GateView> {
-        serde_json::from_value(self.content["gates"].clone()).unwrap_or_default()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -301,15 +311,14 @@ fn save(
     })
 }
 
-fn excluded(conn: &Connection, task_id: &str) -> Result<BTreeSet<String>> {
-    let Some(review) = shortlist::risk_reviews(conn, Some(task_id))?.remove(task_id) else {
-        return Ok(BTreeSet::new());
-    };
-    Ok(candidates::list(conn, task_id)?
-        .into_iter()
-        .map(|candidate| candidate.id)
-        .filter(|id| review.excludes(id))
-        .collect())
+fn local_today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// 该任务的风险判定。`today` 是本地日期，风险规则按当天生效的版本。
+fn risks(conn: &Connection, task_id: &str, today: NaiveDate) -> Result<RiskReview> {
+    let mut reviews = shortlist::risk_reviews_on(conn, Some(task_id), today)?;
+    Ok(reviews.remove(task_id).unwrap_or_default())
 }
 
 /// 任务进入评审时，为每个未被排除的候选生成一版。发货日取成本段落引用的试算。
@@ -371,7 +380,7 @@ pub(crate) fn generate_for_rates(
             || task.hold == Some(Hold::Cancelled)
             || finalized(tx, id)?
             || verdict::active(tx, id)?.is_some_and(|d| d.decision == Verdict::Drop)
-            || excluded(tx, &task.id)?.contains(*id)
+            || risks(tx, &task.id, local_today())?.excludes(id)
         {
             continue;
         }
@@ -408,7 +417,7 @@ pub fn generate(
         if finalized(tx, candidate_id)? {
             return Err(not_generated("该产品已定款，不再生成新版本。"));
         }
-        if excluded(tx, &task_id)?.contains(candidate_id) {
+        if risks(tx, &task_id, local_today())?.excludes(candidate_id) {
             return Err(not_generated("该产品已被风险规则排除，不生成报告。"));
         }
         let round = round(tx, &task_id)?;
@@ -472,6 +481,27 @@ impl Target {
         })
     }
 
+    /// 还会继续评审的版本才核对数据、日期、排除和评分规则有没有变化，其余只供查看。
+    fn changing(&self) -> bool {
+        self.latest && !self.finalized && in_review(self.task.status)
+    }
+
+    /// 评分之后规则换了版本，旧分数不能再算通过。
+    fn rescore(&self, score: Option<&param_store::CalculationRecord>, now: &ParamSnapshot) -> bool {
+        self.changing()
+            && score
+                .and_then(|score| score.param_refs.as_array())
+                .into_iter()
+                .flatten()
+                .any(|used| {
+                    let text = |field: &str| used[field].as_str().unwrap_or_default();
+                    let current = now.get(&ParamKey::new(text("table"), text("key")));
+                    current.map_or(true, |rule| {
+                        used["id"] != rule.id || used["version"] != rule.version
+                    })
+                })
+    }
+
     fn lock(&self) -> Option<&'static str> {
         if self.finalized {
             Some("该产品已定款，不能再改。")
@@ -497,6 +527,19 @@ impl Target {
             self.report.options.ship_on,
         ))
     }
+}
+
+/// 风险排除结果变化时，在写入它的同一事务里重新核对任务阶段。
+pub(crate) fn recheck_stage(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    task_id: &str,
+) -> std::result::Result<(), String> {
+    let task = tasks::get(tx, task_id)?;
+    if task.module != tasks::Module::Selection {
+        return Ok(());
+    }
+    verdict::settle(tx, actor, &task, local_today()).map_err(|error| error.message)
 }
 
 // ---------- 综合评分与门禁 ----------
@@ -751,12 +794,20 @@ const GATES: [(&str, Gate); 9] = [
     ("G9", Gate::G9),
 ];
 
+const RESCORE: &str = "评分规则已变化，请重新评分。";
+
 /// 该版的 G1–G9。G1–G7 是生成时的快照，G8 取该版评分，G9 在采购后的测品阶段才开始。
-fn all_gates(report: &Stored, score: Option<&param_store::CalculationRecord>) -> Vec<GateView> {
-    let mut gates = report.gates();
+/// `rescore` 见 [`Target::rescore`]。
+fn all_gates(
+    report: &Stored,
+    score: Option<&param_store::CalculationRecord>,
+    rescore: bool,
+) -> Vec<GateView> {
+    let mut gates = report.gates.clone();
     let mut g8 = GateView::new("G8", "综合评分", &[]);
     match score {
         None => g8.add("pending", "尚未综合评分。"),
+        Some(_) if rescore => g8.add("pending", RESCORE),
         Some(record) => {
             let output = &record.output;
             let total = output["total"].as_str().unwrap_or_default();
@@ -1004,7 +1055,7 @@ fn version_view(conn: &Connection, task_id: &str, report: &Stored) -> Result<Rep
     let score = scored(conn, task_id, &report.id)?;
     let band = score
         .as_ref()
-        .and_then(|score| conclusion(&all_gates(report, Some(score)), score))
+        .and_then(|score| conclusion(&all_gates(report, Some(score), false), score))
         .map(|conclusion| conclusion.band);
     Ok(ReportVersion {
         id: report.id.clone(),
@@ -1054,13 +1105,14 @@ pub fn overview(
     conn: &mut Connection,
     store: &impl OwnerStore,
     task_id: &str,
+    today: NaiveDate,
 ) -> Result<ReportOverview> {
     let tx = conn.transaction()?;
     let task = tasks::get(&tx, task_id)?;
     if task.module != tasks::Module::Selection {
         return Err("请选择选品任务。".to_string().into());
     }
-    let excluded = excluded(&tx, task_id)?;
+    let risks = risks(&tx, task_id, today)?;
     let mut rows = Vec::new();
     for candidate in candidates::list(&tx, task_id)? {
         let mut stmt = tx.prepare(
@@ -1074,18 +1126,14 @@ pub fn overview(
         let mut title = None;
         for id in ids {
             let report = find(&tx, &id)?;
-            if title.is_none() {
-                title = report.content["candidate"]["title"]
-                    .as_str()
-                    .map(String::from);
-            }
             versions.push(version_view(&tx, task_id, &report)?);
+            title = title.or(report.title);
         }
         rows.push(CandidateReports {
             asin: candidate.asin,
             marketplace: candidate.marketplace,
             title: title.unwrap_or(candidate.title),
-            excluded: excluded.contains(&candidate.id),
+            excluded: risks.excludes(&candidate.id),
             versions,
             decision: verdict::active(&tx, &candidate.id)?,
             finalized: finalized(&tx, &candidate.id)?,
@@ -1107,8 +1155,10 @@ pub struct ReportView {
     pub task: TaskRef,
     pub access: Access,
     pub latest: bool,
-    /// 按当前数据和参数重新渲染，结果与本版不同。只对还能改的最新版判断。
+    /// 按当前数据和参数重新渲染，结果与本版不同。只对还会继续评审的最新版判断。
     pub stale: bool,
+    /// 计划发货日早于今天，同样只对最新版判断。
+    pub ship_passed: bool,
     pub locked_reason: Option<&'static str>,
     pub content: Value,
     pub gates: Vec<GateView>,
@@ -1120,6 +1170,8 @@ pub struct ReportView {
     pub reviews: Vec<Review>,
     pub average_rating: Option<String>,
     pub decision: Option<verdict::DecisionView>,
+    /// 现在不能选「留」的原因。「待定」「砍」不受影响。
+    pub keep_blockers: Vec<Blocker>,
     pub history: Vec<verdict::DecisionView>,
     pub vetting: Vec<verdict::VettingItem>,
     pub handoff: Value,
@@ -1129,7 +1181,7 @@ pub struct ReportView {
 
 /// 数据、草稿或参数在该版生成后有变化。
 fn is_stale(tx: &Transaction<'_>, target: &Target) -> Result<bool> {
-    if !target.latest || target.finalized || !in_review(target.task.status) {
+    if !target.changing() {
         return Ok(false);
     }
     let report = &target.report;
@@ -1166,14 +1218,18 @@ fn previous_score(conn: &Connection, target: &Target) -> Result<Option<Value>> {
     ))
 }
 
-/// 读取一版报告的内容、门禁、评分、评审、结论和定款条件。
-pub fn get(conn: &mut Connection, store: &impl OwnerStore, report_id: &str) -> Result<ReportView> {
+/// 读取一版报告的内容、门禁、评分、评审、结论和定款条件。`today` 是本地日期。
+pub fn get(
+    conn: &mut Connection,
+    store: &impl OwnerStore,
+    report_id: &str,
+    today: NaiveDate,
+) -> Result<ReportView> {
     let tx = conn.transaction()?;
     let access = access(&tx, store)?;
     let target = Target::read(&tx, report_id)?;
     let score = scored(&tx, &target.task.id, report_id)?;
-    let gates = all_gates(&target.report, score.as_ref());
-    let state = verdict::State::read(&tx, &target, &gates)?;
+    let state = verdict::State::read(&tx, &target, score.as_ref(), today)?;
     let plan = handoff::first_batch(&tx, &target.report.candidate_id)?;
     let blockers = state.blockers(plan.as_ref());
     let (dimensions, dimensions_reason) = match dimensions(&target.snapshot(&tx)?) {
@@ -1186,7 +1242,7 @@ pub fn get(conn: &mut Connection, store: &impl OwnerStore, report_id: &str) -> R
         .template
         .clone()
         .unwrap_or_else(|_| template::builtin());
-    let mut content = target.report.content.clone();
+    let mut content = content(&tx, report_id)?;
     if let Some(fields) = content.as_object_mut() {
         fields.remove("gates");
     }
@@ -1197,10 +1253,15 @@ pub fn get(conn: &mut Connection, store: &impl OwnerStore, report_id: &str) -> R
         access,
         latest: target.latest,
         stale: state.stale,
+        ship_passed: state.ship_passed,
         locked_reason: target.lock(),
         content,
-        conclusion: score.as_ref().and_then(|score| conclusion(&gates, score)),
-        gates,
+        // 规则变了就等重新评分，不用旧分数下结论。
+        conclusion: score
+            .as_ref()
+            .filter(|_| !state.rescore)
+            .and_then(|score| conclusion(&state.gates, score)),
+        keep_blockers: state.keep_blockers(),
         dimensions,
         dimensions_reason,
         score: score.as_ref().map(score_view),
@@ -1216,6 +1277,7 @@ pub fn get(conn: &mut Connection, store: &impl OwnerStore, report_id: &str) -> R
         }),
         finalization: verdict::finalization(&tx, &target.report.candidate_id)?,
         blockers,
+        gates: state.gates,
         decision: state.decision,
         vetting: state.vetting,
     })

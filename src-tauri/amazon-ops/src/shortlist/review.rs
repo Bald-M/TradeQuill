@@ -1,6 +1,7 @@
 //! 看板按当天的规则计数。报告、交审、补价共用同一套风险判定，已排除的候选仍保留在简化表中。
 use super::{db_error, level_of, level_text, p2_decision, review_key, snapshot, P2Decision};
 use amazon_core::{ParamKey, ParamSnapshot};
+use chrono::NaiveDate;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +45,8 @@ impl ReleaseBasis {
 pub(crate) struct RiskReview {
     pub pending: i64,
     excluded: BTreeSet<String>,
+    /// 人已把 P2 判为「排除」，不能再改判。P0/P1 没有放行时之后还能放行，不在此列。
+    ruled_out: BTreeSet<String>,
 }
 
 impl RiskReview {
@@ -53,6 +56,15 @@ impl RiskReview {
 
     pub(crate) fn excludes(&self, candidate_id: &str) -> bool {
         self.excluded.contains(candidate_id)
+    }
+
+    pub(crate) fn rules_out(&self, candidate_id: &str) -> bool {
+        self.ruled_out.contains(candidate_id)
+    }
+
+    fn rule_out(&mut self, candidate_id: String) {
+        self.ruled_out.insert(candidate_id.clone());
+        self.excluded.insert(candidate_id);
     }
 }
 
@@ -72,13 +84,20 @@ pub(crate) fn risk_reviews(
     conn: &Connection,
     task_id: Option<&str>,
 ) -> Result<BTreeMap<String, RiskReview>, String> {
+    risk_reviews_on(conn, task_id, chrono::Local::now().date_naive())
+}
+
+/// 按 `today` 当天生效的风险规则判定。
+pub(crate) fn risk_reviews_on(
+    conn: &Connection,
+    task_id: Option<&str>,
+    today: NaiveDate,
+) -> Result<BTreeMap<String, RiskReview>, String> {
     let mut reviews = BTreeMap::<String, RiskReview>::new();
     for item in super::legacy::list(conn, task_id)? {
         let review = reviews.entry(item.task_id).or_default();
         match (item.decision, item.candidate_id) {
-            (Some(P2Decision::Exclude), Some(id)) => {
-                review.excluded.insert(id);
-            }
+            (Some(P2Decision::Exclude), Some(id)) => review.rule_out(id),
             (Some(P2Decision::ContinueWithConditions), Some(_)) => {}
             _ => review.pending += 1,
         }
@@ -101,7 +120,7 @@ pub(crate) fn risk_reviews(
         let code: String = row.get(1).map_err(db_error)?;
         let params = match &rules {
             Some(params) => params,
-            None => rules.insert(snapshot(conn, chrono::Local::now().date_naive())?),
+            None => rules.insert(snapshot(conn, today)?),
         };
         let candidate: String = row.get(3).map_err(db_error)?;
         let level = level_of(params, &code).ok().map(level_text);
@@ -128,9 +147,7 @@ pub(crate) fn risk_reviews(
                 let decision: Option<String> = row.get(2).map_err(db_error)?;
                 match p2_decision(decision.as_deref()) {
                     Some(P2Decision::ContinueWithConditions) => {}
-                    Some(P2Decision::Exclude) => {
-                        review.excluded.insert(candidate);
-                    }
+                    Some(P2Decision::Exclude) => review.rule_out(candidate),
                     _ => review.pending += 1,
                 }
             }

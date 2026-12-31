@@ -289,7 +289,8 @@ fn write_report(conn: &mut Connection) {
         owner_confirmed: true,
     };
     let tx = conn.transaction().unwrap();
-    reports::conclude_in(&tx, &human(), reports::Access::Unbound, &keep).unwrap();
+    let today = date("2026-06-01");
+    reports::conclude_in(&tx, &human(), reports::Access::Unbound, &keep, today).unwrap();
     tx.commit().unwrap();
     let item: String = conn
         .query_row("SELECT uid FROM ops_vetting_items LIMIT 1", [], |r| {

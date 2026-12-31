@@ -616,8 +616,9 @@ fn require_running(task: &Task, action: &str) -> Result<(), String> {
 pub fn act(conn: &mut Connection, actor: &Actor, input: TaskAction) -> Result<Task, String> {
     actor.require_human("修改任务")?;
     let action = input.action;
+    let resumed = matches!(action, Action::Resume | Action::ResolveException);
     write(conn, |tx| {
-        change(tx, actor, &input.id, input.version, |task| match action {
+        let task = change(tx, actor, &input.id, input.version, |task| match action {
             Action::Assign { assignee, agent } => Ok(Task {
                 assignee: optional_name(assignee),
                 agent: optional_name(agent),
@@ -660,7 +661,13 @@ pub fn act(conn: &mut Connection, actor: &Actor, input: TaskAction) -> Result<Ta
             }
             Action::ResolveException if task.hold == Some(Hold::Exception) => Ok(released(task)),
             Action::ResolveException => Err("该任务没有待处理的异常。".into()),
-        })
+        })?;
+        if !resumed {
+            return Ok(task);
+        }
+        // 挂起期间产品可能被排除或重新放行，评审中的任务恢复后再核对阶段。
+        crate::reports::recheck_stage(tx, actor, &task.id)?;
+        get(tx, &task.id)
     })
 }
 

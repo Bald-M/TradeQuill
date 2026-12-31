@@ -15,6 +15,10 @@ use serde::Deserialize;
 
 type Response<T> = Result<T, Error>;
 
+fn today() -> chrono::NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
 // 打开数据库的原始错误可能带路径，不传给界面。
 fn unavailable() -> Error {
     Error::new("OPS_REPORT_UNAVAILABLE", "暂时不能访问选品报告，请重试。")
@@ -39,7 +43,10 @@ pub(crate) async fn get_ops_report_overview(
     task_id: String,
 ) -> Response<reports::ReportOverview> {
     check_id(&task_id)?;
-    task(app, move |conn| reports::overview(conn, &OWNER, &task_id)).await
+    task(app, move |conn| {
+        reports::overview(conn, &OWNER, &task_id, today())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -48,7 +55,10 @@ pub(crate) async fn get_ops_report(
     report_id: String,
 ) -> Response<reports::ReportView> {
     check_id(&report_id)?;
-    task(app, move |conn| reports::get(conn, &OWNER, &report_id)).await
+    task(app, move |conn| {
+        reports::get(conn, &OWNER, &report_id, today())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -142,7 +152,7 @@ pub(crate) async fn conclude_ops_report(
 ) -> Response<()> {
     check_id(&input.report_id)?;
     task(app, move |conn| {
-        reports::conclude(conn, &OWNER, &Actor::local_human(), &input)
+        reports::conclude(conn, &OWNER, &Actor::local_human(), &input, today())
     })
     .await
 }
@@ -166,7 +176,7 @@ pub(crate) async fn finalize_ops_candidate(
 ) -> Response<()> {
     check_id(&input.report_id)?;
     task(app, move |conn| {
-        reports::finalize(conn, &OWNER, &Actor::local_human(), &input)
+        reports::finalize(conn, &OWNER, &Actor::local_human(), &input, today())
     })
     .await
 }

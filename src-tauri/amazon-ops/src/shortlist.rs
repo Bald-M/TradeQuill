@@ -15,7 +15,7 @@ pub use cost::{Options, Preview as CostPreview};
 pub(crate) use finance::{plan_key, sensitivity_input};
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
-pub(crate) use review::{report_exclusions, risk_reviews};
+pub(crate) use review::{report_exclusions, risk_reviews, risk_reviews_on, RiskReview};
 
 use std::collections::BTreeMap;
 
@@ -454,6 +454,9 @@ pub fn override_with_options(
             "released": released,
         });
         audit::created_with(tx, actor, ("ops_rule_overrides", &id, 1), &detail)?;
+        if input.rule == "risk" {
+            crate::reports::recheck_stage(tx, actor, &task_id)?;
+        }
         read_override(tx, &id).map(|(_, o, _)| o)
     })
 }
@@ -488,7 +491,7 @@ pub fn revoke_override(
         return Err("放行版本无效，请刷新后重试。".into());
     }
     write(conn, |tx| {
-        let (_, before, _) = read_override(tx, &input.id)?;
+        let (candidate_id, before, _) = read_override(tx, &input.id)?;
         let changed = tx
             .execute(
                 "UPDATE ops_rule_overrides SET deleted = 1, version = version + 1,
@@ -500,7 +503,11 @@ pub fn revoke_override(
         expect_current(changed)?;
         let (_, after, _) = read_override(tx, &input.id)?;
         let entity = ("ops_rule_overrides", after.id.as_str(), after.version);
-        audit::updated(tx, actor, entity, &before, &after)
+        audit::updated(tx, actor, entity, &before, &after)?;
+        if before.rule == "risk" {
+            crate::reports::recheck_stage(tx, actor, &candidate_task(tx, &candidate_id)?)?;
+        }
+        Ok(())
     })
 }
 
@@ -587,7 +594,7 @@ pub fn decide_p2(
                 tx,
                 actor,
                 NewSuggestion {
-                    task_id: Some(task_id),
+                    task_id: Some(task_id.clone()),
                     kind: P2_REVIEW_KIND.into(),
                     params: json!({ "candidateId": before.candidate_id, "code": before.code }),
                     basis: Basis {
@@ -626,6 +633,7 @@ pub fn decide_p2(
         let after = read_risk(tx, &input.risk_id)?;
         let entity = ("ops_candidate_risks", after.id.as_str(), after.version);
         audit::updated(tx, actor, entity, &before, &after)?;
+        crate::reports::recheck_stage(tx, actor, &task_id)?;
         Ok(decided)
     })
 }

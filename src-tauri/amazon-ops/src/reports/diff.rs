@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::render::{check_label, COST_FIELDS, SECTIONS};
-use super::{all_gates, find, scored, version_view, GateView, ReportVersion, Result, Stored};
+use super::{
+    all_gates, content, find, scored, version_view, GateView, ReportVersion, Result, Stored,
+};
 use crate::shortlist::{self, ParamRefView};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -72,7 +74,7 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
     let task_id = shortlist::candidate_task(&tx, &base.candidate_id)?;
     let gates = |report: &Stored| -> Result<Vec<GateView>> {
         let score = scored(&tx, &task_id, &report.id)?;
-        Ok(all_gates(report, score.as_ref()))
+        Ok(all_gates(report, score.as_ref(), false))
     };
     let gates = gates(&base)?
         .into_iter()
@@ -85,11 +87,12 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
             after: after.status,
         })
         .collect();
-    let (figures, unchanged) = figures(&base.content, &target.content);
+    let (before, after) = (content(&tx, base_id)?, content(&tx, target_id)?);
+    let (figures, unchanged) = figures(&before, &after);
     Ok(ReportDiff {
         figures,
         gates,
-        texts: texts(&base.content, &target.content),
+        texts: texts(&before, &after),
         unchanged,
         base: version_view(&tx, &task_id, &base)?,
         target: version_view(&tx, &task_id, &target)?,

@@ -10,6 +10,8 @@ use amazon_core::{Currency, Money};
 
 const CATEGORY: &str = "123:456";
 const SHIP: &str = "2026-05-01";
+/// 测试里的今天，正式入口由 IPC 传入本地日期。
+const TODAY: &str = SHIP;
 const SECTIONS: [&str; 6] = [
     "product",
     "cost",
@@ -165,7 +167,15 @@ fn latest(db: &Connection, candidate: &str) -> (String, i64) {
 }
 
 fn view(db: &mut Connection, report: &str) -> Value {
-    json!(reports::get(db, &LocalKey, report).unwrap())
+    view_on(db, report, TODAY)
+}
+
+fn view_on(db: &mut Connection, report: &str, today: &str) -> Value {
+    json!(reports::get(db, &LocalKey, report, date(today)).unwrap())
+}
+
+fn overview(case: &mut Case) -> Value {
+    json!(reports::overview(&mut case.db, &LocalKey, &case.task, date(TODAY)).unwrap())
 }
 
 fn stage(db: &Connection, task: &str) -> Stage {
@@ -253,9 +263,18 @@ fn verdict(db: &Connection, task: &str, report: &str, decision: Verdict) -> Conc
 
 /// 给候选的最新版下结论。
 fn conclude(case: &mut Case, index: usize, decision: Verdict) -> Result<(), reports::Error> {
+    conclude_on(case, index, decision, TODAY)
+}
+
+fn conclude_on(
+    case: &mut Case,
+    index: usize,
+    decision: Verdict,
+    today: &str,
+) -> Result<(), reports::Error> {
     let (report, _) = latest(&case.db, &case.candidates[index]);
     let input = verdict(&case.db, &case.task, &report, decision);
-    reports::conclude(&mut case.db, &LocalKey, &human(), &input)
+    reports::conclude(&mut case.db, &LocalKey, &human(), &input, date(today))
 }
 
 /// 各表的行数和版本合计，用来确认被拒绝的操作没有写入。
@@ -300,8 +319,7 @@ fn entering_review_saves_one_report_per_open_candidate_in_the_same_transaction()
 
     invoke(&mut case.db, "task_progress", review);
     assert_eq!(stage(&case.db, &case.task), Stage::Reviewing);
-    let overview = reports::overview(&mut case.db, &LocalKey, &case.task).unwrap();
-    let overview = json!(overview);
+    let overview = overview(&mut case);
     assert_eq!(overview["task"]["stage"], "reviewing");
     assert_eq!(overview["access"], "unbound");
     assert_eq!(array(&overview["candidates"]).len(), 2);
@@ -382,7 +400,7 @@ fn excluded_candidates_get_no_report() {
     progress(&mut case.db, &case.lease, "reviewing");
     assert_eq!(count(&case.db, "SELECT count(*) FROM ops_reports"), 1);
     latest(&case.db, &case.candidates[0]);
-    let overview = json!(reports::overview(&mut case.db, &LocalKey, &case.task).unwrap());
+    let overview = overview(&mut case);
     assert_eq!(overview["candidates"][1]["excluded"], true);
     assert_eq!(overview["candidates"][1]["versions"], json!([]));
     let refused = reports::generate(&mut case.db, &human(), &case.candidates[1], &options(SHIP));
@@ -878,7 +896,13 @@ fn identical_content_is_not_saved_twice_and_saved_reports_cannot_change() {
     let stale_score = reports::score(&mut case.db, &human(), &scoring(&report, STRONG));
     assert_eq!(stale_score.unwrap_err().code, "OPS_REPORT_CHANGED");
     let stale_verdict = verdict(&case.db, &case.task, &report, Verdict::Drop);
-    let refused = reports::conclude(&mut case.db, &LocalKey, &human(), &stale_verdict);
+    let refused = reports::conclude(
+        &mut case.db,
+        &LocalKey,
+        &human(),
+        &stale_verdict,
+        date(TODAY),
+    );
     assert_eq!(refused.unwrap_err().code, "OPS_REPORT_CHANGED");
 
     // 参数出了新版本，数值没变也算有变化：旧报告引用的已不是现行版本。
@@ -1116,10 +1140,10 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
     let mut case = reviewing();
     let (report, _) = latest(&case.db, &case.candidates[0]);
     let mut input = verdict(&case.db, &case.task, &report, Verdict::Undecided);
-    let by_agent = reports::conclude(&mut case.db, &LocalKey, &agent(), &input);
+    let by_agent = reports::conclude(&mut case.db, &LocalKey, &agent(), &input, date(TODAY));
     assert_eq!(by_agent.unwrap_err().code, "OPS_DECISION_REJECTED");
     input.owner_confirmed = false;
-    let unconfirmed = reports::conclude(&mut case.db, &LocalKey, &human(), &input);
+    let unconfirmed = reports::conclude(&mut case.db, &LocalKey, &human(), &input, date(TODAY));
     assert_eq!(unconfirmed.unwrap_err().code, "OPS_OWNER_REQUIRED");
     crate::rates::bind(&mut case.db, &human(), &LocalKey).unwrap();
     let before = fingerprint(&case.db);
@@ -1129,10 +1153,10 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
         (Err("locked".to_string()), "unavailable"),
     ] {
         let store = OtherKey(key);
-        let shown = json!(reports::get(&mut case.db, &store, &report).unwrap());
+        let shown = json!(reports::get(&mut case.db, &store, &report, date(TODAY)).unwrap());
         assert_eq!(shown["access"], access);
         input.owner_confirmed = true;
-        let refused = reports::conclude(&mut case.db, &store, &human(), &input);
+        let refused = reports::conclude(&mut case.db, &store, &human(), &input, date(TODAY));
         assert_eq!(refused.unwrap_err().code, "OPS_OWNER_REQUIRED");
         let finalize = FinalizeInput {
             report_id: report.clone(),
@@ -1141,12 +1165,12 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
             reason: "定款".into(),
             owner_confirmed: true,
         };
-        let refused = reports::finalize(&mut case.db, &store, &human(), &finalize);
+        let refused = reports::finalize(&mut case.db, &store, &human(), &finalize, date(TODAY));
         assert_eq!(refused.unwrap_err().code, "OPS_OWNER_REQUIRED");
     }
     assert_eq!(fingerprint(&case.db), before);
     input.owner_confirmed = false;
-    reports::conclude(&mut case.db, &LocalKey, &human(), &input).unwrap();
+    reports::conclude(&mut case.db, &LocalKey, &human(), &input, date(TODAY)).unwrap();
     let shown = view(&mut case.db, &report);
     assert_eq!(shown["access"], "owner");
     assert_eq!(shown["decision"]["decision"], "undecided");
@@ -1189,15 +1213,14 @@ fn a_candidate_excluded_during_review_cannot_be_kept_and_does_not_hold_the_board
     conclude(&mut case, 0, Verdict::Keep).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
 
-    // 先有结论、后被排除时，再提交一次同样的结论就能往下走，不另存结论。
+    // 先有结论、后被排除时，排除的同时任务就往下走。再提交一次同样的结论不会另存。
     let mut case = reviewing();
     conclude(&mut case, 0, Verdict::Keep).unwrap();
     exclude(&mut case, 1);
-    assert_eq!(stage(&case.db, &case.task), Stage::Reviewing);
-    conclude(&mut case, 0, Verdict::Keep).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
-    let decisions = count(&case.db, "SELECT count(*) FROM ops_report_decisions");
-    assert_eq!(decisions, 1);
+    let before = fingerprint(&case.db);
+    conclude(&mut case, 0, Verdict::Keep).unwrap();
+    assert_eq!(fingerprint(&case.db), before);
 }
 
 #[test]
@@ -1228,7 +1251,7 @@ fn keeping_creates_the_checklist_once_and_a_changed_verdict_keeps_its_history() 
     // 任务已被别人推进时拒绝。
     let mut old = verdict(&case.db, &case.task, &report, Verdict::Undecided);
     old.task_version -= 1;
-    let refused = reports::conclude(&mut case.db, &LocalKey, &human(), &old);
+    let refused = reports::conclude(&mut case.db, &LocalKey, &human(), &old, date(TODAY));
     assert_eq!(refused.unwrap_err().code, "OPS_REPORT_CHANGED");
 
     let tick = |item: &Value, version: i64, note: &str| VettingInput {
@@ -1257,12 +1280,14 @@ fn keeping_creates_the_checklist_once_and_a_changed_verdict_keeps_its_history() 
     let gone = reports::update_vetting(&mut case.db, &human(), &tick(&items[1], 1, ""));
     assert_eq!(gone.unwrap_err().code, "OPS_REPORT_CHANGED");
     conclude(&mut case, 0, Verdict::Keep).unwrap();
+    // 还是同一版，中间改过待定也不用重做。
     let again = view(&mut case.db, &report);
-    assert!(array(&again["vetting"]).iter().all(|i| i["done"] == false));
-    let first = &again["vetting"][0];
-    reports::update_vetting(&mut case.db, &human(), &tick(first, 1, "已观察")).unwrap();
-    let redo = &again["vetting"][3];
-    reports::update_vetting(&mut case.db, &human(), &tick(redo, 1, note)).unwrap();
+    let finished: Vec<_> = array(&again["vetting"])
+        .iter()
+        .map(|i| &i["done"])
+        .collect();
+    assert_eq!(finished, [true, false, false, true, false]);
+    assert_eq!(again["vetting"][3]["note"], note);
     let next = reports::generate(
         &mut case.db,
         &human(),
@@ -1276,7 +1301,7 @@ fn keeping_creates_the_checklist_once_and_a_changed_verdict_keeps_its_history() 
     conclude(&mut case, 0, Verdict::Keep).unwrap();
     let carried = view(&mut case.db, &next.id);
     assert_eq!(carried["vetting"][0]["done"], true);
-    assert_eq!(carried["vetting"][0]["note"], "已观察");
+    assert_eq!(carried["vetting"][0]["note"], "已观察三天");
     assert_eq!(carried["vetting"][3]["done"], false);
     assert_eq!(array(&carried["history"]).len(), 3);
     let active = "SELECT count(*) FROM ops_report_decisions WHERE deleted=0";
@@ -1294,13 +1319,19 @@ fn cny(amount: i64) -> Money {
     Money::new(amount.into(), Currency::Cny)
 }
 
-/// 只差定款的候选，以及一份可以通过的首批方案。
+/// 只差定款的候选，以及一份可以通过的首批方案。另一个候选已砍。
 fn vetted() -> (Case, String, FirstBatch) {
     let mut case = reviewing();
+    let (report, plan) = vet(&mut case);
+    conclude(&mut case, 1, Verdict::Drop).unwrap();
+    (case, report, plan)
+}
+
+/// 给第一个候选评分、选「留」并完成排雷清单。
+fn vet(case: &mut Case) -> (String, FirstBatch) {
     let (report, _) = latest(&case.db, &case.candidates[0]);
     reports::score(&mut case.db, &human(), &scoring(&report, STRONG)).unwrap();
-    conclude(&mut case, 0, Verdict::Keep).unwrap();
-    conclude(&mut case, 1, Verdict::Drop).unwrap();
+    conclude(case, 0, Verdict::Keep).unwrap();
     let kept = view(&mut case.db, &report);
     for item in array(&kept["vetting"]) {
         let tick = VettingInput {
@@ -1324,7 +1355,7 @@ fn vetted() -> (Case, String, FirstBatch) {
         complete_per_unit: Money::new("7.5".parse().unwrap(), Currency::Usd),
         lines: Vec::new(),
     };
-    (case, report, plan)
+    (report, plan)
 }
 
 fn finalizing(case: &Case, report: &str, asins: &[&str]) -> FinalizeInput {
@@ -1351,12 +1382,21 @@ fn finalize(
     input: &FinalizeInput,
     plan: Option<&FirstBatch>,
 ) -> Result<(), reports::Error> {
+    finalize_on(case, input, plan, TODAY)
+}
+
+fn finalize_on(
+    case: &mut Case,
+    input: &FinalizeInput,
+    plan: Option<&FirstBatch>,
+    today: &str,
+) -> Result<(), reports::Error> {
     let before = fingerprint(&case.db);
     let tx = case
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
-    let result = finalize_in(&tx, &human(), Access::Owner, input, plan);
+    let result = finalize_in(&tx, &human(), Access::Owner, input, plan, date(today));
     if result.is_ok() {
         tx.commit().unwrap();
     } else {
@@ -1377,7 +1417,8 @@ fn each_unmet_condition_alone_blocks_finalization() {
     assert_eq!(shown["handoff"]["planReason"], "尚未保存首批备货方案。");
     assert_eq!(shown["handoff"]["competitorMin"], 3);
     assert_eq!(shown["handoff"]["competitorMax"], 7);
-    let refused = reports::finalize(&mut case.db, &LocalKey, &human(), &input).unwrap_err();
+    let refused =
+        reports::finalize(&mut case.db, &LocalKey, &human(), &input, date(TODAY)).unwrap_err();
     assert_eq!(refused.code, "OPS_FINALIZE_BLOCKED");
     assert!(refused.message.contains("尚未保存首批备货方案"));
 
@@ -1523,7 +1564,14 @@ fn finalizing_stores_the_handoff_and_closes_the_task_once() {
     let (mut case, report, plan) = vetted();
     let input = finalizing(&case, &report, &COMPETITORS);
     let tx = case.db.transaction().unwrap();
-    let by_agent = finalize_in(&tx, &agent(), Access::Owner, &input, Some(&plan));
+    let by_agent = finalize_in(
+        &tx,
+        &agent(),
+        Access::Owner,
+        &input,
+        Some(&plan),
+        date(TODAY),
+    );
     assert_eq!(by_agent.unwrap_err().code, "OPS_FINALIZE_BLOCKED");
     drop(tx);
     // 单步推进不能绕过核对。
@@ -1575,7 +1623,7 @@ fn a_finalized_candidate_waits_for_the_undecided_one() {
     let input = finalizing(&case, &report, &COMPETITORS);
     finalize(&mut case, &input, Some(&plan)).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
-    let overview = json!(reports::overview(&mut case.db, &LocalKey, &case.task).unwrap());
+    let overview = overview(&mut case);
     assert_eq!(overview["candidates"][0]["finalized"], true);
     assert_eq!(overview["candidates"][1]["finalized"], false);
     conclude(&mut case, 1, Verdict::Drop).unwrap();
@@ -1609,3 +1657,5 @@ fn a_configured_checklist_replaces_the_builtin_one_and_a_broken_one_is_reported(
     let broken = view(&mut case.db, &next.id);
     assert!(blockers(&broken).contains(&"template".to_string()));
 }
+
+mod stages;

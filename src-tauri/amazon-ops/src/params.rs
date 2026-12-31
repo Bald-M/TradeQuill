@@ -305,6 +305,13 @@ pub(crate) fn insert_version(
         }
     }
     insert(tx, actor, &record)?;
+    // 风险分级换版后原放行失效，评审中的任务要跟着核对阶段。Agent 存的草稿不参与计算。
+    if matches!(actor, Actor::Human(_)) && record.key == ParamKey::new("screen_rule", "risk_levels")
+    {
+        for task in crate::tasks::list(tx)? {
+            crate::reports::recheck_stage(tx, actor, &task.id)?;
+        }
+    }
     Ok(ParamView::from(record))
 }
 

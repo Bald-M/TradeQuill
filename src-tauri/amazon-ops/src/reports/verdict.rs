@@ -1,10 +1,12 @@
 //! 留/砍/待定、定款前排雷清单和定款交接（需求-01 F4）。
 //!
-//! 定款条件由 [`State::blockers`] 统一计算：读取报告时列给人看，提交时在写事务里再算一遍。
+//! 能不能选「留」、能不能定款由 [`State`] 统一计算：读取报告时列给人看，提交时在写事务里再算一遍。
+//! 任务阶段由 [`settle`] 统一推进：保存结论、定款和风险排除结果变化都走这一处。
 
 use std::collections::BTreeSet;
 
 use amazon_core::{Money, ParamSnapshot};
+use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,15 +14,16 @@ use serde_json::{json, Value};
 use super::handoff::{self, FirstBatch};
 use super::template::{self, Template, RECALCULATE};
 use super::{
-    access, all_gates, changed, excluded, finalized, is_stale, latest, scored, transact, Access,
-    Error, GateView, Result, Target,
+    access, all_gates, changed, content, finalized, is_stale, latest, risks, scored, task_lock,
+    transact, Access, Error, GateView, Result, Target, RESCORE,
 };
+use crate::candidates::{self, Candidate};
 use crate::params as param_store;
 use crate::rates::OwnerStore;
-use crate::shortlist::{d, review_reason};
+use crate::shortlist::{d, review_reason, RiskReview};
 use crate::tasks::{self, Stage, Task};
 use crate::tools::text_ok;
-use crate::{audit, candidates, expect_current, new_id, now, require_reference, Actor};
+use crate::{audit, expect_current, new_id, now, require_reference, Actor};
 
 fn rejected(message: impl Into<String>) -> Error {
     Error::new("OPS_DECISION_REJECTED", message)
@@ -145,8 +148,11 @@ pub fn conclude(
     store: &impl OwnerStore,
     actor: &Actor,
     input: &ConcludeInput,
+    today: NaiveDate,
 ) -> Result<()> {
-    transact(conn, |tx| conclude_in(tx, actor, access(tx, store)?, input))
+    transact(conn, |tx| {
+        conclude_in(tx, actor, access(tx, store)?, input, today)
+    })
 }
 
 pub(crate) fn conclude_in(
@@ -154,28 +160,32 @@ pub(crate) fn conclude_in(
     actor: &Actor,
     access: Access,
     input: &ConcludeInput,
+    today: NaiveDate,
 ) -> Result<()> {
     actor.require_human("评审结论").map_err(rejected)?;
     require_owner(access, input.owner_confirmed)?;
     let reason = review_reason(&input.reason, "结论理由").map_err(rejected)?;
-    let Target { report, task, .. } = Target::open(tx, &input.report_id)?;
-    let previous = active(tx, &report.candidate_id)?;
-    if previous.as_ref().is_some_and(|last| {
-        last.report_id == report.id && last.decision == input.decision && last.reason == reason
-    }) {
-        // 结论不变时不另存。其他产品可能在这之后才被排除，任务阶段仍要核对一次。
-        return settle(tx, actor, &task);
+    let target = Target::open(tx, &input.report_id)?;
+    let previous = active(tx, &target.report.candidate_id)?;
+    let unchanged = previous.as_ref().is_some_and(|last| {
+        last.report_id == target.report.id
+            && last.decision == input.decision
+            && last.reason == reason
+    });
+    if !unchanged {
+        same_task(&target.task, input.task_version)?;
     }
-    same_task(&task, input.task_version)?;
     if input.decision == Verdict::Keep {
-        if excluded(tx, &task.id)?.contains(&report.candidate_id) {
-            return Err(rejected("该产品已被风险规则排除，不能留。"));
+        let score = scored(tx, &target.task.id, &target.report.id)?;
+        let blockers = State::read(tx, &target, score.as_ref(), today)?.keep_blockers();
+        if !blockers.is_empty() {
+            return Err(rejected(sentences(&blockers)));
         }
-        let score = scored(tx, &task.id, &report.id)?;
-        let failed = listed(&all_gates(&report, score.as_ref()), "exclude");
-        if !failed.is_empty() {
-            return Err(rejected(format!("门禁未通过，不能留：{failed}。")));
-        }
+    }
+    let Target { report, task, .. } = target;
+    if unchanged {
+        // 不另存结论。风险规则可能在这之后换了生效期，任务阶段仍要核对一次。
+        return settle(tx, actor, &task, today);
     }
     if let Some(last) = &previous {
         let updated = tx.execute(
@@ -217,32 +227,77 @@ pub(crate) fn conclude_in(
         let records = param_store::records(tx)?;
         let snapshot = ParamSnapshot::resolve(&records, report.options.ship_on);
         let template = template::load(&records, &snapshot).map_err(rejected)?;
-        create_checklist(tx, actor, &template, &id, previous.as_ref())?;
+        let last_keep = history(tx, &report.candidate_id)?
+            .into_iter()
+            .find(|last| last.decision == Verdict::Keep);
+        create_checklist(tx, actor, &template, (&id, &report.id), last_keep.as_ref())?;
     }
-    settle(tx, actor, &task)
+    settle(tx, actor, &task, today)
 }
 
-/// 任务阶段跟随未被排除的产品：都按最新版给出结论后才离开评审。
-fn settle(tx: &Transaction<'_>, actor: &Actor, task: &Task) -> Result<()> {
-    let excluded = excluded(tx, &task.id)?;
-    let mut verdicts = Vec::new();
-    for candidate in candidates::list(tx, &task.id)? {
-        if excluded.contains(&candidate.id) {
+/// 任务里各产品的结论。
+struct Tally {
+    /// 计入阶段的结论，以及是否已定款。
+    verdicts: Vec<(Verdict, bool)>,
+    /// 还有产品没有在最新版上给出结论。
+    open: bool,
+    /// 有产品在评审中被排除，之后还能重新放行，负责人也没有对它选「砍」。
+    waiting: bool,
+}
+
+fn tally(conn: &Connection, task: &Task, risks: &RiskReview) -> Result<Tally> {
+    let mut tally = Tally {
+        verdicts: Vec::new(),
+        open: false,
+        waiting: false,
+    };
+    for Candidate { id, .. } in candidates::list(conn, &task.id)? {
+        // 先看定款：定款后才被排除的产品，结论不再变。
+        if finalized(conn, &id)? {
+            tally.verdicts.push((Verdict::Keep, true));
             continue;
         }
-        let Some(decision) = active(tx, &candidate.id)? else {
-            return Ok(());
-        };
-        if latest(tx, &candidate.id)?.is_some_and(|last| last.id != decision.report_id) {
-            return Ok(());
+        let report = latest(conn, &id)?.map(|report| report.id);
+        let decision = active(conn, &id)?
+            .filter(|last| report.as_ref() == Some(&last.report_id))
+            .map(|last| last.decision);
+        match decision {
+            Some(Verdict::Drop) => tally.verdicts.push((Verdict::Drop, false)),
+            _ if risks.excludes(&id) => tally.waiting |= report.is_some() && !risks.rules_out(&id),
+            Some(verdict) => tally.verdicts.push((verdict, false)),
+            None => tally.open = true,
         }
-        verdicts.push((decision.decision, finalized(tx, &candidate.id)?));
+    }
+    Ok(tally)
+}
+
+/// 任务阶段跟随各产品在最新版上的结论，未被排除的都给出结论后才离开评审。
+/// 任务已暂停、有异常或不在评审时不动，恢复时再核对。
+pub(super) fn settle(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    task: &Task,
+    today: NaiveDate,
+) -> Result<()> {
+    if task_lock(task).is_some() {
+        return Ok(());
+    }
+    let Tally {
+        verdicts,
+        open,
+        waiting,
+    } = tally(tx, task, &risks(tx, &task.id, today)?)?;
+    if open {
+        return Ok(());
     }
     let any = |verdict| verdicts.iter().any(|(known, _)| *known == verdict);
     let path: &[Stage] = if any(Verdict::Keep) {
         &[Stage::Kept, Stage::Vetting]
     } else if any(Verdict::Undecided) {
         &[Stage::Undecided]
+    } else if waiting || verdicts.is_empty() {
+        // 已砍不能撤回。产品只是被排除、还能重新放行时，等负责人明确选「砍」。
+        &[]
     } else {
         &[Stage::Dropped]
     };
@@ -252,11 +307,11 @@ fn settle(tx: &Transaction<'_>, actor: &Actor, task: &Task) -> Result<()> {
             task = tasks::advance_in(tx, actor, &task.id, task.version, *stage)?;
         }
     }
-    // 留下的都已定款，且没有待定的产品，任务才结束。
+    // 留下的都已定款，且没有待定或还能重新放行的产品，任务才结束。
     let done = verdicts
         .iter()
         .all(|(verdict, finalized)| *verdict == Verdict::Drop || *finalized);
-    if any(Verdict::Keep) && done {
+    if any(Verdict::Keep) && done && !waiting {
         tasks::finalize_in(tx, actor, &task.id, task.version)?;
     }
     Ok(())
@@ -301,19 +356,21 @@ fn checklist(conn: &Connection, decision: Option<&DecisionView>) -> Result<Vec<V
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// 在新一版上重新确认「留」时带上已完成的项。重算利润针对具体一版，须重新完成。
+/// 从最近一次「留」带上已完成的项，中间改过「待定」「砍」也一样。
+/// 重算利润针对具体一版，换了版本须重新完成。
 fn create_checklist(
     tx: &Transaction<'_>,
     actor: &Actor,
     template: &Template,
-    decision_id: &str,
-    previous: Option<&DecisionView>,
+    (decision_id, report_id): (&str, &str),
+    last_keep: Option<&DecisionView>,
 ) -> Result<()> {
-    let carried = checklist(tx, previous)?;
+    let carried = checklist(tx, last_keep)?;
+    let same_report = last_keep.is_some_and(|last| last.report_id == report_id);
     for item in &template.items {
         let kept = carried
             .iter()
-            .find(|old| old.code == item.code && item.code != RECALCULATE);
+            .find(|old| old.code == item.code && (same_report || item.code != RECALCULATE));
         let (done, note) = kept.map_or((false, ""), |old| (old.done, old.note.as_str()));
         let id = new_id();
         tx.execute(
@@ -421,12 +478,23 @@ pub struct Blocker {
     pub message: String,
 }
 
-/// 定款规则要用的报告状态。读出来之后规则不再访问数据库。
+fn sentences(blockers: &[Blocker]) -> String {
+    blockers.iter().map(|b| b.message.as_str()).collect()
+}
+
+/// 选「留」和定款要用的报告状态。读出来之后规则不再访问数据库。
 pub(super) struct State {
-    pub(super) report_id: String,
-    pub(super) lock: Option<&'static str>,
-    pub(super) stage: Stage,
+    report_id: String,
+    lock: Option<&'static str>,
+    stage: Stage,
+    /// 当天的风险规则排除了该产品。
+    excluded: bool,
+    pub(super) ship_passed: bool,
     pub(super) stale: bool,
+    /// 见 [`Target::rescore`]。
+    pub(super) rescore: bool,
+    /// 任务里还有产品没有在最新版上给出结论。
+    open: bool,
     pub(super) decision: Option<DecisionView>,
     pub(super) vetting: Vec<VettingItem>,
     pub(super) template: std::result::Result<Template, String>,
@@ -435,29 +503,85 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn read(tx: &Transaction<'_>, target: &Target, gates: &[GateView]) -> Result<Self> {
+    pub(super) fn read(
+        tx: &Transaction<'_>,
+        target: &Target,
+        score: Option<&param_store::CalculationRecord>,
+        today: NaiveDate,
+    ) -> Result<Self> {
+        let Target { report, task, .. } = target;
         let records = param_store::records(tx)?;
-        let snapshot = ParamSnapshot::resolve(&records, target.report.options.ship_on);
-        let decision = active(tx, &target.report.candidate_id)?;
+        let snapshot = ParamSnapshot::resolve(&records, report.options.ship_on);
+        let decision = active(tx, &report.candidate_id)?;
+        let rescore = target.rescore(score, &snapshot);
+        let risks = risks(tx, &task.id, today)?;
         Ok(Self {
-            report_id: target.report.id.clone(),
+            report_id: report.id.clone(),
             lock: target.lock(),
-            stage: target.task.status,
+            stage: task.status,
+            excluded: target.changing() && risks.excludes(&report.candidate_id),
+            ship_passed: target.changing() && report.options.ship_on < today,
             stale: is_stale(tx, target)?,
+            rescore,
+            open: tally(tx, task, &risks)?.open,
             vetting: checklist(tx, decision.as_ref())?,
             decision,
             template: template::load(&records, &snapshot),
-            gates: gates.to_vec(),
+            gates: all_gates(report, score, rescore),
         })
+    }
+
+    /// 选「留」和定款共同的前提。产品被排除后不再生成新版本，所以不提示另外两条。
+    fn limits(&self, action: &str) -> Vec<Blocker> {
+        let mut limits = Vec::new();
+        let mut add = |code, message: String| limits.push(Blocker { code, message });
+        if self.excluded {
+            let message = format!("该产品已被风险规则排除，不能{action}。");
+            add("excluded", message);
+            return limits;
+        }
+        if self.ship_passed {
+            let message = "计划发货日已过，请按新的发货日生成新版本。";
+            add("shipPassed", message.into());
+        }
+        if self.stale {
+            add("stale", "数据或参数已变化，请先生成新版本。".into());
+        }
+        limits
+    }
+
+    /// 现在不能选「留」的原因。整张结论表单都不能用时见 `lock`。
+    pub(super) fn keep_blockers(&self) -> Vec<Blocker> {
+        if self.lock.is_some() {
+            return Vec::new();
+        }
+        let mut blockers = self.limits("选「留」");
+        let mut add = |code, message: String| blockers.push(Blocker { code, message });
+        if self.rescore {
+            add("score", RESCORE.into());
+        }
+        let failed = listed(&self.gates, "exclude");
+        if !failed.is_empty() {
+            let message = format!("门禁未通过，不能选「留」：{failed}。");
+            add("gateFailed", message);
+        }
+        if let Err(reason) = &self.template {
+            add("template", reason.clone());
+        }
+        blockers
     }
 
     /// 还不能定款的原因，空列表才能定款。对标竞品在提交时另外核对。
     pub(super) fn blockers(&self, plan: Option<&FirstBatch>) -> Vec<Blocker> {
         let mut blockers = Vec::new();
-        let mut add = |code, message: String| blockers.push(Blocker { code, message });
         if let Some(reason) = self.lock {
-            add("locked", reason.into());
+            blockers.push(Blocker {
+                code: "locked",
+                message: reason.into(),
+            });
         }
+        blockers.extend(self.limits("定款"));
+        let mut add = |code, message: String| blockers.push(Blocker { code, message });
         match &self.decision {
             Some(last) if last.decision != Verdict::Keep => {
                 add("notKept", "当前结论不是「留」。".into());
@@ -469,15 +593,17 @@ impl State {
                     last.report_no
                 ),
             ),
-            Some(_) if self.stage != Stage::Vetting => add(
-                "stage",
-                "任务还没有进入排雷，请先给其余产品的最新版给出结论。".into(),
-            ),
+            Some(_) if self.stage != Stage::Vetting && !self.excluded => {
+                // 风险规则换到下一段生效期时没有写入，其余产品被排除后阶段还没核对过。
+                let next = if self.open {
+                    "请先给其余产品的最新版给出结论"
+                } else {
+                    "请再保存一次本产品的结论"
+                };
+                add("stage", format!("任务还没有进入排雷，{next}。"));
+            }
             Some(_) => {}
             None => add("notKept", "还没有给出「留」的结论。".into()),
-        }
-        if self.stale {
-            add("stale", "数据或参数已变化，请先生成新版本。".into());
         }
         let open = self.vetting.iter().filter(|item| !item.done).count();
         if open > 0 {
@@ -610,11 +736,12 @@ pub fn finalize(
     store: &impl OwnerStore,
     actor: &Actor,
     input: &FinalizeInput,
+    today: NaiveDate,
 ) -> Result<()> {
     transact(conn, |tx| {
         let candidate_id = super::find(tx, &input.report_id)?.candidate_id;
         let plan = handoff::first_batch(tx, &candidate_id)?;
-        finalize_in(tx, actor, access(tx, store)?, input, plan.as_ref())
+        finalize_in(tx, actor, access(tx, store)?, input, plan.as_ref(), today)
     })
 }
 
@@ -624,6 +751,7 @@ pub(crate) fn finalize_in(
     access: Access,
     input: &FinalizeInput,
     plan: Option<&FirstBatch>,
+    today: NaiveDate,
 ) -> Result<()> {
     actor.require_human("定款").map_err(blocked)?;
     require_owner(access, input.owner_confirmed)?;
@@ -631,21 +759,16 @@ pub(crate) fn finalize_in(
     let target = Target::read(tx, &input.report_id)?;
     same_task(&target.task, input.task_version)?;
     let score = scored(tx, &target.task.id, &target.report.id)?;
-    let gates = all_gates(&target.report, score.as_ref());
-    let state = State::read(tx, &target, &gates)?;
-    let messages: Vec<String> = state
-        .blockers(plan)
-        .into_iter()
-        .map(|blocker| blocker.message)
-        .collect();
-    let (true, Some(plan), Ok(template)) = (messages.is_empty(), plan, &state.template) else {
-        return Err(blocked(format!("还不能定款：{}", messages.join(""))));
+    let state = State::read(tx, &target, score.as_ref(), today)?;
+    let blockers = state.blockers(plan);
+    let (true, Some(plan), Ok(template)) = (blockers.is_empty(), plan, &state.template) else {
+        return Err(blocked(format!("还不能定款：{}", sentences(&blockers))));
     };
-    let sample = &target.report.content["sample"];
+    let sample = &content(tx, &target.report.id)?["sample"];
     let competitors = pick_competitors(template, sample, &input.competitors).map_err(blocked)?;
     let Target { report, task, .. } = target;
     record_finalization(tx, actor, &report.id, plan, &competitors, &reason)?;
-    settle(tx, actor, &task)
+    settle(tx, actor, &task, today)
 }
 
 /// 只保存交接内容，条件由 [`finalize_in`] 核对。
