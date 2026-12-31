@@ -21,13 +21,14 @@ use protocol::{Item, Parser, Stop, ToolCall, ToolResult, ToolSpec};
 use provenance::{Citation, Fact};
 
 // 单次回复的安全边界。
-/// 向模型请求的次数，最后一轮只作答、不调用工具。
-const MAX_ROUNDS: u32 = 8;
+const REPLY: Limits = Limits {
+    rounds: 8,
+    total_bytes: 256 * 1024,
+    answers: true,
+};
 /// 每轮执行的调用数，超出的逐个返回错误。
 const MAX_CALLS: usize = 8;
 const MAX_RESULT_BYTES: usize = 32 * 1024;
-/// 交给模型的全部结果合计。
-const MAX_TOTAL_BYTES: usize = 256 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// 同一工具连续几轮以同一原因失败就停止。
 const MAX_SAME_FAILURES: u32 = 3;
@@ -47,6 +48,28 @@ pub(crate) trait ToolHost {
     fn tools(&self) -> &[ToolSpec];
     /// 名称和参数由模型给出，未经检查。
     async fn call(&self, name: &str, arguments: Map<String, Value>) -> Result<Value, ToolError>;
+
+    // 以下只有后台任务改写，对话用默认值。
+    fn limits(&self) -> Limits {
+        REPLY
+    }
+    /// 每次请求之前调用，`completed` 是已完成的轮数。返回错误就停在这里，不再请求。
+    async fn before_round(&self, _completed: u32) -> Result<(), ToolError> {
+        Ok(())
+    }
+    /// 每次调用之后检查。已经有了结果就停下，同一轮剩下的调用也不执行。
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+/// 一次运行的边界。每轮的调用数和单个结果的大小都一样，不在这里。
+pub(crate) struct Limits {
+    pub rounds: u32,
+    /// 交给模型的全部结果合计，用完就只作答。
+    pub total_bytes: usize,
+    /// 最后一轮只作答、不调用工具。后台任务的结果由工具提交，不需要正文。
+    pub answers: bool,
 }
 
 /// 生成过程中推给界面的事件。
@@ -82,6 +105,22 @@ pub(crate) struct ToolRun {
     pub called_at: String,
 }
 
+/// 停下来的原因。对话只看 [`Answer::error`] 里的说明，后台任务按它决定结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum End {
+    /// 模型不再调用工具。
+    Answered,
+    /// 输出到了上限。
+    Truncated,
+    Refused,
+    /// 工具调用到了上限。
+    Limit,
+    /// 同一工具连续几轮失败，附最后一次的错误码。
+    Repeated(&'static str),
+    /// 没有走完：停止、超时、没有获准发送、服务出错，或宿主要求停下。
+    Interrupted,
+}
+
 /// 一次回复的全部结果，供保存。
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -90,6 +129,9 @@ pub(crate) struct Answer {
     pub reply: Option<Reply>,
     /// 没有正常答完的原因，可以直接显示。
     pub error: Option<String>,
+    pub end: End,
+    /// 已完成的轮数，出错的那一轮不算。
+    pub rounds: u32,
     /// 已发出的请求在账本里的编号，这条回复的费用按它们合计。
     pub requests: Vec<String>,
     pub tools: Vec<ToolRun>,
@@ -154,11 +196,15 @@ async fn converse(
         output_tokens: Some(0),
     };
     let mut requests = Vec::new();
+    let limits = host.limits();
     let mut calls = Calls::default();
-    let mut round = 0;
-    let (status, error) = loop {
-        round += 1;
-        let closing = round == MAX_ROUNDS || calls.full;
+    let mut rounds = 0;
+    let (end, error) = loop {
+        if let Err(error) = host.before_round(rounds).await {
+            break (End::Interrupted, Some(error.message.into()));
+        }
+        let round = rounds + 1;
+        let closing = limits.answers && (round == limits.rounds || calls.full);
         if closing {
             items.push(Item::User(CLOSING.into()));
         }
@@ -192,22 +238,26 @@ async fn converse(
             reply.output_tokens = add(reply.output_tokens, received.output_tokens);
         }
         reply.reported_model = received.model.or(reply.reported_model.take());
-        match received.stop {
-            Err(error) => break (Status::Interrupted, Some(error)),
-            Ok(Stop::Refused) => {
+        let stop = match received.stop {
+            Err(error) => break (End::Interrupted, Some(error)),
+            Ok(stop) => stop,
+        };
+        rounds = round;
+        match stop {
+            Stop::Refused => {
                 reply.text.clear();
-                break (Status::Interrupted, Some(REFUSED.into()));
+                break (End::Refused, Some(REFUSED.into()));
             }
-            Ok(Stop::Truncated) if reply.text.trim().is_empty() => {
-                break (Status::Truncated, Some(chat::EMPTY.into()))
+            Stop::Truncated if reply.text.trim().is_empty() => {
+                break (End::Truncated, Some(chat::EMPTY.into()))
             }
-            Ok(Stop::Truncated) => break (Status::Truncated, None),
-            Ok(Stop::Done) if received.text.trim().is_empty() => {
-                break (Status::Interrupted, Some(chat::EMPTY.into()))
+            Stop::Truncated => break (End::Truncated, None),
+            Stop::Done if received.text.trim().is_empty() => {
+                break (End::Answered, Some(chat::EMPTY.into()))
             }
-            Ok(Stop::Done) => break (Status::Complete, None),
-            Ok(Stop::Tools) if closing => break (Status::Truncated, Some(LIMIT.into())),
-            Ok(Stop::Tools) => {}
+            Stop::Done => break (End::Answered, None),
+            Stop::Tools if closing => break (End::Limit, Some(LIMIT.into())),
+            Stop::Tools => {}
         }
         items.push(Item::Assistant {
             text: received.text,
@@ -218,13 +268,22 @@ async fn converse(
             .await
         {
             Ok(results) => items.push(Item::Results(results)),
-            Err(reason) => break (Status::Interrupted, Some(reason)),
+            Err(stopped) => break stopped,
+        }
+        if round == limits.rounds {
+            break (End::Limit, Some(LIMIT.into()));
         }
     };
-    reply.status = status;
+    reply.status = match end {
+        End::Answered if error.is_none() => Status::Complete,
+        End::Truncated | End::Limit => Status::Truncated,
+        _ => Status::Interrupted,
+    };
     Answer {
         reply: (!reply.text.trim().is_empty()).then_some(reply),
         error,
+        end,
+        rounds,
         requests,
         tools: calls.runs,
         facts: calls.facts,
@@ -253,10 +312,12 @@ impl Calls {
         host: &impl ToolHost,
         interrupt: &mut Interrupt<'_>,
         on_event: &mut impl FnMut(Event),
-    ) -> Result<Vec<ToolResult>, String> {
+    ) -> Result<Vec<ToolResult>, (End, Option<String>)> {
+        let halt = |reason: &str| (End::Interrupted, Some(reason.into()));
+        let total = host.limits().total_bytes;
         let mut results = Vec::new();
         if let Some(reason) = interrupt.check() {
-            return Err(reason.into());
+            return Err(halt(reason));
         }
         for (index, call) in calls.into_iter().enumerate() {
             let name: String = call.name.chars().take(MAX_NAME).collect();
@@ -277,7 +338,7 @@ impl Calls {
                 Ok(arguments) => host.call(&call.name, arguments).await,
             };
             let stopped = interrupt.check();
-            let outcome = outcome.and_then(|data| self.admit(data));
+            let outcome = outcome.and_then(|data| self.admit(data, total));
             let code = outcome.as_ref().err().map(|error| error.code);
             let state = match code {
                 None => ToolState::Done,
@@ -290,7 +351,10 @@ impl Calls {
                 called_at,
             });
             if let Some(reason) = stopped {
-                return Err(reason.into());
+                return Err(halt(reason));
+            }
+            if host.finished() {
+                return Err((End::Interrupted, None));
             }
             let content = match outcome {
                 Ok(content) => {
@@ -301,13 +365,14 @@ impl Calls {
                 }
                 Err(error) => {
                     if error.code == AGENT_DISABLED {
-                        return Err(error.message.into());
+                        return Err(halt(error.message));
                     }
                     if self.repeated(name, error.code, round) {
-                        return Err(format!(
+                        let reason = format!(
                             "平台工具连续 {MAX_SAME_FAILURES} 次因同一原因失败，已停止。最后一次的说明：{}",
                             error.message
-                        ));
+                        );
+                        return Err((End::Repeated(error.code), Some(reason)));
                     }
                     json!({ "ok": false, "error": error })
                 }
@@ -322,7 +387,7 @@ impl Calls {
     }
 
     /// 把结果写成交给模型的内容。太大时换成错误，不截断：半截 JSON 会让模型读错。
-    fn admit(&mut self, data: Value) -> Result<Value, ToolError> {
+    fn admit(&mut self, data: Value, total: usize) -> Result<Value, ToolError> {
         let content = json!({ "ok": true, "data": data });
         let size = content.to_string().len();
         if size > MAX_RESULT_BYTES {
@@ -331,7 +396,7 @@ impl Calls {
                 "结果超过 32 KiB，请用 page、pageSize 分页，或缩小范围后重新调用。",
             ));
         }
-        if self.bytes + size > MAX_TOTAL_BYTES {
+        if self.bytes + size > total {
             self.full = true;
             return Err(ToolError::new(
                 "result_too_large",
