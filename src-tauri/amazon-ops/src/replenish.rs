@@ -538,13 +538,16 @@ fn entry(
     })
 }
 
-/// 未淘汰、未定款任务里的候选，最近更新或保存过方案的在前。
+/// 未淘汰、未定款任务里还没定款的候选，最近更新或保存过方案的在前。
 pub fn list(conn: &mut Connection, page: u32, today: NaiveDate) -> Result<Page> {
     if !(1..=1_000_000).contains(&page) {
         return Err(Error::new("first_batch_invalid", "页码应从 1 开始。"));
     }
     let tx = conn.transaction()?;
-    let open = format!("{CANDIDATES} AND t.status NOT IN ('dropped', 'finalized')");
+    let open = format!(
+        "{CANDIDATES} AND t.status NOT IN ('dropped', 'finalized')
+         AND c.uid NOT IN (SELECT candidate_id FROM ops_finalizations WHERE deleted = 0)"
+    );
     let total = tx.query_row(&format!("SELECT count(*) FROM ({open})"), [], |r| r.get(0))?;
     let found = {
         // 各表的 UTC 文本写法不一样，换算成时间再比。

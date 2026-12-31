@@ -258,6 +258,14 @@ fn each_product_is_finalized_with_its_own_plan() {
         assert_eq!(refused.message, "该产品已定款，不能再保存首批方案。");
     }
     assert_eq!(fingerprint(&case.db), before);
+    // 也不再判断过期，补货计划里只剩另一个产品。
+    renew(&mut case, "replenish_rule/safety_days", number("8"));
+    let first = replenish::latest(&case.db, &case.candidates[0], date(TODAY));
+    let first = first.unwrap().unwrap();
+    assert!(!first.stale, "{:?}", first.stale_reason);
+    let listed = json!(replenish::list(&mut case.db, 1, date(TODAY)).unwrap());
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["entries"][0]["candidateId"], case.candidates[1]);
 
     let second = save_plan(&mut case, 1);
     let input = finalizing(&case, &reports[1], &COMPETITORS);
@@ -305,6 +313,50 @@ fn a_plan_that_cannot_be_recomputed_on_the_day_is_refused() {
     );
     // 在保存当天提交就可以。
     finalize(&mut case, &input).unwrap();
+}
+
+/// 当天推荐的走法和保存的不同时，不能拿保存的那份定款。
+#[test]
+fn a_plan_with_another_route_recommended_on_the_day_is_refused() {
+    let mut case = reviewing();
+    conclude(&mut case, 1, Verdict::Drop).unwrap();
+    // 海运从 6 月 21 日起涨价。5 月 1 日下单，第 2 批 6 月 20 日发出，还是旧价；
+    // 晚一天下单就要按新价，分 4 批反而便宜。
+    let raise = "2026-06-21";
+    let end = "UPDATE ops_params SET effective_to=?1 WHERE param_key='sea/off_peak'";
+    assert_eq!(case.db.execute(end, [raise]).unwrap(), 1);
+    let mut quote = cost::sample_parameters()["freight_quote"]["sea/off_peak"].clone();
+    quote["bands"][0]["rate"] = json!("8");
+    let mut next = param(None, 1, "0", Status::Active);
+    (next.table, next.key) = ("freight_quote".into(), "sea/off_peak".into());
+    (next.content, next.effective_from) = (Content::Json(quote), raise.into());
+    params::save(&mut case.db, &human(), next).unwrap();
+
+    let day = "2026-05-02";
+    let candidate = case.candidates[0].clone();
+    reports::generate(&mut case.db, &human(), &candidate, &options(day)).unwrap();
+    let report = vet(&mut case, 0);
+    // 保存时就知道要涨价，方案不算过期，页面上也没有阻止项。
+    let shown = view_on(&mut case.db, &report, day);
+    assert_eq!(shown["blockers"], json!([]));
+
+    let input = finalizing(&case, &report, &COMPETITORS);
+    let error = finalize_by(&mut case, &human(), &input, day).unwrap_err();
+    assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
+    assert_eq!(
+        error.message,
+        "还不能定款：首批方案按今天（2026-05-02）重新测算：推荐方案已变为 2,520 件分 4 批\
+         （air 250 件、air 510 件、sea 750 件、sea 1,010 件），请重新测算并保存。"
+    );
+    assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
+    assert_eq!(handed_over(&case), None);
+
+    // 当天重新保存，就按新的走法定款。
+    let plan = replenish::Options::default();
+    let plan = replenish::record(&mut case.db, &human(), &candidate, &plan, date(day)).unwrap();
+    finalize_by(&mut case, &human(), &input, day).unwrap();
+    let by = String::from("human:local");
+    assert_eq!(handed_over(&case), Some((plan.calculation_id.unwrap(), by)));
 }
 
 /// 重算方案时不占数据库，写入前要把全部条件和方案的输入再核对一遍。
