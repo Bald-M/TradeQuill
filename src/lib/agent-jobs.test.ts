@@ -121,6 +121,7 @@ it.each<[Partial<AgentJob>, string]>([
   [{ errorCode: "PRICE_MISSING" }, "失败：缺少采购价"],
   [{ errorCode: "HUMAN_REVIEW_REQUIRED" }, "失败：有风险要先由人核对"],
   [{ errorCode: "TOOL_FAILED" }, "失败：同一个平台工具连续三轮因同一原因失败"],
+  [{ errorCode: "STORAGE_FAILED" }, "失败：本机数据库读写失败"],
   [
     { errorCode: "VALUE_NOT_IN_TEXT" },
     "失败：模型两次给出原文没有的数字或日期",

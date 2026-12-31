@@ -143,6 +143,12 @@ impl JobRuntime {
     fn reason(&self) -> Option<&'static str> {
         self.active().as_ref().and_then(|active| active.reason)
     }
+
+    /// 工具因本机存储出错而失败，模型改不了，不必再请求。加载数据库和恢复备份会先要求停止
+    /// 再占用数据，那时失败的原因是停止。
+    fn storage_failed(&self, code: &str) -> bool {
+        code == "storage_unavailable" && self.reason().is_none()
+    }
 }
 
 /// 占用中的名额，丢弃时让出。

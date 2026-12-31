@@ -247,6 +247,7 @@ it.each([
   ["MODEL_CAP_REQUIRED", "settings"],
   ["MODEL_PRICE_MISSING", "settings"],
   ["MODEL_BUDGET_EXCEEDED", "settings"],
+  ["SOURCE_NOT_ENABLED", "ops-agents"],
 ])("shows the reason and where to fix %s", async (code, page) => {
   start.mockRejectedValue({ code, message: `示例原因 ${code}。` });
   const user = await ready({ unsaved: "离开后不保留。" });
@@ -266,7 +267,6 @@ it.each([
   "JOB_RUNNING",
   "PREVIEW_EXPIRED",
   "TEXT_MISSING",
-  "SOURCE_NOT_ENABLED",
   "NOTES_TOO_LONG",
   "invalid_state",
 ])("shows only the reason for %s, and can try again", async (code) => {

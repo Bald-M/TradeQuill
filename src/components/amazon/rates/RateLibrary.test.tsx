@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
 import { listAgentJobs } from "@/lib/agent-jobs";
+import { getAgentOverview, type AgentOverview } from "@/lib/agents";
 import type { RateEntry, RateLibraryData } from "@/lib/logistics-rates";
 import { chooseSelectOption } from "@/test/select";
 import { RateLibrary } from "./RateLibrary";
@@ -15,6 +16,7 @@ vi.mock("@/lib/agent-jobs", async (original) => ({
   ...(await original<typeof import("@/lib/agent-jobs")>()),
   listAgentJobs: vi.fn(),
 }));
+vi.mock("@/lib/agents", () => ({ getAgentOverview: vi.fn() }));
 afterEach(() => {
   cleanup();
   invoke.mockReset();
@@ -86,6 +88,12 @@ const original = {
 };
 function mount() {
   vi.mocked(listAgentJobs).mockResolvedValue({ running: null, latest: [] });
+  vi.mocked(getAgentOverview).mockResolvedValue({
+    agents: [
+      { id: "qa", client: "codex" },
+      { id: "01a2", client: "builtin" },
+    ],
+  } as AgentOverview);
   render(
     <UnsavedChangesProvider>
       <RateLibrary onOpenSettings={vi.fn()} />
@@ -232,6 +240,7 @@ it.each(["member", "unavailable"])(
   async (access) => {
     invoke
       .mockResolvedValueOnce({ ...empty, access, entries: [entry] })
+      .mockResolvedValueOnce(original)
       .mockResolvedValueOnce(original);
     const user = mount();
     await user.click(await screen.findByRole("button", { name: /待确认/ }));
@@ -248,6 +257,7 @@ it("requires the original and explicit review, retains conflicts for correction,
   const lib = { ...empty, access: "owner", entries: [entry] };
   invoke
     .mockResolvedValueOnce(lib)
+    .mockResolvedValueOnce(original)
     .mockRejectedValueOnce({ code: "source_missing", message: "无法读取原件" })
     .mockResolvedValueOnce(original)
     .mockRejectedValueOnce({ code: "rate_overlap", message: "生效期重叠" })
@@ -585,9 +595,113 @@ it("leaves what is being typed beside the page alone when a slow save returns", 
   expect(beside).toHaveValue("甲乙甲乙");
 });
 
+it("marks pending quotes whose original never mentions tax", async () => {
+  const quote = (id: string, source: Partial<RateEntry["source"]>) => ({
+    ...entry,
+    id,
+    source: { ...entry.source, name: id + ".txt", ...source },
+  });
+  const texts: Record<string, string> = {
+    silent: "美东空派：21KG起，48元/KG，时效15天",
+    taxed: "美西快船：21KG起，9.5元/KG，不包税",
+  };
+  const reads: string[] = [];
+  let release = () => {};
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "list_ops_rates")
+      return {
+        ...empty,
+        entries: [
+          quote("lost", { id: "lost" }),
+          quote("first", { id: "silent" }),
+          quote("second", { id: "silent" }),
+          quote("stated", { id: "taxed" }),
+          quote("table", { id: "sheet", tool: "xlsx" }),
+          { ...active, source: { ...active.source, id: "confirmed" } },
+        ],
+      };
+    reads.push(args.sourceId);
+    if (args.sourceId === "lost") throw { code: "source_missing" };
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { ...original, text: texts[args.sourceId] };
+  });
+  const user = mount();
+  const row = (name: RegExp) => screen.getByRole("row", { name });
+  const hint = "原文没写是否包税，请核对";
+  await user.click(await screen.findByRole("button", { name: /待确认/ }));
+  // 同一份原件只读一次，前一份读完再读下一份，读不出来的跳过。
+  await waitFor(() => expect(reads).toEqual(["lost", "silent"]));
+  expect(screen.queryByText(hint)).toBeNull();
+  release();
+  await waitFor(() => expect(reads).toEqual(["lost", "silent", "taxed"]));
+  release();
+  expect(row(/first/)).toHaveTextContent("包税 " + hint);
+  expect(row(/second/)).toHaveTextContent(hint);
+  for (const name of [/lost/, /stated/, /table/])
+    expect(row(name)).not.toHaveTextContent(hint);
+});
+
+it.each([
+  ["a draft whose original never mentions tax", entry, "21KG起，48元/KG", true],
+  ["a draft whose original states it", entry, "21KG起，48元/KG，DDU", false],
+  ["a draft whose original has no text", entry, null, false],
+  ["a confirmed quote", active, "21KG起，48元/KG", false],
+])("reads the tax terms in the details of %s", async (_, row, text, marked) => {
+  invoke.mockImplementation(async (command) =>
+    command === "list_ops_rates"
+      ? { ...empty, entries: [row] }
+      : { ...original, text },
+  );
+  const user = mount();
+  await screen.findByText(empty.today + " · 仅本机");
+  if (row === entry) await user.click(button(/待确认/));
+  await user.click(button(/核对报价|查看详情/));
+  await waitFor(() => expect(screen.queryByText(/正在校验/)).toBeNull());
+  expect(screen.getByText(/小李 · 淡旺季通用/)).toHaveTextContent(
+    marked ? /包税 原文没写是否包税，请核对$/ : /包税$/,
+  );
+  expect(screen.queryAllByText(/原文没写/)).toHaveLength(marked ? 1 : 0);
+});
+
+it("names the built-in agent as the one who entered a quote", async () => {
+  const quote = (id: string, enteredBy: string) => ({
+    ...active,
+    id,
+    source: { ...active.source, enteredBy },
+  });
+  invoke.mockImplementation(async (command) =>
+    command === "list_ops_rates"
+      ? {
+          ...empty,
+          entries: [quote("q1", "agent:01a2"), quote("q2", "agent:qa")],
+        }
+      : original,
+  );
+  const user = mount();
+  const inspect = async (index: number) => {
+    await user.click(
+      (await screen.findAllByRole("button", { name: "查看详情" }))[index],
+    );
+    await screen.findByText(original.text);
+  };
+  await inspect(0);
+  expect(await screen.findByText(/文字 · 内置 Agent 录入 · /)).toBeVisible();
+  await user.click(button("返回费率库"));
+  await inspect(1);
+  expect(screen.getByText(/文字 · Agent qa 录入 · /)).toBeVisible();
+  // 接入列表读不出来时仍显示编号。
+  await user.click(button("返回费率库"));
+  vi.mocked(getAgentOverview).mockRejectedValue("接入库无法读取。");
+  await inspect(0);
+  expect(screen.getByText(/文字 · Agent 01a2 录入 · /)).toBeVisible();
+});
+
 it("saves corrections against the pending revision without replacing the source", async () => {
   invoke
     .mockResolvedValueOnce({ ...empty, entries: [entry], access: "member" })
+    .mockResolvedValueOnce(original)
     .mockResolvedValueOnce(original)
     .mockResolvedValueOnce(original)
     .mockRejectedValueOnce({ code: "rate_changed", message: "记录已变更" });

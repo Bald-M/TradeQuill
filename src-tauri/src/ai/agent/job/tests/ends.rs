@@ -93,6 +93,19 @@ fn a_model_that_stops_without_submitting_or_repeats_a_mistake_is_not_a_success()
 }
 
 #[test]
+fn a_failed_local_write_stops_the_job_at_the_first_failure() {
+    let desk = Desk::new();
+    let full = "CREATE TRIGGER full BEFORE INSERT ON ops_candidates
+        BEGIN SELECT RAISE(ABORT,'full'); END";
+    desk.db.execute(full, []).unwrap();
+    let end = ("failed STORAGE_FAILED", 2);
+    stops(desk, Deepseek, end, |round, seen| match round {
+        1 => Say::Calls(vec![cached()]),
+        _ => Say::Calls(vec![submit(seen), advance("pricing")]),
+    });
+}
+
+#[test]
 fn a_change_to_the_cap_or_the_price_stops_the_next_request() {
     let desk = Desk::new();
     let dir = desk.path().to_owned();

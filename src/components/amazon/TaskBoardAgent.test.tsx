@@ -742,6 +742,12 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
     /连续三轮因同一原因失败。任务已放回，可重新开始。$/,
   ],
   [
+    "a local write that failed",
+    { errorCode: "STORAGE_FAILED" },
+    { status: "screening" },
+    /失败：本机数据库读写失败。请检查磁盘空间后重新开始，仍然失败时请重启应用。任务没能放回时最多锁定 15 分钟。$/,
+  ],
+  [
     "a cap removed during the run",
     { errorCode: "MODEL_CAP_REQUIRED" },
     { status: "screening" },

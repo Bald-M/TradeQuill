@@ -394,6 +394,23 @@ impl Desk {
         store::open(self.path()).unwrap()
     }
 
+    /// 本机数据被独占时执行 `work`，这时读写都会失败。备份、加载数据库和恢复备份都会独占。
+    fn while_exclusive<T>(&self, work: impl FnOnce() -> T) -> T {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("sample.zip");
+        // 备份要等现有的读取结束，但从它开始等待起，新的读取都会被拒绝。
+        let reading = storage::shared_access().unwrap();
+        let dir = self.path().to_owned();
+        let backup = thread::spawn(move || storage::backup::create_backup(&dir, &target));
+        while storage::shared_access().is_ok() {
+            thread::yield_now();
+        }
+        let done = work();
+        drop(reading);
+        backup.join().unwrap().unwrap();
+        done
+    }
+
     /// 启用卖家精灵联网，但本月次数已经用完：缓存照常命中，没有缓存的查询一律被拒绝。
     /// 平台工具用的是系统钥匙串和真实地址，所以先核对额度确实用完，测试才不会联网。
     fn enable_source(&self) {

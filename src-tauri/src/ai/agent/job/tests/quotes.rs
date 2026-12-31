@@ -628,6 +628,13 @@ fn nothing_is_written_after_a_stop() {
     desk.assert_nothing_saved();
     block_on(run.execute());
     assert_eq!(desk.latest()["errorCode"], "SETTINGS_CHANGED");
+    // 停止之后本机数据被独占，例如加载数据库。写不进去的原因仍是停止。
+    let run = desk.hold_quote(&previews, file.clone());
+    desk.runtime.cancel();
+    let error = desk.while_exclusive(|| refused(&run, drafts(&[west()])));
+    assert_eq!(error, "storage_unavailable");
+    block_on(run.execute());
+    assert_eq!(desk.latest()["errorCode"], "SETTINGS_CHANGED");
     assert_eq!(previews.text(&file).unwrap(), TEXT);
 }
 
@@ -705,18 +712,17 @@ fn a_failed_write_leaves_nothing_behind_and_keeps_the_original() {
     let full = "CREATE TRIGGER full BEFORE INSERT ON ops_rate_entries
         WHEN new.effective_to='2099-01-16' BEGIN SELECT RAISE(ABORT,'full'); END";
     desk.db.execute(full, []).unwrap();
-    let done = desk.recognize(Deepseek, &previews, file.clone(), |round, seen| {
-        if round > 1 {
-            // 不把数据库的说明交给模型。
-            assert_eq!(seen.error(), "storage_unavailable");
-            assert!(!json!(seen.results).to_string().contains("full"));
-        }
+    let done = desk.recognize(Deepseek, &previews, file.clone(), |_, _| {
         Say::Calls(vec![drafts(&[west()])])
     });
+    // 模型改不了本机的问题，不再为它付费请求。
     assert_eq!(
         (done.end().as_str(), done.requests.len()),
-        ("failed TOOL_FAILED", 3)
+        ("failed STORAGE_FAILED", 1)
     );
+    // 只记错误码，不带数据库的说明。
+    let failed = "quote_draft_submit error storage_unavailable";
+    assert_eq!(desk.audit(), [failed]);
     desk.assert_nothing_saved();
     assert_eq!(previews.text(&file).unwrap(), TEXT);
 }

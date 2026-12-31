@@ -419,6 +419,11 @@ it.each<[string, Partial<AgentJob>, RegExp]>([
     /失败：模型厂商返回错误。没有写入草稿。$/,
   ],
   [
+    "a local write that failed",
+    { errorCode: "STORAGE_FAILED" },
+    /失败：本机数据库读写失败。没有写入草稿。请检查磁盘空间后重新识别，仍然失败时请重启应用。$/,
+  ],
+  [
     "a closed app",
     { status: "interrupted", finishedAt: null },
     /\d{2}:\d{2} 开始：应用退出，运行中断。重新识别前，先看「待确认」里有没有新草稿。$/,

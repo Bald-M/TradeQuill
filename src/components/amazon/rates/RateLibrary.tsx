@@ -13,6 +13,7 @@ import { jobResult } from "@/lib/agent-jobs";
 import { fillingOutside } from "@/lib/focus";
 import {
   bindRateOwner,
+  inspectOriginal,
   listRates,
   rateError,
   type RateLibraryData,
@@ -23,6 +24,7 @@ import type { SettingsPage } from "../AgentJobDialog";
 import { AgentReadError } from "../AgentProgress";
 import { useAgentJobs } from "../useAgentJobs";
 import { entryName, kinds, statusNames } from "./controls";
+import { mentionsTax } from "./import";
 import { QuoteRun } from "./QuoteAgent";
 import { RateEditor } from "./RateEditor";
 import { RateHistory, RateSummary } from "./RateHistory";
@@ -67,6 +69,34 @@ const accessLabel = {
   unavailable: "钥匙串不可用，暂时无法确认",
 };
 
+/** 待确认的头程报价里，哪些原件没有提到税。扫描件要重新识别，所以逐份读取。 */
+function useTaxUnstated(rows: RateEntry[]) {
+  const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const next = rows.find(
+    ({ status, draft, source: s }) =>
+      status === "pending" &&
+      draft.detail.kind === "freight" &&
+      s.tool !== "xlsx" &&
+      s.tool !== "manual" &&
+      !(s.id in checked),
+  )?.source.id;
+  useEffect(() => {
+    if (!next) return;
+    async function read(id: string) {
+      let unstated = false;
+      try {
+        const { text } = await inspectOriginal(id);
+        unstated = !!text && !mentionsTax(text);
+      } catch {
+        // 读取失败的原因在核对页显示。
+      }
+      setChecked((all) => ({ ...all, [id]: unstated }));
+    }
+    void read(next);
+  }, [next]);
+  return checked;
+}
+
 function RateTable({
   rows,
   pending,
@@ -78,6 +108,7 @@ function RateTable({
   disabled: boolean;
   open: (row: RateEntry) => void;
 }) {
+  const taxUnstated = useTaxUnstated(rows);
   return (
     <div
       role="region"
@@ -118,7 +149,10 @@ function RateTable({
                 </span>
               </th>
               <td className="p-3">
-                <RateSummary detail={r.draft.detail} />
+                <RateSummary
+                  detail={r.draft.detail}
+                  taxUnstated={taxUnstated[r.source.id]}
+                />
               </td>
               <td className="p-3">
                 <time className="inline-block">{r.draft.effectiveFrom}</time> 至{" "}

@@ -129,6 +129,13 @@ export function toDraft(f: FreightFields): Draft {
   };
 }
 
+/** 原文有没有提到税或 DDP、DDU 一类条款。只写「双清」不算，它不说明税由谁付。 */
+export function mentionsTax(text: string) {
+  return /[税稅]|(?:^|[^a-z])(?:dd[pu]|dap|tax|dut(?:y|ies)|vat)/i.test(
+    text.normalize("NFKC"),
+  );
+}
+
 function tax(value: string) {
   if (/^(?:包税|含税|是|1|yes|true)$/i.test(value)) return "yes";
   if (/^(?:[不未非][包含]税|否|0|no|false)$/i.test(value)) return "no";

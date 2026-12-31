@@ -157,6 +157,8 @@ enum Outcome {
     Expired,
     /// 内置 Agent 被停用。
     Disabled,
+    /// 写不进本机数据库。
+    StorageFailed,
 }
 
 #[derive(Default)]
@@ -298,11 +300,12 @@ impl QuoteHost {
         })
     }
 
-    /// 停用和原件失效都不用再请求模型。
+    /// 停用、原件失效和本机存储出错都不用再请求模型。
     fn observe(&self, code: &str) {
         let outcome = match code {
             AGENT_DISABLED => Outcome::Disabled,
             "preview_expired" => Outcome::Expired,
+            _ if self.runtime.storage_failed(code) => Outcome::StorageFailed,
             _ => return,
         };
         self.state().outcome = Some(outcome);
@@ -404,6 +407,7 @@ impl Background for QuoteHost {
             Outcome::Invented => (JobStatus::Failed, Some("VALUE_NOT_IN_TEXT")),
             Outcome::Expired => (JobStatus::Failed, Some("PREVIEW_EXPIRED")),
             Outcome::Disabled => (JobStatus::Cancelled, Some(AGENT_DISABLED)),
+            Outcome::StorageFailed => (JobStatus::Failed, Some("STORAGE_FAILED")),
         })
     }
 

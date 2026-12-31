@@ -101,6 +101,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | `ROUND_LIMIT`、`TIME_LIMIT`                                                                     | 达到 60 次请求或 45 分钟                                            | 放回                 |
 | `PRICE_MISSING`、`HUMAN_REVIEW_REQUIRED`                                                        | 缺少有依据的采购价，有风险要先由人核对                              | 放回                 |
 | `NO_SUBMISSION`、`TOOL_FAILED`                                                                  | 模型停下来但没有交到待评审，同一工具连续 3 次请求因同一原因失败     | 放回                 |
+| `STORAGE_FAILED`                                                                                | 工具读写不了本机数据库，第一次失败就停下，不再请求模型              | 放回，或等租约到期   |
 | `TASK_FAILED`                                                                                   | 模型用 `task_fail` 报告异常，或平台挂起了任务，例如卖家精灵额度用完 | 已挂起，等待人工处理 |
 | `LEASE_LOST`                                                                                    | 任务被暂停、改派、重跑或取消，或租约到期（例如电脑休眠过）          | 不再改动             |
 
@@ -126,6 +127,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | `PREVIEW_EXPIRED`           | 运行中原件预览被更换、释放，或已用于另一次保存        |
 | `NO_SUBMISSION`             | 模型没有提交，原文里可能没有完整的报价                |
 | `TOOL_FAILED`               | 连续 3 次请求因同一原因没有写入，例如平台不接受的字段 |
+| `STORAGE_FAILED`            | 写不进本机数据库，第一次失败就停下，不再请求模型      |
 | `ROUND_LIMIT`、`TIME_LIMIT` | 达到 4 次请求或 10 分钟                               |
 
 ## 缓存、证据和用量

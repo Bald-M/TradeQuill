@@ -87,6 +87,8 @@ pub(super) enum Outcome {
     Failed,
     /// 内置 Agent 被停用，任务还在手里。
     Disabled,
+    /// 读写不了本机数据库，任务还在手里。
+    StorageFailed,
     /// 任务已不归这次运行：被人暂停、改派、重跑或取消，或租约到期。
     Lost,
 }
@@ -327,12 +329,16 @@ impl Background for JobHost {
             Outcome::Failed => (JobStatus::Failed, Some("TASK_FAILED")),
             Outcome::Lost => (JobStatus::Failed, Some(self.lost())),
             Outcome::Disabled => (JobStatus::Cancelled, Some(AGENT_DISABLED)),
+            Outcome::StorageFailed => (JobStatus::Failed, Some("STORAGE_FAILED")),
         })
     }
 
     /// 没有做完就停下时放回任务。
     fn close(&self, status: JobStatus, error: Option<&'static str>) -> Option<&'static str> {
-        let holding = matches!(self.outcome(), None | Some(Outcome::Disabled));
+        let holding = matches!(
+            self.outcome(),
+            None | Some(Outcome::Disabled | Outcome::StorageFailed)
+        );
         let Some(reason) = error.filter(|_| holding) else {
             return error;
         };
@@ -406,6 +412,10 @@ impl ToolHost for JobHost {
             }
         };
         self.observe(name, &result);
+        let error = result.as_ref().err();
+        if error.is_some_and(|error| self.runtime.storage_failed(error.code)) {
+            self.state().outcome = Some(Outcome::StorageFailed);
+        }
         result.and_then(|data| self.deliver(name, data))
     }
 

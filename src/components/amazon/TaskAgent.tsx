@@ -63,6 +63,9 @@ function nextStep(job: AgentJob, card: BoardCard) {
     return card.hold === "exception"
       ? "原因见上方的异常说明，点「已处理」后可重新开始。"
       : "";
+  // 放回任务也要写本机数据库，可能同样没有写成。
+  if (errorCode === "STORAGE_FAILED")
+    return "请检查磁盘空间后重新开始，仍然失败时请重启应用。任务没能放回时最多锁定 15 分钟。";
   if (!settledCodes.includes(errorCode)) return "";
   // 进入「简化表完成」时平台会核对采购价，之后又变过的任务可能已经补上。
   if (

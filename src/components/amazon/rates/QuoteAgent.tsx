@@ -58,6 +58,8 @@ export function QuoteRun({
 
 function nextStep({ status, errorCode }: AgentJob) {
   if (status === "succeeded") return "负责人对照原件逐条确认后才参与计算。";
+  if (errorCode === "STORAGE_FAILED")
+    return "没有写入草稿。请检查磁盘空间后重新识别，仍然失败时请重启应用。";
   if (settledCodes.includes(errorCode)) return "没有写入草稿。";
   return "重新识别前，先看「待确认」里有没有新草稿。";
 }

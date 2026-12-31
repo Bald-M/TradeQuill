@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useUnsavedChanges } from "@/components/ui/unsaved-changes";
+import { BUILTIN_AGENT } from "@/lib/agent-jobs";
+import { getAgentOverview } from "@/lib/agents";
 import { actorLabel } from "@/lib/amazon-ops";
 import {
   inspectOriginal,
@@ -81,9 +83,11 @@ export function SourceView({ view }: { view: Inspection }) {
 
 export function SavedOriginal({
   entry,
+  onText,
   children,
 }: {
   entry: RateEntry;
+  onText?: (text: string) => void;
   children?: ReactNode;
 }) {
   const { source: s } = entry;
@@ -93,6 +97,7 @@ export function SavedOriginal({
   const [exporting, setExporting] = useState(false);
   const [message, setMessage] = useState("");
   const [exportError, setExportError] = useState("");
+  const [byBuiltin, setByBuiltin] = useState(false);
   useUnsavedChanges({ dirty: false, busy: exporting, save: async () => false });
   useEffect(() => {
     let current = true;
@@ -100,7 +105,9 @@ export function SavedOriginal({
     setView(null);
     inspectOriginal(s.id).then(
       (v) => {
-        if (current) setView(v);
+        if (!current) return;
+        setView(v);
+        onText?.(v.text ?? "");
       },
       (e) => {
         if (current) setError(rateError(e, "读取失败，请检查原件或重试。"));
@@ -109,7 +116,19 @@ export function SavedOriginal({
     return () => {
       current = false;
     };
-  }, [s.id, attempt]);
+  }, [s.id, attempt, onText]);
+  useEffect(() => {
+    if (!s.enteredBy.startsWith("agent:")) return;
+    getAgentOverview().then(
+      ({ agents }) => {
+        const builtin = agents.find((a) => a.client === "builtin");
+        setByBuiltin(s.enteredBy === "agent:" + builtin?.id);
+      },
+      () => {
+        // 读不到接入列表时照常显示编号。
+      },
+    );
+  }, [s.enteredBy]);
   async function saveCopy() {
     if (exporting) return;
     setExporting(true);
@@ -138,7 +157,9 @@ export function SavedOriginal({
           </Button>
         </div>
         <p className="break-words text-muted-foreground">
-          {toolNames[s.tool]} · {actorLabel(s.enteredBy)} 录入 · {s.enteredAt}
+          {toolNames[s.tool]} ·{" "}
+          {byBuiltin ? BUILTIN_AGENT : actorLabel(s.enteredBy)} 录入 ·{" "}
+          {s.enteredAt}
         </p>
         {s.name.toLowerCase().endsWith(".pdf") && (
           <p className="text-muted-foreground">

@@ -101,6 +101,7 @@ const reasons: Record<string, string> = {
   PRICE_MISSING: "缺少采购价",
   HUMAN_REVIEW_REQUIRED: "有风险要先由人核对",
   TOOL_FAILED: "同一个平台工具连续三轮因同一原因失败",
+  STORAGE_FAILED: "本机数据库读写失败",
   VALUE_NOT_IN_TEXT: "模型两次给出原文没有的数字或日期",
   PREVIEW_EXPIRED: "原件预览已更换或失效",
 };
@@ -140,6 +141,7 @@ export const settledCodes: readonly (string | null)[] = [
   "PRICE_MISSING",
   "HUMAN_REVIEW_REQUIRED",
   "TOOL_FAILED",
+  "STORAGE_FAILED",
   "VALUE_NOT_IN_TEXT",
   "PREVIEW_EXPIRED",
 ];

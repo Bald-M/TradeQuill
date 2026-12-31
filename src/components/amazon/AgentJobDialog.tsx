@@ -12,7 +12,7 @@ import {
   type ModelUsage,
 } from "@/lib/model-usage";
 
-/** 厂商、密钥、单价和每月上限在设置页；内置 Agent 的启用在 Agent 接入页。 */
+/** 厂商、密钥、单价和每月上限在设置页；内置 Agent 的启用和卖家精灵的联网在 Agent 接入页。 */
 export type SettingsPage = "settings" | "ops-agents";
 
 /** 要先改设置才能开始的错误，以及去哪里改。 */
@@ -23,6 +23,7 @@ const fixPages: Record<string, SettingsPage> = {
   MODEL_CAP_REQUIRED: "settings",
   MODEL_PRICE_MISSING: "settings",
   MODEL_BUDGET_EXCEEDED: "settings",
+  SOURCE_NOT_ENABLED: "ops-agents",
 };
 
 type Setup =
