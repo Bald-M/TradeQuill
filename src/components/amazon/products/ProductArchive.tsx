@@ -46,7 +46,7 @@ function StyleTable({
       role="region"
       aria-label="款式列表"
       tabIndex={0}
-      className="min-w-0 overflow-x-auto rounded-lg border focus-visible:ring-2 focus-visible:ring-ring"
+      className="min-w-0 overflow-x-auto rounded-lg border dark:scheme-dark focus-visible:ring-2 focus-visible:ring-ring"
     >
       <table className="w-full table-fixed text-left text-sm leading-6 tabular-nums">
         <caption className="sr-only">

@@ -154,6 +154,15 @@ describe("Settings database import", () => {
     return user;
   }
 
+  it("shows model usage below the AI service settings", async () => {
+    await openSettings();
+    const ai = screen.getByText("AI 模型服务");
+    const usage = screen.getByText("模型用量与费用");
+    expect(
+      ai.compareDocumentPosition(usage) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it("reconnects the workspace and shows the backup after loading", async () => {
     mockedImportDatabase.mockResolvedValue("恢复前-20261130-101010.tqbackup");
     const user = await openSettings();

@@ -1345,23 +1345,19 @@ it("moves focus to the problem after a confirmed verdict was refused", async () 
   await user.click(screen.getByRole("radio", { name: "砍" }));
   await user.type(screen.getByLabelText("理由（必填）"), "头部集中");
   await user.click(press("保存结论", "负责人结论"));
-  // 平台的回答总在确认框关闭、焦点回到提交按钮之后才到。
-  vi.mocked(api.concludeReport).mockImplementation(
-    () =>
-      new Promise((_, reject) =>
-        setTimeout(
-          () =>
-            reject({
-              code: "OPS_REPORT_CHANGED",
-              message: "任务已被更新，请刷新后重试。",
-            }),
-          20,
-        ),
-      ),
+  let refuse!: (reason: unknown) => void;
+  vi.mocked(api.concludeReport).mockReturnValueOnce(
+    new Promise((_, reject) => {
+      refuse = reject;
+    }),
   );
   await user.click(press("确认砍掉"));
-  const alert = await within(region("负责人结论")).findByRole("alert");
-  expect(alert).toHaveTextContent("任务已被更新，请刷新后重试。");
+  // 平台的回答总在确认框关闭、焦点回到提交按钮之后才到。
+  await waitFor(() => expect(press("正在处理…", "负责人结论")).toHaveFocus());
+  const message = "任务已被更新，请刷新后重试。";
+  await act(async () => refuse({ code: "OPS_REPORT_CHANGED", message }));
+  const alert = within(region("负责人结论")).getByRole("alert");
+  expect(alert).toHaveTextContent(message);
   expect(alert).toHaveFocus();
   expect(screen.getByLabelText("理由（必填）")).toHaveValue("头部集中");
 });

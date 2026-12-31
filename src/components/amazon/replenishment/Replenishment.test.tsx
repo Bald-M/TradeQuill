@@ -414,6 +414,48 @@ it("reports loading, retries a failed read and tells where candidates come from"
   expect(calls("list_ops_first_batches")).toEqual([{ page: 1 }, { page: 1 }]);
 });
 
+it("keeps focus in the view when retry disappears, whether or not it works", async () => {
+  const failed = fail("本机运营库暂时无法读取。");
+  serve({
+    list_ops_first_batches: [failed, failed, list()],
+    get_ops_first_batch: [failed, failed, detail()],
+  });
+  const user = mount();
+  const view = screen.getByRole("region", { name: "首批备货方案" });
+  const retry = async () => {
+    await user.click(await screen.findByRole("button", { name: "重试" }));
+  };
+  await retry();
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(view).toHaveFocus();
+  await retry();
+  const open = await screen.findByRole("button", { name: /^测算/ });
+  expect(view).toHaveFocus();
+
+  await user.click(open);
+  await retry();
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(view).toHaveFocus();
+  await retry();
+  expect(await screen.findByLabelText("下单件数（件）")).toBeVisible();
+  expect(view).toHaveFocus();
+});
+
+it("leaves focus alone when the user moves on during a retry", async () => {
+  const slow = deferred<FirstBatchDetail>();
+  serve({
+    list_ops_first_batches: [list()],
+    get_ops_first_batch: [fail("本机运营库暂时无法读取。"), slow.promise],
+  });
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: /^测算/ }));
+  await user.click(await screen.findByRole("button", { name: "重试" }));
+  act(() => button("返回列表").focus());
+  await act(async () => slow.resolve(detail()));
+  expect(await screen.findByLabelText("下单件数（件）")).toBeVisible();
+  expect(button("返回列表")).toHaveFocus();
+});
+
 it("lists candidates with stage, latest plan, conclusion and stale state in words", async () => {
   serve({
     list_ops_first_batches: [
@@ -438,6 +480,10 @@ it("lists candidates with stage, latest plan, conclusion and stale state in word
   mount();
   const row = async (name: RegExp) =>
     within(await screen.findByRole("row", { name }));
+  // Windows 的滚动条按 color-scheme 取色，深色主题下不能是白底。
+  expect(
+    await screen.findByRole("region", { name: "候选产品，可左右滚动" }),
+  ).toHaveClass("dark:scheme-dark");
   const first = await row(/B0TEST0001/);
   expect(first.getByText(/排雷中/)).toBeVisible();
   expect(first.getByText(/540 件 · 2 批/)).toBeVisible();
@@ -527,6 +573,71 @@ it("lists missing data and where to add it, then loads defaults only after confi
   expect(calls("load_ops_default_rules")).toHaveLength(1);
   expect(calls("get_ops_first_batch")).toHaveLength(2);
   expect(screen.queryByRole("button", { name: "载入默认参数" })).toBeNull();
+  // 按钮已经移除，提示和焦点还在。
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "已载入 18 条默认规则。",
+  );
+  expect(screen.getByRole("status")).toHaveFocus();
+});
+
+it("keeps the loaded message once nothing is missing, until the next action", async () => {
+  const loadDefaults = async (next: "刷新" | "试算") => {
+    const user = await openPlan({
+      get_ops_first_batch: [
+        detail({ canLoadRules: true, missing: ["缺少首批补货参数"] }),
+        detail(),
+      ],
+      load_ops_default_rules: [18],
+      preview_ops_first_batch: [firstBatch()],
+    });
+    await user.click(button("载入默认参数"));
+    await user.click(button("确认载入"));
+    expect(await screen.findByLabelText("下单件数（件）")).toBeVisible();
+    expect(screen.getByText("已载入 18 条默认规则。")).toHaveFocus();
+    await user.click(button(next));
+    await waitFor(() => expect(screen.queryByText(/^已载入/)).toBeNull());
+    cleanup();
+  };
+  await loadDefaults("刷新");
+  await loadDefaults("试算");
+});
+
+it("says the defaults were loaded even when the refresh after it fails", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({ canLoadRules: true, missing: ["缺少首批补货参数"] }),
+      fail("本机运营库暂时无法读取。"),
+    ],
+    load_ops_default_rules: [18],
+  });
+  await user.click(button("载入默认参数"));
+  await user.click(button("确认载入"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/^刷新失败：/);
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "已载入 18 条默认规则。",
+  );
+  expect(screen.getByRole("status")).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "载入默认参数" })).toBeNull();
+});
+
+it("does not pull focus back when the user moves on while defaults load", async () => {
+  const slow = deferred<number>();
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({ canLoadRules: true, missing: ["缺少首批补货参数"] }),
+      detail({ missing: ["缺少采购价证据"] }),
+    ],
+    load_ops_default_rules: [slow.promise],
+  });
+  await user.click(button("载入默认参数"));
+  await user.click(button("确认载入"));
+  act(() => button("返回列表").focus());
+  await act(async () => slow.resolve(18));
+  expect(await screen.findByText("缺少采购价证据")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "已载入 18 条默认规则。",
+  );
+  expect(button("返回列表")).toHaveFocus();
 });
 
 it("shows default values with units and lets the platform fill untouched fields", async () => {
@@ -1302,6 +1413,34 @@ it("opens inputs with their evidence and parameter versions on demand", async ()
   await user.click(await screen.findByRole("button", { name: "重试" }));
   expect(await screen.findByText(/sellersprite · asin_detail/)).toBeVisible();
   expect(screen.getByText(/平台计算明细（1 项）/)).toBeVisible();
+});
+
+it("shortens repeating sales multiples in the inputs and the breakdown", async () => {
+  const value = "1.2380952380952380952380952381";
+  const label = "乐观销量倍数";
+  const formula = `${label} = 乐观情景系数 ÷ 目标系数`;
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({
+        latest: saved({
+          inputs: [{ ...manual(label, value, "倍"), origin: "rule" }],
+          lines: [
+            { item: formula, value, unit: "倍", params: [param] },
+            { item: label, value, unit: "倍", params: [] },
+            { item: "保守销量倍数", value: "0.5", unit: "倍", params: [] },
+          ],
+        }),
+      }),
+    ],
+  });
+  await user.click(button(/输入与来源/));
+  for (const text of [
+    `${label}：≈1.2381 倍 · 按规则推算`,
+    `${formula}：≈1.2381 倍`,
+    `${label}：≈1.2381 倍`,
+    "保守销量倍数：0.5 倍",
+  ])
+    expect(screen.getByText(text)).toBeVisible();
 });
 
 it("keeps the form and saved plan when a detail refresh fails", async () => {

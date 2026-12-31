@@ -1,20 +1,5 @@
-use super::schema_19::legacy_workspace;
-use super::schema_20::populate;
+use super::schema_23::{archive_workspace, flows, released_workspace, upgrade};
 use super::*;
-
-/// 上一发布版的工作区，含一份完整的选品数据。
-fn released_workspace() -> TempData {
-    let root = legacy_workspace(19);
-    populate(&root, 19);
-    let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
-    let tx = db.transaction().unwrap();
-    amazon_ops::migrate_uids(&tx).unwrap();
-    amazon_ops::migrate_usage_runs(&tx).unwrap();
-    relations::check(&tx, 21).unwrap();
-    tx.pragma_update(None, "user_version", 21).unwrap();
-    tx.commit().unwrap();
-    root
-}
 
 fn insert_report(db: &Connection, uid: &str, candidate: &str) {
     db.execute(
@@ -85,6 +70,32 @@ fn report_tables_are_added_atomically_and_survive_restarts() {
 }
 
 #[test]
+fn workflow_and_product_data_are_kept_when_report_tables_are_added() {
+    let _serial = gate_serial();
+    let (root, store) = archive_workspace();
+    let before = flows(&root);
+    assert_eq!(before["pendingEvents"], 1);
+    let target = upgrade(root, 23, "ops_finalizations");
+    assert_eq!(flows(&target), before);
+    let mut db = open(target.0.clone()).unwrap();
+    // 升级前没处理完的事件接着处理，编码映射仍按日期查得到。
+    let recovery = amazon_ops::workflow::recover(&mut db).unwrap();
+    assert_eq!((recovery.processed, recovery.remaining), (1, 0));
+    for (day, asin) in [("2026-03-31", None), ("2026-04-01", Some("B0TEST0001"))] {
+        let day = day.parse().unwrap();
+        let found = amazon_ops::products::resolve_store_sku(&db, &store, "SAMPLE-1", day).unwrap();
+        let found = serde_json::to_value(found.unwrap()).unwrap();
+        assert_eq!(found["code"]["asin"].as_str(), asin);
+    }
+
+    let candidate: String = db.query_row(CANDIDATE, [], |row| row.get(0)).unwrap();
+    insert_report(&db, "report", &candidate);
+    drop(db);
+    let db = open(target.0.clone()).unwrap();
+    assert_eq!(number(&db, "SELECT count(*) FROM ops_reports"), 1);
+}
+
+#[test]
 fn report_links_are_registered_and_checked_only_from_their_own_version() {
     let root = TempData::new();
     let db = open(root.0.clone()).unwrap();
@@ -116,7 +127,9 @@ fn report_links_are_registered_and_checked_only_from_their_own_version() {
         .unwrap_err()
         .to_string();
     assert!(!message.contains("ops_reports"), "{message}");
-    relations::check(&db, 21).unwrap();
+    for version in [21, 23] {
+        relations::check(&db, version).unwrap();
+    }
 }
 
 #[test]

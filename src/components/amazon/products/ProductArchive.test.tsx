@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -724,7 +725,10 @@ it("corrects a mapping to a variant of another style", async () => {
   await user.click(button("改到其他款式"));
   // Enter searches; it must not submit the correction around it.
   await user.type(screen.getByLabelText("查找款式"), "刮刀{Enter}");
-  await user.click(await screen.findByRole("button", { name: /SAMPLE-02/ }));
+  const match = await screen.findByRole("button", { name: /SAMPLE-02/ });
+  // Windows draws the scrollbar from color-scheme; it must not stay white in dark mode.
+  expect(match.closest("ul")).toHaveClass("dark:scheme-dark");
+  await user.click(match);
   await waitFor(() =>
     expect(screen.getByRole("combobox", { name: "对应子款" })).toHaveFocus(),
   );
@@ -1302,7 +1306,9 @@ it("saves both cards, or neither, before leaving them", async () => {
   await type();
   await user.click(button("商品"));
   await user.click(button("保存后离开"));
-  expect(await screen.findByRole("region", { name: "款式列表" })).toBeVisible();
+  const styles = await screen.findByRole("region", { name: "款式列表" });
+  expect(styles).toBeVisible();
+  expect(styles).toHaveClass("dark:scheme-dark");
   expect(names()).toEqual(["示例店铺 C", "示例厂家 C"]);
 
   // Both cards stay on the page here, so giving up has to clear both.
@@ -1395,6 +1401,79 @@ it.each([
     expect(other).toHaveValue("示例厂家 C");
   },
 );
+
+// Whatever is typed next would otherwise go into the rejected form, and Enter
+// would save it under a name nobody asked for.
+it.each([
+  ["a rename", "改名 示例店铺 B"],
+  ["a new store", ""],
+])(
+  "keeps focus in the other card when %s is rejected and announces the error",
+  async (_, open) => {
+    backend.save_ops_product_owner = ({ input }) => {
+      if (input.kind === "factory") return { id: "factory-2", version: 1 };
+      throw {
+        code: "product_duplicate",
+        message: "店铺名称已存在。",
+        field: "name",
+      };
+    };
+    const user = mount();
+    await press(user, "店铺与厂家");
+    if (open) await press(user, open);
+    await fill(user, "店铺名称", "示例店铺 A");
+    const release = hold("save_ops_product_owner");
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(calls("save_ops_product_owner")).toHaveLength(1),
+    );
+    await settled();
+    await user.type(screen.getByLabelText("厂家名称"), "示例厂家");
+    await release();
+    expect(screen.getByRole("alert")).toHaveTextContent("店铺名称已存在。");
+    await settled();
+    await user.keyboard(" C{Enter}");
+    await waitFor(() =>
+      expect(calls("save_ops_product_owner")).toHaveLength(2),
+    );
+    expect(calls("save_ops_product_owner")[1]).toEqual({
+      input: { kind: "factory", revision: null, name: "示例厂家 C" },
+    });
+    expect(screen.getByLabelText("店铺名称")).toHaveValue("示例店铺 A");
+  },
+);
+
+it("focuses the rejected name when it was saved from the leave dialog", async () => {
+  const user = mount();
+  await press(user, "店铺与厂家");
+  await fill(user, "店铺名称", "示例店铺 A");
+  await fill(user, "厂家名称", "示例厂家 C");
+  const store = screen.getByLabelText("店铺名称");
+  const factory = screen.getByLabelText("厂家名称");
+  for (const [field, message] of [
+    [undefined, "数据库写入失败。"],
+    ["name", "店铺名称已存在。"],
+  ]) {
+    backend.save_ops_product_owner = reject({ code: "x", message, field });
+    factory.focus();
+    // WebKit does not focus a clicked button, so the dialog puts focus back in
+    // the other card. The user has not gone there to type.
+    fireEvent.click(button("商品"));
+    await user.click(button("保存后离开"));
+    await waitFor(() => expect(store).toHaveAccessibleDescription(message));
+    await settled();
+    expect(store).toHaveFocus();
+  }
+  // Leaving is over; an ordinary save leaves the other card alone again.
+  const release = hold("save_ops_product_owner");
+  await user.keyboard("{Enter}");
+  await user.click(factory);
+  await release();
+  await settled();
+  expect(store).toHaveAccessibleDescription("店铺名称已存在。");
+  expect(factory).toHaveFocus();
+  expect(factory).toHaveValue("示例厂家 C");
+});
 
 it("goes back to the rename button from its own card and after giving up", async () => {
   backend.save_ops_product_owner = () => ({ id: "store-b", version: 4 });

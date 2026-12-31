@@ -576,11 +576,13 @@ impl Gatherer<'_> {
             .zip([("乐观", UPSIDE_FACTOR), ("保守", CONSERVATIVE_FACTOR)])
         {
             let (factor, source) = self.snapshot.number(&screen(key))?;
-            let value = factor.checked_div(target).map(|v| v.round_dp(6));
-            *slot = value.ok_or_else(|| CoreError::InvalidParamValue {
-                key: screen(TARGET_FACTOR),
-                reason: "目标系数须为正数".into(),
-            })?;
+            // 不取整：少算一点点就会让卖完日晚一天，后面的批次跟着发晚。
+            *slot = factor
+                .checked_div(target)
+                .ok_or_else(|| CoreError::InvalidParamValue {
+                    key: screen(TARGET_FACTOR),
+                    reason: "目标系数须为正数".into(),
+                })?;
             let input = PlanInput::new(format!("{label}销量倍数"), *slot, "倍", Origin::Rule);
             self.inputs.push(input.cite(&source));
             let item = format!("{label}销量倍数 = {label}情景系数 ÷ 目标系数");

@@ -124,6 +124,14 @@ pub(crate) fn policy_records(conn: &Connection) -> Result<Vec<ParamRecord>, Stri
     read_records(conn, "uid", POLICY_SCOPE)
 }
 
+pub(crate) fn model_price_records(conn: &Connection) -> Result<Vec<ParamRecord>, String> {
+    read_records(
+        conn,
+        "uid",
+        "AND table_name='model.price' ORDER BY uid,version",
+    )
+}
+
 /// 升级前的只读快照仍按原来的参数编号校验报价。标识符仅由本机版本决定。
 pub(crate) fn rate_integrity_records(
     conn: &Connection,
@@ -218,6 +226,12 @@ pub fn save_from_desktop(
         return Err(crate::rates::Error::new(
             "rate_review_required",
             "请在物流费率库提交并确认。",
+        ));
+    }
+    if input.table.trim() == crate::model_prices::TABLE {
+        return Err(crate::rates::Error::new(
+            "model_price_form_required",
+            "请在设置页的「模型用量与费用」填写模型单价。",
         ));
     }
     save(conn, &Actor::local_human(), input).map_err(|_| {

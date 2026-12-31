@@ -164,6 +164,29 @@ describe("ChatWorkspace", () => {
     ).toHaveAttribute("data-disabled");
   });
 
+  it("labels a reply's cost as an estimate, or says why it is unknown", async () => {
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "hi"),
+      answer(2, "before the ledger", { outputTokens: 34 }),
+      answer(3, "no usage returned"),
+      answer(4, "no price", { costUsd: null }),
+      answer(5, "priced", { costUsd: "0.0123" }),
+    ]);
+    renderChat();
+    const replies = await screen.findAllByRole("article", { name: "模型回复" });
+    [
+      "费用未知（没有记录）",
+      "费用未知（没有收到用量）",
+      "费用未知（未填单价）",
+      "估算 $0.0123",
+    ].forEach((text, index) =>
+      expect(within(replies[index]).getByText(text)).toBeVisible(),
+    );
+    expect(
+      screen.getByText(/费用按你在设置页填写的单价估算.*以厂商账单为准/),
+    ).toBeVisible();
+  });
+
   it("streams a reply, stops with Escape and reloads the stored messages", async () => {
     const pending = deferred<SendResult>();
     let push: (text: string) => void = () => undefined;

@@ -2,9 +2,11 @@
 
 [Issue #69 物流费率库](validation/issue69.md)记录报价导入、负责人核对、参数生效和变动影响的本次验收范围。
 
-[Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的验收范围，原生桌面验收待完成。
+[Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的自动测试，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级和备份恢复。真实的 v0.2.0 旧库、中文输入法和读屏软件仍未验证。
 
 [Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审和定款交接的检查，桌面验收待完成。
+
+[Issue #70 模型用量与每月上限](validation/issue70.md)记录第一次交付的自动检查、浏览器预览和 macOS、Windows 桌面实测，真实模型请求未验证。
 
 环境：macOS Apple Silicon；Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
 
@@ -14,7 +16,7 @@
 
 本机工具层见 [Issue #64 选品、成本、数据分析与任务说明书](validation/issue64.md)。后续的[卖家精灵代理、真实类目和桌面验收](validation/issue63.md)覆盖实际回执、缓存复用和 Claude Code 提交六段初稿。
 
-[Issue #168 事件与流程任务](validation/issue168.md)记录四类合成事件、去重、汇总和中断恢复的自动测试与界面检查，macOS 与 Windows 桌面仍待实测。
+[Issue #168 事件与流程任务](validation/issue168.md)记录四类合成事件、去重、汇总和中断恢复的自动测试与界面检查，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级、强制结束后恢复和备份。真实的 v0.2.0 旧库和安装包升级仍未验证。
 
 核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)、[Issue #60 选品门禁与压力测试](validation/issue60.md)和 [Issue #61 首批备货分批方案](validation/issue61.md)（合成数据与浏览器预览，两端桌面和真实报价待验收）。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
 

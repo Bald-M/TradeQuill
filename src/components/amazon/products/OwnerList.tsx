@@ -58,7 +58,8 @@ function OwnerForm({
           value={draft.name}
           change={(name) => set({ name })}
           maxLength={limits[kind]}
-          error={error?.message}
+          // 用户已经在另一张卡片里输入时焦点不会移过来，错误靠读屏播报。
+          error={error && <span role="alert">{error.message}</span>}
         />
       </fieldset>
       <div className="flex flex-wrap justify-end gap-2">

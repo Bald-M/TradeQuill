@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 const DATABASE: &str = "agent-access.sqlite3";
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 const UPDATED_BY: &str = "local-user";
 
 fn now() -> String {
@@ -89,6 +89,17 @@ fn migrate(
             params![new_id(), now()],
         )
         .map_err(db_error)?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("schema_v4.sql"))
+            .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO model_policy(id,updated_at) VALUES(1,?1)",
+            [now()],
+        )
+        .map_err(db_error)?;
+    }
+    if version < SCHEMA_VERSION {
         for &(since, (child, column, parent, key)) in crate::storage::AGENT_RELATIONS {
             if since <= version {
                 continue;
@@ -214,6 +225,7 @@ pub fn disabled_agent_hashes(conn: &Connection) -> Result<Vec<(String, String)>,
     hashes_with_status(conn, AgentStatus::Disabled)
 }
 
+// 内置 Agent 只在进程内使用，不进令牌索引，HTTP 端无从匹配到它。
 fn hashes_with_status(
     conn: &Connection,
     status: AgentStatus,
@@ -221,7 +233,7 @@ fn hashes_with_status(
     let mut stmt = conn
         .prepare(
             "SELECT uid, token_hash FROM ops_agents
-             WHERE status = ?1 AND deleted = 0 ORDER BY created_at, uid",
+             WHERE status = ?1 AND deleted = 0 AND client != 'builtin' ORDER BY created_at, uid",
         )
         .map_err(db_error)?;
     let rows = stmt

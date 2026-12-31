@@ -35,7 +35,11 @@ fn cny(amount: Decimal) -> Money {
 /// 说明文字里的金额：千分位，整数元不带小数。
 pub(super) fn yuan(amount: Decimal) -> String {
     let text = format!("{:.2}", cents(amount));
-    let text = text.strip_suffix(".00").unwrap_or(&text);
+    grouped(text.strip_suffix(".00").unwrap_or(&text))
+}
+
+/// 整数部分加千分位。
+pub(super) fn grouped(text: &str) -> String {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let mut out = String::new();
     for (index, digit) in whole.chars().enumerate() {
