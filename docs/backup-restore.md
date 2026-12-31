@@ -41,7 +41,7 @@
 
 手动创建备份时，快照按以下步骤生成。
 
-1. 取独占锁，打开一条连接，确认没有遗留的热日志（打开并读取一次，让 SQLite 自行回滚；之后同目录不应存在 `tradequill.sqlite3-journal`）。
+1. 取独占锁，打开一条连接，确认没有遗留的热日志。先读取一次，让 SQLite 自行回滚。之后同目录的 `tradequill.sqlite3-journal` 如果首字节不为 0，说明还有未完成的写入，停止备份。首字节为 0 或空的日志是写到一半被强制结束时留下的，数据库没有改动，SQLite 读取时忽略它，下一次写入时清掉，不影响备份、升级和恢复（#168）。
 2. 执行 `VACUUM INTO '<数据目录>/.backup-staging/<id>/data/tradequill.sqlite3'`，得到一致、紧凑、不含空闲页的副本。
 3. 读取副本的 `user_version`。从 schema 3 起，在副本上执行 `DELETE FROM knowledge_import_previews` 和 `VACUUM`。随后由 [`check_clean`](../src-tauri/src/storage/backup.rs) 检查 `PRAGMA integrity_check` 是否返回 `ok`，并按该版本的[逻辑关联清单](../src-tauri/src/storage/relations.rs)查找孤儿数据。非空关联字段找不到对应父记录时中止备份。
 4. 把副本的版本、`app_metadata` 中的 `product` 值和记录计数写入清单。
