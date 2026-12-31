@@ -99,6 +99,7 @@ pub(crate) async fn confirm_restore(
     let data_dir = app_data_dir(&app)?;
     // A reply in flight belongs to the database being replaced.
     app.state::<crate::ChatRuntime>().0.cancel();
+    app.state::<crate::ai::job::JobRuntime>().cancel();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<restore::RestoreRuntime>()
             .confirm_restore(&data_dir, &token)

@@ -1,3 +1,4 @@
+mod agent_job_commands;
 mod agents;
 mod ai;
 mod amazon_ops_commands;
@@ -296,6 +297,7 @@ async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String
     let data_dir = app_data_dir(&app)?;
     // A reply in flight belongs to the database being replaced.
     app.state::<ChatRuntime>().0.cancel();
+    app.state::<ai::job::JobRuntime>().cancel();
     tauri::async_runtime::spawn_blocking(move || {
         // Parent both dialogs to the main window so it stays blocked while they are open.
         let window = app.get_webview_window("main");
@@ -655,6 +657,7 @@ async fn save_ai_settings(
     let saved = settings_blocking(&app, move |dir| ai::save_settings(&dir, input)).await?;
     runtime.cancel();
     chat.0.cancel();
+    app.state::<ai::job::JobRuntime>().cancel();
     Ok(saved)
 }
 
@@ -672,6 +675,7 @@ async fn set_ai_credential(
     .await?;
     runtime.cancel();
     chat.0.cancel();
+    app.state::<ai::job::JobRuntime>().cancel();
     Ok(())
 }
 
@@ -688,6 +692,7 @@ async fn clear_ai_credential(
     .await?;
     runtime.cancel();
     chat.0.cancel();
+    app.state::<ai::job::JobRuntime>().cancel();
     Ok(())
 }
 
@@ -1571,6 +1576,7 @@ pub fn run() {
         .manage(rate_commands::Previews::default())
         .manage(ai::AiRuntime::default())
         .manage(ChatRuntime::default())
+        .manage(ai::job::JobRuntime::default())
         .manage(storage::restore::RestoreRuntime::default())
         .manage(search::SearchRuntime::default())
         .manage(pages::PageRuntime::default())
@@ -1579,6 +1585,8 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Ok(dir) = app_data_dir(&handle) {
+                    // 上次退出时还在运行的后台任务，改为已中断。
+                    let _ = settings_blocking(&handle, |dir| agents::jobs::recover(&dir)).await;
                     let runtime = handle.state::<agents::server::AgentRuntime>();
                     runtime.start(dir).await;
                 }
@@ -1703,6 +1711,9 @@ pub fn run() {
             reset_agent_token,
             test_agent_connection,
             source_status,
+            agent_job_commands::start_agent_task,
+            agent_job_commands::stop_agent_job,
+            agent_job_commands::list_agent_jobs,
             model_usage,
             save_model_policy,
             save_model_price,
