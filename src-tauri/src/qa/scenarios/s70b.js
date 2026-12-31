@@ -1897,10 +1897,9 @@ async function neitherSideInterrupts() {
   await click("放弃并离开", "style-discard", await wait(dialog, "style-leave"));
   await click("新建任务", "task-open");
   const task = () => region("新建选品任务");
-  fill(
-    await wait(() => task() && field("类目节点", task()), "task-form"),
-    "合成类目",
-  );
+  // 单选项和输入框的标签都是「类目节点」，这里要的是输入框。
+  const node = () => task() && find('input:not([type="radio"])', task())[0];
+  fill(await wait(node, "task-form"), "合成类目");
   await during(
     "slow-task",
     "创建任务",
