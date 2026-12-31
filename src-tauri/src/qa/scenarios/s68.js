@@ -3675,11 +3675,18 @@ const phases = [
 
 run(async () => {
   if (PHASE > 1) await seed("state");
-  await phases[PHASE - 1]();
+  // 调试：出错也接着跑下一个阶段，问题一次看全。调通之后去掉。
+  try {
+    await phases[PHASE - 1]();
+  } catch (error) {
+    const at = stage;
+    const note = `${at}\n${error?.stack ?? error?.message ?? error}`;
+    await verify(false, ("stopped-at-" + at).slice(0, 80), note);
+  }
   await mark(
     "tables-that-say-they-scroll-" + wider.size,
     [...wider].map((line) => line.join(" ")).join("\n"),
   );
   stage = "failed-" + failed.length;
-  if (failed.length) throw Error(failed[0]);
+  await mark("phase-failures-" + failed.length, failed.join("\n"));
 });
