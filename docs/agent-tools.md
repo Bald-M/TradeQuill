@@ -116,7 +116,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 - `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。返回内容不含逐行明细，`breakdownCount` 指示行数。
 - 测算失败时返回 `evidence_missing`、`cost_plan_unavailable`、`rules_unavailable`、`rate_unavailable`、`first_batch_changed`、`task_closed` 或 `invalid_arguments`。前四种需要补齐资料，请负责人处理，不要改用自填数字。
-- `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，报告里写「尚未测算首批方案」，不写零。
+- `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，`message` 为「尚未测算首批方案」，不写零。选品报告页还没有接入首批方案，不显示这一项。
 
 ## 向选品简化表提供资料
 
