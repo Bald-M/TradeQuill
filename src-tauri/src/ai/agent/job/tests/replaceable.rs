@@ -52,7 +52,7 @@ fn sections(seen: &Seen, analysis: &str) -> Vec<Call> {
 }
 
 /// 一轮里并行调用多个工具，先看规则。五轮做完。
-fn in_batches(round: usize, seen: &Seen) -> Say {
+pub(super) fn in_batches(round: usize, seen: &Seen) -> Say {
     Say::Calls(match round {
         1 => vec![("rules_get", json!({})), cached(), source()],
         2 => vec![submit(seen)],
@@ -159,7 +159,7 @@ fn conclusions(provider: Provider, done: &Done) -> Value {
     all
 }
 
-fn online(desk: &Desk) -> TaskInput {
+pub(super) fn online(desk: &Desk) -> TaskInput {
     desk.enable_source();
     TaskInput {
         allow_source: true,

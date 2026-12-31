@@ -4,7 +4,7 @@ use super::*;
 use host::Outcome;
 
 /// 已经领取、还没有请求模型的一次运行，直接代替模型调用工具。
-fn hold(desk: &Desk) -> Run {
+pub(super) fn hold(desk: &Desk) -> Run {
     let input = desk.input();
     desk.start(Deepseek, "http://127.0.0.1:9", input).unwrap().1
 }
@@ -16,7 +16,7 @@ fn refuse(run: &Run, call: Call, code: &str) {
 }
 
 /// 提交合成候选，返回候选和证据的编号。
-fn screen(run: &Run, risks: Value) -> (Value, Value) {
+pub(super) fn screen(run: &Run, risks: Value) -> (Value, Value) {
     let evidence = ask(run, cached()).unwrap()["items"][0]["evidenceId"].take();
     let item = json!({ "asin": "B0TEST0001", "evidenceId": evidence, "risks": risks });
     let submitted = ask(run, ("candidates_submit", json!({ "items": [item] })));
