@@ -247,7 +247,7 @@ impl JobHost {
             }
             let identity = host::job_identity(&dir, revision)?;
             // 候选会在运行中增加，范围每次重新读取。
-            let scope = reads.then(|| ScopedHost::for_job(&dir, &task, lease, workspace));
+            let scope = reads.then(|| ScopedHost::for_job(&dir, &task, lease, revision, workspace));
             Ok::<_, ToolError>((identity, scope.transpose()?))
         })
         .await?;

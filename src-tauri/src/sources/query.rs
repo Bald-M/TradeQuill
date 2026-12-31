@@ -146,6 +146,7 @@ pub(crate) struct Proxy<'a> {
     pub dir: &'a Path,
     pub caller: &'a Caller,
     pub token_hash: &'a str,
+    pub job_revision: Option<i64>,
     pub store: &'a dyn SecretStore,
     pub endpoint: &'a str,
 }
@@ -157,6 +158,7 @@ impl Proxy<'_> {
         let attempt = Attempt {
             agent: &self.caller.id,
             token_hash: self.token_hash,
+            job_revision: self.job_revision,
             query,
         };
         let revision = attempt

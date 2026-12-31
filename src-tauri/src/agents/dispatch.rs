@@ -16,6 +16,8 @@ pub(super) const UNKNOWN_TOOL: &str = "unknown";
 pub(crate) struct Identity {
     pub ops: tools::Caller,
     pub token_hash: String,
+    /// 后台任务启动时的授权版本。等待查询锁或钥匙串期间停用再启用也要拒绝。
+    pub job_revision: Option<i64>,
 }
 
 /// 按身份权限执行一个平台工具，成功和失败都写审计。
@@ -74,6 +76,7 @@ async fn execute(
     let Identity {
         ops: caller,
         token_hash,
+        job_revision,
     } = id;
     if !tool.allowed(&caller) {
         return Err(ToolError::new(
@@ -94,9 +97,9 @@ async fn execute(
             .uses_source()
             .then(|| crate::sources::access::query_lock(&dir))
             .transpose()?;
-        let auth = if tool.uses_source() {
+        let auth = if tool.uses_source() || job_revision.is_some() {
             let local = store::open(&dir)?;
-            crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+            crate::sources::budget::authorize(&local, &caller.id, &token_hash, job_revision)?;
             Some(local)
         } else {
             None
@@ -116,13 +119,14 @@ async fn execute(
                 dir: &dir,
                 caller: &caller,
                 token_hash: &token_hash,
+                job_revision,
                 store: &crate::source_keys(),
                 endpoint: crate::sources::ENDPOINT,
             }
             .send(conn, query)
         });
-        if let Some(local) = auth {
-            crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+        if let Some(local) = auth.filter(|_| tool.uses_source()) {
+            crate::sources::budget::authorize(&local, &caller.id, &token_hash, job_revision)?;
         }
         result
     })

@@ -1119,6 +1119,7 @@ async fn a_queued_source_request_cannot_follow_a_workspace_replacement() {
             can_submit: true,
         },
         token_hash,
+        job_revision: None,
     };
     let data = std::sync::Arc::new(dir.path().to_path_buf());
     let pending = crate::sources::access::query_lock(dir.path()).unwrap();
@@ -1156,6 +1157,7 @@ async fn builtin_identity_is_checked_and_audited_by_the_shared_dispatch() {
                 can_submit,
             },
             token_hash: token_hash.clone(),
+            job_revision: None,
         };
         dispatch::call(data.clone(), &identity, name, serde_json::Map::new()).await
     };
@@ -1177,7 +1179,7 @@ async fn builtin_identity_is_checked_and_audited_by_the_shared_dispatch() {
     assert_eq!(invalid.code, "invalid_arguments");
 
     // 联网授权复核的是同一行，停用后立即失效。
-    let authorize = || crate::sources::budget::authorize(&conn, &agent.id, &token_hash);
+    let authorize = || crate::sources::budget::authorize(&conn, &agent.id, &token_hash, None);
     authorize().unwrap();
     store::set_status(&conn, &agent.id, AgentStatus::Disabled).unwrap();
     assert_eq!(authorize().unwrap_err().code, "permission_denied");

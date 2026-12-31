@@ -135,6 +135,7 @@ impl Fixture {
             dir: self.dir.path(),
             caller: &self.caller,
             token_hash: "version",
+            job_revision: None,
             store: keys,
             endpoint: &self.endpoint,
         };

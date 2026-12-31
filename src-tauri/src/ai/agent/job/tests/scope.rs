@@ -165,6 +165,36 @@ fn nothing_is_written_once_the_built_in_agent_is_disabled() {
 }
 
 #[test]
+fn a_queued_source_call_loses_its_grant_even_if_the_agent_is_re_enabled() {
+    let desk = Desk::new();
+    let run = hold(&desk);
+    let identity = crate::ai::agent::host::job_identity(desk.path(), run.slot.revision).unwrap();
+    let lock = crate::sources::access::query_lock(desk.path()).unwrap();
+    block_on(async {
+        let request = dispatch::call(
+            run.dir.clone(),
+            &identity,
+            "source_query",
+            serde_json::Map::new(),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("尚未放开查询锁"),
+            _ = std::future::ready(()) => {}
+        }
+        disable(desk.path());
+        store::set_status(&desk.local(), &identity.ops.id, AgentStatus::Active).unwrap();
+        drop(lock);
+        assert_eq!(request.await.unwrap_err().code, "AGENT_DISABLED");
+    });
+    assert_eq!(
+        desk.audit(),
+        ["task_claim ok", "source_query denied AGENT_DISABLED"]
+    );
+}
+
+#[test]
 fn a_reason_to_stop_is_forgotten_once_the_task_moves_on() {
     let mut desk = Desk::new();
     let levels = rank_liquid(&mut desk.db, "P2", None);

@@ -241,6 +241,7 @@ impl Caller {
         Identity {
             ops: self.ops(),
             token_hash: self.token_hash.clone(),
+            job_revision: None,
         }
     }
 }

@@ -62,7 +62,7 @@ enum Limit {
 /// 以内置 Agent 的只读身份调用平台工具，范围固定为附带的任务或候选。
 pub(crate) struct ScopedHost {
     workspace: storage::Workspace,
-    lease: Option<String>,
+    lease: Option<(String, i64)>,
     dir: Arc<PathBuf>,
     agent: String,
     allowed: Vec<(&'static str, Limit)>,
@@ -83,13 +83,14 @@ pub(in crate::ai) fn identity(dir: &Path, can_submit: bool) -> Result<Identity, 
 
 /// 后台任务只能使用启动时的授权，停用再启用后需由用户重新发起。
 pub(super) fn job_identity(dir: &Path, revision: i64) -> Result<Identity, ToolError> {
-    let (identity, current) = checked_identity(dir, true)?;
+    let (mut identity, current) = checked_identity(dir, true)?;
     if current != revision {
         return Err(ToolError::new(
             AGENT_DISABLED,
             "内置 Agent 的授权已变更，请重新发起任务。",
         ));
     }
+    identity.job_revision = Some(revision);
     Ok(identity)
 }
 
@@ -123,6 +124,7 @@ pub(super) fn checked_identity(dir: &Path, can_submit: bool) -> Result<(Identity
                 can_submit,
             },
             token_hash,
+            job_revision: None,
         },
         revision,
     ))
@@ -182,11 +184,12 @@ impl ScopedHost {
         dir: &Path,
         task: &str,
         lease: String,
+        revision: i64,
         workspace: storage::Workspace,
     ) -> Result<Self, ToolError> {
         let _guard = dispatch::workspace_guard(dir, workspace)?;
         let mut host = Self::open(dir, task, None)?;
-        host.lease = Some(lease);
+        host.lease = Some((lease, revision));
         Ok(host)
     }
 
@@ -239,9 +242,10 @@ impl ScopedHost {
         arguments: &mut Map<String, Value>,
     ) -> Result<Identity, ToolError> {
         let dir = self.dir.clone();
-        let identity = tokio::task::spawn_blocking(move || identity(&dir, false))
+        let mut identity = tokio::task::spawn_blocking(move || identity(&dir, false))
             .await
             .map_err(|_| ToolError::unavailable())??;
+        identity.job_revision = self.lease.as_ref().map(|(_, revision)| *revision);
         self.confine(name, arguments)?;
         Ok(identity)
     }
@@ -327,7 +331,7 @@ impl ToolHost for ScopedHost {
                     self.workspace,
                     self.lease
                         .as_ref()
-                        .map(|id| (self.task.clone(), id.clone())),
+                        .map(|(id, _)| (self.task.clone(), id.clone())),
                 )
                 .await?;
                 self.narrow(result).await
