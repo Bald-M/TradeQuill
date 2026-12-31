@@ -145,9 +145,12 @@ async function errorFocus(name, form, submit, input) {
   const el = wrong();
   const look = lookOf(el);
   el.blur();
-  const same = lookOf(el) === look;
+  const plain = lookOf(el);
   el.focus();
-  await mark(`error-focus-${name}-${same ? "looks-the-same" : "is-marked"}`);
+  await mark(
+    `error-focus-${name}-${plain === look ? "looks-the-same" : "is-marked"}`,
+    `${el.tagName} 有焦点 ${look}\n${el.tagName} 没有焦点 ${plain}`,
+  );
 }
 /** 读取期间按钮不能丢掉焦点，否则键盘用户要从页面开头重新找过来。 */
 async function staysFocused(name, tag, scope) {
@@ -2241,17 +2244,17 @@ function wholeInView(el) {
     (el.contains(middle) || middle.contains(el))
   );
 }
-/** 焦点标识会改到的样式。 */
+/** 焦点标识会改到的样式。没有画出来的外框，聚焦时宽度也会变，不能算标识。 */
 function lookOf(el) {
   settle();
   const style = getComputedStyle(el);
+  const drawn = (side) => style[side + "Style"] !== "none";
   return [
-    style.outlineStyle,
-    style.outlineWidth,
+    drawn("outline") && `${style.outlineWidth} ${style.outlineColor}`,
+    drawn("borderTop") && `${style.borderTopWidth} ${style.borderTopColor}`,
     style.boxShadow,
-    style.borderTopColor,
     style.backgroundColor,
-  ].join();
+  ].join(" | ");
 }
 /** 只按 Tab，直到焦点落在目标上。经过的每个控件都要整个看得见，并且和没有焦点时的样子不同。 */
 const [stops, unseen, unmarked] = [new Set(), new Set(), new Set()];
