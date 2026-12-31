@@ -501,7 +501,13 @@ function areaOf(el) {
 /** 元素露出来的比例，正中间被别的东西盖住时是 0。比窗口高的，占满半个窗口就算全露出来。 */
 function shareInSight(el) {
   const { top, left, bottom, right } = areaOf(el);
-  const box = el.getBoundingClientRect();
+  let box = el.getBoundingClientRect();
+  // 浏览器按光标滚动，不按整个多行输入框，这里只看空输入框里光标所在的第一行。
+  if (el.matches("textarea")) {
+    const { paddingTop, lineHeight } = getComputedStyle(el);
+    const line = parseFloat(paddingTop) + parseFloat(lineHeight);
+    box = new DOMRect(box.left, box.top, box.width, Math.min(line, box.height));
+  }
   const tall = Math.min(bottom, box.bottom) - Math.max(top, box.top);
   const wide = Math.min(right, box.right) - Math.max(left, box.left);
   if (tall <= 0 || wide <= 0) return 0;
@@ -1900,6 +1906,7 @@ async function keyboardOnly() {
   await wait(() => focused(field("留", verdict())), "kb-verdict-form", 3000);
   await key("Space");
   await tabTo(() => field("理由（必填）", verdict()), "kb-verdict-reason");
+  await mark("shot-kb-verdict-reason");
   await type("68");
   await tabTo(() => field(OWNER, verdict()), "kb-verdict-owner");
   await key("Space");
