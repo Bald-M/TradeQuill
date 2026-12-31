@@ -3,6 +3,7 @@ mod ai;
 mod amazon_ops_commands;
 mod backup_commands;
 mod catalog;
+mod chat_commands;
 mod leads;
 mod pages;
 mod quote_pdf;
@@ -784,8 +785,9 @@ async fn list_chat_messages(
 }
 
 /// Sends `content` (or, without it, regenerates the last reply) with `choice`, streaming
-/// visible text to `on_text`. An error means nothing was stored or sent; once the user
-/// message is stored, failures come back in the result with any partial reply saved.
+/// visible text to `on_text`. An error means nothing was stored or sent, as when the task or
+/// candidate the session carries is gone; once the user message is stored, failures come
+/// back in the result with any partial reply saved.
 async fn chat_reply(
     app: tauri::AppHandle,
     runtime: &ChatRuntime,
@@ -793,7 +795,9 @@ async fn chat_reply(
     content: Option<String>,
     choice: ai::chat::ModelChoice,
     on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
+    chat_commands::check_context(&app, session_id).await?;
+    let failed = |message| chat_commands::Error::new("CHAT_REQUEST_FAILED", message);
     let handle = app.clone();
     let (outcome, target) = ai::chat::run(
         &runtime.0,
@@ -823,12 +827,14 @@ async fn chat_reply(
             let _ = on_text.send(text.to_string());
         },
     )
-    .await?;
-    let dir = app_data_dir(&app)?;
+    .await
+    .map_err(failed)?;
+    let dir = app_data_dir(&app).map_err(failed)?;
     chat_task(&app, move |db| {
         ai::chat::save_reply(&dir, db, target, outcome)
     })
     .await
+    .map_err(failed)
 }
 
 #[derive(serde::Deserialize)]
@@ -845,7 +851,7 @@ async fn send_chat_message(
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatSendInput,
     on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
     chat_reply(
         app,
         &runtime,
@@ -870,7 +876,7 @@ async fn regenerate_chat_reply(
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatRegenerateInput,
     on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
     chat_reply(app, &runtime, input.session_id, None, input.choice, on_text).await
 }
 
@@ -1660,6 +1666,10 @@ pub fn run() {
             regenerate_chat_reply,
             stop_chat_reply,
             chat_reply_running,
+            chat_commands::set_chat_context,
+            chat_commands::attach_chat,
+            chat_commands::list_task_conversations,
+            chat_commands::detach_task_conversation,
             search_status,
             save_search_settings,
             set_search_credential,
