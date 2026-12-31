@@ -5,7 +5,7 @@ use super::{
     configured_connection, unique_id, DatabaseLocation, StagingDir, ATTACHMENTS, DATABASE,
     SCHEMA_VERSION,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,6 +14,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use unicode_normalization::UnicodeNormalization;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -214,6 +215,7 @@ fn counts(database: &Connection, version: i64) -> rusqlite::Result<Counts> {
 
 /// Before replacement, the caller holds the exclusive data gate.
 pub(super) fn write_safety_backup(data_dir: &Path) -> Result<PathBuf, String> {
+    refuse_other_writer(data_dir)?;
     let target = write_safety_archive(data_dir, RESTORE_PREFIX)?;
     prune_safety_backups(&data_dir.join(SAFETY_BACKUPS), &target);
     Ok(target)
@@ -282,6 +284,21 @@ pub(super) fn unfinished_write(data_dir: &Path) -> bool {
     {
         Ok(_) => first[0] != 0,
         Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// 另一个窗口写到一半时，日志首字节也是 0，和被强制结束留下的日志只能靠写锁分辨。
+/// 换库会丢掉对方正在写的内容，所以不等待，直接请用户稍后重试。
+pub(super) fn refuse_other_writer(data_dir: &Path) -> Result<(), String> {
+    let locked = configured_connection(&data_dir.join(DATABASE)).and_then(|db| {
+        db.busy_timeout(Duration::ZERO)?;
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+    });
+    match locked {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+            Err("另一个窗口正在写入本机数据，请稍后重试".into())
+        }
+        _ => Ok(()),
     }
 }
 

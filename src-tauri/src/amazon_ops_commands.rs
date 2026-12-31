@@ -337,14 +337,28 @@ impl From<workflow::Error> for OpsError {
     }
 }
 
+fn flow_unavailable() -> OpsError {
+    failure("OPS_WORKFLOW_FAILED")("暂时无法读写本机数据，请稍后重试。".into())
+}
+
+/// 打开失败的原文可能是 SQLite 的英文说明或本机路径，不交给界面。
+fn flow_in<T>(
+    data_dir: std::path::PathBuf,
+    operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, workflow::Error>,
+) -> Result<T, OpsError> {
+    let mut conn = storage::open(data_dir).map_err(|_| flow_unavailable())?;
+    operation(&mut conn).map_err(OpsError::from)
+}
+
 async fn flow_task<T: Send + 'static>(
     app: tauri::AppHandle,
     operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, workflow::Error> + Send + 'static,
 ) -> Result<T, OpsError> {
-    ops_task(app, |conn| Ok(operation(conn)))
+    let data_dir = app_data_dir(&app).map_err(|_| flow_unavailable())?;
+    storage_task(move || Ok(flow_in(data_dir, operation)))
         .await
+        .map_err(|_| flow_unavailable())?
         .map_err(failure("OPS_WORKFLOW_FAILED"))?
-        .map_err(OpsError::from)
 }
 
 #[tauri::command]
@@ -470,6 +484,22 @@ mod tests {
     fn only_valid_record_identifiers_are_accepted() {
         assert!(check_id(&uuid::Uuid::now_v7().to_string()).is_ok());
         assert_eq!(check_id("invalid").unwrap_err().code, "OPS_INVALID_ID");
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_opened_does_not_leak_its_path_or_sqlite_text() {
+        let dir = std::env::temp_dir().join(format!("tq-flow-{}", uuid::Uuid::now_v7()));
+        // 数据库文件的位置是一个目录，SQLite 打不开。
+        std::fs::create_dir_all(dir.join("tradequill.sqlite3")).unwrap();
+        let raw = storage::open(dir.clone()).err().unwrap();
+        let error = flow_in(dir.clone(), workflow::recover).err().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            raw.contains("tradequill.sqlite3") || raw.contains("unable to open"),
+            "{raw}"
+        );
+        assert_eq!(error.code, "OPS_WORKFLOW_FAILED");
+        assert_eq!(error.message, "暂时无法读写本机数据，请稍后重试。");
     }
 
     #[test]

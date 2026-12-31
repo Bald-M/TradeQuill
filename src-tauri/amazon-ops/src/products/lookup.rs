@@ -141,16 +141,20 @@ const STORE_REASONS: &str = "
         FROM ops_variants WHERE code = :code";
 
 /// 厂家款号的候选依据，写法同上。厂家规格也是编码的一部分，历史按“子款 + 规格”分别归并。
-/// 规格与查询不同的历史（`other`）排在规格相同的后面，并在说明里写出规格（`label`）。
+/// 先列规格与查询相同的历史，再列当天有效的其他规格（`used`），最后列其他规格的历史（`other`），
+/// 在说明里写出规格（`label`）。当天有效的规格不再列它的历史，否则会把在用的写成已停用。
 const FACTORY_REASONS: &str = "
     WITH RECURSIVE live AS (
         SELECT * FROM ops_factory_codes WHERE deleted = 0 AND effective_from <= :on
             AND (effective_to IS NULL OR effective_to > :on)
+    ), used AS (
+        SELECT variant_id, spec FROM live WHERE factory_id = :owner AND article_no = :code
     ), own AS (
         SELECT *, spec <> :spec AS other, CASE spec WHEN :spec THEN ''
                 WHEN '' THEN '（厂家规格是空）' ELSE '（厂家规格「' || spec || '」）' END AS label
             FROM ops_factory_codes
             WHERE deleted = 0 AND factory_id = :owner AND article_no = :code
+                AND (variant_id, spec) NOT IN used
     ), past AS (
         SELECT uid, variant_id, spec, other, label, max(effective_to) AS ended FROM own
             WHERE effective_to > effective_from AND effective_to <= :on
@@ -166,23 +170,21 @@ const FACTORY_REASONS: &str = "
             WHERE c.deleted = 0 AND (c.uid, chain.variant_id, chain.spec)
                 NOT IN (SELECT uid, variant_id, spec FROM chain)
     )
-    SELECT 1 AS strength, 'sameFactoryArticle' AS reason,
-        '同厂家同款号，厂家规格是' || iif(min(spec) = '', '空', '「' || min(spec) || '」') AS text,
-        variant_id, NULL AS ended
-        FROM live WHERE factory_id = :owner AND article_no = :code AND spec <> :spec
-        GROUP BY variant_id
-    UNION SELECT 2 + 3 * other, 'sameFactoryArticlePast',
-        '同厂家的款号' || label || '曾关联此子款，' || ended || ' 起停用', variant_id, ended
+    SELECT 1 + 4 * other AS strength, 'sameFactoryArticlePast' AS reason,
+        '同厂家的款号' || label || '曾关联此子款，' || ended || ' 起停用' AS text, variant_id, ended
         FROM past WHERE (variant_id, spec) NOT IN corrected
-    UNION SELECT 3 + 3 * other, 'sameFactoryArticleCorrected',
+    UNION SELECT 2 + 4 * other, 'sameFactoryArticleCorrected',
         '同厂家的款号' || label || '曾关联此子款，' || ended || ' 起已更正', variant_id, ended
         FROM past WHERE (variant_id, spec) IN corrected
-    UNION SELECT 4 + 3 * other, 'sameFactoryArticleLater',
+    UNION SELECT 3 + 4 * other, 'sameFactoryArticleLater',
         '同厂家的款号' || label || '从 ' || min(effective_from) || ' 起才关联此子款',
         variant_id, NULL
         FROM own WHERE effective_from > :on
             AND (effective_to IS NULL OR effective_to > effective_from)
         GROUP BY variant_id, spec
+    UNION SELECT 4, 'sameFactoryArticle',
+        '同厂家同款号，厂家规格是' || iif(spec = '', '空', '「' || spec || '」'), variant_id, NULL
+        FROM used WHERE spec <> :spec
     UNION SELECT 8, 'otherFactoryArticle', '其他厂家有相同款号，不代表同一商品', variant_id, NULL
         FROM live WHERE factory_id <> :owner AND article_no = :code
     UNION SELECT 9, 'styleOrVariantCode', '款号与款式或子款编号相同', v.uid, NULL
