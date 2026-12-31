@@ -146,7 +146,7 @@ export function ModelUsageCard() {
       <CardHeader>
         <CardTitle id="model-usage-heading">模型用量与费用</CardTitle>
         <CardDescription className="leading-6">
-          对话、AI
+          对话、内置 Agent 的后台任务、AI
           生成和连接测试都计入，记录只存本机。费用按你填写的单价估算，未计缓存优惠，以厂商账单为准。
         </CardDescription>
       </CardHeader>

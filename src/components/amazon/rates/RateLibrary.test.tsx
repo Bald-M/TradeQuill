@@ -4,12 +4,17 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
+import { listAgentJobs } from "@/lib/agent-jobs";
 import type { RateEntry, RateLibraryData } from "@/lib/logistics-rates";
 import { chooseSelectOption } from "@/test/select";
 import { RateLibrary } from "./RateLibrary";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@/lib/agent-jobs", async (original) => ({
+  ...(await original<typeof import("@/lib/agent-jobs")>()),
+  listAgentJobs: vi.fn(),
+}));
 afterEach(() => {
   cleanup();
   invoke.mockReset();
@@ -80,9 +85,10 @@ const original = {
   warning: null,
 };
 function mount() {
+  vi.mocked(listAgentJobs).mockResolvedValue({ running: null, latest: [] });
   render(
     <UnsavedChangesProvider>
-      <RateLibrary />
+      <RateLibrary onOpenSettings={vi.fn()} />
     </UnsavedChangesProvider>,
   );
   return userEvent.setup();

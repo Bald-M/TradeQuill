@@ -940,6 +940,7 @@ function Workspace() {
                 openOps("ops-reports", { reportTaskId })
               }
               onAsk={askInChat}
+              onOpenSettings={setPage}
             />
           )}
 
@@ -967,7 +968,7 @@ function Workspace() {
             <ProductArchive key={attempt} />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
-            <RateLibrary key={attempt} />
+            <RateLibrary key={attempt} onOpenSettings={setPage} />
           )}
           {page === "ops-replenishment" && storage.kind === "ready" && (
             <Replenishment key={attempt} initialTarget={opsLink.firstBatch} />

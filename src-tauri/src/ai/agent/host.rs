@@ -73,27 +73,35 @@ pub(crate) struct ScopedHost {
     tools: Vec<ToolSpec>,
 }
 
-/// 取得内置 Agent 的只读身份，停用时返回错误。更换资料、发送前和每次调用工具前都用它判断。
-pub(in crate::ai) fn identity(dir: &Path) -> Result<Identity, ToolError> {
+/// 取得内置 Agent 的身份，停用时返回错误。对话只读，后台任务可以提交，两者都在开始前和
+/// 每次调用工具前用它判断。
+pub(in crate::ai) fn identity(dir: &Path, can_submit: bool) -> Result<Identity, ToolError> {
     let read = || {
         let local = store::open(dir)?;
-        let id = registry::builtin(&local)?.id;
-        let auth = store::agent_auth(&local, &id)?;
-        Ok::<_, String>((id, auth))
+        let agent = registry::builtin(&local)?;
+        let auth = store::agent_auth(&local, &agent.id)?;
+        // 看板可以按名称指派。有别的 Agent 同名时不认名称，只认编号。
+        let mut others = store::list_agents(&local)?.into_iter();
+        let shared = others.any(|other| other.id != agent.id && other.name == agent.name);
+        Ok::<_, String>((agent.id, (!shared).then_some(agent.name), auth))
     };
-    let (id, auth) = read()
+    let (id, unique_name, auth) = read()
         .map_err(|_| ToolError::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
     let Some((AgentStatus::Active, token_hash)) = auth else {
         return Err(ToolError::new(
             AGENT_DISABLED,
-            "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。",
+            if can_submit {
+                "内置 Agent 已停用，不能运行后台任务。请在「Agent 与数据源」中启用。"
+            } else {
+                "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。"
+            },
         ));
     };
     Ok(Identity {
         ops: Caller {
             id,
-            unique_name: None,
-            can_submit: false,
+            unique_name,
+            can_submit,
         },
         token_hash,
     })
@@ -106,7 +114,7 @@ impl ScopedHost {
         task_id: &str,
         candidate_id: Option<&str>,
     ) -> Result<Self, ToolError> {
-        let agent = identity(dir)?.ops.id;
+        let agent = identity(dir, false)?.ops.id;
         let missing = || {
             ToolError::new(
                 "CONTEXT_NOT_FOUND",
@@ -133,20 +141,10 @@ impl ScopedHost {
             .into_iter()
             .filter(|(_, limit)| candidate.is_none() || *limit != Limit::Task)
             .collect();
-        let tools = allowed.iter().filter_map(|(name, limit)| {
-            let tool = TOOLS.iter().find(|tool| tool.name == *name)?;
-            let mut schema = (tool.input_schema)();
-            hide(&mut schema, *limit, candidate.is_some());
-            Some(ToolSpec {
-                name: tool.name,
-                description: tool.description,
-                schema,
-            })
-        });
         Ok(Self {
             dir: Arc::new(dir.to_owned()),
             agent,
-            tools: tools.collect(),
+            tools: declare(&allowed, candidate.is_some()),
             allowed,
             task: task.id,
             candidate: candidate.cloned(),
@@ -204,7 +202,7 @@ impl ScopedHost {
         arguments: &mut Map<String, Value>,
     ) -> Result<Identity, ToolError> {
         let dir = self.dir.clone();
-        let identity = tokio::task::spawn_blocking(move || identity(&dir))
+        let identity = tokio::task::spawn_blocking(move || identity(&dir, false))
             .await
             .map_err(|_| ToolError::unavailable())??;
         self.confine(name, arguments)?;
@@ -308,6 +306,29 @@ fn pin(arguments: &mut Map<String, Value>, name: &str, value: &str) -> Result<()
     }
 }
 
+fn declare(allowed: &[(&'static str, Limit)], one_candidate: bool) -> Vec<ToolSpec> {
+    let tools = allowed.iter().filter_map(|(name, limit)| {
+        let tool = TOOLS.iter().find(|tool| tool.name == *name)?;
+        let mut schema = (tool.input_schema)();
+        hide(&mut schema, *limit, one_candidate);
+        Some(ToolSpec {
+            name: tool.name,
+            description: tool.description,
+            schema,
+        })
+    });
+    tools.collect()
+}
+
+/// 附带整个任务时声明的只读工具，后台任务也用这一份。
+pub(super) fn task_tools() -> Vec<ToolSpec> {
+    declare(&ALLOWED, false)
+}
+
+pub(super) fn reads(name: &str) -> bool {
+    ALLOWED.iter().any(|(allowed, _)| *allowed == name)
+}
+
 /// 从声明里去掉由平台填写的参数，模型不会以为可以换任务或候选。
 fn hide(schema: &mut Map<String, Value>, limit: Limit, one_candidate: bool) {
     let remove = |schema: &mut Map<String, Value>, holder: &str, name: &str| {
@@ -337,7 +358,7 @@ fn hide(schema: &mut Map<String, Value>, limit: Limit, one_candidate: bool) {
     }
 }
 
-fn optional(schema: &mut Map<String, Value>, name: &str) {
+pub(super) fn optional(schema: &mut Map<String, Value>, name: &str) {
     if let Some(Value::Array(required)) = schema.get_mut("required") {
         required.retain(|field| field != name);
     }

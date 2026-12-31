@@ -4,7 +4,7 @@
 use super::{invalid, playbook, untrusted, Caller, Input, Result, ToolError};
 use crate::tasks::{self, ExceptionKind, Stage, Task, TaskRun};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -116,6 +116,22 @@ pub(super) fn check(
         return Err(invalid_lease());
     }
     Ok((tasks::get(tx, task_id)?, tasks::get_run(tx, lease_id)?))
+}
+
+/// 结束持有中的领取，不标记异常，阶段和已提交的内容不变，其他 Agent 可以立即领取。
+/// 只供平台停止自己的后台任务，不在 [`super::TOOLS`] 里，Agent 只能用 task_fail 上报异常。
+pub fn release(
+    conn: &mut Connection,
+    caller: &Caller,
+    task_id: &str,
+    lease_id: &str,
+    note: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (_, run) = check(&tx, caller, task_id, lease_id)?;
+    tasks::end_run(&tx, &run, &caller.actor(), Some(note))?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]

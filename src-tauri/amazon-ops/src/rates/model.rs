@@ -258,7 +258,7 @@ impl Source {
         Ok(text)
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty()
             || self.name.chars().count() > 200
             || self.name.contains(['/', '\\', ':'])

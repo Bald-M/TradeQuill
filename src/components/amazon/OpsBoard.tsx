@@ -4,6 +4,7 @@ import {
   useGuardedNavigation,
   useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
+import type { SettingsPage } from "./AgentJobDialog";
 import { TaskBoard, type OnAsk } from "./TaskBoard";
 import { WorkflowPanel } from "./WorkflowPanel";
 
@@ -16,9 +17,11 @@ const sections = [
 export function OpsBoard({
   onOpenReport,
   onAsk,
+  onOpenSettings,
 }: {
   onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
+  onOpenSettings: (page: SettingsPage) => void;
 }) {
   const [section, setSection] =
     useState<(typeof sections)[number][0]>("selection");
@@ -42,7 +45,11 @@ export function OpsBoard({
         ))}
       </nav>
       {section === "selection" ? (
-        <TaskBoard onOpenReport={onOpenReport} onAsk={onAsk} />
+        <TaskBoard
+          onOpenReport={onOpenReport}
+          onAsk={onAsk}
+          onOpenSettings={onOpenSettings}
+        />
       ) : (
         <WorkflowPanel />
       )}

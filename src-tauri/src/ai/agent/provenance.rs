@@ -603,7 +603,7 @@ fn scan(text: &str) -> Vec<Mention> {
 }
 
 /// 全角字符按半角读，一个字符仍占一位。
-fn half_width(text: &str) -> Vec<char> {
+pub(super) fn half_width(text: &str) -> Vec<char> {
     let chars: Vec<char> = text.chars().collect();
     let wide_digit = |i: usize| matches!(chars.get(i), Some('０'..='９'));
     let convert = |(i, &c): (usize, &char)| match c {
@@ -632,7 +632,7 @@ fn back_over_gap(chars: &[char], floor: usize, at: usize) -> usize {
     at - skipped.count()
 }
 
-fn digits(chars: &[char], at: usize) -> usize {
+pub(super) fn digits(chars: &[char], at: usize) -> usize {
     let rest = chars.get(at..).unwrap_or_default();
     rest.iter().take_while(|c| c.is_ascii_digit()).count()
 }

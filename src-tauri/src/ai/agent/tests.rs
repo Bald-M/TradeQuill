@@ -11,6 +11,7 @@ use protocol::tests::{call_chunk, calls_tools, chunk, ending, finished, one_call
 use std::{cell::RefCell, net::TcpStream, path::Path, thread};
 use tauri::async_runtime::block_on;
 
+mod background;
 mod end_to_end;
 
 const KEY: &str = "sk-agent-secret";

@@ -188,6 +188,7 @@ impl SecretStore for KeyringStore {
 }
 
 mod agent;
+pub(crate) use agent::job;
 pub mod chat;
 pub mod generation;
 pub mod ledger;
