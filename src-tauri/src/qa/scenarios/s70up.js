@@ -80,9 +80,10 @@ run(async () => {
     );
     // 身份表放宽了一列的取值，表结构不同，所以另外逐列比较；其余旧表一行都没有变。
     await check(
-      tables.version === 4 &&
+      tables.version === 5 &&
         tables.lost.join() === "ops_agents" &&
-        tables.added.join() === "ops_agents,model_policy,model_requests",
+        tables.added.join() ===
+          "ops_agents,agent_jobs,model_policy,model_requests",
       "upgrade-keeps-every-old-table",
     );
     await check(
@@ -114,7 +115,7 @@ run(async () => {
     await oldContent("restarted", 1);
     const { version, lost, added } = await seed("restarted");
     await check(
-      version === 4 && !lost.length && !added.length,
+      version === 5 && !lost.length && !added.length,
       "restart-changes-nothing",
     );
     await snap("restarted");

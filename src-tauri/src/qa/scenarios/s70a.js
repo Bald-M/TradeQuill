@@ -967,7 +967,7 @@ async function failures() {
   await openRequests("unknown");
   await check(
     says(
-      `${unknown} 次请求待核实：没有收到用量，按预留金额计入，不会自动退回。`,
+      `${unknown} 次请求待核实：没有收到完整用量，按预留金额计入，不会自动退回。`,
       month(),
     ) &&
       says(
@@ -1067,7 +1067,7 @@ async function interrupted(status, shown, tag) {
     rows()[index % 20].slice(1).join("|") ===
       `DeepSeek · ${MODEL}|用量未知|${shown(list[index].estimatedUsd)}` &&
       says(
-        `${unknown} 次请求待核实：没有收到用量，按预留金额计入，不会自动退回。`,
+        `${unknown} 次请求待核实：没有收到完整用量，按预留金额计入，不会自动退回。`,
         month(),
       ) &&
       says(

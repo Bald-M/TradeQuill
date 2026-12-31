@@ -10,7 +10,6 @@ const REFUSED = "无法打开本地工作区：";
 const FAILED =
   "业务数据升级失败。请保留原数据库和备份，若重试仍失败，请联系维护者。";
 const NEWER = "数据由更新版本的 TradeQuill 创建，请升级应用后再打开。";
-const ADDED = ["ops_events", "ops_task_origins"];
 /** 旧库里的选品任务，以及卡片在看板上应当在的列和文字。 */
 const CARDS = [
   ["初筛中", "文件夹", "候选 1", "Reviewer"],
@@ -37,14 +36,15 @@ const customers = () => region("客户工作区");
 const connected = () =>
   wait(() => !visible("正在连接本地工作区…"), "workspace-connected", 60000);
 
-/** 除了重建的选品任务表，旧表都没有变化；选品任务逐列另外比较。 */
+/** 选品任务表重建过，两张对话表加了列，这三张逐列另外比较；其余旧表都没有变化。 */
 async function upgradedFrom(name, tag) {
-  const { version, lost, added } = await compare(name);
+  const compared = await compare(name);
+  const { version, lost, added } = compared;
   await mark("compared-" + tag, JSON.stringify({ version, lost, added }));
   await check(
     version === (await schema()) &&
-      lost.join() === "ops_tasks" &&
-      ADDED.every((table) => added.includes(table)) &&
+      gained(compared, 21) &&
+      lost.join() === "chat_messages,chat_sessions,ops_tasks" &&
       (await seed("moved")) === "0",
     tag + "-keeps-every-old-row",
   );
@@ -183,7 +183,12 @@ async function restoreUpgradeBackup() {
     (await seed("moved")) === "0" &&
       (await mark("count-ops_events")) === "0" &&
       (await compare("old")).lost.every((table) =>
-        ["knowledge_import_previews", "ops_tasks"].includes(table),
+        [
+          "chat_messages",
+          "chat_sessions",
+          "knowledge_import_previews",
+          "ops_tasks",
+        ].includes(table),
       ),
     "upgrade-backup-restores-old-data",
   );

@@ -53,6 +53,38 @@ async function wait(read, tag, limit = 30000) {
   throw reason ?? Error("timeout");
 }
 
+/** v0.2.0 的业务库是 schema 21，之后各版新增的表，见 src/storage.rs 的升级步骤。 */
+const NEW_TABLES = {
+  22: ["ops_events", "ops_task_origins"],
+  23: [
+    "ops_factories",
+    "ops_factory_codes",
+    "ops_store_skus",
+    "ops_stores",
+    "ops_styles",
+    "ops_variants",
+  ],
+  24: ["chat_tool_calls", "ops_task_conversations"],
+  25: [
+    "ops_finalizations",
+    "ops_report_decisions",
+    "ops_report_reviews",
+    "ops_reports",
+    "ops_vetting_items",
+  ],
+};
+/**
+ * 业务库从 old 版升到了 25，多出的表不多不少正好是这几版新增的。参数是 compare-<名> 的结果。
+ * grown 是升级后启动时会接着写入的旧表，改了结构的旧表两边都会列出，由场景另外核对内容。
+ */
+function gained({ version, lost, added }, old, grown = []) {
+  const expected = Object.entries(NEW_TABLES)
+    .flatMap(([since, tables]) => (since > old ? tables : []))
+    .sort();
+  const found = added.filter((t) => !lost.includes(t) && !grown.includes(t));
+  return version === 25 && found.join() === expected.join();
+}
+
 /** 断言，通过时在日志里留下 ok-<tag>。ok 可以是 Promise。 */
 async function check(ok, tag) {
   stage = tag;

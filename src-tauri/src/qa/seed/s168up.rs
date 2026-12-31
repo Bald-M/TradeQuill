@@ -23,8 +23,8 @@ use std::{
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
-/// 迁移最后创建的表。名字先被占用时，选品任务表已经重建，失败要连它一起还原。
-const BLOCKER: &str = "ops_task_origins";
+/// 迁移最后创建的表。名字先被占用时，前面几版都已经升完，失败要连它们一起还原。
+const BLOCKER: &str = "ops_finalizations";
 const SAFETY_BACKUPS: &str = "safety-backups";
 
 pub(super) fn run(step: &str, dir: &Path) -> Result<Option<String>, StepError> {
@@ -100,23 +100,35 @@ fn board(path: &Path) -> Outcome<String> {
     ))
 }
 
-/// 选品任务表在升级时重建，表结构不同，单独逐列比较。返回两边不一样的行数。
+/// 升级时表结构变了的三张表，按旧库的列逐行比较：选品任务重建过，两张对话表加了列。
+/// 返回两边不一样的行数。
 fn moved(dir: &Path, path: &Path) -> Outcome<String> {
     let db = Connection::open(path)?;
     let old = snapshot::kept(dir, "old");
     db.execute("ATTACH DATABASE ?1 AS old", [old.to_string_lossy()])?;
-    let rows = "SELECT id, uid, module, title, input, status, assignee, version, updated_by,
-                    updated_at, deleted, agent, hold, hold_reason, hold_note";
-    let count: i64 = db.query_row(
-        &format!(
-            "SELECT (SELECT count(*) FROM ({rows} FROM old.ops_tasks EXCEPT {rows} FROM ops_tasks))
-                  + (SELECT count(*) FROM ({rows} FROM ops_tasks WHERE module <> 'workflow'
-                                           EXCEPT {rows} FROM old.ops_tasks))"
-        ),
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(count.to_string())
+    let mut total = 0;
+    for (table, wanted) in [
+        ("ops_tasks", "module <> 'workflow'"),
+        ("chat_sessions", "true"),
+        ("chat_messages", "true"),
+    ] {
+        let columns: String = db.query_row(
+            "SELECT group_concat('quote(\"' || name || '\")') FROM pragma_table_info(?1, 'old')",
+            [table],
+            |row| row.get(0),
+        )?;
+        let rows = format!("SELECT {columns}");
+        total += db.query_row(
+            &format!(
+                "SELECT (SELECT count(*) FROM ({rows} FROM old.{table} EXCEPT {rows} FROM main.{table}))
+                      + (SELECT count(*) FROM ({rows} FROM main.{table} WHERE {wanted}
+                                               EXCEPT {rows} FROM old.{table}))"
+            ),
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+    }
+    Ok(total.to_string())
 }
 
 /// 安全备份目录里的文件，按文件名排序。

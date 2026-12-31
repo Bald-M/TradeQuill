@@ -50,9 +50,17 @@ const replies = () => find('article[aria-label="模型回复"]', chat());
 const session = (title) =>
   find("button", chat()).find((el) => clean(el.textContent).startsWith(title));
 
-/** 旧库的每一行、每一列都还在。dropped 是备份按设计不收的表。 */
+/**
+ * 旧库的每一行、每一列都还在，多出的正好是之后各版新增的表。dropped 是备份按设计不收的表。
+ * schema 23 的库里有一个没处理完的事件，启动时接着处理，会写入 grown 这几张旧表。
+ */
 async function keepsOldRows(name, tag, dropped = []) {
-  const { version, lost, added } = await compare(name);
+  const compared = await compare(name);
+  const { version, lost, added } = compared;
+  const [old, grown] =
+    name === "old"
+      ? [21, []]
+      : [23, ["ops_audit_log", "ops_task_origins", "ops_tasks"]];
   await mark("compared-" + tag, JSON.stringify({ version, lost, added }));
   const missing = JSON.parse(
     await seed(name === "old" ? "missing" : "missing23"),
@@ -61,7 +69,7 @@ async function keepsOldRows(name, tag, dropped = []) {
   await check(
     version === CURRENT &&
       missing.join() === dropped.join() &&
-      added.includes("ops_task_conversations") &&
+      gained(compared, old, grown) &&
       (await invoke("workspace_status")).schemaVersion === CURRENT,
     tag + "-keeps-every-old-row",
   );

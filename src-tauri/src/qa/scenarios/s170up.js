@@ -7,20 +7,12 @@
 
 /** 旧库的结构版本，v0.2.0 发布时的。 */
 const OLD = 21;
-/** 当前应用的结构版本，由应用给出：#168 先合并时会再高一级。 */
+/** 当前应用的结构版本，由应用给出。 */
 let CURRENT;
 const REFUSED = "无法打开本地工作区：";
 const FAILED =
   "业务数据升级失败。请保留原数据库和备份，若重试仍失败，请联系维护者。";
 const NEWER = "数据由更新版本的 TradeQuill 创建，请升级应用后再打开。";
-const ADDED = [
-  "ops_factories",
-  "ops_factory_codes",
-  "ops_store_skus",
-  "ops_stores",
-  "ops_styles",
-  "ops_variants",
-];
 const STYLE = "SAMPLE-UP";
 const VARIANT = "SAMPLE-UP-ONE";
 
@@ -31,17 +23,18 @@ const upgradeBackups = async () =>
   (await backups()).filter(({ name }) => name.startsWith("升级前-"));
 const archive = () => region("商品档案");
 /**
- * 旧库的每一行、每一列都还在，商品档案的六张表已建好。dropped 是备份按设计不收的表。
+ * 旧库的每一行、每一列都还在，多出的正好是之后各版新增的表。dropped 是备份按设计不收的表。
  * 与旧库结构不同的表记在 notes.txt，其他升级重建的表也会列在里面。
  */
 async function keepsOldRows(tag, dropped = []) {
-  const { version, lost, added } = await compare("old");
+  const compared = await compare("old");
+  const { version, lost, added } = compared;
   await mark("compared-" + tag, JSON.stringify({ version, lost, added }));
   const missing = JSON.parse(await mark("seed-s170up-missing"));
   await check(
     version === CURRENT &&
       missing.join() === dropped.join() &&
-      ADDED.every((table) => added.includes(table)),
+      gained(compared, OLD),
     tag,
   );
 }

@@ -1965,7 +1965,9 @@ async function leaveWhileSaving() {
 async function introductions() {
   await nav("ops-overview");
   await check(
-    visible("可在本机使用任务看板、选品简化表、商品档案、物流费率库和"),
+    visible(
+      "可在本机使用任务看板、选品简化表、选品报告、商品档案、物流费率库、补货计划（仅首批方案）和",
+    ),
     "overview-names-the-archive",
   );
   await shots("ops-overview");
