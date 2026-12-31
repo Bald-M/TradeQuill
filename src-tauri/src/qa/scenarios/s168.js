@@ -921,6 +921,8 @@ async function reviewedDrafts() {
   const target = button("标记完成", task(low, IMAGES));
   task(low, IMAGES).focus();
   target.click();
+  // 上一次的结果提示文字相同，先等这个任务自己变成已完成。
+  await wait(() => status(low, IMAGES) === "已完成", "low-complete");
   await settled(`「${IMAGES}」已完成。`, "low-completed");
   await check(
     focused(task(low, IMAGES)) && seen(task(low, IMAGES)),

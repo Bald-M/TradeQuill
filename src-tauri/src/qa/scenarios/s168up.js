@@ -30,6 +30,10 @@ const upgradeBackups = async () =>
 const schema = async () => Number(await seed("schema"));
 const board = () => region("任务看板");
 
+/** 连接完成前，升级可能还没结束。 */
+const connected = () =>
+  wait(() => !visible("正在连接本地工作区…"), "workspace-connected", 60000);
+
 /** 除了重建的选品任务表，旧表都没有变化；选品任务逐列另外比较。 */
 async function upgradedFrom(name, tag) {
   const { version, lost, added } = await compare(name);
@@ -87,6 +91,7 @@ async function openFlows() {
 }
 
 async function upgraded() {
+  await connected();
   await upgradedFrom("old", "upgrade");
   await oldBoard("upgraded");
   await shots("board-upgraded");
@@ -111,6 +116,7 @@ async function upgraded() {
 }
 
 async function restarted() {
+  await connected();
   const { version, lost, added } = await compare("upgraded");
   await check(
     version === (await schema()) && !lost.length && !added.length,
