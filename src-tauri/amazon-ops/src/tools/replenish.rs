@@ -60,7 +60,10 @@ fn tool_error(error: replenish::Error) -> ToolError {
             "first_batch_changed",
             "测算期间证据或参数有更新，没有保存，请重试。",
         ),
-        "task_closed" => ToolError::new("task_closed", "任务已定款或已淘汰，不能再测算首批方案。"),
+        "task_closed" => ToolError::new(
+            "task_closed",
+            "该产品已定款，或任务已定款、已淘汰，不能再测算首批方案。",
+        ),
         _ => ToolError::unavailable(),
     }
 }

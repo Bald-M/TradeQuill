@@ -20,6 +20,7 @@ import type {
   FirstBatchDetail,
   FirstBatchEntry,
   FirstBatchPage,
+  FirstBatchTarget,
   PlanBatch,
   PlanInput,
 } from "@/lib/first-batch";
@@ -366,11 +367,11 @@ function Leave({ onLeave }: { onLeave: () => void }) {
   return <button onClick={() => guard(onLeave)}>去其他页面</button>;
 }
 
-function mount(onLeave = () => {}) {
+function mount(onLeave = () => {}, target?: FirstBatchTarget) {
   render(
     <UnsavedChangesProvider>
       <Leave onLeave={onLeave} />
-      <Replenishment />
+      <Replenishment initialTarget={target} />
     </UnsavedChangesProvider>,
   );
   return userEvent.setup();
@@ -1019,7 +1020,7 @@ it("compares each split with shipping everything at once", async () => {
 
 it("writes every plan's blocking reasons in the comparison", async () => {
   const rounded =
-    "第 1 批上架后 91 天才卖完，超过 90 天（首单按 90 天销量 2611 件向上凑满整箱到 2620 件，多卖 1 天）";
+    "第 1 批上架后 91 天才卖完，超过 90 天（首单按 90 天销量 2,611 件向上凑满整箱到 2,620 件，多卖 1 天）";
   const result = overLimit();
   result.alternatives = [];
   result.baseline = {
@@ -1379,6 +1380,104 @@ it("says which manual values the affordable units still depend on", async () => 
   expect(pending()).toHaveLength(2);
 });
 
+/** 上次保存的方案里，人工填写的只有这些。 */
+const savedWith = (...inputs: PlanInput[]) =>
+  detail({ latest: saved({ inputs }) });
+
+it("does not ask to undo the affordable units it has just filled in", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({
+        latest: overLimit({
+          calculationId: "calc1",
+          calculatedAt: "2026-12-31T08:00:00.000Z",
+          calculatedBy: "human:local",
+          affordableUnits: 120,
+          inputs: [manual("下单件数", "1200", "件")],
+        }),
+      }),
+    ],
+  });
+  // 120 恰好是 1200 的开头几位，不能当成还没填完。
+  await user.click(button("填入 120 件"));
+  expect(screen.getByLabelText("下单件数（件）")).toHaveValue("120");
+  expect(pending()).toEqual([]);
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "已填入 120 件，请重新试算。",
+  );
+});
+
+it("counts a shorter new value as dealt with once its field is left or tried", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      savedWith(
+        manual("起订量", "300", "件"),
+        manual("生产天数", "15", "天"),
+        manual("定金比例", "50", "%"),
+        manual("单件广告费", "1.5", "USD"),
+      ),
+    ],
+    preview_ops_first_batch: [firstBatch()],
+  });
+  // 还在输入时，可能只是没打完。
+  await user.type(screen.getByLabelText("起订量（件）"), "30");
+  expect(pending()).toHaveLength(4);
+  await user.tab();
+  expect(pending()).toEqual([
+    "生产天数 15 天",
+    "定金比例 50 %",
+    "单件广告费 1.5 USD",
+  ]);
+  await user.type(screen.getByLabelText("生产天数（天）"), "1");
+  await user.type(screen.getByLabelText("定金比例（%）"), "5");
+  await user.type(screen.getByLabelText("单件广告费（USD）"), "1");
+  expect(pending()).toEqual(["单件广告费 1.5 USD"]);
+  // 按回车试算时焦点没有离开。
+  await user.keyboard("{Enter}");
+  await screen.findByText(/^试算完成/);
+  expect(pending()).toEqual([]);
+  expect(calls("preview_ops_first_batch")).toEqual([
+    {
+      candidateId: "c1",
+      options: {
+        ...defaults,
+        minimumOrder: 30,
+        productionDays: 1,
+        depositShare: "0.05",
+        adCostUsd: "1",
+      },
+    },
+  ]);
+});
+
+it("counts sales phases changed on purpose, and dropped ones once the form is tried", async () => {
+  const phases = [
+    ["0", "5"],
+    ["14", "9.5"],
+    ["40", "12"],
+  ].map(([day, units]) => manual(`上架后第 ${day} 天起日销`, units, "件/天"));
+  const user = await openPlan({
+    get_ops_first_batch: [savedWith(...phases)],
+    preview_ops_first_batch: [firstBatch()],
+  });
+  // 先填好的默认值不是人改的。
+  await user.click(button("自定义日销"));
+  expect(pending()).toHaveLength(3);
+  for (const number of [1, 2, 3]) {
+    const field = screen.getByLabelText(`第 ${number} 段日销（件/天）`);
+    await user.clear(field);
+    await user.type(field, "77");
+  }
+  // 表单里没有从第 40 天起的一段，试算之前还不知道是不是有意去掉。
+  expect(pending()).toEqual(["上架后第 40 天起日销 12 件/天"]);
+  await user.click(button("试算"));
+  await screen.findByText(/^试算完成/);
+  expect(pending()).toEqual([]);
+  // 恢复默认就是又没有填。
+  await user.click(button("恢复默认日销"));
+  expect(pending()).toHaveLength(3);
+});
+
 it("opens inputs with their evidence and parameter versions on demand", async () => {
   const user = await openPlan({
     get_ops_first_batch: [detail({ latest: saved() })],
@@ -1459,6 +1558,36 @@ it("keeps the form and saved plan when a detail refresh fails", async () => {
   expect(await screen.findByText(/费率已更新/)).toBeVisible();
 });
 
+it("says the unsaved trial is what remains when the refresh after it fails", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({ latest: saved({ inputs: [] }) }),
+      fail("运营数据暂不可用，请稍后重试。"),
+    ],
+    preview_ops_first_batch: [firstBatch()],
+  });
+  const failed =
+    "刷新失败：运营数据暂不可用，请稍后重试。下面仍是刷新前的试算结果，尚未保存。";
+  await user.click(button("试算"));
+  await screen.findByText(/^试算完成/);
+  await user.click(button("刷新"));
+  expect((await screen.findByRole("alert")).textContent).toBe(failed);
+  expect(
+    screen.getByRole("heading", { name: "试算结果（未保存）" }),
+  ).toBeVisible();
+  // 最后一次操作是刷新，状态行不再说试算完成。
+  expect(screen.getByRole("status")).toHaveTextContent(/^试算不写入记录/);
+
+  // 刷新前放弃了输入，下面留着的仍是那次试算。
+  await user.type(screen.getByLabelText("下单件数（件）"), "600");
+  await user.click(button("试算"));
+  await screen.findByText(/^试算完成/);
+  await user.click(button("刷新"));
+  await user.click(button("放弃并离开"));
+  expect((await screen.findByRole("alert")).textContent).toBe(failed);
+  expect(screen.getByText(/表单已改动/)).toBeVisible();
+});
+
 it("drops a trial's verdict when a refresh brings back the blocked saved plan", async () => {
   const user = await openPlan({
     get_ops_first_batch: [
@@ -1495,17 +1624,32 @@ it("says nothing about a trial that a refresh has cleared", async () => {
   expect(screen.getByRole("status")).toHaveTextContent(/^试算不写入记录/);
 });
 
-it("clears a failed save's message once a refresh succeeds", async () => {
-  const user = await openPlan({
-    save_ops_first_batch: [
-      fail("测算期间证据或参数有更新，这次没有保存，请再试一次。"),
-    ],
-  });
-  await user.click(button("保存方案"));
-  expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
-  await user.click(button("刷新"));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-});
+it.each([
+  ["succeeds", detail(), []],
+  [
+    "fails",
+    fail("本机运营库暂时无法读取。"),
+    ["刷新失败：本机运营库暂时无法读取。下面是上次读取的内容。"],
+  ],
+] as const)(
+  "clears a failed save's message once a refresh %s",
+  async (_, reply, alerts) => {
+    const user = await openPlan({
+      get_ops_first_batch: [detail(), reply],
+      save_ops_first_batch: [
+        fail("测算期间证据或参数有更新，这次没有保存，请再试一次。"),
+      ],
+    });
+    await user.click(button("保存方案"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
+    await user.click(button("刷新"));
+    await waitFor(() =>
+      expect(screen.queryAllByRole("alert").map((x) => x.textContent)).toEqual(
+        alerts,
+      ),
+    );
+  },
+);
 
 it("does not keep calling a plan ready after a refresh finds it stale", async () => {
   const user = await openPlan({
@@ -1624,6 +1768,80 @@ it("retries a candidate that could not be opened and can go back", async () => {
   expect(button("返回列表")).toBeVisible();
   await user.click(button("重试"));
   expect(await screen.findByLabelText("下单件数（件）")).toBeVisible();
+});
+
+/** 选品报告带过来的候选。 */
+const target: FirstBatchTarget = {
+  candidateId: "c1",
+  asin: "B0TEST0001",
+  title: "硅胶烘焙垫",
+  taskTitle: "类目节点：Kitchen",
+  stage: "vetting",
+};
+
+it("opens the candidate that a report asked for, then goes back to the list", async () => {
+  const pending = deferred<FirstBatchDetail>();
+  serve({
+    list_ops_first_batches: [list([entry({ latest: summary })])],
+    get_ops_first_batch: [pending.promise],
+  });
+  const user = mount(undefined, target);
+  // 读到方案之前就写明是哪个候选，焦点在这一页的内容上。
+  expect(
+    screen.getByRole("heading", { level: 2, name: "硅胶烘焙垫" }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 排雷中"),
+  ).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("正在读取首批方案");
+  expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
+  await act(async () => pending.resolve(detail({ latest: saved() })));
+  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+  expect(calls("get_ops_first_batch")).toEqual([{ candidateId: "c1" }]);
+  // 列表没有显示，不提前读取。
+  expect(calls("list_ops_first_batches")).toEqual([]);
+
+  await user.click(button("返回列表"));
+  expect(await screen.findByRole("table")).toBeVisible();
+  expect(calls("list_ops_first_batches")).toEqual([{ page: 1 }]);
+  expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "返回列表" })).toBeNull();
+});
+
+it("shows the usual notice when a candidate from a report cannot be read", async () => {
+  serve({
+    list_ops_first_batches: [list([])],
+    get_ops_first_batch: [fail("没有找到这个候选。", "candidate_missing")],
+  });
+  const user = mount(undefined, target);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "读取首批方案失败：没有找到这个候选。",
+  );
+  await user.click(button("返回列表"));
+  expect(await screen.findByText(/还没有可以测算的候选产品/)).toBeVisible();
+});
+
+it("keeps a finished task's plan readable and passes on why it cannot be saved", async () => {
+  serve({
+    get_ops_first_batch: [
+      detail({ entry: entry({ stage: "finalized" }), latest: saved() }),
+    ],
+    save_ops_first_batch: [
+      fail("任务已定款或已淘汰，不能再保存首批方案。", "task_closed"),
+    ],
+  });
+  const user = mount(undefined, { ...target, stage: "finalized" });
+  expect(
+    await screen.findByRole("heading", { name: "已保存的方案" }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 定款"),
+  ).toBeVisible();
+  await user.click(button("保存方案"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "保存失败：任务已定款或已淘汰，不能再保存首批方案。输入已保留。",
+  );
+  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
 });
 
 it("keeps the last trial when the next one fails and ignores answers after leaving", async () => {

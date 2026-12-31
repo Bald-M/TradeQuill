@@ -12,7 +12,7 @@ import {
   saveFirstBatch,
   type FirstBatch,
   type FirstBatchDetail,
-  type FirstBatchEntry,
+  type FirstBatchTarget,
 } from "@/lib/first-batch";
 import { DefaultRulesButton } from "../Shortlist";
 import {
@@ -33,7 +33,7 @@ export function PlanDetail({
   onBack,
   onRetry,
 }: {
-  entry: FirstBatchEntry;
+  entry: FirstBatchTarget;
   onBack: () => void;
   /** 点「重试」时先调用：按钮随提示移除，焦点要交给整个视图。 */
   onRetry: () => void;
@@ -43,6 +43,7 @@ export function PlanDetail({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [draft, setDraft] = useState(emptyDraft);
+  const [typing, setTyping] = useState("");
   const [savedDraft, setSavedDraft] = useState(emptyDraft);
   const [shown, setShown] = useState<{
     result: FirstBatch;
@@ -65,13 +66,13 @@ export function PlanDetail({
     setBusy("");
     setLoading(true);
     setLoadError("");
+    setNotice("");
+    setProblem("");
     try {
       const next = await getFirstBatch(candidateId);
       if (current !== request.current) return false;
       setDetail(next);
       setShown(next.latest && { result: next.latest, draft: null });
-      setNotice("");
-      setProblem("");
       return true;
     } catch (error) {
       if (current === request.current) setLoadError(errorText(error));
@@ -100,7 +101,15 @@ export function PlanDetail({
   const manual = sameDraft(savedDraft, emptyDraft)
     ? (detail?.latest?.inputs.filter(({ origin }) => origin === "manual") ?? [])
     : [];
-  const pending = manual.filter((input) => !refilled(input, draft));
+  const unfilled = (next: Draft, control: string) =>
+    manual.filter(
+      (input) =>
+        !refilled(input, next, control, {
+          defaults: detail?.defaults.sales ?? null,
+          tried: !!shown?.draft?.sales,
+        }),
+    );
+  const pending = unfilled(draft, typing);
   useEffect(() => {
     if (attempts)
       form.current
@@ -112,6 +121,8 @@ export function PlanDetail({
     // 保存不用等试算，平台保存时会重新计算。
     if (busy === "save" || busy === kind) return false;
     setAttempts((count) => count + 1);
+    // 按回车提交时焦点还在输入框里，填的也算定了。
+    setTyping("");
     setRulesNotice("");
     setNotice("");
     setProblem("");
@@ -221,7 +232,10 @@ export function PlanDetail({
         <>
           {loadError && (
             <p role="alert" className="text-destructive">
-              刷新失败：{loadError.replace(/。$/, "")}。下面是上次读取的内容。
+              刷新失败：{loadError.replace(/。$/, "")}。
+              {shown && !shown.result.calculationId
+                ? "下面仍是刷新前的试算结果，尚未保存。"
+                : "下面是上次读取的内容。"}
             </p>
           )}
           {rulesNotice && (
@@ -281,6 +295,7 @@ export function PlanDetail({
                 notice={notice}
                 problem={problem}
                 onChange={setDraft}
+                onTyping={setTyping}
                 onTry={() => void run("preview")}
                 onSave={() => void run("save")}
               />
@@ -300,7 +315,7 @@ export function PlanDetail({
                       // 已存方案的件数是按上次的人工值算的，要和那些值一起用。
                       const incomplete =
                         shown.result === detail.latest &&
-                        manual.some((input) => !refilled(input, next));
+                        unfilled(next, "").length > 0;
                       setNotice(
                         incomplete
                           ? `已填入 ${units(count)}。这个件数是按上次人工填写的值算出的，请先填回表单上方列出的值，再试算。`

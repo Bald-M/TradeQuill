@@ -39,7 +39,7 @@ pub(super) fn yuan(amount: Decimal) -> String {
 }
 
 /// 整数部分加千分位。
-pub(super) fn grouped(text: &str) -> String {
+pub fn grouped(text: &str) -> String {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let mut out = String::new();
     for (index, digit) in whole.chars().enumerate() {
@@ -367,8 +367,8 @@ impl Planner<'_> {
             if let Some(needed) = self.rounded.filter(|_| steps.len() == 1 && cover <= limit) {
                 message += &format!(
                     "（首单按 {cover} 天销量 {} 件向上凑满整箱到 {} 件，多卖 {} 天）",
-                    needed.round_dp(2).normalize(),
-                    batch.units,
+                    grouped(&needed.round_dp(2).normalize().to_string()),
+                    grouped(&batch.units.to_string()),
                     days - cover
                 );
             }

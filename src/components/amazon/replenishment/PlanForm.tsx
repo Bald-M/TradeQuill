@@ -11,6 +11,7 @@ import type {
   FirstBatchDetail,
   FirstBatchOptions,
   PlanInput,
+  SalesPhase,
 } from "@/lib/first-batch";
 import { percent } from "../shortlist/common";
 import { money, units } from "./format";
@@ -43,18 +44,38 @@ const manualFields: Record<string, Exclude<keyof Draft, "sales">> = {
   单件广告费: "adCostUsd",
 };
 
-/** 上次人工填写的一项在表单里是否已经重新填写。 */
-export function refilled({ label, value }: PlanInput, draft: Draft) {
+/** 上次人工填写的一项在表单里是否已经重新填写：填回原值，或者换成了别的数。 */
+export function refilled(
+  { label, value }: PlanInput,
+  draft: Draft,
+  /** 正在输入的控件名。 */
+  typing: string,
+  sales: {
+    /** 「自定义日销」先填好的默认值。 */
+    defaults: SalesPhase[] | null;
+    /** 已经用表单里的日销试算过。 */
+    tried: boolean;
+  },
+) {
+  // 正在输入时，只填了旧值的开头几位还不算，方便对照着填。
+  const filled = (text: string, control: string) =>
+    !!text && (text === value || control !== typing || !value.startsWith(text));
   const field = manualFields[label];
-  // 日销打开后先填默认值，逐段核对才知道有没有改回来。
-  if (!field)
-    return !!draft.sales?.some(
-      ({ fromDay, dailyUnits }) =>
-        label === `上架后第 ${fromDay} 天起日销` &&
-        Number(dailyUnits) === Number(value),
-    );
-  // 只填了开头几位时还不算，方便对照着填；填了别的数就是不沿用。
-  return draft[field] === value || !value.startsWith(draft[field]);
+  if (field) return filled(draft[field], field);
+  if (!draft.sales) return false;
+  if (sales.tried) return true;
+  return draft.sales.some(
+    ({ fromDay, dailyUnits }, index) =>
+      label === `上架后第 ${fromDay} 天起日销` &&
+      (Number(dailyUnits) === Number(value) ||
+        // 还是默认值的，看不出是有意不沿用还是没留意。
+        (filled(dailyUnits, `units-${index}`) &&
+          !sales.defaults?.some(
+            (phase) =>
+              phase.fromDay === Number(fromDay) &&
+              phase.dailyUnits === dailyUnits,
+          ))),
+  );
 }
 
 type Errors = Record<string, string>;
@@ -181,6 +202,7 @@ export function PlanForm({
   notice,
   problem,
   onChange,
+  onTyping,
   onTry,
   onSave,
 }: {
@@ -194,6 +216,8 @@ export function PlanForm({
   notice: string;
   problem: string;
   onChange: (draft: Draft) => void;
+  /** 正在输入的控件名，离开时为空。 */
+  onTyping: (control: string) => void;
   onTry: () => void;
   onSave: () => void;
 }) {
@@ -214,6 +238,9 @@ export function PlanForm({
       noValidate
       aria-label="首批方案输入"
       className="space-y-4 rounded-xl border bg-card p-4"
+      // 事件从输入框冒泡上来，target 是那个输入框。
+      onChange={({ target }) => onTyping(target.name)}
+      onBlur={() => onTyping("")}
       onSubmit={(event) => {
         event.preventDefault();
         onTry();

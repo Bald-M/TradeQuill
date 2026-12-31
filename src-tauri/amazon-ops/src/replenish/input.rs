@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use amazon_core::cost::{CostInput, Season};
 use amazon_core::replenish::{
-    ramp_sales, FirstBatchInput, SalesPhase, SeasonFrom, REPLENISH_RULE_TABLE,
+    ramp_sales, FirstBatchInput, SalesPhase, SeasonFrom, SeasonSpan, REPLENISH_RULE_TABLE,
 };
 use amazon_core::selection::{market_tier, MarketInput, SCREEN_RULE_TABLE};
 use amazon_core::{
@@ -163,25 +163,40 @@ pub(super) struct Record {
     pub metrics: Vec<Value>,
     pub inputs: Vec<PlanInput>,
     pub seasons: Vec<SeasonView>,
-    /// 各候选渠道当时有效的报价，淡旺季都算。没有被选中的也记下，之后有增减或改动才看得出来。
+    /// 各候选渠道当时有效和之后才生效的报价，淡旺季都算。没有被选中的也记下，之后有增减或
+    /// 改动才看得出来。
     pub quotes: Vec<ParamRefView>,
+    /// 当时没有可用版本、让某些渠道或拆法算不出来的参数，表名和键。算完才知道，保存时补上。
+    #[serde(default)]
+    pub missing: Vec<(String, String)>,
+    /// 同上，但当时有版本，只是取值无效。
+    #[serde(default)]
+    pub rejected: Vec<ParamRefView>,
 }
 
 impl Record {
-    /// 用到的证据指标、参数和候选报价的名称。人工填写的值没有来源，不在里面。
-    pub fn sources(&self) -> BTreeSet<String> {
+    /// 用到的证据指标、参数和候选报价的名称，写法见 [`param_name`]。人工填写的值没有来源，
+    /// 不在里面。
+    pub fn sources(&self, ordered: &str) -> BTreeSet<String> {
         let metrics = self.metrics.iter().filter_map(|m| m["name"].as_str());
         let params = self.inputs.iter().filter_map(|i| i.reference.as_ref());
+        let params = params.chain(&self.quotes);
         metrics
             .map(|name| metric_label(name).into())
-            .chain(params.chain(&self.quotes).map(param_name))
+            .chain(params.map(|param| param_name(param, ordered)))
             .collect()
     }
 }
 
-/// 参数在提示里的写法，与计算引擎报错时一致。
-pub(super) fn param_name(param: &ParamRefView) -> String {
-    format!("{}/{}", param.table, param.key)
+/// 参数在提示里的写法，与计算引擎报错时一致。下单日之后才生效的报价写上日期，和当时那份分得开；
+/// 淡旺季的后续分段另外比较，不用区分。日期都是 YYYY-MM-DD，按文本比先后。
+pub(super) fn param_name(param: &ParamRefView, ordered: &str) -> String {
+    let (table, key, from) = (&param.table, &param.key, &param.effective_from);
+    if table == FREIGHT_QUOTE && from.as_str() > ordered {
+        format!("{table}/{key}（{from} 起）")
+    } else {
+        format!("{table}/{key}")
+    }
 }
 
 /// 取到的全部输入。
@@ -432,7 +447,7 @@ impl Gatherer<'_> {
         }
         if let Some(channels) = channels {
             let season = found.0[0].0.season;
-            if self.quotes(channels, &[season]).is_empty() {
+            if self.quotes(records, channels, &[season]).is_empty() {
                 let message = format!("缺少有效的头程报价（{}）", channels.join("、"));
                 self.gap("rate_unavailable", message);
             }
@@ -440,17 +455,31 @@ impl Gatherer<'_> {
         found
     }
 
-    /// 各渠道在这些时段里有效的报价。
-    fn quotes(&self, channels: &[String], seasons: &[Season]) -> Vec<ParamRefView> {
-        let keys = channels.iter().flat_map(|channel| {
-            let key = move |season: &Season| format!("{channel}/{}", season_text(*season).0);
-            seasons.iter().map(key)
-        });
-        keys.filter_map(|key| {
-            let quote = self.snapshot.json(&ParamKey::new("freight_quote", key));
-            quote.ok().map(|(_, source)| (&source).into())
-        })
-        .collect()
+    /// 各渠道在这些时段里的报价，包括今天之后才生效的：后面的批次按发货那天的报价算。
+    fn quotes(
+        &self,
+        records: &[ParamRecord],
+        channels: &[String],
+        seasons: &[Season],
+    ) -> Vec<ParamRefView> {
+        let today = self.snapshot.as_of();
+        let mut found: Vec<ParamRefView> = Vec::new();
+        for channel in channels {
+            for season in seasons {
+                let key = format!("{channel}/{}", season_text(*season).0);
+                let key = ParamKey::new(FREIGHT_QUOTE, key);
+                let records: Vec<_> = records.iter().filter(|r| r.key == key).cloned().collect();
+                let days = records.iter().map(|r| r.effective_from.max(today));
+                for day in days.collect::<BTreeSet<_>>() {
+                    if let Ok((_, source)) = ParamSnapshot::resolve(&records, day).json(&key) {
+                        found.push((&source).into());
+                    }
+                }
+            }
+        }
+        // 作废的那段不改变当天有效的报价，会读到同一份。
+        found.dedup();
+        found
     }
 
     /// 目标日销：有市场证据时按进入前五的目标月销量，否则按成本方案的日销；再按爬坡比例分段。
@@ -643,6 +672,7 @@ impl Gatherer<'_> {
     }
 }
 
+pub(super) const FREIGHT_QUOTE: &str = "freight_quote";
 const TARGET_FACTOR: &str = "top5_target_factor";
 const UPSIDE_FACTOR: &str = "scenario_upside_factor";
 const CONSERVATIVE_FACTOR: &str = "scenario_conservative_factor";
@@ -740,7 +770,18 @@ pub(super) fn gather(
         Err(gap) => (Vec::new(), Some(gap)),
     };
     let [optimistic, conservative] = multiples.unwrap_or([Decimal::ONE; 2]);
-    let quotes = g.quotes(&cost.channels, &[Season::OffPeak, Season::Peak]);
+    let quotes = g.quotes(records, &cost.channels, &[Season::OffPeak, Season::Peak]);
+    // 来不及时最晚发出日会早于今天，之前的淡旺季也要给。
+    let earlier = SeasonSpan::read(records).into_iter();
+    let earlier = earlier
+        .take_while(|span| span.from < today)
+        .filter_map(|span| {
+            let (season, _) = span.season.ok()?;
+            Some(SeasonFrom {
+                from: span.from,
+                season,
+            })
+        });
     let inputs = Inputs {
         task_id: candidate.task_id.clone(),
         core: FirstBatchInput {
@@ -748,7 +789,14 @@ pub(super) fn gather(
             sales,
             optimistic,
             conservative,
-            seasons: segments.iter().map(|(segment, _)| *segment).collect(),
+            seasons: earlier
+                .chain(segments.iter().map(|(segment, _)| *segment))
+                .collect(),
+            quotes: records
+                .iter()
+                .filter(|r| r.key.table == FREIGHT_QUOTE)
+                .cloned()
+                .collect(),
             order_units: options.order_units,
             minimum_order,
             production_days: options.production_days,
@@ -766,6 +814,8 @@ pub(super) fn gather(
             inputs: g.inputs,
             seasons: segments.iter().map(SeasonView::from).collect(),
             quotes,
+            missing: Vec::new(),
+            rejected: Vec::new(),
         },
         lines: g.lines,
         season_until,

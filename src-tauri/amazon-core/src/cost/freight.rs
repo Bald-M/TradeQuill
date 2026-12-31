@@ -127,9 +127,21 @@ fn quote(channel: &str, season: Season, params: &ParamSnapshot) -> Result<(Quote
     )
 }
 
-/// 一批货在某张报价下的时效和起运量，供排期和检查使用。
+/// 报价的时效。时效有误的报价不能拿来排期。
+pub(crate) fn transit_days(
+    channel: &str,
+    season: Season,
+    params: &ParamSnapshot,
+) -> Result<(u32, ParamRef)> {
+    let (q, source) = quote(channel, season, params)?;
+    if !(1..=3650).contains(&q.transit_days) {
+        return Err(bad(&source, "时效须为 1–3650 整天"));
+    }
+    Ok((q.transit_days, source))
+}
+
+/// 一批货在某张报价下的计费量和起运量，供检查使用。
 pub(crate) struct Terms {
-    pub transit_days: u32,
     /// 与起运量比较之前的计费量。
     pub measured: Decimal,
     pub minimum: Decimal,
@@ -141,12 +153,12 @@ pub(crate) fn terms(
     cartons: &[Carton],
     channel: &str,
     season: Season,
+    quotes: &ParamSnapshot,
     params: &ParamSnapshot,
 ) -> Result<Terms> {
-    let (q, source) = quote(channel, season, params)?;
+    let (q, source) = quote(channel, season, quotes)?;
     let (measured, _, unit) = measure(cartons, &q, &source, &mut Detail::quiet(params)?)?;
     Ok(Terms {
-        transit_days: q.transit_days,
         measured,
         minimum: q.minimum.0,
         unit,
@@ -216,15 +228,17 @@ pub(super) struct Shipment {
     pub duty: Figure,
 }
 
+/// 报价取自 `quotes`，税率等其余参数取自 `params`。
 pub(super) fn ship(
     input: &CostInput,
     units: u32,
     channel: &str,
     season: Season,
+    quotes: &ParamSnapshot,
     params: &ParamSnapshot,
     detail: &mut Detail,
 ) -> Result<Shipment> {
-    let (q, source) = quote(channel, season, params)?;
+    let (q, source) = quote(channel, season, quotes)?;
     let currency = match q.currency.as_str() {
         "CNY" => Currency::Cny,
         "USD" => Currency::Usd,

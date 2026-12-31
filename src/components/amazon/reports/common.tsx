@@ -13,15 +13,16 @@ import { errorText, type LineView } from "@/lib/amazon-ops";
 import type {
   Band,
   Figure,
-  FirstBatch,
   Gate,
   GateStatus,
   GateView,
   ReportContent,
+  ReportFirstBatch,
   ReportVersion,
   Verdict,
 } from "@/lib/amazon-reports";
 import { fillingOutside } from "@/lib/focus";
+import { decimal, units } from "../replenishment/format";
 import {
   count,
   displayMoney,
@@ -164,20 +165,30 @@ export function FigureValue({
   );
 }
 
-/** 首批备货方案里的一个金额，点开看方案的计算记录。 */
-export function PlanMoney({
+type PlanField = "units" | "batches" | "peak" | "cap" | "completePerUnit";
+
+/** 首批备货方案里的一个数字，取位与补货计划页一致。 */
+export function planText(plan: ReportFirstBatch, field: PlanField) {
+  if (field === "units") return units(plan.units);
+  if (field === "batches") return `${plan.batches} 批`;
+  const { value, unit } = plan[field];
+  return `${decimal(value)} ${unit}`;
+}
+
+/** 点开看方案的计算记录，金额在那里给出完整数值。 */
+export function PlanFigure({
   plan,
   field,
   label,
   onFocus,
 }: {
-  plan: FirstBatch;
-  field: "peak" | "cap" | "completePerUnit";
+  plan: ReportFirstBatch;
+  field: PlanField;
   label: string;
   onFocus: OpenFocus;
 }) {
-  const { amount, currency } = plan[field];
-  const text = displayMoney(plan[field]);
+  const figure = plan[field];
+  const text = planText(plan, field);
   return (
     <span className="tabular-nums">
       <NumberButton
@@ -187,7 +198,10 @@ export function PlanMoney({
             kind: "calculation",
             label: `首批备货方案 · ${label}`,
             calculationId: plan.calculationId,
-            value: `${amount} ${currency}`,
+            value:
+              typeof figure === "number"
+                ? text
+                : `${figure.value} ${figure.unit}`,
             lines: plan.lines,
           })
         }

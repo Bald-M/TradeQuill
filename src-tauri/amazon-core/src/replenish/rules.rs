@@ -132,13 +132,55 @@ fn whole(params: &ParamSnapshot, key: &str, min: u32, max: u32) -> Result<Whole>
     Ok(Whole { n, refs })
 }
 
+/// 签收后几天能上架，旺季月份签收的按旺季天数。首批方案和报告的最晚发货日都按它算。
+pub(super) struct Receiving {
+    pub days: Whole,
+    pub days_peak: Whole,
+    peak_months: Vec<u32>,
+    peak_months_ref: Rc<ParamRef>,
+}
+
+impl Receiving {
+    pub fn read(params: &ParamSnapshot) -> Result<Self> {
+        let days = |key| whole(params, key, 0, MAX_DAYS);
+        let (days, days_peak) = (days("receive_days")?, days("receive_days_peak")?);
+        let (peak_months, source): (Vec<u32>, _) =
+            table(params, REPLENISH_RULE_TABLE, "peak_months")?;
+        if !ascending(&peak_months, |m| *m) || peak_months.iter().any(|m| !(1..=12).contains(m)) {
+            return Err(bad(&source, "旺季月份须为 1–12，从小到大且不重复"));
+        }
+        Ok(Self {
+            days,
+            days_peak,
+            peak_months,
+            peak_months_ref: Rc::new(source),
+        })
+    }
+
+    pub fn is_peak(&self, day: NaiveDate) -> bool {
+        self.peak_months.contains(&day.month())
+    }
+
+    pub fn after(&self, arrive_on: NaiveDate) -> &Whole {
+        if self.is_peak(arrive_on) {
+            &self.days_peak
+        } else {
+            &self.days
+        }
+    }
+
+    /// 上架天数的出处：天数本身，和划分旺季的月份。
+    pub fn refs(&self, arrive_on: NaiveDate) -> Vec<Rc<ParamRef>> {
+        let mut refs = self.after(arrive_on).refs.clone();
+        refs.push(self.peak_months_ref.clone());
+        refs
+    }
+}
+
 pub(super) struct Rules {
     pub funding_cap: Figure,
     pub safety_days: Whole,
-    pub receive_days: Whole,
-    pub receive_days_peak: Whole,
-    pub peak_months: Vec<u32>,
-    pub peak_months_ref: ParamRef,
+    pub receiving: Receiving,
     pub production_days: Whole,
     pub qc_days: Whole,
     pub own_warehouse_days: Whole,
@@ -168,11 +210,6 @@ impl Rules {
         )?;
         if funding_cap.value.is_zero() {
             return Err(bad(&funding_cap.refs[0], "资金上限须为正数"));
-        }
-        let (peak_months, peak_months_ref): (Vec<u32>, _) =
-            table(params, REPLENISH_RULE_TABLE, "peak_months")?;
-        if !ascending(&peak_months, |m| *m) || peak_months.iter().any(|m| !(1..=12).contains(m)) {
-            return Err(bad(&peak_months_ref, "旺季月份须为 1–12，从小到大且不重复"));
         }
         let cover_min_days = days("fba_cover_min_days")?;
         let ceiling = |key| {
@@ -205,10 +242,7 @@ impl Rules {
         Ok(Self {
             funding_cap,
             safety_days: days("safety_days")?,
-            receive_days: days("receive_days")?,
-            receive_days_peak: days("receive_days_peak")?,
-            peak_months,
-            peak_months_ref,
+            receiving: Receiving::read(params)?,
             production_days: days("production_days")?,
             qc_days: days("qc_days")?,
             own_warehouse_days: days("own_warehouse_days")?,
@@ -231,22 +265,9 @@ impl Rules {
         })
     }
 
-    fn is_peak(&self, day: NaiveDate) -> bool {
-        self.peak_months.contains(&day.month())
-    }
-
-    /// 签收后几天能上架，旺季月份签收的按旺季天数。
-    pub fn receive_days(&self, arrive_on: NaiveDate) -> &Whole {
-        if self.is_peak(arrive_on) {
-            &self.receive_days_peak
-        } else {
-            &self.receive_days
-        }
-    }
-
     /// 上架当天供货天数的上限，旺季月份上架的按旺季上限。
     pub fn cover_max(&self, shelf_on: NaiveDate) -> &Whole {
-        if self.is_peak(shelf_on) {
+        if self.receiving.is_peak(shelf_on) {
             &self.cover_max_days_peak
         } else {
             &self.cover_max_days

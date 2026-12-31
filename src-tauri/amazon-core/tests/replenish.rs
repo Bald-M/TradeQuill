@@ -514,6 +514,7 @@ fn input() -> FirstBatchInput {
             from: date("2026-03-02"),
             season: Season::OffPeak,
         }],
+        quotes: Vec::new(),
         order_units: Some(900),
         production_days: None,
         minimum_order: None,
@@ -1052,6 +1053,15 @@ fn selling_past_ninety_days_because_of_whole_cartons_says_so() {
         issue(&out.plan, "sell_out").unwrap().message,
         "第 1 批上架后 101 天才卖完，超过 90 天"
     );
+    // 件数上千时带千分位。
+    i.minimum_order = None;
+    i.sales[0].daily_units = d("19.95");
+    let out = run(&i, &single);
+    assert_eq!(
+        issue(&out.plan, "sell_out").unwrap().message,
+        "第 1 批上架后 91 天才卖完，超过 90 天\
+         （首单按 90 天销量 1,795.5 件向上凑满整箱到 1,800 件，多卖 1 天）"
+    );
 }
 
 #[test]
@@ -1467,27 +1477,27 @@ fn order_units_round_up_to_cartons_and_respect_the_minimum_order() {
     let out = run(&i, &p);
     assert_eq!(out.plan.units, 900);
     assert!(issue(&out.plan, "minimum_order").is_none());
-    i.minimum_order = Some(945);
+    i.minimum_order = Some(1_045);
     let out = run(&i, &p);
-    assert_eq!(out.plan.units, 950);
+    assert_eq!(out.plan.units, 1_050);
     let raised = issue(&out.plan, "minimum_order").unwrap();
     assert!(!raised.blocking);
     assert_eq!(
         raised.message,
-        "按销量只需 900 件，不足起订量 945 件，已提高到 950 件"
+        "按销量只需 900 件，不足起订量 1,045 件，已提高到 1,050 件"
     );
     // 人指定的件数先凑整箱再比较起订量，不足时报错，不替人加量。
-    i.order_units = Some(941);
-    assert_eq!(run(&i, &p).plan.units, 950);
+    i.order_units = Some(1_041);
+    assert_eq!(run(&i, &p).plan.units, 1_050);
     let error = |i: &FirstBatchInput| {
         first_batch(i, &snapshot(&p, i.cost.ship_on))
             .unwrap_err()
             .to_string()
     };
-    i.order_units = Some(940);
+    i.order_units = Some(1_040);
     assert_eq!(
         error(&i),
-        "输入 order_units 无效：下单 940 件，低于起订量 945 件"
+        "输入 order_units 无效：下单 1,040 件，低于起订量 1,045 件"
     );
     i.order_units = Some(0);
     assert!(error(&i).contains("order_units"));
@@ -1604,6 +1614,10 @@ fn a_channel_without_a_quote_is_skipped_unless_none_is_left() {
         out.skipped,
         ["渠道 rail：2026-03-02 没有已生效的参数 freight_quote/rail/off_peak"]
     );
+    assert_eq!(
+        out.lacking,
+        [ParamKey::new("freight_quote", "rail/off_peak")]
+    );
     channels(&mut i, &["rail"]);
     assert!(matches!(
         first_batch(&i, &snapshot(&p, i.cost.ship_on)),
@@ -1620,6 +1634,34 @@ fn a_channel_without_a_quote_is_skipped_unless_none_is_left() {
                 .into()
         })
     );
+}
+
+/// 对比方案单独排期。只有它用到的参数缺了，跳过原因里看不到，补齐以后结果却会变，也要列出来。
+#[test]
+fn a_parameter_only_the_baseline_needs_is_listed_as_lacking() {
+    // 分两批时空派在 04-10、05-11 上架；一次全发要多贴 2 天标，04-12 上架，正好在旺季里。
+    let mut i = input();
+    channels(&mut i, &["sea", "air"]);
+    for (from, season) in [
+        ("2026-04-11", Season::Peak),
+        ("2026-04-20", Season::OffPeak),
+    ] {
+        let from = date(from);
+        i.seasons.push(SeasonFrom { from, season });
+    }
+    let mut p = split_records(json!([["0.5", "0.5"]]));
+    // 海运贵到 28 元，比旺季走空派还贵。
+    change(&mut p, "freight_quote", "sea/off_peak").value = ParamValue::Json(quote("28", 30));
+    let complete = run(&i, &p);
+    assert_eq!(route(&complete.baseline), ["air"]);
+    assert!(complete.lacking.is_empty());
+
+    let peak = ParamKey::new("fba_fulfillment_fee", "general/box/peak_usd");
+    p.retain(|r| r.key != peak);
+    let out = run(&i, &p);
+    assert_eq!((&out.plan, out.skipped.len()), (&complete.plan, 0));
+    assert_eq!(route(&out.baseline), ["sea"]);
+    assert_eq!(out.lacking, [peak]);
 }
 
 #[test]
@@ -1929,3 +1971,6 @@ fn everything_compared_is_cited_even_when_it_was_not_chosen() {
     assert_eq!(peak("2026-10-01"), [false; 3]);
     assert_eq!(peak("2026-04-20"), [true; 3]);
 }
+
+#[path = "replenish/ship_date.rs"]
+mod ship_date;

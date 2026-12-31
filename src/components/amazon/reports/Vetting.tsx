@@ -1,22 +1,25 @@
 import { useId, useRef, useState } from "react";
 import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Textarea } from "@/components/ui/input";
+import { useNavigationSaving } from "@/components/ui/unsaved-changes";
 import { actorLabel } from "@/lib/amazon-ops";
 import {
   finalizeCandidate,
   updateVettingItem,
   type Finalization,
-  type FirstBatch,
+  type ReportFirstBatch,
   type ReportView,
   type VettingItem,
 } from "@/lib/amazon-reports";
-import { displayMoney, shortTime, type OpenFocus } from "../shortlist/common";
+import { shortTime, type OpenFocus } from "../shortlist/common";
 import {
   Block,
   EditButton,
   gateNames,
-  PlanMoney,
+  PlanFigure,
+  planText,
   ReportForm,
   useReportForm,
   type Editor,
@@ -129,15 +132,23 @@ function VettingForm({ item, editor }: { item: VettingItem; editor: Editor }) {
   );
 }
 
+/** 平台把方案的原因合成一句，方案下面已经逐条列出，这里只指过去。 */
+const planBlockers: Record<string, string> = {
+  planStale: "首批方案已过期，原因见下方。",
+  planNotFinalizable: "首批方案有阻止项，原因见下方。",
+};
+
 export function HandoffPanel({
   report,
   title,
   editor,
+  onOpenPlan,
   onFocus,
 }: {
   report: ReportView;
   title: string;
   editor: Editor;
+  onOpenPlan: () => void;
   onFocus: OpenFocus;
 }) {
   const { access, blockers, finalization, handoff } = report;
@@ -159,7 +170,11 @@ export function HandoffPanel({
       }
     >
       {finalization ? (
-        <Stored finalization={finalization} onFocus={onFocus} />
+        <Stored
+          finalization={finalization}
+          onOpenPlan={onOpenPlan}
+          onFocus={onFocus}
+        />
       ) : (
         <>
           {denied && <p className="text-sm text-muted-foreground">{denied}</p>}
@@ -168,23 +183,19 @@ export function HandoffPanel({
               <p className="font-medium">还不能定款：</p>
               <ul className="list-disc space-y-1 pl-5">
                 {blockers.map(({ code, message }) => (
-                  <li key={code + message}>{message}</li>
+                  <li key={code + message}>{planBlockers[code] ?? message}</li>
                 ))}
               </ul>
             </div>
           )}
-          <Plan
-            plan={handoff.plan}
-            reason={handoff.planReason}
-            onFocus={onFocus}
-          />
+          <Plan plan={handoff.plan} onOpen={onOpenPlan} onFocus={onFocus} />
           {editor.form === "finalize" && (
             <FinalizeForm report={report} title={title} editor={editor} />
           )}
         </>
       )}
       <p className="text-xs leading-5 text-muted-foreground">
-        交接内容是对标竞品名单和首批备货方案。竞品跟踪和补货模块尚未接入，这里只保存内容，不会自动推送。
+        交接内容是对标竞品名单和首批备货方案。竞品跟踪和动态补货尚未实现，这里只保存内容，不会自动推送。
       </p>
     </Block>
   );
@@ -192,21 +203,39 @@ export function HandoffPanel({
 
 function Plan({
   plan,
-  reason,
+  onOpen,
   onFocus,
 }: {
-  plan: FirstBatch | null;
-  reason: string | null;
+  plan: ReportFirstBatch | null;
+  /** 打开补货计划页的这个候选。 */
+  onOpen: () => void;
   onFocus: OpenFocus;
 }) {
+  const id = useId();
+  // 写入期间不能离开这一页；定款要重算，可能要几秒。
+  const saving = useNavigationSaving();
   return (
-    <div className="space-y-1">
+    <div className="space-y-2">
       <h3 className="text-sm font-medium">首批备货方案</h3>
       {plan ? (
         <>
+          {(plan.stale || !plan.finalizable) && (
+            <div className="space-y-1 text-sm">
+              <p id={id}>
+                {plan.stale ? "方案已过期，需要重新测算：" : "方案不可定款："}
+              </p>
+              <ul aria-labelledby={id} className="list-disc space-y-1 pl-5">
+                {plan.reasons.map((reason) => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <dl className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
             {(
               [
+                ["units", "总件数"],
+                ["batches", "批次"],
                 ["peak", "资金占用最高点"],
                 ["cap", "资金上限"],
                 ["completePerUnit", "单件完整成本"],
@@ -215,7 +244,7 @@ function Plan({
               <div key={field}>
                 <dt className="text-xs text-muted-foreground">{label}</dt>
                 <dd>
-                  <PlanMoney
+                  <PlanFigure
                     plan={plan}
                     field={field}
                     label={label}
@@ -225,26 +254,29 @@ function Plan({
               </div>
             ))}
           </dl>
-          {plan.reasons.map((text) => (
-            <p key={text} className="text-sm text-muted-foreground">
-              {text}
-            </p>
-          ))}
+          <p className="text-xs text-muted-foreground">
+            {shortTime(plan.savedAt)} · {actorLabel(plan.savedBy)}保存
+          </p>
         </>
       ) : (
         <p className="text-sm text-muted-foreground">
-          缺数据{reason && `：${reason}`}
+          还没有保存首批方案，请到「补货计划」测算并保存。
         </p>
       )}
+      <Button size="sm" variant="outline" disabled={saving} onClick={onOpen}>
+        {plan ? "打开补货计划" : "去补货计划测算"}
+      </Button>
     </div>
   );
 }
 
 function Stored({
   finalization,
+  onOpenPlan,
   onFocus,
 }: {
   finalization: Finalization;
+  onOpenPlan: () => void;
   onFocus: OpenFocus;
 }) {
   return (
@@ -263,7 +295,7 @@ function Stored({
           {finalization.reason}
         </p>
       </div>
-      <Plan plan={finalization.plan} reason={null} onFocus={onFocus} />
+      <Plan plan={finalization.plan} onOpen={onOpenPlan} onFocus={onFocus} />
       <div className="space-y-1">
         <h3 className="text-sm font-medium">对标竞品</h3>
         <ul className="space-y-2 text-sm">
@@ -410,7 +442,7 @@ function FinalizeForm({
         open={confirming}
         returnFocus={submit}
         title={`确认定款「${title}」？`}
-        description={`定款后，结论、清单和竞品名单都不能再改。${plan ? `首批方案的资金占用最高点是 ${displayMoney(plan.peak)}，上限 ${displayMoney(plan.cap)}。` : ""}`}
+        description={`定款后，结论、清单和竞品名单都不能再改。${plan ? `首批方案的资金占用最高点是 ${planText(plan, "peak")}，上限 ${planText(plan, "cap")}。` : ""}`}
         busy={false}
         confirmLabel="确认定款"
         onCancel={() => setConfirming(false)}

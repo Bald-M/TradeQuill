@@ -8,8 +8,8 @@ use rust_decimal::Decimal;
 use super::plan::grouped;
 use super::schedule::{Planner, Step, CONSERVATIVE, EXPECTED};
 use super::{Batch, Candidate, CashEvent, FirstBatch};
-use crate::cost::detail::{Detail, Figure, Result};
-use crate::cost::{price_batch, Inventory, Season};
+use crate::cost::detail::{invalid, Detail, Figure, Result};
+use crate::cost::{price_batch, Inventory};
 use crate::{BreakdownLine, Currency, ParamRef};
 
 /// 一批货的成本明细，费用的参数出处按行名查。
@@ -71,8 +71,8 @@ impl Planner<'_> {
             ("上架当天供货天数上限", &rules.cover_max_days),
             ("旺季月份供货天数上限", &rules.cover_max_days_peak),
             ("后续批次提前上架的安全天数", &rules.safety_days),
-            ("签收到上架天数", &rules.receive_days),
-            ("旺季月份签收到上架天数", &rules.receive_days_peak),
+            ("签收到上架天数", &rules.receiving.days),
+            ("旺季月份签收到上架天数", &rules.receiving.days_peak),
         ] {
             detail.line(label, &limit.figure(), "天");
         }
@@ -111,28 +111,36 @@ impl Planner<'_> {
         Ok(detail.lines)
     }
 
-    /// 各渠道在排期够得着的时段各列一次单价。没选上的也写出处：它们变了，推荐就可能不同。
+    /// 各渠道在排期够得着的日子会用到的报价各列一次单价。没选上的也写出处：它们变了，推荐就可能不同。
     fn compared(&self, until: NaiveDate, detail: &mut Detail) -> Result<()> {
-        let reached = |season| {
-            let mut seasons = self.input.seasons.iter();
-            seasons.any(|s| s.season == season && s.from <= until)
-        };
+        let ordered = self.input.cost.ship_on;
         let mut cost = self.input.cost.clone();
         cost.cartons = vec![self.packed(self.cartons)];
         cost.inventory = Inventory::HoldDays(0);
-        let mut channels: Vec<_> = cost.channels.iter().collect();
-        channels.sort();
-        for channel in channels {
-            for season in [Season::OffPeak, Season::Peak] {
+        let mut channels: Vec<_> = (0..cost.channels.len()).collect();
+        channels.sort_by_key(|channel| self.channel(*channel));
+        for index in channels {
+            let channel = self.channel(index);
+            for (season, quote) in self.calendars[index].quotes(ordered, until) {
                 let mut lines = Detail::new(self.params)?;
-                // 缺报价或费率的不列。
-                let priced = reached(season)
-                    .then(|| price_batch(&cost, channel, season, season, self.params, &mut lines));
-                if let Some(Ok(priced)) = priced {
+                let quotes = &quote.params;
+                let priced = price_batch(
+                    &cost,
+                    channel,
+                    season,
+                    season,
+                    quotes,
+                    self.params,
+                    &mut lines,
+                );
+                // 缺费率的不列。
+                if let Ok(priced) = priced {
+                    let from = Some(quote.source.effective_from).filter(|from| *from > ordered);
+                    let from = from.map_or(String::new(), |from| format!("（{from} 起的报价）"));
                     let price = Figure::input(priced.break_even.amount);
                     detail.line(
                         format!(
-                            "对比/{channel}/{}/盈亏平衡点 = 到岸成本 + FBA 配送费 + 佣金",
+                            "对比/{channel}/{}{from}/盈亏平衡点 = 到岸成本 + FBA 配送费 + 佣金",
                             season.key()
                         ),
                         &price.with(&refs(&lines.lines, "盈亏平衡点")),
@@ -292,8 +300,7 @@ impl Planner<'_> {
         let mut known = known
             .with(&earliest.refs)
             .with(&[Rc::new(step.quote.source.clone())])
-            .with(&rules.receive_days(batch.arrive_on).refs)
-            .with(&[Rc::new(rules.peak_months_ref.clone())]);
+            .with(&rules.receiving.refs(batch.arrive_on));
         if let Some(latest) = leg.latest {
             known = known.with(&rules.safety_days.refs);
             let item = format!(
@@ -308,11 +315,21 @@ impl Planner<'_> {
                 batch.shelf_on,
                 batch.ship_on,
                 leg.dates.transit_days,
-                rules.receive_days(batch.arrive_on).n
+                rules.receiving.after(batch.arrive_on).n
             ),
             batch.shelf_on,
             &known,
         );
+        if let Some(shelf_by) = leg.shelf_by {
+            let latest = self.calendars[leg.channel].latest(shelf_by);
+            for mut line in latest.map_err(|reason| invalid("ship_on", &reason))?.lines {
+                line.item.insert_str(0, &prefix);
+                // 下单前就失效的报价不能作为这次计算的依据，说明里写着它是哪天的。
+                line.params
+                    .retain(|source| source.effective_to.is_none_or(|end| ordered < end));
+                detail.lines.push(line);
+            }
+        }
         for (item, value) in [
             (
                 format!("上架后卖完天数 = 卖完日 {} − 上架日", batch.sold_out_on),
