@@ -16,7 +16,8 @@ const tones: Record<GateStatus, string> = {
   pass: "",
   review: "bg-warning text-warning-foreground",
   pending: "text-muted-foreground",
-  exclude: "border-destructive/40 bg-destructive/10 text-destructive",
+  // 浅色主题下红字配浅红底只有 3.97:1，文字用正常颜色，图标仍是红的。
+  exclude: "border-destructive/40 bg-destructive/10 [&_svg]:text-destructive",
   notStarted: "border-dashed text-muted-foreground",
 };
 

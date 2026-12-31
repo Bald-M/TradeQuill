@@ -149,8 +149,30 @@ it("shows loading, a failure with retry, then the empty state", async () => {
     "读取选品任务失败：运营数据操作失败",
   );
   await user.click(press("重试"));
-  expect(await screen.findByText(/还没有带候选产品的选品任务/)).toBeVisible();
+  const empty = await screen.findByText(/还没有带候选产品的选品任务/);
+  expect(empty).toBeVisible();
+  expect(empty).toHaveTextContent("在任务看板新建任务");
   expect(api.getReportOverview).not.toHaveBeenCalled();
+});
+
+it("does not grey out the buttons next to a grey explanation", async () => {
+  const user = userEvent.setup({ delay: null });
+  const [candidate] = sample.overview().candidates;
+  vi.mocked(ops.listBoard).mockResolvedValueOnce([]);
+  vi.mocked(api.getReportOverview).mockResolvedValueOnce(
+    sample.overview({ candidates: [{ ...candidate, versions: [] }] }),
+  );
+  renderPage();
+  // 按钮没有自己的文字颜色，放在灰字里看起来像停用。
+  const grey = async (name: string) =>
+    (await screen.findByRole("button", { name })).closest(
+      ".text-muted-foreground",
+    );
+  expect(await grey("刷新")).toBeNull();
+  await user.click(press("刷新"));
+  expect(await grey("生成报告")).toBeNull();
+  await user.click(press("刷新"));
+  expect(await grey("打开选品简化表")).toBeNull();
 });
 
 it("opens the newest report of the first task that reached review", async () => {
@@ -318,6 +340,66 @@ it("explains why a candidate has no report and only offers one in review", async
   ).toHaveFocus();
   expect(screen.getByText("已生成第 1 版。")).toBeVisible();
 });
+
+it.each([
+  [false, "reviewing", "在选品简化表写理由放行后，才能生成报告。"],
+  [true, "reviewing", "P2 判为「排除」后不能改判，也不能放行。"],
+  // 任务已经结束，不能再生成。
+  [false, "dropped", ""],
+] as const)(
+  "says which rule left a candidate without a report (ruled out: %s, %s)",
+  async (ruledOut, stage, next) => {
+    setToday("2026-12-21");
+    const reason = "P1 电子产品：没有放行，备注：带锂电池";
+    const [candidate] = sample.overview().candidates;
+    vi.mocked(api.getReportOverview).mockResolvedValue(
+      sample.overview({
+        task: { ...sample.task, stage },
+        candidates: [
+          {
+            ...candidate,
+            versions: [],
+            excluded: true,
+            exclusionReasons: [reason],
+            ruledOut,
+          },
+        ],
+      }),
+    );
+    renderPage();
+    const open = await screen.findByRole("button", { name: "打开选品简化表" });
+    const empty = open.parentElement!;
+    expect(empty).toHaveTextContent("被风险规则排除，不生成报告");
+    expect(within(empty).getByRole("listitem")).toHaveTextContent(reason);
+    if (next) expect(empty).toHaveTextContent(next);
+    else expect(empty).not.toHaveTextContent("放行后");
+    if (ruledOut) expect(empty).not.toHaveTextContent("放行后");
+    await userEvent.click(open);
+    expect(openShortlist).toHaveBeenCalledWith({
+      taskId: "t1",
+      asOf: "2026-12-21",
+      channel: null,
+      dailySales: null,
+    });
+  },
+);
+
+it.each([
+  ["reviewing", "在任务看板重跑，由 Agent 重新提交候选产品"],
+  // 有评审结论的任务不能重跑。
+  ["vetting", "要重新筛选，请在任务看板新建任务"],
+] as const)(
+  "says where to go when a task in %s has lost its candidates",
+  async (stage, next) => {
+    vi.mocked(api.getReportOverview).mockResolvedValue(
+      sample.overview({ task: { ...sample.task, stage }, candidates: [] }),
+    );
+    renderPage();
+    expect(await screen.findByText(/这个任务已没有候选产品/)).toHaveTextContent(
+      next,
+    );
+  },
+);
 
 it("makes every ready number open its source and never shows a gap as zero", async () => {
   const user = await show();
@@ -493,7 +575,11 @@ it("names every gate status and opens the rules behind a gate", async () => {
   expect(dialog).toHaveTextContent("品牌垄断系数：0.63 比例");
   expect(dialog).toHaveTextContent("Amazon 自营");
   await user.keyboard("{Escape}");
-  expect(press("G4 竞品 未通过：查看依据", "门禁 G1–G9")).toHaveFocus();
+  const failed = press("G4 竞品 未通过：查看依据", "门禁 G1–G9");
+  expect(failed).toHaveFocus();
+  // 浅红底上的红字对比度不到 4.5:1，只把图标标红。
+  expect(failed).toHaveClass("bg-destructive/10");
+  expect(failed).not.toHaveClass("text-destructive");
   // 同一条风险规则支撑 G2 和 G6，G6 看的是 P2，不能写成 P0/P1。
   await user.click(press("G6 准入与实现 通过：查看依据", "门禁 G1–G9"));
   expect(
