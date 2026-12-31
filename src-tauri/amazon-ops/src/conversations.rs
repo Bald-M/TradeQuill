@@ -16,6 +16,11 @@ use crate::{
 /// 一次附上的总量，按存入的 JSON 计。
 const MAX_BYTES: usize = 256 * 1024;
 
+/// 一段可以有 256 KiB，不一次读出全部。
+const PAGE_SIZE: i64 = 10;
+/// 只为避免换算成偏移量时溢出。
+const MAX_PAGE: i64 = 1_000_000;
+
 const TABLE: &str = "ops_task_conversations";
 const COLUMNS: &str = "uid, task_id, title, messages, version, updated_by, updated_at, created_at";
 
@@ -89,6 +94,15 @@ pub struct TaskConversation {
     pub updated_by: String,
     pub updated_at: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationPage {
+    pub entries: Vec<TaskConversation>,
+    pub page: i64,
+    pub page_size: i64,
+    pub total: i64,
 }
 
 fn conversation_row(row: &Row<'_>) -> rusqlite::Result<TaskConversation> {
@@ -167,14 +181,33 @@ pub fn attach(
     )?)
 }
 
-/// 任务的已附对话，新附的在前，不含已撤回的。
-pub fn list(conn: &Connection, task_id: &str) -> Result<Vec<TaskConversation>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM ops_task_conversations
-         WHERE task_id = ?1 AND deleted = 0 ORDER BY uid DESC"
-    ))?;
-    let rows = stmt.query_map([task_id], conversation_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+/// 任务的已附对话，每页 10 段，新附的在前，不含已撤回的。
+pub fn list(conn: &mut Connection, task_id: &str, page: i64) -> Result<ConversationPage> {
+    if !(1..=MAX_PAGE).contains(&page) {
+        return Err(Error::new(
+            "CONVERSATION_PAGE_INVALID",
+            format!("页码须为 1 至 {MAX_PAGE} 的整数。"),
+        ));
+    }
+    // 总数和这一页在同一个读事务里取，不会互相矛盾。
+    let tx = conn.transaction()?;
+    let kept = "FROM ops_task_conversations WHERE task_id = ?1 AND deleted = 0";
+    let total = tx.query_row(&format!("SELECT count(*) {kept}"), [task_id], |r| r.get(0))?;
+    let entries = tx
+        .prepare(&format!(
+            "SELECT {COLUMNS} {kept} ORDER BY uid DESC LIMIT ?2 OFFSET ?3"
+        ))?
+        .query_map(
+            params![task_id, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+            conversation_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ConversationPage {
+        entries,
+        page,
+        page_size: PAGE_SIZE,
+        total,
+    })
 }
 
 /// 撤回一段已附对话。`version` 是读取时的版本，已撤回或版本不符时拒绝。

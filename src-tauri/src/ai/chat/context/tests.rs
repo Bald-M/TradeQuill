@@ -474,8 +474,8 @@ fn only_the_chosen_messages_are_copied_and_later_changes_do_not_reach_the_copy()
     desk.answer(true, "新的回复", Trail::default()).unwrap();
     refused(desk.attach(&[reply.id]), "ATTACH_MESSAGE_NOT_FOUND");
     delete_session(&mut desk.db, desk.session).unwrap();
-    let listed = conversations::list(&desk.db, &desk.task).unwrap();
-    assert_eq!(listed, [only_question, saved]);
+    let listed = conversations::list(&mut desk.db, &desk.task, 1).unwrap();
+    assert_eq!(listed.entries, [only_question, saved]);
     refused(desk.attach(&[question]), "CHAT_SESSION_NOT_FOUND");
     assert_eq!(
         desk.count("SELECT count(*) FROM ops_task_conversations WHERE messages LIKE '%不要附上%'"),

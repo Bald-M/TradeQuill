@@ -203,13 +203,13 @@ fn context_records_and_attached_copies_survive_restart_backup_and_restore() {
         assert_preserved(&original, &root.0.join(DATABASE));
         assert_ops_kept(&original, &root.0.join(DATABASE));
         // 每次 open 都会重新走一遍启动检查。
-        let db = open(root.0.clone()).unwrap();
+        let mut db = open(root.0.clone()).unwrap();
         let session = chat::list_sessions(&db).unwrap().remove(0);
         assert_eq!(session.id, id);
         assert_eq!(session.candidate_asin.as_deref(), Some("B0TEST0001"));
         let reply = chat::messages(&db, id).unwrap().remove(1);
         assert_eq!((reply.citations.len(), reply.tools.len()), (1, 2));
-        assert_eq!(conversations::list(&db, &task).unwrap().len(), 1);
+        assert_eq!(conversations::list(&mut db, &task, 1).unwrap().total, 1);
     }
 
     // 更高版本的库拒绝打开，文件不变。

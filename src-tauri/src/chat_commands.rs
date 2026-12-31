@@ -6,7 +6,7 @@ use crate::{
 };
 pub(crate) use amazon_ops::conversations::Error;
 use amazon_ops::{
-    conversations::{self, TaskConversation},
+    conversations::{self, ConversationPage, TaskConversation},
     Actor,
 };
 use std::path::Path;
@@ -75,9 +75,10 @@ pub(crate) async fn attach_chat(
 pub(crate) async fn list_task_conversations(
     app: tauri::AppHandle,
     task_id: String,
-) -> Response<Vec<TaskConversation>> {
+    page: i64,
+) -> Response<ConversationPage> {
     check_id(&task_id)?;
-    task(&app, move |_, db| conversations::list(db, &task_id)).await
+    task(&app, move |_, db| conversations::list(db, &task_id, page)).await
 }
 
 #[tauri::command]

@@ -69,8 +69,8 @@ fn copies_are_listed_newest_first_and_withdrawn_once_by_version() {
     );
     assert_eq!(first.messages, [message("问题"), message("回答 12")]);
     assert_eq!(first.created_at, first.updated_at);
-    let listed = list(&conn, &task_id).unwrap();
-    assert_eq!(listed, [second.clone(), first.clone()]);
+    let listed = list(&mut conn, &task_id, 1).unwrap();
+    assert_eq!(listed.entries, [second.clone(), first.clone()]);
 
     // 版本不符、编号不存在都不改动。
     let changes = conn.total_changes();
@@ -84,7 +84,8 @@ fn copies_are_listed_newest_first_and_withdrawn_once_by_version() {
     );
     assert_eq!(conn.total_changes(), changes);
     detach(&mut conn, &human(), &first.id, 1).unwrap();
-    assert_eq!(list(&conn, &task_id).unwrap(), [second]);
+    let left = list(&mut conn, &task_id, 1).unwrap();
+    assert_eq!((left.entries, left.total), (vec![second], 1));
     for version in [1, 2] {
         refused(
             detach(&mut conn, &human(), &first.id, version),
@@ -128,6 +129,32 @@ fn copies_are_listed_newest_first_and_withdrawn_once_by_version() {
         ),
         0
     );
+}
+
+#[test]
+fn copies_are_read_ten_at_a_time() {
+    let mut conn = db();
+    let task_id = task(&mut conn);
+    let other = task(&mut conn);
+    let mut saved = Vec::new();
+    for number in 0..13 {
+        let text = format!("第 {number} 段");
+        saved.push(save(&mut conn, &human(), conversation(&task_id, &[&text])).unwrap());
+    }
+    // 别的任务和已撤回的都不算。
+    save(&mut conn, &human(), conversation(&other, &["别的任务"])).unwrap();
+    detach(&mut conn, &human(), &saved.remove(0).id, 1).unwrap();
+    saved.reverse();
+    // 超出最后一页时没有内容，总数照样给出。
+    for (page, entries) in [(1, &saved[..10]), (2, &saved[10..]), (3, &[][..])] {
+        let read = json!(list(&mut conn, &task_id, page).unwrap());
+        let expected = json!({ "entries": entries, "page": page, "pageSize": 10, "total": 12 });
+        assert_eq!(read, expected);
+    }
+    for page in [-1, 0, 1_000_001, i64::MAX] {
+        let read = list(&mut conn, &task_id, page);
+        refused(read, "CONVERSATION_PAGE_INVALID");
+    }
 }
 
 #[test]

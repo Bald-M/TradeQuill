@@ -127,6 +127,13 @@ export interface TaskConversation {
   updatedAt: string;
   createdAt: string;
 }
+
+export interface TaskConversationPage {
+  entries: TaskConversation[];
+  page: number;
+  pageSize: number;
+  total: number;
+}
 export type AttachedMessage = Pick<
   ChatMessage,
   | "role"
@@ -234,10 +241,15 @@ export function attachChat(
   });
 }
 
+/** Newest first; `page` starts at 1. Past the last page `entries` is empty and `total` still holds. */
 export function listTaskConversations(
   taskId: string,
-): Promise<TaskConversation[]> {
-  return invoke<TaskConversation[]>("list_task_conversations", { taskId });
+  page: number,
+): Promise<TaskConversationPage> {
+  return invoke<TaskConversationPage>("list_task_conversations", {
+    taskId,
+    page,
+  });
 }
 
 export function detachTaskConversation(
