@@ -24,6 +24,14 @@ vi.mock("@/lib/workspace", () => ({
   getWorkspaceStatus: vi.fn(),
   importDatabase: vi.fn(),
 }));
+// jsdom 没有 ResizeObserver，选品报告用它判断表格放不放得下。
+vi.stubGlobal(
+  "ResizeObserver",
+  class {
+    observe() {}
+    disconnect() {}
+  },
+);
 
 beforeEach(() => {
   // Skip the first-launch tour; ProductTour.test.tsx covers it.
