@@ -282,6 +282,16 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
                 text.map_err(logged("QA_CLIPBOARD", "读不到剪贴板。"))?,
             ));
         }
+        // 系统的「键盘导航」，没有设置时是空字符串。只读。
+        #[cfg(target_os = "macos")]
+        "keyboard" => {
+            let output = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleKeyboardUIMode"])
+                .output()
+                .map_err(logged("QA_KEYBOARD", "读不到键盘导航设置。"))?;
+            let mode = String::from_utf8_lossy(&output.stdout);
+            return Ok(Some(mode.trim().to_owned()));
+        }
         "small" => resize(&window, 900, 600)?,
         "large" => resize(&window, 1280, 820)?,
         // 滚动条占宽度时，WebKit 按剩下的宽度比较断点，1280 的窗口不算 1280 宽。

@@ -77,6 +77,7 @@ const ASKED = {
   repeated: "同一个工具一直失败",
   rounds: "工具调用一直不停",
   closing: "调用到上限后作答",
+  crowded: "一次要求九个工具",
   limited: "写到输出上限",
 };
 
@@ -318,24 +319,52 @@ const overflowing = () =>
       );
     },
   );
+/** el 到 box 之间没有能上下滚动的一层。 */
+const stuck = (el, box) => {
+  for (let up = el.parentElement; box.contains(up); up = up.parentElement)
+    if (/auto|scroll/.test(getComputedStyle(up).overflowY)) return false;
+  return true;
+};
 /**
  * 更宽的一遍，只记录、不判定：整个窗口（有弹窗时是弹窗）里横向超出的内容，
- * 以及被 overflow 裁掉、又滚不到的一截。
+ * 被 overflow 裁掉的一截，以及固定的对话栏和弹窗伸到窗口下面、又滚不到的内容。
  */
-const cutOff = () =>
-  find("body *").filter((el) => {
+const cutOff = () => {
+  const box = dialog() ?? panel();
+  return find("body *").filter((el) => {
     if (el.closest(".sr-only, .overflow-x-auto, .truncate, svg")) return false;
-    const { left, right } = el.getBoundingClientRect();
+    const { left, right, bottom } = el.getBoundingClientRect();
     const { overflowY } = getComputedStyle(el);
     // 表格外层用负边距给焦点框留位置。
     const spare = el.querySelector(".overflow-x-auto.-mx-1") ? 4 : 1;
     return (
       left < -1 ||
       right > innerWidth + 1 ||
+      (box?.contains(el) && bottom > innerHeight + 1 && stuck(el, box)) ||
       (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + spare) ||
       (/hidden|clip/.test(overflowY) && el.scrollHeight > el.clientHeight + 1)
     );
   });
+};
+/** 对照：在对话栏里放几处肯定显示不全的内容，两遍检查都要找得到，之后没有记录才算数。 */
+async function plantedClipping() {
+  const host = document.createElement("div");
+  host.style.cssText = "position: absolute; inset: 0";
+  host.innerHTML =
+    '<p style="width: 40px; white-space: nowrap">比自己的框还宽的一行</p>' +
+    '<p style="position: absolute; left: 100vw">在窗口右边以外</p>' +
+    '<p style="height: 10px; overflow: hidden">第一行<br>第二行</p>' +
+    '<p style="position: absolute; top: 100vh">在窗口下面</p>';
+  panel().append(host);
+  const planted = [...host.children];
+  const [asserted, noted] = [overflowing(), cutOff()];
+  host.remove();
+  await check(
+    planted.slice(0, 2).every((el) => asserted.includes(el)) &&
+      planted.every((el) => noted.includes(el)),
+    "planted-clipping-is-found",
+  );
+}
 const beside = () => matchMedia("(min-width: 80rem)").matches;
 /** 对话栏与页面并排的宽度。总是显示滚动条的 macOS 上 1280 还不够，见步骤 wide。 */
 async function large() {
@@ -668,6 +697,7 @@ async function defaultWindow() {
     `窗口 ${innerWidth}，去掉滚动条 ${document.documentElement.clientWidth}，${beside() ? "并排" : "盖住页面"}`,
   );
   await snap("default-window", false);
+  await plantedClipping();
   await click("关闭对话", "default-close", chat());
   await large();
 }
@@ -1426,7 +1456,7 @@ async function overTheCap() {
 
 const timesIn = (scope, text) => scope.innerText.split(text).length - 1;
 
-/** 工具次数的上限：同一工具连续 3 轮同样失败；第 8 次请求还要调用；第 8 次请求作答。 */
+/** 工具次数的上限：同一工具连续 3 轮同样失败；第 8 次请求还要调用；第 8 次请求作答；一轮 9 个调用。 */
 async function toolLimits() {
   const end = "ok-2000-100";
   let before = await posts();
@@ -1484,6 +1514,24 @@ async function toolLimits() {
       !has(last(), "已达输出上限"),
     "the-eighth-request-can-still-answer",
   );
+  await tight("closing", toReply(last));
+
+  before = await posts();
+  await askFirst(
+    ASKED.crowded,
+    "crowded",
+    { calls: Array(9).fill(METRICS), end },
+    { text: ["样品甲售价 12.39 美元。"], end },
+  );
+  await answered("crowded");
+  await check(
+    (await posts()) === before + 2 &&
+      marked(last()) === "12.39:sourced" &&
+      timesIn(last(), "查询任务数据完成") === 8 &&
+      timesIn(last(), "查询任务数据失败：一次要求的调用过多") === 1,
+    "the-ninth-call-in-one-round-is-refused",
+  );
+  await tight("crowded", toReply(last));
 }
 
 /** 附带资料的回复写到输出上限。三家的结束原因写法不同，结果一样。 */
@@ -1998,7 +2046,11 @@ async function stillTraceable(tag) {
   await check(unchanged(), tag + "-copy-is-kept");
   await press(cited("1.36 美元", copy(QUESTION)));
   await wait(() => visible(CALCULATED, dialog()), tag + "-copy-source");
-  await check(true, tag + "-copy-opens-its-source");
+  await check(
+    visible("出处：1.36 美元（试算成本）", dialog()),
+    tag + "-copy-opens-its-source",
+  );
+  await snap(tag + "-copy-source", false);
   await click("关闭", tag + "-copy-source-close", dialog());
   await click("关闭", tag + "-copies-close", dialog());
 
@@ -2006,9 +2058,10 @@ async function stillTraceable(tag) {
   await wait(() => field("会话", chat()), tag + "-sessions");
   await switchTo(`${LABELS.openai}：${QUESTION}`);
   await wait(() => last() && marked(last()) === MARKS, tag + "-reply");
-  await openSource("1.36 美元", tag + "-reply-source", () =>
-    check(visible(CALCULATED, dialog()), tag + "-reply-opens-its-source"),
-  );
+  await openSource("1.36 美元", tag + "-reply-source", async () => {
+    await check(visible(CALCULATED, dialog()), tag + "-reply-opens-its-source");
+    await snap(tag + "-reply-source", false);
+  });
 }
 
 /** 只替换选文件这一步：由驱动固定选数据目录外的文件，其余都走产品代码。 */
@@ -2140,6 +2193,14 @@ async function coveredControl() {
   const el = document.activeElement;
   const { left, right, top, bottom } = el.getBoundingClientRect();
   await mark("covered-control", nameOf(el) || clean(el.textContent));
+  // 清单要求先打开 macOS 的键盘导航，记下这台机器是开是关。
+  const mode = await mark("keyboard");
+  await mark(
+    "covered-navigation",
+    mode === null
+      ? "没有这项系统设置"
+      : `AppleKeyboardUIMode：${mode || "没有设置"}（0 或没有设置是关）`,
+  );
   await check(
     !panel() &&
       el !== document.body &&
@@ -2341,6 +2402,15 @@ async function finishedInTheBackground() {
     ].join("，"),
   );
   await snap("background-finished", false);
+  await switchTo(ASKED.escape);
+  fill(box(), DRAFT);
+  await pause(100);
+  await mark(
+    "background-other-session",
+    `换到另一个会话并输入文字：提示${waiting() ? "还在" : "没有了"}，「发送」${button("发送", chat()) ? "可用" : "不可用"}`,
+  );
+  fill(box(), "");
+  await switchTo(ASKED.second);
   if (waiting()) await click("停止", "finishing-stop", chat());
   await wait(() => button("发送", chat()), "finishing-can-send");
   await reopened(shown + 1, "finishing");
