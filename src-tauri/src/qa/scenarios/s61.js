@@ -1,13 +1,15 @@
 // phases: 6
 // 首批备货分批方案（#61）。数据全部是合成样例，种子在 seed/s61.rs。
 // 候选和证据由种子写入，参数、成本方案和报价走产品自己的命令；载入默认参数、填写、试算、
-// 保存和重新打开都在界面上操作。界面还没有参数编辑页和定款按钮，这两处用命令和任务流转函数代替。
+// 保存和重新打开都在界面上操作。界面还没有参数编辑页，用命令代替。#68 起定款在选品报告里按候选完成，
+// 第 6 阶段的评分、结论、清单和定款走报告页用的命令，再看报告页写的是不是同样的原因；
+// 报告页上的填写和提交由 s68 和 s68f 验收。
 // 1：空库，列出缺项，载入默认参数（先失败一次），补齐参数和报价。
 // 2：重启后不重复载入；Agent 先试算；填写、试算、保存、重新打开，独立核算；出处。
 // 3：重启后保留；超过资金上限；参数、售价变化或补录来源后过期，重新保存后恢复。
 // 4：读取、刷新、试算和保存失败；填写错误；自定义日销；起订量；未保存的输入。
 // 5：只用键盘；Agent 读取方案、提交报告；备份与恢复。
-// 6：定款关口的四种情况；最高占用恰好等于上限和超出一分。
+// 6：定款关口的四种情况：没有方案、超过上限、过期、满足；最高占用恰好等于上限和超出一分。
 
 const PAGE = "ops-replenishment";
 /** 种子按这两个关键词找任务。 */
@@ -72,6 +74,8 @@ const FROM_FORM = {
 const CAPPED = { ...DEFAULTS, cap: "20000" };
 /** 第 3 阶段之后：安全天数改为 8，售价改为 12.99，单件广告费录入为 3 美元。 */
 const UPDATED = { ...DEFAULTS, price: "12.99", ad: "3", safety: 8 };
+/** 第 6 阶段的关口候选：售价没变，单件广告费录入为 1 美元，上限先调到 20,000 元。 */
+const GATED = { ...CAPPED, ad: "1", safety: 8 };
 
 // —— 独立核算：按 docs/first-batch-plan.md 的公式从头算一遍 ——
 // 件数和金额全部用整数或分数（[分子, 分母]），没有浮点。日期用 1970 年起的天数。
@@ -2454,28 +2458,152 @@ async function backupAndRestore() {
 
 // —— 第 6 阶段：定款关口和资金上限的边界 ——
 
+/** 六个维度的得分，合计 87。 */
+const SCORES = ["18", "13", "13", "17", "17", "9"];
+const handoff = () => region("定款交接");
+
+/**
+ * 关口任务走到排雷中：Agent 补齐证据、写完报告，平台生成第 1 版，再由人评分、选「留」、勾完清单。
+ * 交回读取这一版报告的函数。
+ */
+async function vetted() {
+  await agentReady();
+  // 财务假设要在生成报告之前录入，之后再录报告会过期。方案的单件广告费也从这里取。
+  await setParam("selection.microPlan", "US/B0TEST0003", {
+    netSalesUsd: "11",
+    adCostUsd: GATED.ad,
+    returnRate: "0.01",
+    lossPerReturnUsd: "1",
+    paybackDays: "55",
+    investmentCny: "15000",
+  });
+  await mark("seed-s61-review");
+  const { taskId } = await entry("B0TEST0003");
+  const { candidates } = await invoke("get_ops_report_overview", { taskId });
+  const reportId = candidates[0].versions[0].id;
+  const report = () => invoke("get_ops_report", { reportId });
+
+  const { dimensions } = await report();
+  const scores = dimensions.map(({ code }, index) => ({
+    code,
+    score: SCORES[index],
+    reason: "按报告数字判断",
+  }));
+  await invoke("score_ops_report", { input: { reportId, scores } });
+  await invoke("conclude_ops_report", {
+    input: {
+      reportId,
+      decision: "keep",
+      reason: "数字都达标。",
+      taskVersion: (await report()).task.version,
+      ownerConfirmed: true,
+    },
+  });
+  for (const { id, version } of (await report()).vetting)
+    await invoke("update_ops_vetting_item", {
+      input: { id, version, done: true, note: "已核对第 1 版" },
+    });
+  return report;
+}
+
+/** 从看板的卡片打开关口任务的报告。 */
+async function openReport(tag) {
+  await nav("ops-board");
+  const card = await wait(
+    () =>
+      find('[role="group"]').find((el) =>
+        nameOf(el).startsWith(`操作：关键词：${GATE}（`),
+      ),
+    tag + "-card",
+  );
+  await click("打开报告", tag + "-open-report", card);
+  await wait(() => handoff() && button("刷新"), tag + "-report-read");
+}
+async function snapHandoff(name) {
+  handoff().scrollIntoView({ block: "start" });
+  await snap(name + "-report", false);
+}
+/** 报告页写着同样的原因，「定款」按不下去。 */
+async function onReport(reasons, tag) {
+  const submit = find("button", handoff()).find(
+    (el) => clean(el.textContent) === "定款",
+  );
+  await equal(
+    [
+      find("li", handoff()).map((el) => clean(el.innerText)),
+      submit?.getAttribute("aria-disabled"),
+    ],
+    [reasons, "true"],
+    "the-report-agrees-" + tag,
+  );
+  await snapHandoff(tag);
+}
+/** 用报告页的按钮打开这个候选的方案。 */
+async function planFromReport(name, tag) {
+  await click(name, tag + "-to-plan", handoff());
+  await wait(
+    () =>
+      current(PAGE) &&
+      pane() &&
+      find("h2", pane()).some(
+        (el) => clean(el.textContent) === TITLE.B0TEST0003,
+      ) &&
+      button("刷新", pane()),
+    tag + "-plan-read",
+  );
+}
+
 async function gate() {
-  const attempt = async (wanted, tag) =>
-    equal(await mark("seed-s61-finalize"), wanted, tag);
-  const refused = (reason) => `还不能定款。B0TEST0003：${reason}。`;
+  const report = await vetted();
+  /** 和报告页提交的内容一样。被拒绝时原因要相同，也不能留下定款记录。 */
+  const attempt = async (wanted, tag) => {
+    const { version, task, content } = await report();
+    const competitors = content.sample.competitors
+      .filter(({ asin }) => asin !== "B0TEST0003")
+      .slice(0, 3)
+      .map(({ asin }) => ({ asin, reason: "同款同价位" }));
+    const outcome = await invoke("finalize_ops_candidate", {
+      input: {
+        reportId: version.id,
+        taskVersion: task.version,
+        competitors,
+        reason: "首批小单试卖",
+        ownerConfirmed: true,
+      },
+    }).then(
+      () => "ok",
+      ({ message }) => message,
+    );
+    await equal(
+      [outcome, await count("ops_finalizations")],
+      [wanted, wanted === "ok" ? 1 : 0],
+      tag,
+    );
+  };
+  const refused = (reason) => `还不能定款：${reason}。`;
   await attempt(
     refused("还没有人保存过首批方案"),
     "finalizing-needs-a-saved-plan",
   );
+  await openReport("gate-none");
+  await onReport(["还没有人保存过首批方案。"], "gate-none");
 
   await setCap("20000");
-  await openPlan("B0TEST0003", "gate");
+  await planFromReport("去补货计划测算", "gate-none");
   await calculate("保存方案", "不可定款", "gate-over");
   const { peak } = await recomputed(
     await saved("B0TEST0003"),
-    { ...CAPPED, safety: 8 },
+    GATED,
     "gate-plan",
   );
   await snapPlan("gate-over");
+  const over = overBy(peak, 2000000n);
   await attempt(
-    refused(overBy(peak, 2000000n)),
+    refused(`首批方案有阻止项：${over}`),
     "finalizing-is-refused-over-the-cap",
   );
+  await openReport("gate-over");
+  await onReport(["首批方案有阻止项，原因见下方。", over], "gate-over");
 
   await setCap("50000");
   const reason = "所用参数已更新或失效：replenish_rule/funding_cap_cny";
@@ -2483,7 +2611,10 @@ async function gate() {
     refused(`首批方案已过期（${reason}）`),
     "finalizing-is-refused-when-stale",
   );
-  await refresh("gate-stale");
+  await click("刷新", "gate-stale-refresh");
+  await wait(() => handoff() && button("刷新"), "gate-stale-report-read");
+  await onReport(["首批方案已过期，原因见下方。", reason], "gate-stale");
+  await planFromReport("打开补货计划", "gate-stale");
   await check(
     says(STALE, reason + "。", "保存时的结论：不可定款。"),
     "the-page-agrees-that-the-plan-is-stale",
@@ -2506,6 +2637,12 @@ async function gate() {
     !row("B0TEST0003") && row("B0TEST0001"),
     "a-finalized-candidate-leaves-the-list",
   );
+  await openReport("gate-done");
+  await check(
+    clean(handoff().innerText).includes("已定款 · 按第 1 版 · 本机 · "),
+    "the-report-shows-the-finalized-plan",
+  );
+  await snapHandoff("gate-done");
 }
 
 /** 最高占用等于上限时允许，超出一分就阻止。 */

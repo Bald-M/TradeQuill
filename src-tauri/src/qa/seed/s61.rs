@@ -1,13 +1,13 @@
-//! s61：首批方案要用的候选和证据、本机 MCP 请求，以及定款。
+//! s61：首批方案要用的候选和证据、本机 MCP 请求，以及定款关口要用的选品报告。
 //!
-//! 只有证据由种子直接写入（真实来源是卖家精灵），领取、提交候选和采购价、测算与读取方案
-//! 都用已登记 Agent 的令牌发真实的 MCP 请求。界面还没有定款按钮，定款直接调用任务流转函数。
+//! 只有证据由种子直接写入（真实来源是卖家精灵），领取、提交候选和采购价、测算与读取方案、
+//! 写报告都用已登记 Agent 的令牌发真实的 MCP 请求。定款由场景走产品自己的命令。
 
 use super::super::{connect, logged, StepError, DATABASES};
 use amazon_ops::{
     candidates,
     evidence::{self, NewEvidence},
-    tasks::{self, Stage, Task},
+    tasks::{self, Task},
     Actor,
 };
 use reqwest::redirect::Policy;
@@ -29,6 +29,18 @@ const MAIN: &str = "厨房沥水垫";
 const GATE: &str = "关口核对";
 /// 市场销量证据后来才补录的候选。
 const LATE: &str = "合成样品 后补市场证据";
+/// 六段分析文字。Agent 不能在文字里写数字。
+const SECTIONS: [(&str, &str); 6] = [
+    ("product", "单一功能的台面用品，体积小，材质常见。"),
+    ("cost", "两个渠道的毛利都为正，旺季费用上升后仍有余量。"),
+    (
+        "competition",
+        "头部没有明显垄断，腰部和尾部仍有销量，价格带集中。",
+    ),
+    ("lifecycle", "日常消耗，没有明显的节日属性。"),
+    ("ip", "名称是通用词，外观常见，仍须人工查询商标和外观专利。"),
+    ("reviews", "差评集中在包装破损和尺寸说明不清。"),
+];
 
 pub(super) fn run(step: &str, dir: &Path) -> Result<Option<String>, StepError> {
     perform(step, dir).map_err(logged("QA_SEED", "首批方案数据准备失败。"))
@@ -46,7 +58,7 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
         }
         "plan" => return candidate_call(dir, "replenish_plan_get", json!({})),
         "report" => return Ok(Some(report(dir)?.to_string())),
-        "finalize" => return Ok(Some(finalize(dir)?)),
+        "review" => reviewed(dir)?,
         _ => return Err("没有这个种子。".into()),
     }
     Ok(None)
@@ -166,6 +178,60 @@ fn gate() -> Shot {
     )
 }
 
+/// 关口候选所在类目近 30 天销量的前 100 名。前 100 名合计和第 5 名与 [`gate`] 里的相同，
+/// 所以方案的目标日销不变。
+fn category() -> Shot {
+    let path = "220:221";
+    let rows: Vec<_> = (1..=100)
+        .map(|rank| {
+            let sales = match rank {
+                1..=5 => 1000,
+                6..=73 => 370,
+                _ => 369,
+            };
+            json!({
+                "asin":format!("B0TEST{rank:04}"),"title":format!("合成样本 {rank}"),
+                "price":format!("{}.5", 10 + rank % 5),"nodeIdPath":path,
+                "monthlySales":sales,"monthlySalesScope":"representative_variant",
+            })
+        })
+        .collect();
+    (
+        json!({
+            "marketplace":"US","categoryId":path,"categoryIdExact":true,"orderField":"total_units",
+            "desc":true,"bestSellingVariant":true,"page":{"size":100,"cursor":0},
+        }),
+        json!({
+            "dataMode":"NEAR_30_DAYS","items":rows,
+            "page":{"cursor":0,"size":100,"truncated":false},
+        }),
+    )
+}
+
+/// 关口候选自己的数据，补上类目和竞争门禁要看的指标。市场总量由 [`category`] 给出，这里不带。
+fn detailed() -> Shot {
+    let (mut arguments, mut response) = gate();
+    arguments["keyword"] = json!("gate check details");
+    let item = &mut response["items"][0];
+    for (name, value) in [
+        ("category", json!("家居厨房")),
+        ("listingTop3Units", json!(3000)),
+        ("listingTop100Units", json!(10000)),
+        ("brandTop3Units", json!(3000)),
+        ("brandTop100Units", json!(10000)),
+        ("sellerTop3Units", json!(3000)),
+        ("sellerTop100Units", json!(10000)),
+        ("amazonRetailTop5", json!(0)),
+        ("amazonBasicsInHead", json!(0)),
+        ("vcInHead", json!(0)),
+        ("top100MonthlyUnits", Value::Null),
+        ("rank5MonthlyUnits", Value::Null),
+    ] {
+        item[name] = value;
+    }
+    (arguments, response)
+}
+
 /// 按数据源返回的样子存一份证据，记在 Agent 名下。
 fn record(dir: &Path, task: &str, tool: &str, (arguments, response): Shot) -> Outcome<String> {
     let actor = Actor::Agent(agent(dir)?.0);
@@ -282,21 +348,45 @@ fn report(dir: &Path) -> Outcome<Value> {
     Ok(found["items"][0]["firstBatch"].clone())
 }
 
-/// 把关口任务走到排雷，再尝试定款。返回 `ok` 或平台给出的拒绝原因。
-fn finalize(dir: &Path) -> Outcome<String> {
-    let (mut db, human) = (open(dir)?, Actor::local_human());
-    let mut task = find(&db, GATE)?;
-    if task.status == Stage::Screening {
-        for stage in [
-            Stage::Shortlisted,
-            Stage::Reporting,
-            Stage::Reviewing,
-            Stage::Kept,
-            Stage::Vetting,
-        ] {
-            task = tasks::advance(&mut db, &human, &task.id, task.version, stage)?;
-        }
+/// Agent 把关口任务做到待评审，平台随即生成报告。评分、结论、清单和定款都由人完成。
+fn reviewed(dir: &Path) -> Outcome<()> {
+    let (task, lease) = leased(dir, GATE)?;
+    // 先取类目样本，再取商品自己的数据，后一次覆盖售价。
+    let mut evidence = String::new();
+    for shot in [category(), detailed()] {
+        evidence = record(dir, &task, "asin_list", shot)?;
+        let items = json!({"items":[{"asin":"B0TEST0003","evidenceId":evidence}]});
+        done(dir, "candidates_submit", with(&lease, items))?;
     }
-    let done = tasks::advance(&mut db, &human, &task.id, task.version, Stage::Finalized);
-    Ok(done.map_or_else(|reason| reason, |_| "ok".into()))
+    for stage in ["shortlisted", "reporting"] {
+        done(dir, "task_progress", with(&lease, json!({ "to": stage })))?;
+    }
+    let id = json!({"candidateId":candidate(dir, &task, "B0TEST0003")?});
+    let ship = chrono::Local::now().date_naive() + chrono::Duration::days(30);
+    let ship = json!({ "shipOn": ship.to_string() });
+    let estimate = done(dir, "cost_estimate", with(&id, ship))?;
+    for (section, analysis) in SECTIONS {
+        let mut draft = json!({
+            "section":section,"analysis":analysis,"evidenceIds":[evidence],
+        });
+        match section {
+            "product" => {
+                let check = json!({"passed":true,"reason":"依据样品资料核对"});
+                draft["checks"] = json!({
+                    "essential":check,"lowPrice":check,"niche":check,
+                    "lightSmall":check,"singleFunction":check,"imagination":check,
+                });
+            }
+            "cost" => draft["calculationIds"] = json!([estimate["calculationId"]]),
+            _ => {}
+        }
+        let draft = with(&with(&lease, id.clone()), draft);
+        done(dir, "report_section_submit", draft)?;
+    }
+    done(
+        dir,
+        "task_progress",
+        with(&lease, json!({ "to": "reviewing" })),
+    )?;
+    Ok(())
 }
