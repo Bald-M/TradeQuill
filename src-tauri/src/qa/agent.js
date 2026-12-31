@@ -416,6 +416,10 @@ const NOTES =
 /** 模型说的话，数字都是编的，平台不应当采用，也不应当保存。 */
 const WORDS = "SAMPLE-WORDS 到岸成本大约 88.88 美元，月销 99999 件。";
 
+/** 停止和失败以后，卡片上接着写的一句。 */
+const RELEASED = "任务已放回，可重新开始。";
+const GONE = "已停止：设置、密钥或数据库有变化。";
+
 const tool = (name, args = {}) => ({ name, arguments: args });
 /** 一轮回答：说一句话，再调用这些工具。 */
 const say = (...calls) => ({ text: [WORDS], calls, end: SPENT });
@@ -545,6 +549,13 @@ async function cardFits(title, tag) {
   await fits(!cut.length, "card-fits-" + tag);
 }
 
+/** 任务卡片的截图，每张都核对内容没有超出卡片。 */
+const cardShots = (title, name, kind = tight) =>
+  kind(name, async () => {
+    tile(title).scrollIntoView({ block: "center", inline: "center" });
+    await cardFits(title, name);
+  });
+
 /** 确认框里的「开始」，不能开始时也在。 */
 const startButton = () =>
   find("button", dialog()).find((el) => clean(el.textContent) === "开始");
@@ -657,6 +668,14 @@ async function nothingLeftBehind(tag) {
   );
   return found;
 }
+
+/** 业务库和 keep-<名> 留下的副本相比，没有增减和改动。 */
+const unchangedSince = async (name, tag) => {
+  const text = await mark("compare-" + name);
+  await mark(tag + "-compared", text);
+  const { lost, added } = JSON.parse(text);
+  await check(!lost.length && !added.length, tag);
+};
 
 /** 让一张表读不出来，再恢复。中途失败时由 each 恢复，不影响后面的步骤。 */
 const broken = new Set();

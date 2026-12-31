@@ -5,6 +5,7 @@
 
 #[cfg(windows)]
 mod cdp;
+mod dialogs;
 mod seed;
 mod snapshot;
 
@@ -348,6 +349,11 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             app.state::<crate::ai::job::JobRuntime>().cancel();
             let source = chosen()?.with_extension("sqlite3");
             return json(storage::import_database(dir.to_path_buf(), &source).map(Some));
+        }
+        // 产品真正打开的选文件窗口和确认框，选的是和 `import` 相同的文件，见 qa/dialogs.rs。
+        "system" => {
+            let file = chosen()?.with_extension("sqlite3");
+            return dialogs::run(rest, &window, &file, dir);
         }
         "finish" | "fail" => {
             drop(locked(&HOLD).take());

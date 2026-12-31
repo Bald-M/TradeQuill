@@ -12,7 +12,6 @@ const OTHER =
   "关键词：SAMPLE-OTHER 带盖可折叠收纳盒 大号三件套 客厅卧室办公室通用";
 /** 四个任务里都是同一个商品。 */
 const PRODUCT = "合成样品：轻便挂钩";
-const RELEASED = "任务已放回，可重新开始。";
 const DRAFT = "还没发送的一句话";
 /** 说明书四个阶段的目标，由负责人维护。 */
 const GOALS = {
@@ -30,12 +29,6 @@ const announced = (text) =>
   [...document.querySelectorAll('main [aria-live="polite"]')].some(
     (el) => clean(el.textContent) === text,
   );
-/** 任务卡片的截图，每张都核对内容没有超出卡片。 */
-const cardShots = (title, name, kind = tight) =>
-  kind(name, async () => {
-    tile(title).scrollIntoView({ block: "center", inline: "center" });
-    await cardFits(title, name);
-  });
 const isOpen = (page) =>
   navButton(page)?.getAttribute("aria-current") === "page";
 const numbers = (which) => mark("seed-s70c-numbers-" + which);
@@ -651,18 +644,11 @@ async function resultIsKept() {
   );
 }
 
-const unchangedSince = async (name, tag) => {
-  const text = await mark("compare-" + name);
-  await mark(tag + "-compared", text);
-  const { lost, added } = JSON.parse(text);
-  await check(!lost.length && !added.length, tag);
-};
 const writes = (number, gate) => [
   say(tool("rules_get"), lookup(number)),
   say(SUBMIT),
   gated(gate, say(...RULES.map(evaluate), to("pricing"))),
 ];
-const GONE = "已停止：设置、密钥或数据库有变化。";
 
 async function restoredWhileRunning() {
   const before = await posts();
