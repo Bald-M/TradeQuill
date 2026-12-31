@@ -135,6 +135,18 @@ export function LeadEvaluation({
     }
   };
 
+  // 线索改名后，未改过的公司名称和疑似重复客户跟着更新；用户改过的公司名称保留。
+  useEffect(() => {
+    if (!preview || !draft) return;
+    setPreview({
+      ...preview,
+      duplicates: candidate.customerMatches,
+      draft: { ...preview.draft, company: candidate.name },
+    });
+    if (draft.company === preview.draft.company)
+      setDraft({ ...draft, company: candidate.name });
+  }, [candidate.name]);
+
   const savedReview = review?.review;
   const resetReview = () => {
     setPriority(savedReview?.priority ?? "normal");

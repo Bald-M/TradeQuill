@@ -861,6 +861,47 @@ pub fn set_candidate_status(
     read_candidate(&conn, id)
 }
 
+/// 失败时返回稳定错误码和给用户看的说明。
+#[derive(Debug, Serialize)]
+pub struct LeadError {
+    code: &'static str,
+    message: String,
+}
+
+/// 存储错误可能带 SQL 或路径，统一换成可重试的说明。
+pub fn rename_failed<E>(_: E) -> LeadError {
+    LeadError {
+        code: "LEAD_RENAME_FAILED",
+        message: "企业名称未保存，请重试。".into(),
+    }
+}
+
+/// 只改名称和更新时间；状态、来源、评估、人工判断和已关联客户都不变。
+pub fn rename_candidate(dir: PathBuf, id: i64, name: &str) -> Result<Candidate, LeadError> {
+    let name = clean(name, "企业名称", 120, true).map_err(|message| LeadError {
+        code: "LEAD_NAME_INVALID",
+        message,
+    })?;
+    let mut conn = open(dir).map_err(rename_failed)?;
+    let tx = conn.transaction().map_err(rename_failed)?;
+    let changed = tx
+        .execute(
+            "UPDATE lead_candidates SET name=?1,
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2",
+            params![name, id],
+        )
+        .map_err(rename_failed)?;
+    if changed == 0 {
+        return Err(LeadError {
+            code: "LEAD_NOT_FOUND",
+            message: "线索不存在，请刷新。".into(),
+        });
+    }
+    let candidate = read_candidate(&tx, id).map_err(rename_failed)?;
+    tx.commit().map_err(rename_failed)?;
+    Ok(candidate)
+}
+
 fn read_candidate(conn: &Connection, id: i64) -> Result<Candidate, String> {
     let people = customers(conn)?;
     conn.query_row(
