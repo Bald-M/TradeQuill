@@ -1,5 +1,5 @@
 // 费率编辑页用模型识别报价：确认框和发出的全文、运行中的锁定、草稿和原件、负责人确认，
-// 四种原件、原文里没有的数字、额度用完、途中停止和变化、与选品任务互斥、退出后中断。
+// 四种原件、原文里没有的数字、额度用完、厂商报错、途中停止和变化、与选品任务互斥、退出后中断。
 // 断言名以 c 加两位数开头的，数字是 docs/validation/issue70.md「第三次交付待协调者实测」的条目。
 // phases: 4
 // prepare 1: s70cq-base
@@ -353,9 +353,9 @@ async function drafted() {
       !button("确认生效"),
     "c16-draft-shows-its-original",
   );
-  await sameOriginal("c16", new TextEncoder().encode(QUOTE));
   await mark("draft-detail", document.querySelector("main").innerText);
   await pair("draft-detail");
+  await sameOriginal("c16", new TextEncoder().encode(QUOTE));
   await click("返回费率库", "c16-back");
 }
 
@@ -542,8 +542,11 @@ async function fromFile(tag, name, item) {
     visible("原件 · " + name) && original().textContent === text,
     tag + "-draft-has-the-chosen-file",
   );
-  await sameOriginal(tag, new Uint8Array(await file.arrayBuffer()));
   await tight(tag + "-detail");
+  await sameOriginal(tag, new Uint8Array(await file.arrayBuffer()));
+  await tight(tag + "-record", () =>
+    find("details")[0].scrollIntoView({ block: "center" }),
+  );
   await click("返回费率库", tag + "-back");
 }
 
@@ -744,6 +747,55 @@ async function overBudget() {
   await leave("settings", "quote-cap");
   await openUsage("cap-back");
   await saveCap("20", "cap-back");
+}
+
+/**
+ * 厂商在第二轮返回 401 或 500：停下并写明，不重试，不写草稿，原文还在。
+ * 500 那次的第一轮没有用量，识别期间费用写「未知」和原因。
+ */
+async function providerFails() {
+  const count = await saved();
+  for (const [end, first, status, cost] of [
+    ["401", submit(invented), "released", "0.0048"],
+    ["500", { ...submit(invented), end: "nousage" }, "unknown", null],
+  ]) {
+    const tag = "quote-" + end;
+    const before = await posts();
+    await paste(QUOTE, tag, first, gated(tag, { end }));
+    await received(before + 2, tag + "-second-request");
+    if (!cost) {
+      await wait(
+        () =>
+          shows({
+            轮数: "已完成 1 轮",
+            费用: "未知（有请求没有单价或用量待核实）",
+          }),
+        "quote-progress-says-the-cost-is-unknown",
+      );
+      await views("quote-cost-unknown", () =>
+        running().scrollIntoView({ block: "start" }),
+      );
+    }
+    await open(tag);
+    const text = await quoteEnded(tag);
+    const job = await quoteJob();
+    const [last] = await everyRequest();
+    await mark(tag + "-records", JSON.stringify({ job, last }));
+    await check(
+      text.endsWith("：失败：模型厂商返回错误。" + NOT_SAVED) &&
+        job.status === "failed" &&
+        job.errorCode === "PROVIDER_ERROR" &&
+        job.rounds === 1 &&
+        job.costUsd === cost &&
+        last.status === status &&
+        (await posts()) === before + 2 &&
+        (await saved()) === count &&
+        source().value === QUOTE &&
+        !source().matches(":disabled"),
+      tag + "-ends-and-says-why",
+    );
+    await tight(tag);
+  }
 }
 
 // —— 第 3 阶段：识别途中停止和变化，与选品任务互斥 ——
@@ -955,6 +1007,7 @@ run(async () => {
       saveFails,
       inventedNumbers,
       overBudget,
+      providerFails,
     );
   else if (PHASE === 3) await each(interruptions, blockedByTask, quitMidway);
   else
