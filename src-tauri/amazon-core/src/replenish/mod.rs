@@ -11,6 +11,7 @@ mod schedule;
 
 pub use rules::{default_replenish_rules, ramp_sales, REPLENISH_RULE_TABLE};
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -22,7 +23,7 @@ use crate::cost::detail::invalid;
 use crate::cost::{Billed, CostInput, Season};
 use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamSnapshot};
 use plan::yuan;
-use schedule::{Planner, Step};
+use schedule::{Planner, Rough, Step};
 
 /// 正常线的日销，从上架后第 `from_day` 天起生效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +199,11 @@ impl Plan {
         self.issues.iter().filter(|issue| issue.blocking)
     }
 
+    /// 比较用的单件完整成本。各批摊销时除不尽，末位有误差，取 10 位小数以免由误差定先后。
+    fn unit_cost(&self) -> Decimal {
+        self.complete.amount.round_dp(10)
+    }
+
     /// 提醒的种类数。同一种提醒会逐批重复，按条数算的话拆得越细越吃亏。
     fn reminders(&self) -> usize {
         let notes = self.issues.iter().filter(|issue| !issue.blocking);
@@ -235,15 +241,18 @@ struct Candidate {
 
 /// 同一下单件数的全部可行方案，以及没有比较的组合。
 #[derive(Default)]
-struct Search {
+struct Search<'a> {
     found: Vec<Candidate>,
     skipped: BTreeSet<String>,
     errors: Vec<CoreError>,
+    /// 粗算只看有没有方案可能不超上限，这里记着已经算过的费用。
+    rough: Option<&'a RefCell<Rough>>,
 }
 
-impl Search {
+impl Search<'_> {
     fn add(&mut self, split: &Split, planner: &Planner, steps: &[Rc<Step>]) {
         match planner.plan(split.shares, steps) {
+            Ok(plan) if self.rough.is_some() && plan.over_cap() => {}
             Ok(plan) => self.found.push(Candidate {
                 option: split.option,
                 plan,
@@ -296,7 +305,7 @@ fn rank(a: &Plan, b: &Plan) -> Ordering {
                 Decimal::ZERO
             },
             plan.reminders(),
-            plan.complete.amount,
+            plan.unit_cost(),
             plan.batches.len(),
         )
     };
@@ -327,8 +336,15 @@ fn allocate(cartons: u32, split: &[Decimal]) -> Option<Vec<u32>> {
 }
 
 impl Planner<'_> {
-    fn search(&self, cartons: u32) -> Result<Search, CoreError> {
-        let mut search = Search::default();
+    fn search<'a>(
+        &self,
+        cartons: u32,
+        rough: Option<&'a RefCell<Rough>>,
+    ) -> Result<Search<'a>, CoreError> {
+        let mut search = Search {
+            rough,
+            ..Search::default()
+        };
         for (option, shares) in self.rules.splits.iter().enumerate() {
             match allocate(cartons, shares) {
                 Some(cartons) => {
@@ -360,31 +376,31 @@ impl Planner<'_> {
         };
         self.explore(&split, &mut search);
         let mut found = search.ranked()?.found;
-        found.sort_by_key(|candidate| candidate.plan.complete.amount);
+        found.sort_by_key(|candidate| candidate.plan.unit_cost());
         Ok(found.swap_remove(0))
     }
 
-    /// 不超上限的最大件数对应的推荐方案。占用随件数增加，所以在起订量和当前件数之间二分。
+    /// 不超上限的最大件数对应的推荐方案。头程分档降价、付款和回款错开都会让件数多的反而占用低，
+    /// 不能二分，所以从当前件数往下逐箱找。每个件数先粗算，粗算没有一个方案不超的就不用细算。
     fn affordable(&self) -> Option<Plan> {
-        let fits = |cartons| {
-            let plan = self.search(cartons).ok()?.found.swap_remove(0).plan;
-            (!plan.over_cap()).then_some(plan)
-        };
         let minimum = self.input.minimum_order.unwrap_or(0);
-        let mut low = minimum.div_ceil(self.carton.units).max(1);
-        let mut high = self.cartons;
-        if low >= high {
-            return None;
-        }
-        let mut best = fits(low)?;
-        while high - low > 1 {
-            let middle = low + (high - low) / 2;
-            match fits(middle) {
-                Some(plan) => (low, best) = (middle, plan),
-                None => high = middle,
-            }
-        }
-        Some(best)
+        let fewest = self.rules.splits.iter().map(Vec::len).min()? as u32;
+        let low = minimum.div_ceil(self.carton.units).max(fewest);
+        // 货款在开卖前付清，光货款就超上限的件数不用试。各批取整到分，留 1 元余量。
+        let goods = self.input.cost.product.purchase.amount * Decimal::from(self.carton.units);
+        let most = (self.rules.funding_cap.value + Decimal::ONE).checked_div(goods);
+        let most = most.and_then(|most| u32::try_from(most.trunc()).ok());
+        let high = most.map_or(self.cartons, |most| {
+            self.cartons.min(most.saturating_add(1))
+        });
+        let known = RefCell::default();
+        (low..high)
+            .rev()
+            .filter(|cartons| self.search(*cartons, Some(&known)).is_ok())
+            .find_map(|cartons| {
+                let plan = self.search(cartons, None).ok()?.found.swap_remove(0).plan;
+                (!plan.over_cap()).then_some(plan)
+            })
     }
 }
 
@@ -406,7 +422,7 @@ fn suggestions(found: &[Candidate], affordable: Option<&Plan>) -> Vec<String> {
         ),
         (
             "改用更便宜渠道",
-            lowest(&|plan| plan.split == best.split && plan.complete.amount < best.complete.amount),
+            lowest(&|plan| plan.split == best.split && plan.unit_cost() < best.unit_cost()),
         ),
     ];
     directions
@@ -440,7 +456,7 @@ pub fn first_batch(
     params: &ParamSnapshot,
 ) -> Result<Calculation<FirstBatch>, CoreError> {
     let planner = Planner::new(input, params)?;
-    let Search { found, skipped, .. } = planner.search(planner.cartons)?;
+    let Search { found, skipped, .. } = planner.search(planner.cartons, None)?;
     let baseline = planner.baseline()?;
     let best = &found[0];
     let over = best.plan.over_cap();
