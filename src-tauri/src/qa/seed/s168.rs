@@ -9,7 +9,7 @@ use amazon_ops::{
     Actor,
 };
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     error::Error,
     fs,
@@ -40,6 +40,8 @@ const REPEATED: &str = "
     GROUP BY scope_kind, scope_id, object_type, object_id, object_version, rule_version, step
     HAVING count(*) > 1);
 ";
+const CHAIN: &str =
+    "team_id, scope_kind, scope_id, object_type, object_id, object_version, rule_version";
 
 pub(super) fn run(step: &str, dir: &Path) -> Result<Option<String>, StepError> {
     perform(step, dir).map_err(logged("QA_SEED", "流程数据准备失败。"))
@@ -79,6 +81,19 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
         // 强制结束之前记一次，结束之后、应用重新打开之前再记一次。
         "before" => fs::write(before, state(&open()?)?)?,
         "after" => fs::write(killed, after(dir)?)?,
+        // 强制结束之前，页面最后一次记下的已确认内容。结束时可能正写到一半，只取完整的记录。
+        "confirmed" => {
+            let notes = fs::read_to_string(dir.join("notes.txt"))?;
+            let whole = |record: &&str| serde_json::from_str::<Value>(record).is_ok();
+            let last = notes
+                .split(" confirmed]\n")
+                .skip(1)
+                .filter_map(|rest| rest.lines().next())
+                .filter(whole)
+                .last()
+                .ok_or("没有已确认的内容。")?;
+            return Ok(Some(last.into()));
+        }
         "killed" => {
             let (before, killed) = (fs::read_to_string(before)?, fs::read_to_string(killed)?);
             return Ok(Some(format!("[{before},{killed}]")));
@@ -93,7 +108,20 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             let count = fs::read_dir(dir.join("safety-backups"))?.count();
             return Ok(Some(count.to_string()));
         }
-        _ => return Err("没有这个步骤。".into()),
+        // 投递一个新的定款事件，返回产品给的回执。样例只有固定几条，连续写入时用它补上新事件。
+        _ => {
+            let number = step.strip_prefix("deliver-").ok_or("没有这个步骤。")?;
+            let key = format!("sample-rush-{number}");
+            let event = event(
+                (ScopeKind::Store, "sample-store-c"),
+                (SourceKind::Manual, &key),
+                "product",
+                &key.to_uppercase(),
+            );
+            let receipt = submit(&mut open()?, &Actor::local_human(), event)
+                .map_err(|error| error.message)?;
+            return Ok(Some(serde_json::to_string(&receipt)?));
+        }
     }
     Ok(None)
 }
@@ -132,14 +160,44 @@ fn slow(db: &Connection, target: &str) -> rusqlite::Result<()> {
     ))
 }
 
-/// 前两项是文档里重启后都应为 0 的查询，其余用来核对写入有没有只做一半。
+/// 对照规则第 1 版：每个定款事件有图片和文案，每个厂家批次有核对，图片和文案都完成后有汇总。
+/// `wanted` 是应有的任务，`made` 是真正存在的任务，直接查表，不经过产品的读取函数。
+fn compared(difference: &str) -> String {
+    format!(
+        "WITH made AS (
+           SELECT {CHAIN}, step, status FROM ops_task_origins origin
+           JOIN ops_tasks task ON task.uid = origin.task_id
+             AND task.module = 'workflow' AND task.deleted = 0 AND origin.deleted = 0
+         ), wanted AS (
+           SELECT {CHAIN}, 'sourcing.batchReview' AS step FROM ops_events
+             WHERE event_type IN ('supplier.checkDue', 'supplier.batchReceived')
+           UNION SELECT {CHAIN}, 'listing.images' FROM ops_events
+             WHERE event_type = 'product.finalized'
+           UNION SELECT {CHAIN}, 'listing.copy' FROM ops_events
+             WHERE event_type = 'product.finalized'
+           UNION SELECT {CHAIN}, 'listing.summary' FROM made
+             WHERE step IN ('listing.images', 'listing.copy') AND status = 'done'
+             GROUP BY {CHAIN} HAVING count(*) = 2
+         )
+         SELECT count(*) FROM ({difference})"
+    )
+}
+
+/// 前两项是文档里重启后都应为 0 的查询，其余用来核对写入有没有丢失、多出或只做一半。
 fn state(db: &Connection) -> Outcome<String> {
     let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let without = |left: &str, right: &str| {
+        count(&compared(&format!(
+            "SELECT {CHAIN}, step FROM {left} EXCEPT SELECT {CHAIN}, step FROM {right}"
+        )))
+    };
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     let state = json!({
         "integrity": integrity,
         "pending": count(PENDING)?,
         "repeated": count(REPEATED)?,
+        "missing": without("wanted", "made")?,
+        "extra": without("made", "wanted")?,
         "events": count("SELECT count(*) FROM ops_events")?,
         "completions": count(
             "SELECT count(*) FROM ops_events WHERE source_kind = 'upstreamCompleted'",
@@ -153,31 +211,34 @@ fn state(db: &Connection) -> Outcome<String> {
     Ok(state.to_string())
 }
 
+fn event(scope: (ScopeKind, &str), source: (SourceKind, &str), kind: &str, id: &str) -> NewEvent {
+    let event_type = match source.0 {
+        SourceKind::Schedule => "supplier.checkDue",
+        SourceKind::ExternalMessage => "supplier.batchReceived",
+        _ => "product.finalized",
+    };
+    NewEvent {
+        scope: Scope {
+            kind: scope.0,
+            id: scope.1.into(),
+        },
+        source: source.0,
+        source_key: source.1.into(),
+        event_type: event_type.into(),
+        object: BusinessObject {
+            kind: kind.into(),
+            id: id.into(),
+            version: "1".into(),
+        },
+        payload: json!({ "synthetic": true }),
+        occurred_at: "2027-01-04T05:00:00Z".into(),
+    }
+}
+
 /// 同一批次的两个来源、36 条定款流程（够分两页），最后一条的编号都写到上限。
 fn flows(db: &mut Connection) -> Outcome<()> {
     let mut send = |scope: (ScopeKind, &str), source: (SourceKind, &str), kind: &str, id: &str| {
-        let event_type = match source.0 {
-            SourceKind::Schedule => "supplier.checkDue",
-            SourceKind::ExternalMessage => "supplier.batchReceived",
-            _ => "product.finalized",
-        };
-        let event = NewEvent {
-            scope: Scope {
-                kind: scope.0,
-                id: scope.1.into(),
-            },
-            source: source.0,
-            source_key: source.1.into(),
-            event_type: event_type.into(),
-            object: BusinessObject {
-                kind: kind.into(),
-                id: id.into(),
-                version: "1".into(),
-            },
-            payload: json!({ "synthetic": true }),
-            occurred_at: "2027-01-04T05:00:00Z".into(),
-        };
-        submit(db, &Actor::local_human(), event)
+        submit(db, &Actor::local_human(), event(scope, source, kind, id))
             .map(|_| ())
             .map_err(|error| error.message)
     };

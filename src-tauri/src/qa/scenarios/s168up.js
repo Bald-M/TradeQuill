@@ -29,6 +29,9 @@ const upgradeBackups = async () =>
   (await backups()).filter(({ name }) => name.startsWith("升级前-"));
 const schema = async () => Number(await seed("schema"));
 const board = () => region("任务看板");
+/** 旧库里的客户。库打开后显示在客户管理里，打不开时不应出现。 */
+const CUSTOMER = "Legacy Buyer";
+const customers = () => region("客户工作区");
 
 /** 连接完成前，升级可能还没结束。 */
 const connected = () =>
@@ -120,6 +123,9 @@ async function upgraded() {
       !content.added.length,
     "backup-holds-the-old-library",
   );
+  await nav("customers");
+  await wait(() => customers() && visible(CUSTOMER), "upgraded-customers");
+  await snap("customers-after-upgrade");
   await openFlows();
   await check(visible("还没有流程任务。"), "upgraded-library-has-no-flows");
   await snap("flows-after-upgrade");
@@ -221,7 +227,16 @@ async function newerLibrary() {
   await wait(refused, "newer-refused-again");
   for (const id of ["ops-board", "customers"]) {
     await nav(id);
-    await check(refused() && !region("任务类型"), "newer-blocks-" + id);
+    await pause(500);
+    await check(
+      refused() &&
+        !region("任务类型") &&
+        !board() &&
+        !customers() &&
+        !visible(CUSTOMER),
+      "newer-blocks-" + id,
+    );
+    await snap("newer-" + id);
   }
   const { identical, version } = await compare("newer");
   await check(

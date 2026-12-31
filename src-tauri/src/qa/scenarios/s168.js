@@ -13,7 +13,7 @@
 // prepare 13: s168-after
 // 事件与流程任务（#168）。
 // 1 到 3：正常路径、失败提示、未保存的输入、只用键盘操作。
-// 4 到 6：用 docs/validation/issue168.md 的语句制造中断和处理失败，重启后自动补齐。
+// 4 到 6：用 docs/validation/issue168.md 的语句制造中断和处理失败，点「继续处理」或重启后补齐。
 // 6 到 12：每个阶段都以强制结束进程收尾，下一阶段核对没有漏单、重复和写了一半的内容。
 //   6 停在生成任务时，7 停在启动后的恢复中，8 停在完成任务时；9 到 12 不固定停在哪一步。
 // 13：完整备份并恢复。
@@ -75,6 +75,8 @@ window.cancelAnimationFrame = (id) => {
 const seed = (step) => mark("seed-s168-" + step);
 const state = async () => JSON.parse(await seed("state"));
 const count = async (table) => Number(await mark("count-" + table));
+/** 每次完成、每次报告失败各写一条运行记录，用来核对没有重复写入。 */
+const runs = () => count("ops_task_runs");
 /** 与副本相比有变化的表。 */
 async function changed(name) {
   const { lost, added } = JSON.parse(await mark("compare-" + name));
@@ -103,6 +105,8 @@ const FIRST = style(1, 1, STORE_A);
 const SECOND = style(1, 1, STORE_B);
 const THIRD = style(1, 2, STORE_A);
 const CRASHED = style(1, 2, STORE_B);
+/** 留给启动时补齐的一条。 */
+const LEFT = style(2, 2, STORE_A);
 
 /** 不在当前页时报错，不会误用页面上的其他卡片和任务。 */
 function present(el) {
@@ -170,12 +174,8 @@ async function replay(sample, version, store) {
   return notice();
 }
 
-/**
- * 用鼠标点。macOS 上是真实的鼠标事件，焦点落在哪里由 WebKit 决定，点击时的位置记在日志里。
- * WebView2 里鼠标点按钮会让按钮获得焦点，和 press 一样，所以直接用它。
- */
+/** 用真实的鼠标点。焦点落在哪里由 WebView 决定，点击时的位置记在日志里。 */
 async function mouse(el, tag) {
-  if (QA.os !== "macos") return press(el);
   el.scrollIntoView({ block: "center" });
   await pause(200);
   let at;
@@ -191,16 +191,28 @@ async function mouse(el, tag) {
   await pause(150);
 }
 
-/** 整个在视口内，也没有被别的内容盖住。 */
+/** 整个在视口内，中心和四边都没有被别的内容盖住，也没有被滚动区裁掉。 */
 function seen(el) {
   if (!el) return false;
   const { left, top, right, bottom } = el.getBoundingClientRect();
+  const [x, y] = [(left + right) / 2, (top + bottom) / 2];
+  // 停用的按钮不接收鼠标，直接查会落到它下面的内容上。
+  const { pointerEvents } = el.style;
+  el.style.pointerEvents = "auto";
+  const uncovered = [
+    [x, y],
+    [left + 2, y],
+    [right - 2, y],
+    [x, top + 2],
+    [x, bottom - 2],
+  ].every((point) => el.contains(document.elementFromPoint(...point)));
+  el.style.pointerEvents = pointerEvents;
   return (
-    top >= 0 &&
-    bottom <= innerHeight &&
-    el.contains(
-      document.elementFromPoint((left + right) / 2, (top + bottom) / 2),
-    )
+    uncovered &&
+    left >= -1 &&
+    top >= -1 &&
+    right <= innerWidth + 1 &&
+    bottom <= innerHeight + 1
   );
 }
 /** 超出视口，或内容比自己的框还宽的元素。 */
@@ -258,6 +270,9 @@ async function consistent(tag) {
   await check(now.integrity === "ok", tag + "-integrity");
   await check(now.pending === 0, tag + "-no-pending-events");
   await check(now.repeated === 0, tag + "-no-repeated-tasks");
+  // 按规则从事件直接推出应有的任务，和真正存在的任务两边比较。
+  await check(now.missing === 0, tag + "-no-missing-tasks");
+  await check(now.extra === 0, tag + "-no-extra-tasks");
   await check(
     whole &&
       now.done === now.completions &&
@@ -333,6 +348,13 @@ async function traceable() {
     const pad = (n) => String(n).padStart(2, "0");
     return `触发${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}${pad(date.getHours())}:${pad(date.getMinutes())}·`;
   };
+  // 机器的时区是 UTC 时，看不出界面显示的是本地时间还是 UTC。
+  const offset = new Date("2027-01-04T01:00:00Z").getTimezoneOffset();
+  await mark(
+    "time-zone",
+    `${Intl.DateTimeFormat().resolvedOptions().timeZone} ${offset} ${time("2027-01-04T01:00:00Z")}`,
+  );
+  await check(offset !== 0, "clock-is-not-utc");
   const told = (card, index, ...texts) =>
     texts.every((text) => events(card)[index]?.includes(text));
   await check(
@@ -440,6 +462,26 @@ const reason = (form) => field("失败原因", form);
 const note = (form) => field("失败说明（必填，最多 500 字）", form);
 const alertText = (form) => clean(find('[role="alert"]', form)[0]?.textContent);
 
+/** 出错的字段有没有键盘焦点，外观是否不同。只记录和截图，不作为通过条件。 */
+async function invalidFieldLooks(form) {
+  const look = async (name) => {
+    await snap(name, false);
+    const { borderColor, boxShadow, outlineStyle } = getComputedStyle(
+      reason(form),
+    );
+    return `${borderColor} ${boxShadow} ${outlineStyle}`;
+  };
+  await key("Tab");
+  const without = await look("invalid-field-without-focus");
+  await key("ShiftTab");
+  const withFocus = await look("invalid-field-with-focus");
+  const keyboard = reason(form).matches(":focus-visible");
+  await mark(
+    `invalid-field-${keyboard ? "focused" : "not-focused"}-looks-${without === withFocus ? "the-same" : "different"}`,
+    [without, withFocus].join("\n"),
+  );
+}
+
 async function failedCopy() {
   const form = await openFailure(FIRST, COPY);
   await check(focused(reason(form)), "failure-form-takes-focus");
@@ -450,6 +492,7 @@ async function failedCopy() {
       reason(form).getAttribute("aria-invalid") === "true",
     "missing-reason-blamed",
   );
+  await invalidFieldLooks(form);
   await selectOption(reason(form), "数据缺失");
   await click("确认失败", "fail-half", form);
   await wait(() => alertText(form) === "请填写失败说明。", "fail-no-note");
@@ -805,6 +848,7 @@ async function unsavedDraft() {
 /** 界面审查报告过的几处，修复后在真实窗口里核对。 */
 async function reviewedDrafts() {
   await openFlows();
+  let written = await runs();
   await draft(lot(35), IMAGES, "第一份草稿");
   await draft(lot(34), COPY, "第二份草稿");
   await press(navButton("overview"));
@@ -816,12 +860,14 @@ async function reviewedDrafts() {
   );
   await check(
     (await failure(35, IMAGES)) === "第一份草稿" &&
-      (await failure(34, COPY)) === "第二份草稿",
+      (await failure(34, COPY)) === "第二份草稿" &&
+      (await runs()) === written + 2,
     "both-drafts-saved-before-leaving",
   );
 
   // 其中一份保存不了：停在原页，指出是哪一份，另一份已经保存。
   await openFlows();
+  written = await runs();
   await draft(lot(31), IMAGES, "可以保存的草稿");
   await draft(lot(29), COPY, "api_key: x-api-key qa-synthetic");
   await click("选品任务", "refused-draft");
@@ -836,7 +882,8 @@ async function reviewedDrafts() {
       drafted(lot(29), COPY, "api_key: x-api-key qa-synthetic") &&
       task(lot(29), COPY).contains(document.activeElement) &&
       (await failure(29, COPY)) === null &&
-      (await failure(31, IMAGES)) === "可以保存的草稿",
+      (await failure(31, IMAGES)) === "可以保存的草稿" &&
+      (await runs()) === written + 1,
     "refused-draft-stays-and-is-named",
   );
   await check(
@@ -852,6 +899,7 @@ async function reviewedDrafts() {
 
   // 已经保存，但随后读取失败：留在原页说明情况。
   await openFlows();
+  written = await runs();
   await draft(lot(33), IMAGES, "保存后读取失败");
   const send = window.fetch;
   window.fetch = async (url, options) => {
@@ -883,7 +931,8 @@ async function reviewedDrafts() {
   await wait(() => !visible("刷新失败："), "unread-refreshed");
   await check(
     status(lot(33), IMAGES) === "失败：" + DRAFT_REASON &&
-      (await failure(33, IMAGES)) === "保存后读取失败",
+      (await failure(33, IMAGES)) === "保存后读取失败" &&
+      (await runs()) === written + 1,
     "saved-but-unread-is-saved-once",
   );
 
@@ -966,6 +1015,7 @@ async function reviewedDrafts() {
 async function unfinishedDraft(first, label, second, missing) {
   const tag = "missing-" + missing;
   const saved = "先写好的草稿";
+  const written = await runs();
   await openFlows();
   await draft(lot(first), label, saved);
   await openFailure(lot(second), COPY);
@@ -1012,14 +1062,16 @@ async function unfinishedDraft(first, label, second, missing) {
     (await failure(first, label)) === saved &&
       status(lot(first), label) === "失败：" + DRAFT_REASON &&
       (await failure(second, COPY)) === null &&
-      status(lot(second), COPY) === "待处理",
+      status(lot(second), COPY) === "待处理" &&
+      (await runs()) === written + 1,
     tag + "-saves-only-the-complete-draft",
   );
   await snap(tag + "-draft", false);
   await click("取消", tag + "-close", form());
 }
 
-/** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
+/** 只按 Tab，直到焦点落在目标上；每次停留的控件都应当完整地看得见。 */
+let stops = 0;
 const unseen = new Set();
 async function tabTo(target, tag, step = "Tab") {
   for (let presses = 0; presses < 60; presses++) {
@@ -1027,9 +1079,15 @@ async function tabTo(target, tag, step = "Tab") {
     await mark("key-" + step);
     await pause(60);
     const el = document.activeElement;
-    const { top, bottom, height } = el.getBoundingClientRect();
-    if (el !== document.body && height && (bottom < 1 || top > innerHeight - 1))
-      unseen.add(nameOf(el) || clean(el.textContent));
+    if (el === document.body) continue;
+    stops++;
+    // 滚动到新的焦点可能还没结束。
+    if (!seen(el)) await pause(300);
+    if (seen(el)) continue;
+    const { top, bottom } = el.getBoundingClientRect();
+    unseen.add(
+      `${nameOf(el) || clean(el.textContent)} ${Math.round(top)} ${Math.round(bottom)}`,
+    );
   }
   stage = tag;
   throw Error("unreachable");
@@ -1170,6 +1228,7 @@ async function keyboardOnly() {
       focused(cancelRow()),
     "keyboard-cancels-a-task",
   );
+  await mark("tab-stops-" + stops, [...unseen].join("\n"));
   await check(!unseen.size, "focused-control-is-always-visible");
   await theme(false);
   await size(false);
@@ -1208,6 +1267,7 @@ async function blockedEvents() {
     now.events === before.events + 1 &&
       now.tasks === before.tasks &&
       now.pending === 1 &&
+      now.missing === 1 &&
       says(card, "未完成") &&
       says(card, "事件已保存，尚未处理。") &&
       says(card, "还没有生成任务。") &&
@@ -1251,16 +1311,59 @@ async function blockedEvents() {
   await wait(() => visible("第 2 页，"), "pending-second-page");
   await click("继续处理 2 条未完成事件", "pending-resume");
   await settled("还有 2 " + STUCK, "pending-resumed");
+  const stuck = await state();
   await check(
-    visible("第 1 页，") && (await state()).pending === 2,
+    visible("第 1 页，") && stuck.pending === 2 && stuck.missing === 2,
     "every-page-counts-unfinished-events",
+  );
+
+  // 去掉触发器后点「继续处理」：不用重启，两个任务都补上，事件不变。
+  await seed("start");
+  await click("继续处理 2 条未完成事件", "resume");
+  await settled("已处理 2 条未完成事件。", "resumed");
+  const resumed = await state();
+  await check(
+    resumed.tasks === stuck.tasks + 2 &&
+      resumed.events === stuck.events &&
+      tasks(card, REVIEW).length === 1 &&
+      status(card, REVIEW) === "待处理" &&
+      !says(card, "未完成") &&
+      tasks(chain, SUMMARY).length === 1 &&
+      status(chain, SUMMARY) === "待处理" &&
+      !says(chain, "未完成"),
+    "resume-creates-the-waiting-tasks",
+  );
+  await check(
+    focused(document.getElementById("flow-notice")) &&
+      !find("main button").some((el) =>
+        clean(el.textContent).startsWith("继续处理"),
+      ),
+    "resume-moves-focus-to-the-result",
+  );
+  await consistent("resumed");
+  await views(
+    "resumed",
+    small(() => document.getElementById("flow-notice")),
+  );
+  chain().scrollIntoView({ block: "start" });
+  await snap("resumed-tasks", false);
+
+  // 再留一条未完成的事件，触发器在下次启动前删掉，由启动时补齐。
+  await seed("stop");
+  await check(
+    (await replay("upstream", 2)) === SAVED_ONLY &&
+      says(LEFT, "还没有生成任务。") &&
+      (await state()).pending === 1,
+    "event-saved-only-before-restart",
   );
 }
 
 async function unblockedEvents() {
   await openFlows();
   await check(
-    tasks(batch(1, 2), REVIEW).length === 1 &&
+    tasks(LEFT, IMAGES).length === 1 &&
+      tasks(LEFT, COPY).length === 1 &&
+      tasks(batch(1, 2), REVIEW).length === 1 &&
       tasks(lot(30), SUMMARY).length === 1 &&
       !visible("条未完成事件"),
     "blocked-events-resumed-at-startup",
@@ -1310,6 +1413,7 @@ async function killWhileRecovering() {
   await mark("killed-while-generating", JSON.stringify({ before, killed }));
   await check(
     killed.pending === 1 &&
+      killed.missing === 2 &&
       killed.events === before.events + 1 &&
       killed.tasks === before.tasks,
     "kill-left-an-event-without-tasks",
@@ -1361,9 +1465,40 @@ async function completionUndone() {
   );
 }
 
-/** 在界面上不停地回放样例和完成任务，做到第 turns 次时强制结束。 */
+/** 强制结束之前已经确认保存的内容，都是任务编号：完成了的，和新生成的。 */
+const done = new Set();
+const created = new Set();
+const noteConfirmed = () =>
+  mark(
+    "confirmed",
+    JSON.stringify({ phase: PHASE, done: [...done], created: [...created] }),
+  );
+/** 投递一个样例以外的新事件，由产品函数处理。 */
+const deliver = async (number) =>
+  JSON.parse(await seed(`deliver-${PHASE}-${number}`)).created;
+
+/**
+ * 在界面上不停地回放样例和完成任务，做到第 turns 次时强制结束。同时不断有新的定款事件投递进来。
+ * 每次把页面上新显示为已完成的任务和新出现的任务记下来，重启后核对。
+ */
 async function workUntilKilled(sample, version, turns, delay) {
   await pick(sample, version);
+  const known = new Map(
+    (await allFlows())
+      .flatMap((entry) => entry.tasks)
+      .map((entry) => [entry.id, entry.status]),
+  );
+  const noteShown = () => {
+    for (const row of find('main li[id^="flow-task-"]')) {
+      const id = row.id.slice("flow-task-".length);
+      const shown = clean(
+        row.querySelector("h4").nextElementSibling.textContent,
+      );
+      if (!known.has(id)) created.add(id);
+      if (known.get(id) !== "done" && shown === "已完成") done.add(id);
+    }
+    return noteConfirmed();
+  };
   await seed("before");
   for (let turn = 0; turn < turns + 20; turn++) {
     const open = find("main button").filter(
@@ -1373,28 +1508,38 @@ async function workUntilKilled(sample, version, turns, delay) {
     );
     if (turn === turns) setTimeout(() => mark("crash"), delay);
     (turn % 3 ? open.at(-1) : button("回放样例")).click();
+    void deliver(turn);
     await pause(20);
     await wait(() => notice() && button("刷新"), "working");
+    await noteShown();
   }
   throw Error("still-running");
 }
 
-/** 几十个完成和回放同时提交，保存了几个之后强制结束。 */
+/** 几十个完成、回放和新事件同时提交，接口确认保存了几个之后强制结束。 */
 async function burstUntilKilled(saved) {
   const open = (await allFlows())
     .flatMap((entry) => entry.tasks)
     .filter((entry) => entry.status === "pending" && !entry.hold)
     .slice(0, 20);
   await seed("before");
-  let done = 0;
-  const count = () => {
-    if (++done === saved) void mark("crash");
+  let killing = false;
+  const confirmed = async (tasks) => {
+    for (const id of tasks) created.add(id);
+    if (killing || done.size < saved || !created.size) return;
+    killing = true;
+    await noteConfirmed();
+    await mark("crash");
   };
-  for (const { id, version } of open) {
-    void invoke("complete_ops_flow_task", { id, version }).then(count);
+  for (const [number, { id, version }] of open.entries()) {
+    void invoke("complete_ops_flow_task", { id, version }).then((receipt) => {
+      done.add(id);
+      return confirmed(receipt.created);
+    });
     void invoke("replay_ops_event_sample", {
       input: { sample: "schedule", storeId: null, objectVersion: "1" },
     });
+    void deliver(number).then(confirmed);
   }
   await pause(20000);
   throw Error("still-running");
@@ -1403,6 +1548,30 @@ async function burstUntilKilled(saved) {
 async function killedAtWork(tag) {
   const { before, killed } = await recovered(tag);
   await check(killed.done > before.done, tag + "-was-interrupted-at-work");
+  // 结束之前界面或接口已经确认的，一个也不能少。
+  const sure = JSON.parse(await seed("confirmed"));
+  const saved = new Map(
+    (await allFlows())
+      .flatMap((entry) => entry.tasks)
+      .map((entry) => [entry.id, entry.status]),
+  );
+  const lost = [
+    ...sure.done.filter((id) => saved.get(id) !== "done"),
+    ...sure.created.filter((id) => !saved.has(id)),
+  ];
+  await mark(
+    "confirmed-" + tag,
+    `done ${sure.done.length} of ${killed.done - before.done}, created ${sure.created.length} of ${killed.tasks - before.tasks}, lost ${lost.length}`,
+  );
+  await check(
+    sure.phase === PHASE - 1 &&
+      sure.done.length > 0 &&
+      sure.created.length > 0 &&
+      !lost.length &&
+      killed.done - before.done >= sure.done.length &&
+      killed.tasks - before.tasks >= sure.created.length,
+    tag + "-keeps-everything-confirmed",
+  );
 }
 
 // —— 第 13 阶段：备份与恢复 ——
