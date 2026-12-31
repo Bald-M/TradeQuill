@@ -28,7 +28,7 @@ import {
   type ModelUsage,
   type ModelUsageRow,
 } from "@/lib/model-usage";
-import { ModelRequests } from "./ModelRequests";
+import { ModelRequests, tokenText } from "./ModelRequests";
 
 const UNPRICED = "费用未知（未填单价）";
 const field = "grid min-w-0 content-start gap-1.5";
@@ -38,25 +38,6 @@ const isAmount = (text: string) =>
   /^\d+(\.\d{1,6})?$/.test(text) && !isZero(text);
 const modelName = ({ provider, model }: ModelChoice) =>
   `${providerLabels[provider]} · ${model}`;
-
-/** 没有收到的用量写「未知」，不显示成 0。 */
-function tokenText({
-  inputTokens,
-  outputTokens,
-}: Pick<ModelUsageRow, "inputTokens" | "outputTokens">) {
-  if (inputTokens === null && outputTokens === null) return "用量未知";
-  const count = (label: string, tokens: number | null) =>
-    tokens === null
-      ? `${label}未知`
-      : `${label} ${tokens.toLocaleString("en-US")}`;
-  const [input, output] = [
-    count("输入", inputTokens),
-    count("输出", outputTokens),
-  ];
-  return outputTokens === null
-    ? `${input} tokens · ${output}`
-    : `${input} · ${output} tokens`;
-}
 
 /** 合计只含已收到的用量，缺了几次要写明。只有一次请求时，「未知」已经说清。 */
 function rowTokens(row: ModelUsageRow) {
@@ -284,7 +265,7 @@ function MonthSummary({
           ))}
         </ul>
       ) : (
-        <p className="text-muted-foreground">本月还没有模型请求。</p>
+        <p className="text-muted-foreground">本月还没有计费的模型请求。</p>
       )}
     </section>
   );

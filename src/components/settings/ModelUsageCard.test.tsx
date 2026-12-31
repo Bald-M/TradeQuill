@@ -153,7 +153,7 @@ it("shows loading, then a failure with retry, then an empty month", async () => 
   );
   expect(screen.getByRole("alert")).toHaveTextContent("暂时读不到用量。");
   await userEvent.click(screen.getByRole("button", { name: "重试" }));
-  expect(await screen.findByText("本月还没有模型请求。")).toBeVisible();
+  expect(await screen.findByText("本月还没有计费的模型请求。")).toBeVisible();
   expect(screen.getByText(/还没有填写单价/)).toBeVisible();
   expect(screen.getByText(/未设上限/)).toBeVisible();
   expect(screen.queryByRole("alert")).toBeNull();

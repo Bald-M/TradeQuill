@@ -27,16 +27,28 @@ function modelText({ provider, model, reportedModel }: ModelRequest) {
     : chosen;
 }
 
-function tokenText({ inputTokens, outputTokens }: ModelRequest) {
+/** 没有收到的用量写「未知」，不显示成 0。 */
+export function tokenText({
+  inputTokens,
+  outputTokens,
+}: Pick<ModelRequest, "inputTokens" | "outputTokens">) {
   if (inputTokens === null && outputTokens === null) return "用量未知";
-  const count = (tokens: number | null) =>
-    tokens?.toLocaleString("en-US") ?? "未知";
-  return `输入 ${count(inputTokens)} · 输出 ${count(outputTokens)} tokens`;
+  const count = (label: string, tokens: number | null) =>
+    tokens === null
+      ? `${label}未知`
+      : `${label} ${tokens.toLocaleString("en-US")}`;
+  const [input, output] = [
+    count("输入", inputTokens),
+    count("输出", outputTokens),
+  ];
+  return outputTokens === null
+    ? `${input} tokens · ${output}`
+    : `${input} · ${output} tokens`;
 }
 
 /** 金额只来自平台。没有结算金额时写明原因，不显示成 0 元。 */
 function costText({ status, estimatedUsd, costUsd }: ModelRequest) {
-  // 账本不区分这两种原因。发送前就停止的对话没有连接服务，也在其中。
+  // 账本不区分这两种原因。内容发出前就停止的请求也在其中。
   if (status === "released") return "未计费：没有连上服务，或被服务商拒绝";
   if (status === "pending") return "进行中";
   if (costUsd !== null) return `估算 $${costUsd}`;

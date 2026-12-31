@@ -177,7 +177,12 @@ it("lists the time, purpose, model, tokens and cost of each call", async () => {
       "费用未知（未填单价）",
     ],
     ["连接测试", "DeepSeek", "用量未知", "待核实，暂按 $0.009 计入"],
-    ["对话", "DeepSeek", "输入 20 · 输出 未知", "待核实，暂按 $0.009 计入"],
+    [
+      "对话",
+      "DeepSeek",
+      "输入 20 tokens · 输出未知",
+      "待核实，暂按 $0.009 计入",
+    ],
     ["对话", "DeepSeek", "用量未知", "费用未知（未填单价）"],
     ["后台任务", "DeepSeek", "用量未知", "进行中"],
     [
@@ -199,6 +204,22 @@ it("lists the time, purpose, model, tokens and cost of each call", async () => {
     expect(rows[index]).not.toHaveTextContent("服务返回");
   // 进行中和未计费的请求不显示金额。
   for (const index of [5, 6]) expect(rows[index]).not.toHaveTextContent("$");
+});
+
+it("does not call the month empty when every request was refused", async () => {
+  const refused: ModelRequest = {
+    ...request,
+    inputTokens: null,
+    outputTokens: null,
+    costUsd: null,
+    status: "released",
+  };
+  vi.mocked(listModelRequests).mockResolvedValue(
+    pageOf(1, 2, refused, { ...refused, id: "r2" }),
+  );
+  const { recent } = await openRecent();
+  expect(await recent.findAllByText(/^未计费：/)).toHaveLength(2);
+  expect(screen.getByText("本月还没有计费的模型请求。")).toBeVisible();
 });
 
 it("offers a retry when the first read fails", async () => {
