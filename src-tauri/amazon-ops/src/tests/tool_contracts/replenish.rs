@@ -1013,6 +1013,17 @@ fn a_refused_simulation_names_what_to_fix_and_leaves_no_record() {
             "invalid_arguments",
         );
     }
+    // 提示要点到每个可调项，否则 Agent 会去改没有问题的那几项。
+    let args = with(id.clone(), json!({"options": {"productionDays": 366}}));
+    let refused = call(&mut case.db, &writer(), "replenish_simulate", args).unwrap_err();
+    assert_eq!(refused.code, "invalid_arguments");
+    for name in ["件数", "起订量", "生产天数", "定金比例", "广告费", "日销"] {
+        assert!(
+            refused.message.contains(name),
+            "{name}：{}",
+            refused.message
+        );
+    }
     for name in ["replenish_simulate", "replenish_plan_get"] {
         let unknown = json!({"candidateId": "missing"});
         reject(&mut case.db, name, unknown, "evidence_missing");

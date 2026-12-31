@@ -53,9 +53,9 @@ fn tool_error(error: replenish::Error) -> ToolError {
         "rate_unavailable" => {
             ToolError::new("rate_unavailable", "请核对头程报价、费率、汇率及其生效期。")
         }
-        "first_batch_invalid" => {
-            invalid("按这些输入排不出方案，请核对件数、起订量、日销、定金比例和广告费。")
-        }
+        "first_batch_invalid" => invalid(
+            "按这些输入排不出方案，请核对件数、起订量、生产天数、定金比例、广告费和日销的范围。",
+        ),
         "first_batch_changed" => ToolError::new(
             "first_batch_changed",
             "测算期间证据或参数有更新，没有保存，请重试。",

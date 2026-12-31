@@ -34,26 +34,26 @@ const LAST_DAY: u32 = 729;
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
-    /// 下单件数，按整箱向上取整。留空按预测销量计算。
+    /// 下单件数，1–9999999，按整箱向上取整，不能低于起订量。留空按预测销量计算。
     pub order_units: Option<u32>,
     /// 生产天数，0–365。
     pub production_days: Option<u32>,
-    /// 起订量。留空取 1688 证据里的起订量。
+    /// 起订量，1–9999999。留空取 1688 证据里的起订量。
     pub minimum_order: Option<u32>,
     /// 定金比例，0–1 的十进制文本，最多四位小数。
     pub deposit_share: Option<String>,
     /// 单件广告费，美元，十进制文本，最多四位小数。
     pub ad_cost_usd: Option<String>,
-    /// 正常销量按上架后天数分段的日销。留空按市场证据推算。
+    /// 正常销量按上架后天数分段的日销，1–20 段。留空按市场证据推算。
     pub sales: Option<Vec<Phase>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Phase {
-    /// 从上架后第几天起，第一段为 0，之后递增。
+    /// 从上架后第几天起，第一段为 0，之后递增，不超过 729。
     pub from_day: u32,
-    /// 每天卖出的件数，大于 0 的十进制文本，最多三位小数。
+    /// 每天卖出的件数，大于 0 的十进制文本，整数最多六位，小数最多三位。
     pub daily_units: String,
 }
 
