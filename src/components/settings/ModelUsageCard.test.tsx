@@ -200,6 +200,11 @@ it("shows usage that has not arrived as unknown or unsettled, never as zero", as
   const unpriced = { unknownCount: 0, unpricedCount: 1 };
   const rows: [Partial<ModelUsageRow>, string][] = [
     [{}, "1 次 · 用量未知 · 1 次待核实"],
+    // 一项都没有收到时，不再重复说明缺了几次。
+    [
+      { requests: 2, missingUsageCount: 2, unknownCount: 2 },
+      "2 次 · 用量未知 · 2 次待核实",
+    ],
     [running, "1 次 · 用量未知 · 费用待结算"],
     [unpriced, "1 次 · 用量未知 · 费用未知（未填单价）"],
     // Claude 的回复中途停止：先收到输入，没有收到输出。
