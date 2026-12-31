@@ -801,20 +801,23 @@ async function refusedBy(item, message, tag) {
   );
   await snap(tag, false);
 }
-/** 绕过页面直接提交，平台也拒绝，什么都不写入。 */
-async function refusedDirectly(name, index, message, tag) {
+/** 不经过页面时提交的定款内容，和页面按最新报告提交的一样。 */
+async function finalizeInput(name, index) {
   const report = await latest(name, index);
-  const { version, task, content } = report;
-  const input = {
-    reportId: version.id,
-    taskVersion: task.version,
+  return {
+    reportId: report.version.id,
+    taskVersion: report.task.version,
     planCalculationId: report.handoff.plan?.calculationId ?? "",
-    competitors: content.sample.competitors
+    competitors: report.content.sample.competitors
       .slice(0, 3)
       .map(({ asin }) => ({ asin, reason: "售价接近" })),
     reason: "绕过页面提交。",
     ownerConfirmed: true,
   };
+}
+/** 绕过页面直接提交，平台也拒绝，什么都不写入。 */
+async function refusedDirectly(name, index, message, tag) {
+  const input = await finalizeInput(name, index);
   const rows = await counts();
   await mark("keep-direct-" + tag);
   const error = await invoke("finalize_ops_candidate", { input }).then(
@@ -2314,6 +2317,45 @@ async function backupAndRestore() {
       Boolean(button("定款", handoff())),
     "the-later-finalization-is-gone",
     blockers().join("\n"),
+  );
+  await planPageLeftOpen();
+}
+
+/**
+ * 方案页开着时，产品在别处定了款：保存被拒并写明原因，填的内容还在，什么都不写入。
+ * 刷新后只供查看。
+ */
+async function planPageLeftOpen() {
+  await click("打开补货计划", "left-open", handoff());
+  await wait(() => planOpened(STRAW), "left-open-read");
+  const plan = planOnPage();
+  const cost = () => field("单件广告费（USD）", planForm());
+  fill(cost(), "1.25");
+  await invoke("finalize_ops_candidate", {
+    input: await finalizeInput("busy", 2),
+  });
+  const rows = await counts();
+  await mark("keep-left-open");
+  await click("保存方案", "left-open-save", planForm());
+  await wait(() => alertIn(planForm()), "left-open-answered");
+  const tables = await changed("left-open");
+  const reason = clean(alertIn(planForm()).textContent);
+  await verify(
+    reason === `保存失败：${CLOSED_PRODUCT}输入已保留。` &&
+      cost().value === "1.25" &&
+      !tables.length &&
+      rows === (await counts()),
+    "a-plan-page-left-open-cannot-save-after-finalizing",
+    [reason, cost().value, ...tables].join("\n"),
+  );
+  alertIn(planForm()).scrollIntoView({ block: "center" });
+  await snap("left-open", false);
+  await click("刷新", "left-open-refresh", pane());
+  await wait(() => planOpened(STRAW) && !planForm(), "left-open-closed");
+  await verify(
+    visible(CLOSED_PRODUCT, pane()) && same(planOnPage(), plan),
+    "refreshing-it-leaves-only-the-last-plan",
+    planOnPage().join("\n"),
   );
 }
 
