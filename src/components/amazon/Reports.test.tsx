@@ -568,6 +568,10 @@ it("names every gate status and opens the rules behind a gate", async () => {
   expect(gates[3]).toHaveTextContent("G4竞品未通过");
   expect(gates[7]).toHaveTextContent("G8综合评分待处理");
   expect(gates[8]).toHaveTextContent("G9测品未开始");
+  // 列数只看自己的宽度。窗口断点会随滚动条出现和隐藏变化，打开弹窗时整页会重新排版。
+  expect(gates[0].parentElement!.className).not.toMatch(
+    /(^|\s)(sm|md|lg|xl|2xl):/,
+  );
   await user.click(press("G4 竞品 未通过：查看依据", "门禁 G1–G9"));
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent("垄断系数：品牌口径超过上限");
