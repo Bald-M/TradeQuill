@@ -1665,6 +1665,7 @@ it("updates checklist items and needs a note for the profit recalculation", asyn
 /** 打开补货计划时带上的候选，读到方案之前先用它显示标题。 */
 const target = {
   candidateId: "c1",
+  taskId: "t1",
   asin: "B0TEST0001",
   title: "硅胶烘焙垫",
   taskTitle: "类目节点：Kitchen",
