@@ -1520,6 +1520,7 @@ async function excluded() {
     "the-page-says-which-risk-excludes-the-product",
     head(),
   );
+  await snap("excluded-why");
   await views("excluded-listed", handoff);
 }
 /** 报告过期：同一任务另一个产品的评分证据变了，方案没有用到这项证据。 */
@@ -1745,10 +1746,9 @@ async function planPageStates() {
     await snap("plan-loading");
   });
   await wait(() => planOpened(LID), "plan-loaded");
-  // 报告页传来的是中文名，读完后换成候选的英文标题。
-  await defect(
-    planTitle() !== early,
-    "the-title-changes-once-the-plan-is-read",
+  await verify(
+    planTitle() === early,
+    "the-title-stays-the-same-once-the-plan-is-read",
     `${early}\n${planTitle()}`,
   );
   await open(BUSY, LID, 1, "lid-again");
