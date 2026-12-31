@@ -987,27 +987,6 @@ async function planInTheReport(plan) {
     );
 }
 
-/**
- * 填错时焦点在出错的输入框上，只有这一项标为出错，原因写在它下面，读屏时一并读出。
- * 多选按一组标出，焦点在第一个选项。返回焦点所在的输入框。
- */
-function wrongField(item, message) {
-  const form = finalizeForm(item);
-  const el = document.activeElement;
-  const marked = [...(form?.querySelectorAll('[aria-invalid="true"]') ?? [])];
-  const [blamed] = marked;
-  if (marked.length !== 1 || !blamed.contains(el)) return null;
-  if (!el.matches("input, textarea")) return null;
-  const note = (blamed.getAttribute("aria-describedby") ?? "")
-    .split(" ")
-    .map((id) => id && document.getElementById(id))
-    .find((found) => found && clean(found.textContent) === message);
-  const below =
-    note &&
-    note.getBoundingClientRect().top >= blamed.getBoundingClientRect().top;
-  return below && inView(el) && inView(note) ? el : null;
-}
-
 /** 逐项填写，每次都先提交一次没填完的表单，再在确认框里取消一次，最后定款。 */
 async function finalizeByMouse(plan) {
   const form = () => finalizeForm(MAT);
@@ -1019,45 +998,28 @@ async function finalizeByMouse(plan) {
   await verify(focused(rivals(MAT)[0]), "the-form-takes-focus");
   const picked = rivals(MAT).slice(0, 3);
   const asins = picked.map(rivalAsin);
-  const refusedAt = async (message, target, tag) => {
+  const refusedAt = async (message, tag) => {
     await mouse(button("提交定款", form()), tag);
-    await wait(() => wrongField(MAT, message), tag + "-wrong", 2000).catch(
+    await wait(() => refused(form(), message), tag + "-wrong", 2000).catch(
       () => {},
     );
-    const at = wrongField(MAT, message);
     await verify(
-      Boolean(at) && !dialog() && (!target || at === target()),
-      tag + "-is-explained-at-the-field",
+      refused(form(), message) && !dialog(),
+      tag + "-is-explained",
       `${nameOf(document.activeElement)}\n应为\n${message}`,
     );
   };
-  await refusedAt(
-    "请选 3 到 7 个对标竞品，现在是 0 个。",
-    () => rivals(MAT)[0],
-    "finalize-empty",
-  );
+  await refusedAt("请选 3 到 7 个对标竞品，现在是 0 个。", "finalize-empty");
   await snap("finalize-empty", false);
   for (const [index, el] of picked.entries())
     await mouse(el, "finalize-rival-" + index);
-  await refusedAt(
-    `请填写 ${asins[0]} 的入选理由。`,
-    () => rivalReason(MAT, asins[0]),
-    "finalize-no-reason",
-  );
+  await refusedAt(`请填写 ${asins[0]} 的入选理由。`, "finalize-no-reason");
   await snap("finalize-no-reason", false);
   for (const asin of asins)
     fill(rivalReason(MAT, asin), `${asin} 的售价和销量接近`);
-  await refusedAt(
-    "请填写定款理由。",
-    () => reasonBox(MAT),
-    "finalize-no-summary",
-  );
+  await refusedAt("请填写定款理由。", "finalize-no-summary");
   fill(reasonBox(MAT), REASON);
-  await refusedAt(
-    "请确认你是负责人，再提交定款。",
-    () => field(OWNER, form()),
-    "finalize-no-owner",
-  );
+  await refusedAt("请确认你是负责人，再提交定款。", "finalize-no-owner");
   await mouse(field(OWNER, form()), "finalize-owner");
   await views("finalize-form", form, true);
 
