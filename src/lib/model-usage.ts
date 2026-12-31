@@ -11,10 +11,13 @@ export interface ModelPolicy {
 /** 一个模型本月的请求与已结算费用。 */
 export interface ModelUsageRow extends ModelChoice {
   requests: number;
-  inputTokens: number;
-  outputTokens: number;
+  /** 只加已收到的部分；一次都没有收到时为 null，不能当作 0。 */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  /** 没有收到完整用量的请求数，不论有没有单价。进行中的不算。 */
+  missingUsageCount: number;
   used: string;
-  /** 厂商没有返回用量的请求数，按预留金额计入。 */
+  /** 有单价但用量待核实的请求数，按预留金额计入。 */
   unknownCount: number;
   /** 发送时没有单价的请求数，费用未知。 */
   unpricedCount: number;

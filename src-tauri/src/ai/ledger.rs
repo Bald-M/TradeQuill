@@ -7,7 +7,7 @@ use crate::{
     storage::{self, commerce::money},
 };
 use amazon_ops::model_prices::{self, NewPrice, Price, PriceView};
-use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeDelta, Utc};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -359,17 +359,30 @@ pub struct ModelUsage {
     pub prices: Vec<PriceView>,
 }
 
+/// 一个模型的合计。token 只加已收到的部分，一次都没有收到时为空，不按 0 计。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRow {
     pub provider: String,
     pub model: String,
     pub requests: u32,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// 没有收到完整用量的请求，不论有没有单价。进行中的不算。
+    pub missing_usage_count: u32,
     pub used: String,
     pub unknown_count: u32,
     pub unpriced_count: u32,
+}
+
+/// 一次请求通常几分钟内结束。超过这个时长仍没有结果的，多半是应用异常退出留下的，列为待核实。
+const PENDING_MINUTES: i64 = 15;
+/// 显示用的状态，`?3` 是 `overdue` 的结果。库里的状态不变，晚到的用量仍能结算。
+const SHOWN_STATUS: &str =
+    "CASE WHEN status='pending' AND started_at<?3 THEN 'unknown' ELSE status END";
+
+fn overdue(now: DateTime<Utc>) -> String {
+    stamp(now - TimeDelta::minutes(PENDING_MINUTES))
 }
 
 /// 上限（微美元）和修订号。
@@ -403,19 +416,23 @@ fn remaining(cap: i64, (used, pending): (i64, i64)) -> i64 {
     cap.saturating_sub(used.saturating_add(pending)).max(0)
 }
 
-fn summary(db: &Connection, today: NaiveDate, prices: Vec<PriceView>) -> Result<ModelUsage> {
+fn summary(db: &Connection, now: DateTime<Utc>, prices: Vec<PriceView>) -> Result<ModelUsage> {
+    let today = local_date(now);
     let (cap, revision) = policy(db)?;
     let (used, pending) = spent(db, today)?;
+    let [month, end] = month(today);
     let by_model = db
-        .prepare(
-            "SELECT provider,model,count(*),coalesce(sum(input_tokens),0),
-                    coalesce(sum(output_tokens),0),coalesce(sum(charged_micros),0),
-                    sum(status='unknown' AND estimated_micros IS NOT NULL),
-                    sum(estimated_micros IS NULL)
-             FROM model_requests WHERE local_date>=?1 AND local_date<?2 AND status!='released'
-             GROUP BY provider,model ORDER BY 6 DESC,1,2",
-        )?
-        .query_map(month(today), |r| {
+        .prepare(&format!(
+            "SELECT provider,model,count(*),sum(input_tokens),sum(output_tokens),
+                    coalesce(sum(charged_micros),0),
+                    sum(shown='unknown' AND estimated_micros IS NOT NULL),
+                    sum(estimated_micros IS NULL),
+                    sum(shown!='pending' AND (input_tokens IS NULL OR output_tokens IS NULL))
+             FROM (SELECT *,{SHOWN_STATUS} AS shown FROM model_requests
+                   WHERE local_date>=?1 AND local_date<?2 AND status!='released')
+             GROUP BY provider,model ORDER BY 6 DESC,1,2"
+        ))?
+        .query_map([&month, &end, &overdue(now)], |r| {
             Ok(ModelRow {
                 provider: r.get(0)?,
                 model: r.get(1)?,
@@ -425,10 +442,10 @@ fn summary(db: &Connection, today: NaiveDate, prices: Vec<PriceView>) -> Result<
                 used: usd(r.get(5)?),
                 unknown_count: r.get(6)?,
                 unpriced_count: r.get(7)?,
+                missing_usage_count: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let [month, _] = month(today);
     Ok(ModelUsage {
         policy: Policy {
             monthly_cap: cap.map(usd),
@@ -452,11 +469,11 @@ fn prices(dir: &Path, today: NaiveDate) -> Result<Vec<PriceView>> {
 }
 
 pub fn usage(dir: &Path) -> Result<ModelUsage> {
-    let today = local_date(Utc::now());
-    let prices = prices(dir, today)?;
+    let now = Utc::now();
+    let prices = prices(dir, local_date(now))?;
     let mut db = open(dir)?;
     let tx = db.transaction()?;
-    summary(&tx, today, prices)
+    summary(&tx, now, prices)
 }
 
 pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
@@ -475,8 +492,7 @@ pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
         ),
     };
     let now = Utc::now();
-    let today = local_date(now);
-    let prices = prices(dir, today)?;
+    let prices = prices(dir, local_date(now))?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
@@ -490,7 +506,7 @@ pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
             "上限已在其他窗口变更，请刷新后重试。",
         ));
     }
-    let result = summary(&tx, today, prices)?;
+    let result = summary(&tx, now, prices)?;
     tx.commit()?;
     Ok(result)
 }
@@ -512,11 +528,11 @@ pub fn save_price(dir: &Path, input: PriceInput) -> Result<ModelUsage> {
         &input.effective_from,
     )
     .map_err(invalid)?;
-    let today = local_date(Utc::now());
+    let now = Utc::now();
     // 先读账本再写单价，写入成功后不会因为读取失败而报错。
-    let mut result = summary(&open(dir)?, today, vec![])?;
+    let mut result = summary(&open(dir)?, now, vec![])?;
     result.prices = business(dir, |db| {
-        model_prices::save(db, price, today)
+        model_prices::save(db, price, local_date(now))
             .map_err(|_| Error::new("MODEL_PRICE_SAVE_FAILED", "保存单价失败，请刷新后重试。"))
     })?;
     Ok(result)

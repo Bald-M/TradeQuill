@@ -20,6 +20,7 @@ import {
   saveModelPrice,
   type ModelPrice,
   type ModelUsage,
+  type ModelUsageRow,
 } from "@/lib/model-usage";
 import { chooseSelectOption } from "@/test/select";
 import { ModelUsageCard } from "./ModelUsageCard";
@@ -67,6 +68,7 @@ const used: ModelUsage = {
       requests: 3,
       inputTokens: 1200,
       outputTokens: 800,
+      missingUsageCount: 1,
       used: "0.0123",
       unknownCount: 1,
       unpricedCount: 0,
@@ -77,6 +79,7 @@ const used: ModelUsage = {
       requests: 2,
       inputTokens: 40,
       outputTokens: 6,
+      missingUsageCount: 0,
       used: "0",
       unknownCount: 0,
       unpricedCount: 2,
@@ -167,33 +170,60 @@ it("shows usage by model and never shows an unknown cost as zero", async () => {
   expect(summary).toHaveTextContent(/2 次请求费用未知（未填单价）/);
   const [priced, unpriced] = within(summary).getAllByRole("listitem");
   expect(priced).toHaveTextContent("DeepSeek · sample-a");
-  expect(priced).toHaveTextContent("3 次 · 输入 1,200 · 输出 800 tokens");
-  expect(priced).toHaveTextContent("估算 $0.0123");
+  expect(priced).toHaveTextContent(
+    "3 次 · 输入 1,200 · 输出 800 tokens（其中 1 次没有收到完整用量） · 估算 $0.0123 · 1 次待核实",
+  );
   expect(unpriced).toHaveTextContent("Claude（Anthropic） · sample-b");
-  expect(unpriced).toHaveTextContent("费用未知（未填单价）");
+  expect(unpriced).toHaveTextContent(
+    "2 次 · 输入 40 · 输出 6 tokens · 费用未知（未填单价）",
+  );
   expect(unpriced).not.toHaveTextContent("$0");
   expect(screen.getByText(/按你填写的单价估算.*以厂商账单为准/)).toBeVisible();
 });
 
-it("shows requests that have not reported usage as unknown or unsettled", async () => {
+it("shows usage that has not arrived as unknown or unsettled, never as zero", async () => {
   const silent = {
     ...used.byModel[0],
     requests: 1,
-    inputTokens: 0,
-    outputTokens: 0,
+    inputTokens: null,
+    outputTokens: null,
     used: "0",
   };
+  const running = { missingUsageCount: 0, unknownCount: 0 };
+  // 没有单价的请求不计入待核实，仍要说明有没有收到用量。
+  const unpriced = { unknownCount: 0, unpricedCount: 1 };
+  const rows: [Partial<ModelUsageRow>, string][] = [
+    [{}, "1 次 · 用量未知 · 1 次待核实"],
+    [running, "1 次 · 用量未知 · 费用待结算"],
+    [unpriced, "1 次 · 用量未知 · 费用未知（未填单价）"],
+    // Claude 的回复中途停止：先收到输入，没有收到输出。
+    [
+      { ...unpriced, inputTokens: 1234 },
+      "1 次 · 输入 1,234 tokens · 输出未知 · 费用未知（未填单价）",
+    ],
+    [{ outputTokens: 5 }, "1 次 · 输入未知 · 输出 5 tokens · 1 次待核实"],
+    [
+      {
+        requests: 3,
+        inputTokens: 2468,
+        missingUsageCount: 3,
+        unknownCount: 0,
+        unpricedCount: 3,
+      },
+      "3 次 · 输入 2,468 tokens · 输出未知（其中 3 次没有收到完整用量） · 费用未知（未填单价）",
+    ],
+  ];
   vi.mocked(getModelUsage).mockResolvedValue({
     ...used,
-    byModel: [
-      { ...silent, unknownCount: 1 },
-      { ...silent, model: "sample-running", unknownCount: 0 },
-    ],
+    byModel: rows.map(([row], i) => ({ ...silent, model: `m${i}`, ...row })),
   });
   render(<ModelUsageCard />);
-  const [unknown, running] = await screen.findAllByRole("listitem");
-  expect(unknown).toHaveTextContent("1 次 · 用量未知 · 1 次待核实");
-  expect(running).toHaveTextContent("1 次 · 用量未知 · 费用待结算");
+  const items = await screen.findAllByRole("listitem");
+  expect(items).toHaveLength(rows.length);
+  rows.forEach(([, text], i) => {
+    expect(items[i]).toHaveTextContent(`m${i}${text}`);
+    expect(items[i]).not.toHaveTextContent(/(输入|输出) 0/);
+  });
 });
 
 it("warns when the monthly cap is used up", async () => {

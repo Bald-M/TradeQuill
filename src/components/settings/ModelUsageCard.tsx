@@ -38,10 +38,31 @@ const isAmount = (text: string) =>
 const modelName = ({ provider, model }: ModelChoice) =>
   `${providerLabels[provider]} · ${model}`;
 
-/** 一次请求至少有一个 token，全为 0 说明还没有收到用量。 */
-function rowTokens({ inputTokens, outputTokens }: ModelUsageRow) {
-  if (!inputTokens && !outputTokens) return "用量未知";
-  return `输入 ${inputTokens.toLocaleString("en-US")} · 输出 ${outputTokens.toLocaleString("en-US")} tokens`;
+/** 没有收到的用量写「未知」，不显示成 0。 */
+function tokenText({
+  inputTokens,
+  outputTokens,
+}: Pick<ModelUsageRow, "inputTokens" | "outputTokens">) {
+  if (inputTokens === null && outputTokens === null) return "用量未知";
+  const count = (label: string, tokens: number | null) =>
+    tokens === null
+      ? `${label}未知`
+      : `${label} ${tokens.toLocaleString("en-US")}`;
+  const [input, output] = [
+    count("输入", inputTokens),
+    count("输出", outputTokens),
+  ];
+  return outputTokens === null
+    ? `${input} tokens · ${output}`
+    : `${input} · ${output} tokens`;
+}
+
+/** 合计只含已收到的用量，缺了几次要写明。只有一次请求时，「未知」已经说清。 */
+function rowTokens(row: ModelUsageRow) {
+  const received = (row.inputTokens ?? row.outputTokens) !== null;
+  return received && row.missingUsageCount > 0 && row.requests > 1
+    ? `${tokenText(row)}（其中 ${row.missingUsageCount} 次没有收到完整用量）`
+    : tokenText(row);
 }
 
 /** 费用未知、待核实和进行中的请求单独写明，不显示成 0 元。 */
