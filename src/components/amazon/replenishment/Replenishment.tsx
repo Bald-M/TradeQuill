@@ -9,6 +9,7 @@ import {
   type FirstBatchPage,
   type FirstBatchTarget,
 } from "@/lib/first-batch";
+import { fillingOutside } from "@/lib/focus";
 import { scroller, shortTime, td, tdWrap, th } from "../shortlist/common";
 import { PlanDetail } from "./PlanDetail";
 import { money, units } from "./format";
@@ -55,9 +56,10 @@ export function Replenishment({
     };
   }, [initialTarget, load]);
 
-  // 列表和详情互换后原按钮已不在，焦点交给当前视图。
+  // 列表和详情互换后原按钮已不在，焦点交给当前视图。保存后离开时用户可能正在对话栏里输入，不打断。
   useEffect(() => {
-    if (switched.current) container.current?.focus();
+    if (switched.current && !fillingOutside(container.current))
+      container.current?.focus();
   }, [open]);
   function show(entry: FirstBatchTarget | null) {
     switched.current = true;
