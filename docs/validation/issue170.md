@@ -2,32 +2,36 @@
 
 验证范围为商品档案页面、编码映射和编码查询。全部使用合成数据，未连接亚马逊店铺、团队服务器或外部模型。操作与限制见[商品档案](../product-archive.md)，表结构见[运营本机存储](../amazon-ops-storage.md#商品档案schema-22170)。
 
-原生桌面验收尚未进行，清单见[待协调者实测](#待协调者实测)。
+原生桌面验收尚未完成，清单见[待协调者实测](#待协调者实测)。
 
 ## 验收条件与测试
 
 界面测试使用模拟 IPC，编码规则测试使用内存 SQLite，迁移和备份测试使用临时目录里的数据库文件。
 
-| 验收条件                                 | [界面测试](../../src/components/amazon/products/ProductArchive.test.tsx)                                                                               | Rust 测试                                                                                                                                                                                                                                                                  |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 首款没有 ASIN 也可建档，不同规格分别绑定 | `archives a first product without an ASIN and binds each variant separately`<br>`binds a factory article with its spec and lists it under the variant` | [products.rs](../../src-tauri/amazon-ops/src/tests/products.rs)：`first_style_without_asin_binds_each_spec_separately`、`a_style_holds_each_spec_once`、`later_asin_keeps_the_period_without_asin`                                                                         |
-| 同店同 SKU 冲突阻止自动归并              | `blocks a SKU already used in the same store and opens the existing mapping through the guard`                                                         | products.rs：`same_store_same_sku_is_blocked_and_other_store_is_isolated`、`open_index_blocks_a_direct_duplicate_insert`                                                                                                                                                   |
-| 跨店同名保持隔离                         | `keeps the same SKU in another store as a separate mapping`                                                                                            | 同上                                                                                                                                                                                                                                                                       |
-| 更正后可还原旧订单所用映射               | `corrects from today, requires a reason and keeps the old mapping in the history`<br>`looks up the mapping of a past date and opens its style`         | products.rs：`correction_keeps_old_dates_and_old_row`、`corrections_can_start_on_or_before_the_old_start`、`failed_correction_rolls_back_the_closed_row`                                                                                                                   |
-| 个人产品和供应商表不变                   | 无，页面只调用商品档案的九个接口                                                                                                                       | [commerce.rs](../../src-tauri/src/storage/tests/commerce.rs)：`product_archive_does_not_touch_private_products_or_suppliers`                                                                                                                                               |
-| 迁移回滚、重启保留数据、拒绝高版本库     | 无                                                                                                                                                     | [schema_22.rs](../../src-tauri/src/storage/tests/schema_22.rs)：`product_tables_are_added_atomically_and_existing_data_is_kept`、`product_mappings_survive_restart_backup_and_restore`<br>[tests.rs](../../src-tauri/src/storage/tests.rs)：`refuses_to_open_newer_schema` |
+| 验收条件                                 | [界面测试](../../src/components/amazon/products/ProductArchive.test.tsx)                                                                                                                                                 | Rust 测试                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 首款没有 ASIN 也可建档，不同规格分别绑定 | `archives a first product without an ASIN and binds each variant separately`<br>`binds a factory article with its spec and lists it under the variant`                                                                   | [products.rs](../../src-tauri/amazon-ops/src/tests/products.rs)：`first_style_without_asin_binds_each_spec_separately`、`a_style_holds_each_spec_once`、`later_asin_keeps_the_period_without_asin`                                                                                                                                                  |
+| 同店同 SKU 冲突阻止自动归并              | `blocks a SKU already used in the same store and opens the existing mapping through the guard`                                                                                                                           | products.rs：`same_store_same_sku_is_blocked_and_other_store_is_isolated`、`open_index_blocks_a_direct_duplicate_insert`、`same_store_asin_or_fnsku_cannot_point_to_two_variants`、`skus_sharing_a_listing_move_one_by_one`、`codes_that_only_look_the_same_are_rejected`                                                                           |
+| 跨店同名保持隔离                         | `keeps the same SKU in another store as a separate mapping`                                                                                                                                                              | 同上                                                                                                                                                                                                                                                                                                                                                |
+| 更正后可还原旧订单所用映射               | `corrects from today, requires a reason and keeps the old mapping in the history`<br>`lists the earlier history of the same code that a correction changes`<br>`looks up the mapping of a past date and opens its style` | products.rs：`correction_keeps_old_dates_and_old_row`、`corrections_can_start_on_or_before_the_old_start`、`correction_reaches_back_over_earlier_corrections`、`factory_correction_reaches_back_over_earlier_corrections`、`failed_correction_rolls_back_the_closed_row`<br>按映射编号在列表里找到款式：`styles_are_paged_and_searched_by_any_code` |
+| 个人产品和供应商表不变                   | 无，页面只调用商品档案的九个接口                                                                                                                                                                                         | [commerce.rs](../../src-tauri/src/storage/tests/commerce.rs)：`product_archive_does_not_touch_private_products_or_suppliers`                                                                                                                                                                                                                        |
+| 迁移回滚、重启保留数据、拒绝高版本库     | 无                                                                                                                                                                                                                       | [schema_22.rs](../../src-tauri/src/storage/tests/schema_22.rs)：`product_tables_are_added_atomically_and_existing_data_is_kept`、`product_mappings_survive_restart_backup_and_restore`<br>[tests.rs](../../src-tauri/src/storage/tests.rs)：`refuses_to_open_newer_schema`                                                                          |
 
 ## 已执行的检查
 
-2026-12-31，macOS 15.2（Apple Silicon），Node.js 22.22.2，pnpm 11.19.0。
+2026-12-31，macOS 15.2（Apple Silicon），Node.js 22.22.2，pnpm 11.19.0，Rust 1.98.0。代码为提交 `f5482f8`，之后只改了文档。
 
 - `pnpm format:check`、`pnpm typecheck` 和 `pnpm build` 通过。Vite 提示主包大于 500 kB。
-- `pnpm test --maxWorkers=4` 通过 40 个文件共 432 项，其中商品档案页面 25 项。
-- `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops tests::products` 通过 25 项，其中 `json_matches_the_desktop_contract` 核对桌面接口的字段。
-- 在临时副本里改坏 32 处界面代码，每处都有页面测试失败。
-- 在浏览器中用模拟数据检查布局，不代表桌面验收。窗口为 900 × 600（浅色、深色）和 1440 × 900（浅色），页面没有横向溢出。看过款式列表、详情和编码历史，关联、更正、停用表单，冲突和未保存提示，店铺与厂家，编码查询和候选，以及空档案、首次读取失败、保存成功但刷新失败。选择框和提交查询用键盘操作。
+- `pnpm exec vitest run --maxWorkers=2` 通过 40 个文件共 442 项，其中商品档案页面 35 项。此前本机负载很高时用 4 个 worker 跑过两次，各有二十多项失败，绝大多数是超过 5 秒时限，分布在 9 个文件，两次失败的用例不完全相同。这 9 个文件放宽时限单独重跑，150 项全部通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked` 通过 627 项，包括上表列出的全部 Rust 用例。`amazon-ops` 有 139 项，其中商品档案 32 项，`json_matches_the_desktop_contract` 核对桌面接口的字段。另有 3 项原本就默认跳过，需要外部模型或系统钥匙串。
+- `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 通过，`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` 没有警告。
+- `list_time_follows_every_change_under_a_style` 原来依赖毫秒时钟，偶尔失败。改为先写入固定的旧时间后，单独重复运行 300 次没有失败。
+- 审查修复前，在临时副本里改坏 32 处界面代码，每处都有页面测试失败。审查修复后，逐一改回 20 处界面旧写法和 11 处 Rust 旧写法，每处都有对应的测试失败。
 
-上表中 commerce.rs、schema_22.rs 和 tests.rs 的用例，以及完整 Rust 测试、`cargo fmt` 和 Clippy，结果待最终提交后补记。
+下面两项用模拟数据检查界面，不代表桌面验收：
+
+- 审查修复前，在浏览器里以 900 × 600（浅色、深色）和 1440 × 900（浅色）看过款式列表、详情和编码历史，关联、更正、停用表单，冲突和未保存提示，店铺与厂家，编码查询和候选，以及空档案、首次读取失败、保存成功但刷新失败，没有横向溢出。选择框和提交查询用键盘操作。
+- 审查修复后，在 macOS 的 WKWebView 测试窗口（900 × 600）里用同一组脚本对比修复前后。编码冲突连续保存 160 次，接口延迟 1–30 毫秒：修复前有 8 次焦点落到页面开头，修复后每次都到 SKU 字段。修复后，翻页和刷新时焦点留在按钮上，改名进入输入框并在完成后回到按钮，另一张卡片未保存的输入保留，200 字的连续名称不再撑出卡片。更正影响、查询结果和刷新失败看过浅色和深色。
 
 ## 待协调者实测
 
@@ -40,6 +44,8 @@
 - [ ] 在第二个店铺关联同名 SKU，两条映射都保留。
 - [ ] 当天更正红色子款的 SKU，补上 ASIN。编码历史同时列出两条映射，映射编号不同。
 - [ ] 查询更正前一天，得到原映射。查询更正当天，得到新映射。
+- [ ] 再更正一次，选更早的生效日期。保存前列出会缩短或作废的历史，保存后按日期查到更正后的归属。
+- [ ] 在商品列表用已结束映射的编号筛选，找到它所在的款式。
 - [ ] 停用一个 SKU，再重新关联。
 - [ ] 查询没有登记的编码，选择候选后只填入表单，保存后才关联。
 
@@ -47,7 +53,10 @@
 
 - [ ] 在同一店铺重复关联同一个 SKU，保存被拒绝，输入保留，可打开现有映射。
 - [ ] 款式编号、子款编号、店铺名称或同款规格重复时，提示显示在对应位置。
+- [ ] 连续几次保存被拒绝，每次焦点都到出错的字段，且在窗口内。
+- [ ] 查询时填写与登记不同的 ASIN，结果显示登记的 ASIN 并提示核对。
 - [ ] 表单未保存时切换分区或页面，先询问是否离开。
+- [ ] 店铺和厂家都有未保存的输入时，保存其中一张，另一张的输入保留。
 - [ ] 首次读取失败、刷新失败、保存成功但刷新失败时都能重试，不重复保存。
 - [ ] 操作前后，个人业务的产品和供应商内容不变。
 
@@ -60,7 +69,7 @@
 界面：
 
 - [ ] 900 × 600 和 1280 × 820，浅色和深色，没有横向溢出。
-- [ ] 只用键盘完成建档、关联和查询，包括选择框和日期选择。
+- [ ] 只用键盘完成建档、关联和查询，包括选择框和日期选择。刷新、翻页和改名之后，焦点仍在原来的按钮上。
 
 ## 未覆盖范围
 
