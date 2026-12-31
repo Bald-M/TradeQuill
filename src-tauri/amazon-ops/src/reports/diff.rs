@@ -321,6 +321,18 @@ fn entries(content: &Value) -> Vec<(String, Entry)> {
             &content[key],
         ));
     }
+    // 发货日不变、淡旺季参数改了时，靠这一条说明成本为什么换了时段。
+    let season = match content["plannedSeason"].as_str() {
+        Some("offPeak") => json!("淡季"),
+        Some("peak") => json!("旺季"),
+        _ => Value::Null,
+    };
+    all.extend(fact(
+        "options.plannedSeason".into(),
+        "计划发货时段",
+        "生成条件",
+        &season,
+    ));
     for section in array(&content["sections"]) {
         for figure in array(&section["figures"]) {
             let params = source_params(content, figure);

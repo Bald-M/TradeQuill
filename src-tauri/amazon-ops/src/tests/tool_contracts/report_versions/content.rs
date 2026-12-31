@@ -264,6 +264,26 @@ fn a_comparison_lists_finance_numbers_gate_reasons_and_renewed_parameters() {
 }
 
 #[test]
+fn a_comparison_names_the_season_the_plan_falls_into() {
+    let mut case = reviewing();
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    // 发货日没变，淡旺季参数改了，成本按另一个时段取。
+    renew(&mut case, "cost_rule/season", |content| {
+        *content = Content::Json(json!("peak"));
+    });
+    let (second, _) = generate(&mut case, &options(SHIP));
+    let diff = compare(&mut case, &first, &second);
+    let season = array(&diff["figures"])
+        .iter()
+        .find(|figure| figure["key"] == "options.plannedSeason")
+        .expect("时段变化要列出来");
+    assert_eq!(season["label"], "计划发货时段");
+    assert_eq!(season["group"], "生成条件");
+    assert_eq!(season["before"]["value"], "淡季");
+    assert_eq!(season["after"]["value"], "旺季");
+}
+
+#[test]
 fn versions_with_the_same_content_are_reported_as_identical() {
     let mut case = reviewing();
     let (first, _) = latest(&case.db, &case.candidates[0]);
