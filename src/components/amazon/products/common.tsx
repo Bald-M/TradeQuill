@@ -23,7 +23,7 @@ import {
   type CodeRow,
   type ProductError,
 } from "@/lib/product-archive";
-import { fillingOutside } from "../focus";
+import { fillingOutside } from "@/lib/focus";
 
 export const specText = (attributes: Attribute[]) =>
   attributes.map(({ name, value }) => name + "：" + value).join("，") ||
