@@ -289,3 +289,21 @@ it("hides an error that did not come from the platform", async () => {
     "没有开始：操作失败，请重试。",
   );
 });
+
+it("rereads the budget after a failed start and keeps the chosen model", async () => {
+  start.mockRejectedValue({
+    code: "MODEL_BUDGET_EXCEEDED",
+    message: "本月剩余额度不够这次请求。",
+  });
+  const user = await ready();
+  await chooseSelectOption("厂商与模型", "Claude（Anthropic） · sample-large");
+  vi.mocked(getModelUsage).mockResolvedValue(usage({ remaining: "0.5" }));
+  await user.click(button("开始"));
+  expect(await screen.findByText(/本月剩余 \$0\.5/)).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "没有开始：本月剩余额度不够这次请求。",
+  );
+  expect(
+    screen.getByRole("combobox", { name: "厂商与模型" }),
+  ).toHaveTextContent("Claude（Anthropic） · sample-large");
+});

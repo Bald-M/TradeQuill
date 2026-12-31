@@ -28,7 +28,14 @@ const fixPages: Record<string, SettingsPage> = {
 type Setup =
   | { kind: "loading" }
   | { kind: "failed"; message: string }
-  | { kind: "ready"; usage: ModelUsage; models: ModelPrice[]; missing: string };
+  | {
+      kind: "ready";
+      usage: ModelUsage;
+      models: ModelPrice[];
+      missing: string;
+      /** 额度可能已经变了，正在重新读取。 */
+      stale?: boolean;
+    };
 
 /** 能用的模型要有已保存的密钥和今天生效的单价；`missing` 写明还缺哪些设置。 */
 function readSetup(status: AiStatus, usage: ModelUsage) {
@@ -90,9 +97,13 @@ export function AgentJobDialog({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<ReturnType<typeof jobError> | null>(null);
 
+  // 别的后台任务结束、开始失败后重新读取额度，已选的模型不变。
+  const waiting = blocked !== "";
   useEffect(() => {
     let active = true;
-    setSetup({ kind: "loading" });
+    setSetup((setup) =>
+      setup.kind === "ready" ? { ...setup, stale: true } : { kind: "loading" },
+    );
     Promise.all([getAiStatus(), getModelUsage()]).then(
       ([status, usage]) => {
         if (!active) return;
@@ -101,7 +112,14 @@ export function AgentJobDialog({
         const usual = next.models.find(
           (m) => m.provider === provider && m.model === model,
         );
-        setPriceId((usual ?? next.models[0])?.id ?? "");
+        setPriceId(
+          (chosen) =>
+            (
+              next.models.find((m) => m.id === chosen) ??
+              usual ??
+              next.models[0]
+            )?.id ?? "",
+        );
         setSetup(next);
       },
       (failure) =>
@@ -110,12 +128,16 @@ export function AgentJobDialog({
     return () => {
       active = false;
     };
-  }, [attempt]);
+  }, [attempt, waiting]);
 
   const ready = setup.kind === "ready" ? setup : null;
   const choice = ready?.models.find((m) => m.id === priceId);
   const unavailable =
-    !choice || !!ready?.missing || blocked !== "" || invalidId !== undefined;
+    !choice ||
+    !!ready?.missing ||
+    !!ready?.stale ||
+    waiting ||
+    invalidId !== undefined;
   const fixPage = error?.code ? fixPages[error.code] : undefined;
 
   async function begin() {
@@ -128,6 +150,7 @@ export function AgentJobDialog({
     } catch (failure) {
       setError(jobError(failure));
       setStarting(false);
+      setAttempt(attempt + 1);
       onFailed();
     }
   }

@@ -40,7 +40,7 @@ import { taskContext, type ChatContext } from "@/lib/chat";
 import { fillingOutside } from "@/lib/focus";
 import type { SettingsPage } from "./AgentJobDialog";
 import { AgentReadError } from "./AgentProgress";
-import { HandOverDialog, TaskRun, claimable } from "./TaskAgent";
+import { HandOverDialog, TaskRun, claimable, lastRun } from "./TaskAgent";
 import { TaskConversations } from "./TaskConversations";
 import { useAgentJobs } from "./useAgentJobs";
 
@@ -148,7 +148,8 @@ export function TaskBoard({
   const holds = useRef(0);
   const waiting = useRef(false);
   const [handing, setHanding] = useState<BoardCard | null>(null);
-  const [notes, setNotes] = useState({ taskId: "", text: "" });
+  /** 各任务填好的补充资料，开始运行后清空，离开看板不保留。 */
+  const [notes, setNotes] = useState<Record<string, string>>({});
   const [announcement, setAnnouncement] = useState("");
 
   useEffect(() => {
@@ -251,12 +252,6 @@ export function TaskBoard({
   const running = jobs.running;
   const runningCard = cards?.find((card) => card.id === running?.taskId);
   const runningShown = !!runningCard && visible.includes(runningCard);
-
-  function handOver(card: BoardCard) {
-    // 换了任务就不带上一个任务的资料。
-    if (notes.taskId !== card.id) setNotes({ taskId: card.id, text: "" });
-    setHanding(card);
-  }
 
   return (
     <div className="space-y-5">
@@ -404,7 +399,7 @@ export function TaskBoard({
               onChanged={load}
               onOpenReport={onOpenReport}
               onAsk={onAsk}
-              agent={{ jobs, handOver, focus: focusTask, hold }}
+              agent={{ jobs, handOver: setHanding, focus: focusTask, hold }}
             />
           )}
         </>
@@ -412,8 +407,15 @@ export function TaskBoard({
       {handing && (
         <HandOverDialog
           card={handing}
-          notes={notes.text}
-          onNotes={(text) => setNotes({ taskId: handing.id, text })}
+          notes={notes[handing.id] ?? ""}
+          onNotes={(text) =>
+            setNotes((notes) => ({ ...notes, [handing.id]: text }))
+          }
+          unsaved={
+            Object.values(notes).some(Boolean)
+              ? "离开看板后，补充资料不保留。"
+              : ""
+          }
           blocked={
             !running
               ? ""
@@ -423,7 +425,7 @@ export function TaskBoard({
           }
           onStarted={(job) => {
             jobs.started(job);
-            setNotes({ taskId: "", text: "" });
+            setNotes((notes) => ({ ...notes, [handing.id]: "" }));
             setAnnouncement(`内置 Agent 已开始处理「${handing.title}」。`);
             focusTask.current = handing.id;
             setHanding(null);
@@ -606,6 +608,10 @@ function TaskCard({
   const canRerun =
     BEFORE_DECISION.includes(card.status) &&
     (card.status !== "pending" || card.hold !== null);
+  const canHandOver =
+    claimable(card) &&
+    jobs.running?.taskId !== card.id &&
+    lastRun(card, jobs.latest)?.status !== "succeeded";
 
   async function run(action: TaskAction) {
     setBusy(true);
@@ -736,7 +742,7 @@ function TaskCard({
                 打开报告
               </Button>
             )}
-            {claimable(card) && jobs.running?.taskId !== card.id && (
+            {canHandOver && (
               <div className="basis-full">
                 <Button
                   size="sm"

@@ -7,7 +7,12 @@ import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
 import * as agent from "@/lib/agent-jobs";
 import type { AgentJob } from "@/lib/agent-jobs";
 import { getAiStatus, type AiProvider, type AiStatus } from "@/lib/ai";
-import { actOnTask, listBoard, type BoardCard } from "@/lib/amazon-ops";
+import {
+  actOnTask,
+  listBoard,
+  type BoardCard,
+  type Stage,
+} from "@/lib/amazon-ops";
 import { listTaskConversations } from "@/lib/chat";
 import {
   getModelUsage,
@@ -371,6 +376,29 @@ it("drops the old result once people have decided", async () => {
   expect(screen.queryByText(/已提交报告草稿/)).toBeNull();
 });
 
+it.each<[string, Stage, Partial<AgentJob>, number]>([
+  ["people rerun the task", "pending", { status: "succeeded" }, 1],
+  ["another Agent finishes it", "reviewing", { errorCode: "PRICE_MISSING" }, 0],
+  [
+    "another Agent finishes it after the app was closed",
+    "reviewing",
+    { status: "interrupted", finishedAt: null },
+    0,
+  ],
+])("drops the old result once %s", async (_name, status, run, buttons) => {
+  board.mockResolvedValue([
+    card({ status, updatedAt: "2026-12-10T09:00:00.000Z" }),
+  ]);
+  jobs.mockResolvedValue(ended(run));
+  mount();
+  await region();
+  await pass(0);
+  expect(screen.queryByText(/^内置 Agent ·/)).toBeNull();
+  expect(screen.queryAllByRole("button", { name: HAND_OVER })).toHaveLength(
+    buttons,
+  );
+});
+
 it("stops a run, says the task is free again and returns to the start button", async () => {
   jobs.mockResolvedValue(running());
   const { user } = mount();
@@ -477,6 +505,35 @@ it("refuses notes over the limit without cutting them, and keeps them after clos
   expect(within(dialog()).getByLabelText("补充资料（可选）")).toHaveValue("");
 });
 
+it("keeps each task's notes until that task starts", async () => {
+  const { user } = mount();
+  const notes = () => within(dialog()).getByLabelText("补充资料（可选）");
+  const cancel = () => within(dialog()).getByRole("button", { name: "取消" });
+  await open(user);
+  await user.type(notes(), "甲");
+  await user.click(cancel());
+  await user.click(handOver("Garden"));
+  expect(notes()).toHaveValue("");
+  await user.type(notes(), "乙");
+  await user.click(cancel());
+  await open(user);
+  expect(notes()).toHaveValue("甲");
+  start.mockResolvedValue(job());
+  jobs.mockResolvedValue(running());
+  await user.click(begin());
+  await user.click(handOver("Garden"));
+  expect(notes()).toHaveValue("乙");
+  await user.click(cancel());
+  jobs.mockResolvedValue(ended({ errorCode: "ROUND_LIMIT" }));
+  await pass(2000);
+  await open(user);
+  expect(notes()).toHaveValue("");
+  // 去设置会离开看板，丢掉的还有别的任务的资料。
+  start.mockRejectedValue({ code: "AGENT_DISABLED", message: "已停用。" });
+  await user.click(begin());
+  expect(await within(dialog()).findByText(/补充资料不保留/)).toBeVisible();
+});
+
 it("runs one job at a time and unblocks the dialog when it ends", async () => {
   jobs.mockResolvedValue(running({ taskId: "t2" }));
   const { user } = mount();
@@ -488,11 +545,23 @@ it("runs one job at a time and unblocks the dialog when it ends", async () => {
   );
   await user.click(begin());
   expect(start).not.toHaveBeenCalled();
+  await chooseSelectOption("厂商与模型", "Claude（Anthropic） · sample-large");
+  let answer: (value: ModelUsage) => void = () => undefined;
+  vi.mocked(getModelUsage).mockReturnValue(
+    new Promise((resolve) => (answer = resolve)),
+  );
   jobs.mockResolvedValue(
     ended({ taskId: "t2", status: "cancelled", errorCode: "STOPPED" }),
   );
   await pass(2000);
+  // 刚结束的运行也花了钱，读到新的额度才能开始。
+  expect(begin()).toHaveAttribute("aria-disabled", "true");
+  await act(async () => answer({ ...usage, remaining: "0.5" }));
   expect(begin()).toHaveAttribute("aria-disabled", "false");
+  expect(within(dialog()).getByText(/本月剩余 \$0\.5/)).toBeVisible();
+  expect(
+    within(dialog()).getByRole("combobox", { name: "厂商与模型" }),
+  ).toHaveTextContent("Claude（Anthropic） · sample-large");
 });
 
 it("says quote recognition is running when that blocks the start", async () => {
@@ -521,9 +590,21 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
     /失败：缺少采购价。任务已放回。请补充资料后再开始，或由外部 Agent 补录。$/,
   ],
   [
+    "a missing purchase price while screening",
+    { errorCode: "PRICE_MISSING" },
+    { status: "screening" },
+    /失败：缺少采购价。任务已放回。请补充资料后再开始，或由外部 Agent 补录。$/,
+  ],
+  [
+    "a missing purchase price of a candidate released later",
+    { errorCode: "PRICE_MISSING" },
+    { status: "reporting" },
+    /失败：缺少采购价。任务已放回。请补充资料后再开始，或由外部 Agent 补录。$/,
+  ],
+  [
     "a purchase price added since",
     { errorCode: "PRICE_MISSING" },
-    { status: "shortlisted" },
+    { status: "shortlisted", updatedAt: "2026-12-10T09:00:00.000Z" },
     /失败：缺少采购价。任务已放回，可重新开始。$/,
   ],
   [
@@ -685,6 +766,27 @@ it("does not throw away an open assign form when the run ends", async () => {
     expect(item("Kitchen").closest("section")).toHaveAccessibleName(/待评审/),
   );
   expect(board).toHaveBeenCalledTimes(reads + 1);
+});
+
+it("shows the submitted report while an open form elsewhere holds the board back", async () => {
+  jobs.mockResolvedValue(running({ stage: "reporting" }));
+  board.mockResolvedValue([
+    card({ status: "reporting", updatedAt: "2026-12-10T08:05:00Z" }),
+    garden(),
+  ]);
+  const { user } = mount();
+  await region();
+  await screen.findByRole("group", { name: "内置 Agent 运行中" });
+  await user.click(
+    within(item("Garden")).getByRole("button", { name: "指派" }),
+  );
+  jobs.mockResolvedValue(
+    ended({ status: "succeeded", finishedAt: "2026-12-10T08:05:00.250Z" }),
+  );
+  await pass(2000);
+  const kitchen = within(item("Kitchen"));
+  expect(kitchen.getByText(/已提交报告草稿，待评审。$/)).toBeVisible();
+  expect(kitchen.queryByRole("button", { name: HAND_OVER })).toBeNull();
 });
 
 it("keeps the attached chats open while the stage changes", async () => {

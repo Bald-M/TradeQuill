@@ -30,8 +30,31 @@ export function claimable(card: BoardCard) {
   );
 }
 
+/** 运行结束后任务没有再变过。各处的 UTC 文本格式不一样，先解析再比。 */
+function unchangedSince(job: AgentJob, card: BoardCard) {
+  return (
+    Date.parse(card.updatedAt) <= Date.parse(job.finishedAt ?? job.startedAt)
+  );
+}
+
+/** 任务最近一次结束的运行。任务重跑、已有结论或由别人做完后，旧结果不再成立。 */
+export function lastRun(card: BoardCard, latest: AgentJob[]) {
+  const job = latest.find(
+    (job) => job.taskId === card.id && job.status !== "running",
+  );
+  if (!job) return undefined;
+  const open = CLAIMABLE.includes(card.status);
+  const reviewing = card.status === "reviewing";
+  const fits = job.status === "succeeded" ? reviewing : open;
+  // 看板可能还没重新读取，所以停在别的阶段时再看任务有没有变过。
+  return fits || ((open || reviewing) && unchangedSince(job, card))
+    ? job
+    : undefined;
+}
+
 /** 任务现在怎样、下一步做什么。没有列出的原因不猜。 */
-function nextStep({ status, errorCode }: AgentJob, card: BoardCard) {
+function nextStep(job: AgentJob, card: BoardCard) {
+  const { status, errorCode } = job;
   if (status === "succeeded") return "";
   if (status === "interrupted")
     return "任务最多锁定 15 分钟，到期后可重新开始。";
@@ -41,7 +64,13 @@ function nextStep({ status, errorCode }: AgentJob, card: BoardCard) {
       ? "原因见上方的异常说明，点「已处理」后可重新开始。"
       : "";
   if (!settledCodes.includes(errorCode)) return "";
-  if (errorCode === "PRICE_MISSING" && card.status === "pricing")
+  // 进入「简化表完成」时平台会核对采购价，之后又变过的任务可能已经补上。
+  if (
+    errorCode === "PRICE_MISSING" &&
+    (card.status === "screening" ||
+      card.status === "pricing" ||
+      unchangedSince(job, card))
+  )
     return "任务已放回。请补充资料后再开始，或由外部 Agent 补录。";
   if (errorCode === "HUMAN_REVIEW_REQUIRED")
     return "任务已放回。请先在选品简化表处理待判定的 P2，或补充可用候选，再重新开始。";
@@ -69,15 +98,8 @@ export function TaskRun({
         stopRef={stopRef}
       />
     );
-  const job = jobs.latest.find(
-    (job) => job.taskId === card.id && job.status !== "running",
-  );
-  // 任务重跑或已有结论后，旧的「待评审」不再成立。
-  const current =
-    job?.status === "succeeded"
-      ? card.status === "reviewing"
-      : card.status === "reviewing" || CLAIMABLE.includes(card.status);
-  if (!job || !current) return null;
+  const job = lastRun(card, jobs.latest);
+  if (!job) return null;
   return (
     <p
       ref={resultRef}
@@ -102,6 +124,7 @@ export function HandOverDialog({
   /** 由看板保管，误关确认框不丢。 */
   notes: string;
   onNotes: (notes: string) => void;
+  unsaved: string;
   blocked: string;
   onStarted: (job: AgentJob) => void;
   onFailed: () => void;
@@ -120,7 +143,6 @@ export function HandOverDialog({
       title={`交给内置 Agent：${card.title}`}
       description="做到报告草稿后停在「待评审」，由人决定。可以切换页面，退出应用会中断。"
       invalidId={tooLong ? `${id}-long` : undefined}
-      unsaved={notes && "离开看板后，补充资料不保留。"}
       start={(choice) => startAgentTask(card.id, choice, allowSource, notes)}
     >
       {(vendor) => (
