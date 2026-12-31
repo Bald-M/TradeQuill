@@ -1123,6 +1123,42 @@ it("lists candidates with reasons, selects none and only prefills the form", asy
   expect(screen.getByRole("heading", { name: /SAMPLE-01 / })).toBeVisible();
 });
 
+it("lists every reason when a variant has several of the same kind", async () => {
+  const texts = [
+    "同厂家的款号曾关联此子款，2026-05-01 起停用",
+    "同厂家的款号（厂家规格「蓝」）曾关联此子款，2026-06-01 起停用",
+  ];
+  backend.lookup_ops_product_code = (): Lookup => ({
+    resolved: null,
+    candidates: [
+      {
+        variantId: "red",
+        styleId: "style-1",
+        styleCode: "SAMPLE-01",
+        styleName: "示例硅胶垫",
+        variantCode: "SAMPLE-01-RED",
+        attributes: [{ name: "颜色", value: "红" }],
+        reasons: texts.map((text) => ({
+          code: "sameFactoryArticlePast",
+          text,
+        })),
+      },
+    ],
+  });
+  const complaint = vi.spyOn(console, "error");
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: "编码查询" }));
+  await chooseSelectOption("编码类型", "厂家款号");
+  await chooseSelectOption("厂家", "示例厂家");
+  await fill(user, "厂家款号", "F-88");
+  await user.click(button("查询"));
+  for (const text of texts) expect(await screen.findByText(text)).toBeVisible();
+  // React reports repeated keys, and may then drop or repeat a line.
+  expect(
+    complaint.mock.calls.filter(([text]) => String(text).includes("same key")),
+  ).toEqual([]);
+});
+
 it("says when nothing matches and drops an answer after the question changes", async () => {
   let answer!: (value: Lookup) => void;
   backend.lookup_ops_product_code = () =>

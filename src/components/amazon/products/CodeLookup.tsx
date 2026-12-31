@@ -81,8 +81,8 @@ function Candidates({
                 · {candidate.styleName} · {specText(candidate.attributes)}
               </span>
               <ul className="list-disc pl-5 text-muted-foreground">
-                {candidate.reasons.map(({ code, text }) => (
-                  <li key={code}>{text}</li>
+                {candidate.reasons.map(({ text }) => (
+                  <li key={text}>{text}</li>
                 ))}
               </ul>
             </div>
