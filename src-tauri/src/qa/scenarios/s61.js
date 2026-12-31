@@ -4,7 +4,7 @@
 // 保存和重新打开都在界面上操作。界面还没有参数编辑页和定款按钮，这两处用命令和任务流转函数代替。
 // 1：空库，列出缺项，载入默认参数（先失败一次），补齐参数和报价。
 // 2：重启后不重复载入；Agent 先试算；填写、试算、保存、重新打开，独立核算；出处。
-// 3：重启后保留；超过资金上限；补货参数和售价证据变化后过期，重新保存后恢复。
+// 3：重启后保留；超过资金上限；参数、售价变化或补录来源后过期，重新保存后恢复。
 // 4：读取、刷新、试算和保存失败；填写错误；自定义日销；未保存的输入。
 // 5：只用键盘；Agent 读取方案、提交报告；备份与恢复。
 // 6：定款关口的四种情况；最高占用恰好等于上限和超出一分。
@@ -17,6 +17,7 @@ const TITLE = {
   B0TEST0001: "合成样品 厨房台面硅胶沥水垫 加厚防滑可折叠 灰色两片装",
   B0TEST0002: "合成样品 还缺证据",
   B0TEST0003: "合成样品 关口核对",
+  B0TEST0004: "合成样品 后补市场证据",
 };
 const SAVED = "已保存的方案";
 const TRIAL = "试算结果（未保存）";
@@ -515,6 +516,21 @@ async function snapPlan(name) {
   shownPlan().scrollIntoView({ block: "start" });
   await snap(name, false);
 }
+/** 记下 read 在页面变化期间出现过的每个值，交回停止并取出记录的函数。 */
+function watching(read) {
+  const seen = new Set();
+  const look = () => seen.add(read());
+  const observer = new MutationObserver(look);
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  });
+  return () => {
+    observer.disconnect();
+    return [...seen];
+  };
+}
 /** 按钮消失后焦点落在哪里，只记录，不当作断言。 */
 const focusNote = (tag) =>
   mark(
@@ -664,6 +680,7 @@ async function parameters() {
   for (const [table, key, value] of [
     ["selection.costPlan", "US/B0TEST0001", plan],
     ["selection.costPlan", "US/B0TEST0003", plan],
+    ["selection.costPlan", "US/B0TEST0004", plan],
     ["exchange_rate", "USD_CNY", GOODS.fx],
     ["cost_rule", "season", "off_peak"],
     ["cost_rule", "low_price_below_usd", "10"],
@@ -1072,15 +1089,9 @@ async function defaultRules() {
   await snap("rules-failed", false);
   await mark("savesok-ops_params");
 
-  const told = new Set();
-  const look = () => {
-    for (const [text] of document.body.innerText.matchAll(
-      /已载入 \d+ 条默认规则。/g,
-    ))
-      told.add(text);
-  };
-  const watcher = new MutationObserver(look);
-  watcher.observe(document.body, { childList: true, subtree: true });
+  const told = watching(
+    () => document.body.innerText.match(/已载入 \d+ 条默认规则。/)?.[0],
+  );
   await held(async () => {
     await key("Enter");
     await wait(() => says("正在载入…"), "rules-busy", 3000);
@@ -1088,10 +1099,9 @@ async function defaultRules() {
   });
   await wait(() => gaps().length === 2, "rules-loaded");
   await pause(500);
-  watcher.disconnect();
   await mark(
     "rules-feedback",
-    `出现过的提示：${[...told].join() || "无"}\n半秒后还在：${says("已载入")}\n焦点：${document.activeElement.tagName}`,
+    `出现过的提示：${told().filter(Boolean).join() || "无"}\n半秒后还在：${says("已载入")}\n焦点：${document.activeElement.tagName}`,
   );
   await equal(gaps(), [NO_PLAN, noSeason()], "default-rules-fill-two-gaps");
   const rules = (await invoke("list_ops_params")).filter(({ table }) =>
@@ -1417,11 +1427,11 @@ async function kept() {
 }
 
 /** 列表和详情都标为已过期，并写明原因。 */
-async function stale(reason, tag) {
+async function stale(reason, tag, asin = "B0TEST0001") {
   await openList(tag);
-  await check(verdict("B0TEST0001") === "已过期", tag + "-list-says-stale");
+  await check(verdict(asin) === "已过期", tag + "-list-says-stale");
   await snap(tag + "-list");
-  await open("B0TEST0001", tag);
+  await open(asin, tag);
   await check(
     says(STALE, reason, "保存时的结论：可定款。") &&
       !says("没有阻止定款的问题"),
@@ -1429,18 +1439,15 @@ async function stale(reason, tag) {
   );
 }
 /** 重新保存后，列表和详情都恢复。 */
-async function recovered(given, tag) {
+async function recovered(given, tag, asin = "B0TEST0001") {
   await calculate("保存方案", "可定款", tag);
-  await recomputed(await saved(), given, tag);
+  await recomputed(await saved(asin), given, tag);
   await check(
     !says(STALE) && says("没有阻止定款的问题。是否定款仍由人决定。"),
     tag + "-detail-is-current-again",
   );
   await back(tag + "-back");
-  await check(
-    verdict("B0TEST0001") === "可定款",
-    tag + "-list-is-current-again",
-  );
+  await check(verdict(asin) === "可定款", tag + "-list-is-current-again");
 }
 
 async function capLowered() {
@@ -1575,6 +1582,35 @@ async function changedInputs() {
   await recovered(UPDATED, "new-source-again");
 }
 
+/** 保存时没有市场销量证据，按成本方案的日销算。后来补录，方案同样过期。 */
+async function lateEvidence() {
+  await openPlan("B0TEST0004", "late");
+  await check(
+    says(
+      "依据：缺市场证据，按成本方案的日销每天 2 件，再按上架后的爬坡比例分段。",
+    ),
+    "without-market-evidence-sales-come-from-the-cost-plan",
+  );
+  await calculate("保存方案", "可定款", "late-save");
+  const latest = await saved("B0TEST0004");
+  const sales = [
+    [0, "0.6"],
+    [14, "1.2"],
+    [28, "2"],
+  ];
+  const given = { ...DEFAULTS, safety: 8 };
+  await recomputed(latest, { ...given, sales }, "without-market-evidence");
+  await onScreen(latest, "without-market-evidence");
+  await mark("seed-s61-market");
+  await stale(
+    "保存后有了新的来源：Top100 月销量、第 5 名月销量。",
+    "market-added",
+    "B0TEST0004",
+  );
+  await snapPlan("market-added");
+  await recovered(given, "market-added-again", "B0TEST0004");
+}
+
 // —— 第 4 阶段：失败与重试、填写错误、未保存的输入 ——
 
 async function listFailures() {
@@ -1683,10 +1719,12 @@ async function workFailures() {
     await snap("try-busy", false);
   });
   await wait(() => notice().startsWith("试算完成，"), "try-busy-done");
-  // 试算还没有结果就保存：只留下保存的结果，迟到的试算不顶替它。
+  // 试算还没有结果就保存：试算的结果一次也不出现，只显示保存的结果。
+  let told;
   await held(async () => {
     await press(button("试算", form()));
     await wait(() => locked().length, "save-over-try", 3000);
+    told = watching(notice);
     await press(button("保存方案", form()));
     await wait(() => locked().length === 2, "save-busy", 3000);
     await equal(locked(), ["试算", "正在保存…"], "saving-locks-both-buttons");
@@ -1694,6 +1732,10 @@ async function workFailures() {
   });
   await wait(() => notice().startsWith("方案已保存，"), "save-busy-done");
   await pause(1000);
+  await check(
+    !told().some((text) => text.startsWith("试算完成")),
+    "a-trial-overtaken-by-a-save-is-never-shown",
+  );
   await equal(
     [
       notice(),
@@ -1888,6 +1930,11 @@ async function keyboardOnly() {
   await snap("kb-list", false);
   await key("Enter");
   await wait(() => form() && focused(pane()), "kb-detail");
+  await equal(
+    unfilled(),
+    ["下单件数 500 件"],
+    "the-last-typed-value-is-listed",
+  );
   await tabTo(() => input("productionDays"), "kb-days");
   for (const digit of "12") await key(digit);
   await tabTo(() => input("depositPercent"), "kb-deposit");
@@ -1918,6 +1965,7 @@ async function keyboardOnly() {
   await tabTo(() => button("保存方案", form()), "kb-save");
   await key("Space");
   await wait(() => notice().startsWith("方案已保存，可定款。"), "kb-saved");
+  await check(!region("上次人工填写的值"), "saving-again-ends-the-reminder");
   await snap("kb-saved", false);
 
   const batches = () => region("分批发货计划，可左右滚动");
@@ -2202,7 +2250,7 @@ const phases = {
     traceable,
     costReady,
   ],
-  3: [kept, capLowered, overCap, withinCap, changedInputs],
+  3: [kept, capLowered, overCap, withinCap, changedInputs, lateEvidence],
   4: [
     listFailures,
     detailFailures,

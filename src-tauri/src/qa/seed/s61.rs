@@ -27,6 +27,8 @@ type Outcome<T> = Result<T, Box<dyn Error>>;
 /// 场景用这两个关键词建任务：主流程一个，定款关口单独一个。
 const MAIN: &str = "厨房沥水垫";
 const GATE: &str = "关口核对";
+/// 市场销量证据后来才补录的候选。
+const LATE: &str = "合成样品 后补市场证据";
 
 pub(super) fn run(step: &str, dir: &Path) -> Result<Option<String>, StepError> {
     perform(step, dir).map_err(logged("QA_SEED", "首批方案数据准备失败。"))
@@ -36,6 +38,7 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
     match step {
         "evidence" => sourced(dir)?,
         "price" => repriced(dir)?,
+        "market" => surveyed(dir)?,
         "simulate" => return candidate_call(dir, "replenish_simulate", json!({})),
         "simulate-few" => {
             let options = json!({"orderUnits":305,"depositShare":"0.5"});
@@ -144,7 +147,10 @@ fn kitchen() -> Shot {
             {"asin":"B0TEST0001","title":"合成样品 厨房台面硅胶沥水垫 加厚防滑可折叠 灰色两片装","price":"12.39","monthlyUnits":800,
              "weightG":"120.5","lengthCm":"18","widthCm":"12","heightCm":"2","rating":"4.6","bsr":123,
              "coreKeywordCpcUsd":"0.61","top100MonthlyUnits":40123,"rank5MonthlyUnits":1000},
-            {"asin":"B0TEST0002","title":"合成样品 还缺证据","price":"14.01","monthlyUnits":200}
+            {"asin":"B0TEST0002","title":"合成样品 还缺证据","price":"14.01","monthlyUnits":200},
+            {"asin":"B0TEST0004","title":LATE,"price":"12.39","monthlyUnits":800,
+             "weightG":"120.5","lengthCm":"18","widthCm":"12","heightCm":"2","rating":"4.4","bsr":222,
+             "coreKeywordCpcUsd":"0.61"}
         ]}),
     )
 }
@@ -175,15 +181,10 @@ fn record(dir: &Path, task: &str, tool: &str, (arguments, response): Shot) -> Ou
     Ok(evidence::record(&mut open(dir)?, &actor, input)?)
 }
 
-/// 任务里证据齐全的那个候选。
-fn candidate(dir: &Path, task: &str) -> Outcome<String> {
-    pick(dir, task, |asin| asin != "B0TEST0002")
-}
-
-fn pick(dir: &Path, task: &str, wanted: fn(&str) -> bool) -> Outcome<String> {
+fn candidate(dir: &Path, task: &str, asin: &str) -> Outcome<String> {
     let mut all = candidates::list(&open(dir)?, task)?.into_iter();
-    let found = all.find(|entry| wanted(&entry.asin));
-    Ok(found.ok_or("还没有候选。")?.id)
+    let found = all.find(|entry| entry.asin == asin);
+    Ok(found.ok_or("还没有这个候选。")?.id)
 }
 
 /// 采购价，引用任务里已有的商品证据。
@@ -196,8 +197,9 @@ fn offer(candidate: &str, evidence: &str) -> Value {
 
 /// 两个任务的候选和证据。B0TEST0002 只有售价，没有重量、尺寸和采购价。
 fn sourced(dir: &Path) -> Outcome<()> {
+    let main = ["B0TEST0001", "B0TEST0002", "B0TEST0004"];
     for (keyword, shot, asins) in [
-        (MAIN, kitchen(), &["B0TEST0001", "B0TEST0002"][..]),
+        (MAIN, kitchen(), &main[..]),
         (GATE, gate(), &["B0TEST0003"][..]),
     ] {
         let (task, lease) = leased(dir, keyword)?;
@@ -208,9 +210,26 @@ fn sourced(dir: &Path) -> Outcome<()> {
             .collect();
         let items = json!({ "items": items });
         done(dir, "candidates_submit", with(&lease, items))?;
-        let offer = offer(&candidate(dir, &task)?, &shot);
-        done(dir, "price_1688_submit", with(&lease, offer))?;
+        for asin in asins.iter().filter(|asin| **asin != "B0TEST0002") {
+            let offer = offer(&candidate(dir, &task, asin)?, &shot);
+            done(dir, "price_1688_submit", with(&lease, offer))?;
+        }
     }
+    Ok(())
+}
+
+/// 补录原来没有的市场销量证据。
+fn surveyed(dir: &Path) -> Outcome<()> {
+    let (task, lease) = leased(dir, MAIN)?;
+    let shot = (
+        json!({"marketplace":"US","keyword":"sink mat market"}),
+        json!({"items":[
+            {"asin":"B0TEST0004","title":LATE,"top100MonthlyUnits":40123,"rank5MonthlyUnits":1000}
+        ]}),
+    );
+    let shot = record(dir, &task, "asin_list", shot)?;
+    let items = json!({"items":[{"asin":"B0TEST0004","evidenceId":shot}]});
+    done(dir, "candidates_submit", with(&lease, items))?;
     Ok(())
 }
 
@@ -231,14 +250,14 @@ fn repriced(dir: &Path) -> Outcome<()> {
 /// 对主候选调用一次首批方案的工具，成功和失败都原样交回。
 fn candidate_call(dir: &Path, tool: &'static str, args: Value) -> Outcome<Option<String>> {
     let task = find(&open(dir)?, MAIN)?.id;
-    let id = json!({"candidateId":candidate(dir, &task)?});
+    let id = json!({"candidateId":candidate(dir, &task, "B0TEST0001")?});
     Ok(Some(call(dir, tool, with(&id, args))?.to_string()))
 }
 
 /// Agent 写一段引用成本试算和分批试算的成本分析，再读回报告里的首批方案一行。
 fn report(dir: &Path) -> Outcome<Value> {
     let (task, lease) = leased(dir, MAIN)?;
-    let id = json!({"candidateId":candidate(dir, &task)?});
+    let id = json!({"candidateId":candidate(dir, &task, "B0TEST0001")?});
     let today = chrono::Local::now().date_naive().to_string();
     let estimate = done(dir, "cost_estimate", with(&id, json!({ "shipOn": today })))?;
     let trial = done(dir, "replenish_simulate", id.clone())?;
@@ -246,7 +265,7 @@ fn report(dir: &Path) -> Outcome<Value> {
     let evidence = inputs.find_map(|input| input["evidenceId"].as_str());
     let evidence = evidence.ok_or("试算没有引用证据。")?;
     // 推进前任务里每个候选都要有采购价，这时才给 B0TEST0002 补上。
-    let other = pick(dir, &task, |asin| asin == "B0TEST0002")?;
+    let other = candidate(dir, &task, "B0TEST0002")?;
     let offer = with(&lease, offer(&other, evidence));
     done(dir, "price_1688_submit", offer)?;
     for stage in ["shortlisted", "reporting"] {
