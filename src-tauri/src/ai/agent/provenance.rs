@@ -6,7 +6,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// 数字能追溯到的平台记录。
+/// 数字能追溯到的平台记录，或当场算出它的平台工具。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum SourceRef {
@@ -22,6 +22,8 @@ pub(crate) enum SourceRef {
         table: String,
         key: String,
     },
+    /// 平台当场算出、没有单独存档。工具名和时间在同一条结果的 `tool`、`at` 里。
+    Tool,
 }
 
 /// 平台工具给出的一个数字。
@@ -78,7 +80,8 @@ impl Citation {
     }
 }
 
-/// 取出一次成功的工具结果里带来源的数字。来源取最近一层的记录，没有来源的数字不算。
+/// 取出一次成功的工具结果里带来源的数字。来源取最近一层的记录，没有来源的数字不算；
+/// 汇总和规则判断当场算出的数没有记录，来源就是工具本身。
 pub(crate) fn collect(tool: &str, result: &Value) -> Vec<Fact> {
     let mut facts = Vec::new();
     let scope = Scope {
@@ -90,7 +93,8 @@ pub(crate) fn collect(tool: &str, result: &Value) -> Vec<Fact> {
 }
 
 /// 核对回复里的数字。facts 先放本轮的工具结果，再放之前回复里已有出处的数字；
-/// user_text 是用户自己写的内容。
+/// user_text 是用户自己写的内容。依次认：与平台数字完全相等、与用户写的数相等、
+/// 平台数字四舍五入后相等。
 pub(crate) fn cite(text: &str, facts: &[Fact], user_text: &str) -> Vec<Citation> {
     let entered = scan(user_text);
     let chars: Vec<char> = text.chars().collect();
@@ -102,11 +106,16 @@ pub(crate) fn cite(text: &str, facts: &[Fact], user_text: &str) -> Vec<Citation>
         .into_iter()
         // “3 个渠道”这样的单个数字太容易碰巧相同，不标注。
         .filter(|mention| !mention.small() || mention.unit.is_some())
+        .filter(|mention| !recent_period(&chars, mention))
         .map(|mention| {
-            let fact = mention.newest(facts);
+            let from_user = entered.iter().any(|other| mention.same(other));
+            let fact = mention
+                .best(facts)
+                .filter(|(exact, _)| *exact || !from_user)
+                .map(|(_, fact)| fact);
             let state = if fact.is_some() {
                 State::Sourced
-            } else if entered.iter().any(|other| mention.same(other)) {
+            } else if from_user {
                 State::User
             } else {
                 State::Unverified
@@ -182,9 +191,17 @@ impl<'a> Scope<'a> {
         scope
     }
 
+    fn source_of(&self, key: &str) -> Option<SourceRef> {
+        if self.outside || !matches!(self.tool, "metrics_summary" | "rules_evaluate") {
+            return self.source.clone();
+        }
+        // 名次从 1 连着往后排，几乎什么整数都对得上，不能证明别的数。
+        (key != "rank").then(|| self.source.clone().unwrap_or(SourceRef::Tool))
+    }
+
     fn unit_of(&self, key: &str) -> Option<&str> {
         match key {
-            "value" => self.unit,
+            "value" | "mean" => self.unit,
             "amount" | "price" | "rate" | "extra_flat" | "extra_per_carton" => self.currency,
             _ => key_unit(key),
         }
@@ -231,14 +248,14 @@ fn walk<'a>(value: &'a Value, key: &str, path: &str, scope: &Scope<'a>, facts: &
         Value::Number(number) => decimal(&number.to_string()),
         Value::Null | Value::Bool(_) => None,
     };
-    if let (Some(value), Some(source)) = (number, &scope.source) {
+    if let (Some(value), Some(source)) = (number, scope.source_of(key)) {
         facts.push(Fact {
             value,
             unit: scope.unit_of(key).map(Into::into),
             path: path.into(),
             tool: scope.tool.into(),
             at: scope.at.map(Into::into),
-            source: source.clone(),
+            source,
         });
     }
 }
@@ -395,19 +412,21 @@ impl Mention {
         self.one_digit && self.exponent == 0
     }
 
-    /// 最新的一致来源；时间相同时优先完全相等的，再优先排在前面的。
-    fn newest<'a>(&self, facts: &'a [Fact]) -> Option<&'a Fact> {
+    /// 一致的来源里最合适的一个，以及是否完全相等。先认完全相等的，再认有存档的，
+    /// 再取最新的，都一样时取排在前面的。
+    fn best<'a>(&self, facts: &'a [Fact]) -> Option<(bool, &'a Fact)> {
         let mut best = None;
         for fact in facts {
             let Some(exact) = self.agrees(fact) else {
                 continue;
             };
-            let rank = (fact.at.as_deref().and_then(moment), exact);
+            let stored = fact.source != SourceRef::Tool;
+            let rank = (exact, stored, fact.at.as_deref().and_then(moment));
             if best.is_none_or(|(top, _)| rank > top) {
                 best = Some((rank, fact));
             }
         }
-        best.map(|(_, fact)| fact)
+        best.map(|((exact, ..), fact)| (exact, fact))
     }
 
     /// 平台数字换成这里的写法后是否一致，true 表示不用四舍五入也相等。
@@ -459,6 +478,18 @@ fn moment(at: &str) -> Option<DateTime<Utc>> {
     time.ok().or_else(|| at.parse().ok().and_then(midnight))
 }
 
+/// “近 30 天”“过去 3 个月”说的是统计区间，不是要核对的数；“接近 30 天”仍要核对。
+fn recent_period(chars: &[char], mention: &Mention) -> bool {
+    let before = &chars[..back_over_gap(chars, 0, mention.start)];
+    let recent = match before {
+        [.., '过', '去'] => true,
+        [.., word, '近'] => !"接将附临靠逼贴邻".contains(*word),
+        _ => before == ['近'],
+    };
+    let year = || chars.get(skip_gap(chars, mention.end)) == Some(&'年');
+    recent && (matches!(mention.unit, Some("天" | "周" | "月")) || year())
+}
+
 /// 找出文字里的数字，日期、序号、型号和编号除外。
 fn scan(text: &str) -> Vec<Mention> {
     let chars = half_width(text);
@@ -485,7 +516,8 @@ fn scan(text: &str) -> Vec<Mention> {
         } else if c.is_ascii_alphabetic() && !(i > 0 && chars[i - 1].is_ascii_alphanumeric()) {
             i = word_end(&chars, i);
         } else if let Some(end) = numeral_end(&chars, i) {
-            let end = unit_at(&chars, end).map_or(end, |(length, _)| end + length);
+            let (length, unit) = unit_at(&chars, end).unzip();
+            let end = end + length.unwrap_or(0);
             found.push(Mention {
                 start: i,
                 end,
@@ -493,7 +525,7 @@ fn scan(text: &str) -> Vec<Mention> {
                 decimals: 0,
                 significant: 0,
                 exponent: 0,
-                unit: None,
+                unit,
                 one_digit: false,
                 written: chars[i..end].iter().collect(),
             });

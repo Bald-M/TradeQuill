@@ -2,7 +2,7 @@
 
 use super::*;
 use amazon_ops::{
-    evidence, params, tasks,
+    candidates, evidence, params, tasks,
     tools::{Caller, TOOLS},
     Actor,
 };
@@ -95,6 +95,37 @@ impl Platform {
                 "url":"https://detail.1688.com/offer/123.html","moq":10,"priceCny":"7"}),
         );
         platform
+    }
+
+    /// 给任务再加一个候选，只有售价，出处是它自己的证据。
+    fn add_candidate(&mut self, task: &str, asin: &str, price: &str) -> String {
+        let owner = Actor::local_human();
+        let input = evidence::NewEvidence {
+            task_id: Some(task.into()),
+            source: "sellersprite".into(),
+            tool: "asin_list".into(),
+            arguments: json!({"marketplace":"US","asin":asin}),
+            response: json!({"items":[{"asin":asin,"price":price}]}).to_string(),
+            device: "fixture".into(),
+            quota_used: 0,
+        };
+        let evidence = evidence::record(&mut self.db, &Actor::Platform, input).unwrap();
+        let input = candidates::NewCandidate {
+            task_id: task.into(),
+            marketplace: "US".into(),
+            asin: asin.into(),
+            title: format!("合成样品 {asin}"),
+        };
+        let candidate = candidates::create(&mut self.db, &owner, input).unwrap();
+        let input = candidates::MetricInput {
+            candidate_id: candidate.clone(),
+            name: "price".into(),
+            value: price.parse().unwrap(),
+            unit: "USD".into(),
+            provenance: candidates::Provenance::Evidence(evidence),
+        };
+        candidates::set_metric(&mut self.db, &owner, input).unwrap();
+        candidate
     }
 
     fn call(&mut self, name: &str, args: Value) -> Value {
@@ -265,13 +296,18 @@ fn rules_and_quotes_point_to_the_parameter_version() {
     assert_eq!(target.value, 1050.into());
     assert_eq!(target.unit.as_deref(), Some("件"));
     assert_eq!(target.at, Some(text(&market["calculatedAt"])));
-    assert!(
-        matches!(&target.source, SourceRef::Parameter { key, .. } if key == "top5_target_factor")
-    );
+    let factor = |source: &SourceRef| matches!(source, SourceRef::Parameter { key, .. } if key == "top5_target_factor");
+    assert!(factor(&target.source));
     assert_eq!(
         at(&facts, "inputs[0].value").source,
         platform.evidence_source()
     );
+    // 结论里的数没有写参数，出处是工具本身；明细里有同一个数时用明细的。
+    let output = at(&facts, "output.targetMonthlyUnits");
+    assert_eq!(output.source, SourceRef::Tool);
+    assert_eq!(output.at, target.at);
+    let cited = cite("目标月销 1,050 件", &facts, "");
+    assert!(factor(cited[0].source.as_ref().unwrap()));
 }
 
 #[test]
@@ -304,16 +340,42 @@ fn queries_and_cached_responses_point_to_stored_records() {
     let (lines, facts) = platform.read("data_query", args);
     assert_eq!(facts.len(), lines["items"].as_array().unwrap().len());
     assert!(facts.iter().all(|f| f.source == calculation(&cost)));
+}
 
-    // 汇总的均值没有可回查的记录，不算有来源。
-    let args = json!({"scope":scope,"metric":"price"});
+#[test]
+fn numbers_computed_on_the_spot_point_to_the_tool() {
+    let mut platform = Platform::new();
+    let task = platform.task.clone();
+    for n in 2..=12 {
+        platform.add_candidate(&task, &format!("B0TEST{n:04}"), "15");
+    }
+    let args = json!({"scope":{"taskId":task},"metric":"price"});
     let (summary, facts) = platform.read("metrics_summary", args);
-    assert_eq!(summary["mean"], "12.39");
-    assert!(facts.iter().all(|f| f.path.starts_with("ranking[0].")));
+    // 均值、计数和分布没有存档，时间是计算时间。
+    for path in ["mean", "count", "distribution[0].value"] {
+        let fact = at(&facts, path);
+        assert_eq!(fact.source, SourceRef::Tool, "{path}");
+        assert_eq!(fact.at, Some(text(&summary["calculatedAt"])), "{path}");
+    }
+    assert_eq!(at(&facts, "mean").unit.as_deref(), Some("USD"));
+    // 名次什么整数都有，不能拿来核对别的数。
+    assert_eq!(summary["ranking"][11]["rank"], 12);
+    assert!(facts.iter().all(|f| !f.path.ends_with("rank")));
+
+    // 分布里也有 12.39，但排名里的那个有证据，优先指向证据。
+    let cited = cite("12 个候选均价 $14.78，最低 $12.39，另有 11 家", &facts, "");
+    let found: Vec<_> = cited.iter().map(|c| (&*c.text, c.source.clone())).collect();
     assert_eq!(
-        at(&facts, "ranking[0].value").source,
-        platform.evidence_source()
+        found,
+        [
+            ("12", Some(SourceRef::Tool)),
+            ("$14.78", Some(SourceRef::Tool)),
+            ("$12.39", Some(platform.evidence_source())),
+            ("11", Some(SourceRef::Tool)),
+        ]
     );
+    assert_eq!(cited[1].tool.as_deref(), Some("metrics_summary"));
+    assert_eq!(cited[1].at, Some(text(&summary["calculatedAt"])));
 }
 
 #[test]
@@ -336,9 +398,10 @@ fn outside_content_cannot_name_its_own_source() {
         let found: Vec<_> = facts.iter().map(|f| (&f.source, f.at.as_deref())).collect();
         assert_eq!(found, [(&source, Some("2026-12-30T08:00:00.000Z")); 2]);
 
-        // 外层没有记录时，不能靠内容自称的来源变成有出处。
+        // 外层没有记录时，不能靠内容自称的来源变成有出处，也不能算成平台工具算的。
         let draft = json!({"items": [{"draftId": "d1", "draft": content}]});
         assert_eq!(collect("data_query", &draft), []);
+        assert_eq!(collect("rules_evaluate", &draft), []);
     }
 }
 
@@ -711,30 +774,111 @@ fn single_digits_need_a_unit_and_the_same_one() {
 }
 
 #[test]
-fn the_newest_of_several_sources_is_shown() {
+fn the_best_of_several_sources_is_shown() {
     let from = |id: &str, value: &str, at: Option<&str>| Fact {
         at: at.map(Into::into),
-        source: SourceRef::Evidence { id: id.into() },
+        source: match id {
+            "tool" => SourceRef::Tool,
+            _ => SourceRef::Evidence { id: id.into() },
+        },
         ..fact(value, "USD")
     };
-    let pick = |facts: &[Fact]| cite("$12.39", facts, "")[0].source.clone().unwrap();
-    // 时间要解析后比较：08:00+08:00 比 01:00Z 早。
-    let facts = [
-        from("undated", "12.39", None),
-        from("old", "12.39", Some("2026-12-30T08:00:00+08:00")),
-        from("new", "12.391", Some("2026-12-30T01:00:00.000Z")),
-        from("parameter", "12.39", Some("2026-01-01")),
-    ];
-    assert_eq!(pick(&facts), SourceRef::Evidence { id: "new".into() });
-    // 同一时间取完全相等的那个，再相同取排在前面的本轮结果。
+    let pick = |facts: &[Fact]| match cite("$12.39", facts, "")[0].source.clone().unwrap() {
+        SourceRef::Evidence { id } => id,
+        other => format!("{other:?}"),
+    };
     let same = Some("2026-12-30T01:00:00Z");
-    let facts = [
-        from("rounded", "12.391", same),
-        from("this-turn", "12.39", same),
+    let mut facts = vec![
+        from("undated", "12.39", None),
+        from("parameter", "12.39", Some("2026-01-01")),
+        // 时间要解析后比较：08:00+08:00 比 01:00Z 早。
+        from("old", "12.39", Some("2026-12-30T08:00:00+08:00")),
+        from("this-turn", "12.39", Some("2026-12-30T01:00:00.000Z")),
         from("earlier", "12.39", same),
+        // 这两个更新，但一个没有存档，一个要四舍五入才相等。
+        from("tool", "12.39", Some("2026-12-31T01:00:00Z")),
+        from("rounded", "12.391", Some("2026-12-31T01:00:00Z")),
     ];
-    let id = "this-turn".into();
-    assert_eq!(pick(&facts), SourceRef::Evidence { id });
+    // 每次去掉选中的那个，剩下的顺序就是取用的顺序；时间相同时先取排在前面的。
+    let mut order = Vec::new();
+    while !facts.is_empty() {
+        let id = pick(&facts);
+        let kept = facts.len() - 1;
+        let source = match id.as_str() {
+            "Tool" => SourceRef::Tool,
+            id => SourceRef::Evidence { id: id.into() },
+        };
+        facts.retain(|fact| fact.source != source);
+        assert_eq!(facts.len(), kept);
+        order.push(id);
+    }
+    assert_eq!(
+        order,
+        [
+            "this-turn",
+            "earlier",
+            "old",
+            "parameter",
+            "undated",
+            "Tool",
+            "rounded"
+        ]
+    );
+}
+
+#[test]
+fn an_exact_match_beats_a_newer_rounded_one() {
+    let limit = Fact {
+        at: Some("2026-01-01".into()),
+        source: SourceRef::Parameter {
+            id: "p1".into(),
+            version: 1,
+            table: "screen_rule".into(),
+            key: "concentration_preferred_below".into(),
+        },
+        ..fact("0.40", "比例")
+    };
+    let facts = [fact("0.401", ""), limit.clone()];
+    let cited = cite("毛利率 40.1%，垄断系数低于 40% 的优选线", &facts, "");
+    assert_eq!(cited[0].source, Some(facts[0].source.clone()));
+    assert_eq!(cited[1].source, Some(limit.source));
+}
+
+#[test]
+fn a_recent_period_is_not_a_number_to_check() {
+    let facts = [fact("800", "件")];
+    for period in [
+        "近 30 天",
+        "近30日",
+        "近**30** 天",
+        "最近 12 周",
+        "最近 3 个月",
+        "过去 12 个月",
+        "过去 7 天",
+        "过去 10 年",
+        "近三十天",
+        "过去二十年",
+    ] {
+        check(period, &facts, "", &[]);
+        let sold = format!("看{period}销量 800 件");
+        check(&sold, &facts, "", &[("800 件", Sourced)]);
+    }
+    // “近”是“差不多”，或跟着的不是一段时间，仍要核对。
+    for (text, number) in [
+        ("接近 30 天", "30 天"),
+        ("将近 30 天到仓", "30 天"),
+        ("临近 30 天", "30 天"),
+        ("备货 30 天", "30 天"),
+        ("近 1000 件", "1000 件"),
+        ("近 30%", "30%"),
+        ("近 12.5 元", "12.5 元"),
+        ("过去 12 家", "12"),
+        ("近三成", "三成"),
+    ] {
+        check(text, &facts, "", &[(number, Unverified)]);
+    }
+    // 用户写的区间仍算用户给过的数。
+    check("备货 30 天", &facts, "近 30 天的销量", &[("30 天", User)]);
 }
 
 #[test]
@@ -761,6 +905,15 @@ fn numbers_from_the_user_are_told_apart_from_invented_ones() {
         "售价 $15.99",
         &[("16.0", Unverified), ("¥15.99", Unverified)],
     );
+    // 平台数字完全相等的最先认；要四舍五入才相等时，用户写过的优先。
+    let facts = [fact("0.4012", ""), fact("0.30", "")];
+    check(
+        "目标 40%，30%",
+        &facts,
+        "毛利率 40% 够不够，30% 呢",
+        &[("40%", User), ("30%", Sourced)],
+    );
+    check("毛利率 40%", &facts, "", &[("40%", Sourced)]);
 }
 
 #[test]
@@ -856,6 +1009,7 @@ fn citations_are_stored_and_serve_later_replies() {
         json!(SourceRef::Calculation { id: "k1".into() }),
         json!({"kind":"calculation","id":"k1"})
     );
+    assert_eq!(json!(SourceRef::Tool), json!({"kind":"tool"}));
     // 取回的是平台原值，不是上次显示的 31.5%，不会二次进位成 32%。
     let earlier: Vec<Citation> = serde_json::from_value(stored).unwrap();
     let facts: Vec<_> = earlier.iter().filter_map(Citation::fact).collect();
