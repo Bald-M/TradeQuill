@@ -41,6 +41,37 @@ const REFUSED_NOTE = "失败说明不能超过 500 字或包含凭据。";
 /** 失败说明没有保存成功时，错误前面写明是哪个任务的。 */
 const unsaved = (label) => `「${label}」的失败说明没有保存：`;
 
+/**
+ * 锁屏或窗口被挡住时 WebKit 不触发 requestAnimationFrame，「保存后离开」会一直等它。
+ * 半秒内没有触发才用定时器补上，并在日志里留下 frames-replaced；窗口可见时用的仍是浏览器自己的。
+ */
+const nativeFrame = window.requestAnimationFrame.bind(window);
+const cancelNative = window.cancelAnimationFrame.bind(window);
+const waitingFrames = new Map();
+let framesReplaced = false;
+window.requestAnimationFrame = (work) => {
+  const finish = (time) => {
+    if (!waitingFrames.has(id)) return;
+    clearTimeout(waitingFrames.get(id));
+    waitingFrames.delete(id);
+    work(time);
+  };
+  const id = nativeFrame(finish);
+  const late = () => {
+    cancelNative(id);
+    if (!framesReplaced) void mark("frames-replaced");
+    framesReplaced = true;
+    finish(performance.now());
+  };
+  waitingFrames.set(id, setTimeout(late, 500));
+  return id;
+};
+window.cancelAnimationFrame = (id) => {
+  clearTimeout(waitingFrames.get(id));
+  waitingFrames.delete(id);
+  cancelNative(id);
+};
+
 const seed = (step) => mark("seed-s168-" + step);
 const state = async () => JSON.parse(await seed("state"));
 const count = async (table) => Number(await mark("count-" + table));
@@ -730,9 +761,13 @@ async function reviewedDrafts() {
   await openFlows();
   await draft(lot(35), IMAGES, "第一份草稿");
   await draft(lot(34), COPY, "第二份草稿");
-  await click("选品任务", "two-drafts");
+  await press(navButton("overview"));
   await answer("保存后离开", "two-drafts");
-  await wait(() => current("选品任务"), "two-drafts-left", 10000);
+  await wait(
+    () => navButton("overview")?.getAttribute("aria-current") === "page",
+    "two-drafts-left",
+    10000,
+  );
   await check(
     (await failure(35, IMAGES)) === "第一份草稿" &&
       (await failure(34, COPY)) === "第二份草稿",
