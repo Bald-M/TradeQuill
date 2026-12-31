@@ -863,6 +863,32 @@ it.each([
   },
 );
 
+it("leaves what is being typed beside the page alone when an override is slow to save", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view());
+  let saved!: () => void;
+  vi.mocked(api.overrideRule).mockReturnValue(
+    new Promise((resolve) => {
+      saved = () => resolve(undefined as never);
+    }),
+  );
+  const user = userEvent.setup();
+  render(
+    <>
+      <Shortlist />
+      <input aria-label="旁边的输入框" />
+    </>,
+  );
+  await user.click(await screen.findByRole("button", { name: "放行" }));
+  await user.type(screen.getByLabelText(/放行理由/), "已复核");
+  await user.click(screen.getByRole("button", { name: "确认放行" }));
+  await user.type(screen.getByLabelText("旁边的输入框"), "甲");
+  await act(async () => saved());
+  expect(screen.queryByRole("button", { name: "确认放行" })).toBeNull();
+  await user.keyboard("乙");
+  expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
+});
+
 it("preserves the newest calculation when an older daily sales request finishes last", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);

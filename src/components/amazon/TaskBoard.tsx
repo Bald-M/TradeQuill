@@ -34,6 +34,7 @@ import {
   type TaskAction,
 } from "@/lib/amazon-ops";
 import { taskContext, type ChatContext } from "@/lib/chat";
+import { fillingOutside } from "@/lib/focus";
 import { TaskConversations } from "./TaskConversations";
 
 /** 在对话栏里提供这个任务；`opener` 是关闭对话栏后取回焦点的按钮。 */
@@ -114,7 +115,7 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
   useEffect(() => {
     if (!creating && focusCreate.current) {
       focusCreate.current = false;
-      createButton.current?.focus();
+      if (!fillingOutside()) createButton.current?.focus();
     }
   });
 

@@ -7,6 +7,7 @@ import {
   useDraftChanged,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
+import { fillingOutside } from "@/lib/focus";
 import {
   previewRateFile,
   rateError,
@@ -109,7 +110,9 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   }
   function fail(e: unknown, fallback: string) {
     setError(e instanceof FieldError ? e.message : rateError(e, fallback));
-    requestAnimationFrame(() => alert.current?.focus());
+    requestAnimationFrame(() => {
+      if (!fillingOutside(alert.current?.parentElement)) alert.current?.focus();
+    });
   }
   // 手动修改会替换对应字段（包括整组阶梯）。仅撤回仍等于识别结果的字段。
   function withoutExtraction(current: FreightFields) {
