@@ -231,6 +231,9 @@ async function whileRecognizing() {
   );
 
   // 离开再回来，进度接着显示；新开的报价和费率录入页都不能用。
+  const current = async () =>
+    (await invoke("list_agent_jobs", { taskIds: [] })).running?.id;
+  const job = await current();
   await leave("ops-board", "c20");
   await openBoard(TASK);
   await openDialog(TASK, "c22-task");
@@ -263,9 +266,10 @@ async function whileRecognizing() {
   await click("关闭对话", "c22-chat-close", chat());
 
   await openLibrary("c20-back");
-  await wait(
-    () => running() && rows().轮数 === "已完成 0 轮",
-    "c20-progress-after-coming-back",
+  await wait(running, "c20-back-to-the-library");
+  await check(
+    rows().轮数 === "已完成 0 轮" && job && (await current()) === job,
+    "c20-progress-goes-on-after-coming-back",
   );
   await openEditor("c22-new-quote");
   await check(
