@@ -16,6 +16,7 @@ import { listBoard, type BoardCard } from "@/lib/amazon-ops";
 import { getBusinessSnapshot } from "@/lib/business";
 import {
   chatReplyRunning,
+  createChatSession,
   listChatMessages,
   listChatSessions,
   listTaskConversations,
@@ -76,6 +77,7 @@ vi.mock("@/lib/workflow", async (original) => ({
 vi.mock("@/lib/chat", async (original) => ({
   ...(await original<typeof import("@/lib/chat")>()),
   chatReplyRunning: vi.fn(),
+  createChatSession: vi.fn(),
   listChatMessages: vi.fn(),
   listChatSessions: vi.fn(),
   listTaskConversations: vi.fn(),
@@ -409,6 +411,43 @@ it("lets a message be typed on while a save in the product archive returns", asy
   await settled();
   await user.keyboard("多少");
   expect(box).toHaveValue("这个产品的成本是多少");
+});
+
+it("leaves what is being typed on the page alone when the chat is slow", async () => {
+  vi.mocked(listProducts).mockResolvedValue({
+    items: [],
+    page: 1,
+    pageSize: 30,
+    total: 0,
+    today: "2026-12-31",
+    stores: [],
+    factories: [],
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(nav("商品档案"));
+  await user.click(await screen.findByRole("button", { name: "店铺与厂家" }));
+  await user.click(toggle());
+  await input();
+  const store = screen.getByRole("textbox", { name: "店铺名称" });
+
+  let created!: (next: ChatSession) => void;
+  vi.mocked(createChatSession).mockReturnValue(
+    new Promise((done) => {
+      created = done;
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "新建对话" }));
+  await user.type(store, "示例");
+  await act(async () => created({ ...session, id: 2, title: "新对话" }));
+  await user.keyboard("店铺");
+  expect(store).toHaveValue("示例店铺");
+  expect(await input()).toHaveValue("");
+
+  // With nothing being filled in elsewhere, the focus still goes to the new chat.
+  await user.click(screen.getByRole("button", { name: "新建对话" }));
+  await act(async () => created({ ...session, id: 3, title: "新对话" }));
+  expect(await input()).toHaveFocus();
 });
 
 it("stops the reply with the first Escape and closes the panel with the next", async () => {

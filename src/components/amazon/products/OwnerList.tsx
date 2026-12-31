@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
 import { saveOwner, type Owner, type OwnerKind } from "@/lib/product-archive";
-import { fillingOutside } from "../focus";
+import { fillingOutside } from "@/lib/focus";
 import { ownerNames } from "./CodeFields";
 import {
   AnnounceErrors,

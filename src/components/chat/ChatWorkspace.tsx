@@ -68,6 +68,7 @@ import {
   type SendResult,
   type ToolState,
 } from "@/lib/chat";
+import { fillingOutside } from "@/lib/focus";
 import { AttachDialog } from "./AttachDialog";
 import { CitedText } from "./CitedText";
 
@@ -442,6 +443,11 @@ export function ChatWorkspace({
     }
   };
 
+  /** For after a wait: the user may be filling in the page beside the panel by then. */
+  const focusInput = () => {
+    if (!fillingOutside(rootRef.current)) inputRef.current?.focus();
+  };
+
   const newSession = () =>
     act(async () => {
       const provider = usable.includes(settings.provider)
@@ -456,7 +462,7 @@ export function ChatWorkspace({
           : current,
       );
       setSelectedId(created.id);
-      inputRef.current?.focus();
+      focusInput();
     });
 
   const replaceSession = (next: ChatSession) =>
@@ -500,7 +506,7 @@ export function ChatWorkspace({
       setErrors((current) =>
         current[session.id]?.retry ? current : without(current, session.id),
       );
-      inputRef.current?.focus();
+      focusInput();
     });
   };
 
