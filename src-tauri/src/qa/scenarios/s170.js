@@ -439,7 +439,7 @@ async function ownerDrafts() {
   await mark("break-ops_styles");
   await click("添加店铺", "owner-not-refreshed", form);
   await wait(
-    () => visible("已添加店铺。 刷新失败，请重试读取。" + BROKEN),
+    () => visible("已添加店铺。刷新失败，请重试。") && !visible(BROKEN),
     "owner-refresh-failed",
   );
   await mark("heal-ops_styles");
@@ -981,7 +981,7 @@ async function saveFailures() {
   let form = await bindForm(BLUE, "店铺 SKU", { 店铺: SECOND, SKU: sku });
   await mark("break-ops_factory_codes");
   await click("保存关联", "saved-not-refreshed", form);
-  const partial = "已保存关联。 刷新失败，请重试读取。" + BROKEN;
+  const partial = "已保存关联。刷新失败，请重试。";
   await wait(() => visible(partial), "refresh-after-save-failed");
   await check(
     (await count("ops_store_skus")) === before + 1 &&
@@ -995,7 +995,7 @@ async function saveFailures() {
   await mark("heal-ops_factory_codes");
   await click("重试", "saved-retry");
   await wait(
-    () => variant(BLUE) && visible("已保存关联。") && !visible(BROKEN),
+    () => variant(BLUE) && visible("已保存关联。") && !visible("刷新失败"),
     "saved-refreshed",
   );
   const { variants } = await saved();
@@ -2131,7 +2131,7 @@ async function focusLeftAlone() {
   await mark("break-ops_factory_codes");
   await click("保存子款", "away-variant-save", edit);
   await wait(
-    () => visible("已保存子款。 刷新失败，请重试读取。" + BROKEN),
+    () => visible("已保存子款。刷新失败，请重试。") && !visible(BROKEN),
     "away-variant-saved",
   );
   await mark("heal-ops_factory_codes");
@@ -2141,7 +2141,7 @@ async function focusLeftAlone() {
     away.focus();
     await pause(300);
   });
-  await wait(() => variant(RED) && !visible(BROKEN), "away-variant-read");
+  await wait(() => variant(RED) && !visible("刷新失败"), "away-variant-read");
   await pause(300);
   await check(focused(away), "reread-leaves-the-navigation-alone");
   await snap("focus-navigation", false);

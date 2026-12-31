@@ -253,12 +253,12 @@ function measureText() {
       : el.closest("main")
         ? "正文"
         : "框架";
-    const tint = Boolean(el.closest("[class~='bg-destructive/10']"));
+    const danger = Boolean(el.closest("button[class~='bg-destructive/10']"));
     // 指针停在哪里因机器而异，正好停在按钮上时量到的是悬停的颜色。
     const hover = Boolean(el.closest("button:hover"));
-    const key = [page, place, dark, front, back, tint, hover].join();
+    const key = [page, place, dark, front, back, danger, hover].join();
     const row = measured.get(key) ?? {
-      ...{ page, place, dark, front, back, tint, hover, text, times: 0 },
+      ...{ page, place, dark, front, back, danger, hover, text, times: 0 },
       ratio: contrast(front, back),
     };
     row.times++;
@@ -267,8 +267,8 @@ function measureText() {
 }
 /**
  * 把量到的对比度写进 notes.txt，由低到高，每行一种颜色搭配，比值舍去第三位小数。
- * 然后核对这个页面的正文和弹窗都不低于 4.5。bg-destructive/10 在浅色主题里和悬停时都不够，
- * 已经上报，只记录。
+ * 然后核对这个页面的正文和弹窗都不低于 4.5。共用的危险按钮（button.tsx，早于 #170）在浅色主题里
+ * 和悬停时不够，已经上报，只记录。
  */
 async function textContrast(page) {
   const rows = [...measured.values()].sort((a, b) => a.ratio - b.ratio);
@@ -277,7 +277,7 @@ async function textContrast(page) {
       (Math.floor(row.ratio * 100) / 100).toFixed(2),
       row.dark ? "深色" : "浅色",
       `文字 ${row.front} 背景 ${row.back}`,
-      `${row.page} ${row.place}${row.tint ? " bg-destructive/10" : ""}${row.hover ? " 悬停" : ""}`,
+      `${row.page} ${row.place}${row.danger ? " 危险按钮" : ""}${row.hover ? " 悬停" : ""}`,
       `${row.times} 次，例如「${row.text.slice(0, 40)}」`,
     ].join(" · "),
   );
@@ -286,11 +286,11 @@ async function textContrast(page) {
     (row) =>
       row.page === page &&
       row.place !== "框架" &&
-      !(row.tint && (row.hover || !row.dark)),
+      !(row.danger && (row.hover || !row.dark)),
   );
   await check(
     wanted.length > 0 && wanted[0].ratio >= 4.5,
-    "text-contrast-except-reported",
+    "text-contrast-except-danger-button",
   );
 }
 /** 每张截图之前做的检查，由场景决定，例如 measureText。 */
