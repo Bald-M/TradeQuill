@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, BufRead, BufReader, Read, Result, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
@@ -82,9 +82,12 @@ pub fn start(dir: &Path) -> Result<u16> {
             let dir = dir.clone();
             // 一个连接一个线程，没有回应的请求不挡住后面的。
             std::thread::spawn(move || {
-                if let Err(error) = answer(stream, &dir) {
+                if let Err(error) = stream.try_clone().and_then(|stream| answer(stream, &dir)) {
                     eprintln!("QA 模型服务：{error}");
                 }
+                // 等对方读完、断开后再关闭。直接关闭时，Windows 偶尔会重置连接，已发出的内容也读不到。
+                let _ = stream.shutdown(Shutdown::Write);
+                let _ = wait_for_close(stream);
             });
         }
     });

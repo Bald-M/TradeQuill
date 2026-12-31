@@ -1156,7 +1156,7 @@ async function agentOff() {
   let before = await posts();
   await askFirst(ASKED.off, "off", TRY, { delay: 9000, calls: [COST] }, NEVER);
   await received(before + 2, "off-second");
-  await switchAgent("停用", "内置 · 已停用", "agent-off");
+  await switchAgent("停用", "已停用", "agent-off");
   await check(answering(), "still-answering-when-switched-off");
   await nav("ops-shortlist");
   await ended("off");
@@ -1190,7 +1190,7 @@ async function agentOff() {
     "plain-chat-works-while-off",
   );
 
-  await switchAgent("启用", "内置", "agent-on");
+  await switchAgent("启用", "已启用", "agent-on");
   await nav("ops-shortlist");
   await switchTo(ASKED.off);
   await wait(() => box().value === DRAFT, "off-draft");

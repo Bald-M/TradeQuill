@@ -133,6 +133,7 @@ fn backups(dir: &Path) -> Outcome<String> {
 }
 
 /// 旧库里哪些表少了行、少了列，或有哪一格变了。新增的列不算，重建过的表也能逐列比较。
+/// 没处理完的事件在启动时会接着处理，不比较。
 fn missing(dir: &Path, name: &str) -> Outcome<String> {
     let db = Connection::open_with_flags(dir.join(DATABASES[0]), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
@@ -154,8 +155,13 @@ fn missing(dir: &Path, name: &str) -> Outcome<String> {
             [&table],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let settled = match table.as_str() {
+            "ops_events" => "WHERE status <> 'pending'",
+            _ => "",
+        };
         let gone = format!(
-            "SELECT {columns} FROM kept.\"{table}\" EXCEPT SELECT {columns} FROM main.\"{table}\""
+            "SELECT {columns} FROM kept.\"{table}\" {settled}
+             EXCEPT SELECT {columns} FROM main.\"{table}\""
         );
         if !whole || db.prepare(&gone)?.exists([])? {
             missing.push(table);

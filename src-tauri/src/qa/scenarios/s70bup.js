@@ -37,6 +37,7 @@ const CHATS = {
 };
 
 const seed = (step) => mark("seed-s70bup-" + step);
+const has = (scope, ...texts) => texts.every((text) => visible(text, scope));
 const compare = async (name) => JSON.parse(await mark("compare-" + name));
 /** 安全备份目录里的备份，文件名带时间，按先后排序。 */
 const upgradeBackups = async () =>
@@ -165,36 +166,32 @@ async function continued() {
   await snap("old-chat-continued");
 }
 
-async function openFlows() {
-  await nav("ops-board");
-  await click("流程任务", "flows-tab", region("任务类型"));
-  await wait(() => button("刷新") && !visible("正在读取"), "flows-read");
-}
-
-/** 流程任务和商品档案的内容不变，没处理完的事件接着处理。 */
+/** 流程任务和商品档案的内容不变，没处理完的事件在启动时接着处理。 */
 async function fromSchema23() {
   await keepsOldRows("old23", "schema-23");
   await backedUp(23, "schema-23");
-  await openFlows();
-  const more = "继续处理 1 条未完成事件";
+  await nav("ops-board");
+  await click("流程任务", "flows-tab", region("任务类型"));
+  const flow = (name) =>
+    find("section").find((el) => visible(name, el.querySelector("h2")));
+  await wait(() => flow("SAMPLE-BATCH-1"), "flows-read");
   await check(
-    Boolean(button(more)) &&
-      visible("事件已保存，尚未处理。") &&
-      visible("失败：") &&
-      visible("缺少白底主图") &&
-      visible("商品 SAMPLE-STYLE-2"),
+    visible("生成 核对厂家批次", flow("SAMPLE-BATCH-1")) &&
+      Boolean(button("标记完成", flow("SAMPLE-BATCH-1"))) &&
+      !visible("事件已保存，尚未处理。") &&
+      !visible("条未完成事件"),
+    "pending-event-is-processed",
+  );
+  const [failed] = find("li", flow("SAMPLE-STYLE-1")).filter((el) =>
+    visible("失败：", el),
+  );
+  await check(
+    has(failed, "图片准备", "缺少白底主图") &&
+      visible("上游完成", flow("SAMPLE-STYLE-2")) &&
+      visible("刊登资料汇总", flow("SAMPLE-STYLE-2")),
     "flows-are-unchanged",
   );
   await shots("schema-23-flows", () => window.scrollTo(0, 0));
-  const tasks = Number(await mark("count-ops_tasks"));
-  await click(more, "flows-resume");
-  await wait(() => visible("已处理 1 条未完成事件。"), "flows-resumed");
-  await check(
-    Number(await mark("count-ops_tasks")) === tasks + 1 &&
-      !visible("事件已保存，尚未处理。"),
-    "pending-event-is-processed",
-  );
-  await snap("schema-23-resumed");
 
   await nav("ops-products");
   await click("SAMPLE-A", "archive-style");
