@@ -646,6 +646,41 @@ fn nothing_is_stored_or_sent_while_the_attached_data_cannot_be_used() {
 }
 
 #[test]
+fn stopping_while_the_attached_data_is_checked_sends_nothing() {
+    // 与普通对话在准备期间停止一样：提问已保存，没有发送，可以重试。
+    for attached in [true, false] {
+        let mut desk = Desk::new(Provider::Deepseek);
+        if !attached {
+            desk.carry(false, None);
+        }
+        let lock = storage::open(desk.dir().into()).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (dir, runtime) = (desk.dir().to_owned(), &desk.runtime);
+        let (stopped, sent) = thread::scope(|scope| {
+            let stop = scope.spawn(move || {
+                // 检查还在等数据库。
+                let limit = std::time::Instant::now() + Duration::from_secs(2);
+                while !runtime.is_running() && std::time::Instant::now() < limit {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let stopped = runtime.cancel();
+                lock.execute_batch("ROLLBACK").unwrap();
+                stopped
+            });
+            let sent = desk.send(QUESTION, Vec::new());
+            (stop.join().unwrap(), sent)
+        });
+        assert!(stopped, "{attached}");
+        assert!(sent.requests.is_empty() && sent.events.is_empty());
+        assert_eq!(sent.saved(), (Value::Null, STOPPED.into()), "{attached}");
+        let messages = desk.messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"], QUESTION);
+        assert_eq!(ledger_rows(&dir), ["chat released -/-"]);
+    }
+}
+
+#[test]
 fn other_reasons_not_to_send_keep_their_text_under_one_code() {
     let mut desk = Desk::new(Provider::Deepseek);
     let refused = |desk: &Desk, content: Option<&str>| {

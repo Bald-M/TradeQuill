@@ -51,13 +51,14 @@ pub async fn respond(
     choice: ModelChoice,
     on_event: impl FnMut(Event),
 ) -> Result<SendResult, Error> {
-    // 资料已经不能用时，不必读取密钥。
-    access(dir.clone(), move |dir, db| {
-        context::ready(dir, db, session_id).map(drop)
-    })
-    .await?;
     let data_dir = dir.clone();
+    // 占用请求槽之后才执行，期间停止、改设置或替换数据都能拦下这次发送。
     let prepare = async move {
+        // 资料已经不能用时，不必读取密钥。
+        access(data_dir.clone(), move |dir, db| {
+            context::ready(dir, db, session_id).map(drop)
+        })
+        .await?;
         let (dir, planned) = (data_dir.clone(), choice.clone());
         let plan = tauri::async_runtime::spawn_blocking(move || plan(&dir, planned))
             .await
