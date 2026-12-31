@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -26,11 +27,13 @@ vi.mock("@/lib/leads", async (original) => ({
   getLeadSearch: vi.fn(),
   markLeadCandidate: vi.fn(),
   setLeadCandidateStatus: vi.fn(),
+  renameLeadCandidate: vi.fn(),
   listLeadCandidates: vi.fn(),
   listLeadReviews: vi.fn(),
   getLeadDefaultProfile: vi.fn(),
   parseLeadRequest: vi.fn(),
   addLeadSource: vi.fn(),
+  previewLeadConversion: vi.fn(),
 }));
 vi.mock("@/lib/ai", async (original) => ({
   ...(await original<typeof import("@/lib/ai")>()),
@@ -720,6 +723,33 @@ it("locks lead input and prevents repeated ignore or collapse while status is be
   expect(screen.getByRole("dialog")).toBeVisible();
 });
 
+it("locks the rename input while the lead status is being written", async () => {
+  const user = userEvent.setup();
+  let reject!: (reason: string) => void;
+  vi.mocked(leads.listLeadCandidates).mockResolvedValue([candidate]);
+  vi.mocked(leads.setLeadCandidateStatus).mockReturnValueOnce(
+    new Promise((_, fail) => {
+      reject = fail;
+    }),
+  );
+  render(
+    <UnsavedChangesProvider>
+      <LeadWorkspace />
+    </UnsavedChangesProvider>,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: `修改名称：${candidate.name}` }),
+  );
+  const input = screen.getByLabelText("企业名称");
+  await user.click(screen.getByRole("button", { name: "忽略" }));
+  expect(leads.setLeadCandidateStatus).toHaveBeenCalledOnce();
+  await user.type(input, "新");
+  expect(input).toHaveValue(candidate.name);
+  await act(async () => reject("状态保存失败"));
+  await user.type(input, "新");
+  expect(input).toHaveValue(`${candidate.name}新`);
+});
+
 function profileReview(
   id: number,
   profile: leads.LeadCriteria,
@@ -1024,4 +1054,473 @@ it("keeps an unreadable saved assessment distinct from never evaluated and prese
   expect(screen.getByLabelText("调整理由")).toHaveValue("保存的理由");
   await user.click(screen.getByRole("button", { name: "收起评估" }));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+describe("renaming a pool lead", { timeout: 15_000 }, () => {
+  const renamed: leads.LeadCandidate = {
+    ...candidate,
+    name: "Alpha Handels GmbH",
+    customerMatches: [
+      {
+        customerId: 4,
+        customerName: "Alpha Handels GmbH（Eva）",
+        reasons: ["公司「Alpha Handels GmbH」出现在搜索结果标题或线索名称中"],
+      },
+    ],
+  };
+  const beta: leads.LeadCandidate = {
+    ...candidate,
+    id: 10,
+    domain: "beta.example",
+    name: "Beta",
+  };
+  const preview: leads.ConversionPreview = {
+    candidate,
+    draft: {
+      id: null,
+      name: "联系人未知",
+      company: candidate.name,
+      email: "",
+      phone: "",
+      country: "Germany",
+      source: "线索智搜",
+      notes: "网站：alpha-trading.de",
+    },
+    duplicates: [],
+    link: null,
+  };
+  const renameButton = (name: string) =>
+    screen.getByRole("button", { name: `修改名称：${name}` });
+  const field = () => screen.getByLabelText("企业名称");
+  const form = () => screen.queryByLabelText("企业名称");
+  const save = () => screen.getByRole("button", { name: "保存名称" });
+
+  /** 渲染线索池并打开第一条线索的改名表单。 */
+  async function edit(...pool: leads.LeadCandidate[]) {
+    const user = userEvent.setup();
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue(pool);
+    vi.mocked(leads.renameLeadCandidate).mockResolvedValue(renamed);
+    render(
+      <UnsavedChangesProvider>
+        <LeadWorkspace />
+      </UnsavedChangesProvider>,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: `修改名称：${pool[0].name}` }),
+    );
+    return user;
+  }
+
+  it("saves the corrected name in place and shows the duplicate hint it leads to", async () => {
+    const user = await edit(candidate);
+    expect(field()).toHaveValue("Alpha Trading GmbH");
+    expect(field()).toHaveFocus();
+    // 没有可保存的内容：未改、只多了空格或为空。
+    expect(save()).toBeDisabled();
+    await user.type(field(), "  ");
+    expect(save()).toBeDisabled();
+    await user.clear(field());
+    expect(save()).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(leads.renameLeadCandidate).not.toHaveBeenCalled();
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+
+    await user.type(field(), "Alpha Handels GmbH{Enter}");
+    expect(leads.renameLeadCandidate).toHaveBeenCalledExactlyOnceWith(
+      9,
+      "Alpha Handels GmbH",
+    );
+    const saved = await screen.findByText(
+      "已将 alpha-trading.de 的企业名称改为「Alpha Handels GmbH」。",
+    );
+    expect(saved).toBeVisible();
+    // 名称可以是很长的连续字母，提示不换行会撑宽整页。
+    expect(saved).toHaveClass("break-words");
+    expect(screen.getByText("Alpha Handels GmbH")).toBeVisible();
+    expect(screen.queryByText("Alpha Trading GmbH")).not.toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent(
+      "Alpha Handels GmbH（Eva）",
+    );
+    expect(form()).not.toBeInTheDocument();
+    expect(renameButton("Alpha Handels GmbH")).toHaveFocus();
+  });
+
+  it("drops the edit on cancel or Escape and returns focus, but not while composing", async () => {
+    const user = await edit(candidate);
+    await user.type(field(), " wrong");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    expect(form()).not.toBeInTheDocument();
+    expect(renameButton("Alpha Trading GmbH")).toHaveFocus();
+
+    await user.keyboard("{Enter}");
+    expect(field()).toHaveValue("Alpha Trading GmbH");
+    await user.type(field(), " wrong");
+    // 组字时的 Escape 不关闭表单；WebKit 只给出按键码 229。
+    fireEvent.keyDown(field(), { key: "Escape", isComposing: true });
+    fireEvent.keyDown(field(), { key: "Escape", keyCode: 229 });
+    expect(field()).toHaveValue("Alpha Trading GmbH wrong");
+    await user.keyboard("{Escape}");
+    expect(form()).not.toBeInTheDocument();
+    expect(renameButton("Alpha Trading GmbH")).toHaveFocus();
+    expect(leads.renameLeadCandidate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the typed name and says why when saving fails, then saves on retry", async () => {
+    const user = await edit(candidate);
+    const failure = {
+      code: "LEAD_RENAME_FAILED",
+      message: "企业名称未保存，请重试。",
+    };
+    vi.mocked(leads.renameLeadCandidate)
+      .mockRejectedValueOnce(failure)
+      .mockRejectedValueOnce(failure);
+    await user.clear(field());
+    await user.type(field(), "Alpha Handels GmbH{Enter}");
+    for (const attempt of [1, 2]) {
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("企业名称未保存，请重试。");
+      expect(alert).toHaveFocus();
+      expect(leads.renameLeadCandidate).toHaveBeenCalledTimes(attempt);
+      expect(field()).toHaveValue("Alpha Handels GmbH");
+      expect(screen.getByText("Alpha Trading GmbH")).toBeVisible();
+      await user.click(save());
+    }
+    expect(await screen.findByText(/的企业名称改为/)).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(form()).not.toBeInTheDocument();
+  });
+
+  it("shows that it is saving, ignores repeated saves and pauses the pool meanwhile", async () => {
+    const user = await edit(candidate, beta);
+    let finish!: (value: leads.LeadCandidate) => void;
+    vi.mocked(leads.renameLeadCandidate).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await user.type(field(), " & Co");
+    await user.tab();
+    await user.keyboard("{Enter}");
+    const saving = screen.getByRole("button", { name: "正在保存…" });
+    // 设为 disabled 会让 WebKit 丢失焦点。
+    expect(saving).toHaveFocus();
+    expect(saving).toBeEnabled();
+    expect(saving).toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Enter}");
+    await user.type(field(), " lost{Enter}{Escape}");
+    expect(field()).toHaveValue("Alpha Trading GmbH & Co");
+    expect(leads.renameLeadCandidate).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+    for (const ignore of screen.getAllByRole("button", { name: "忽略" }))
+      expect(ignore).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "已忽略（0）" }));
+    expect(field()).toBeInTheDocument();
+
+    await act(async () => finish(renamed));
+    expect(form()).not.toBeInTheDocument();
+    expect(renameButton("Alpha Handels GmbH")).toHaveFocus();
+  });
+
+  it("asks before leaving an unsaved name and can keep, drop or save it", async () => {
+    const user = await edit(candidate, beta);
+    await user.type(field(), " & Co");
+    for (const name of ["已忽略（0）", "修改名称：Beta"]) {
+      await user.click(screen.getByRole("button", { name }));
+      await user.click(screen.getByRole("button", { name: "继续编辑" }));
+      expect(field()).toHaveValue("Alpha Trading GmbH & Co");
+    }
+    await user.click(screen.getAllByRole("button", { name: "忽略" })[0]);
+    await user.click(screen.getByRole("button", { name: "继续编辑" }));
+    expect(leads.setLeadCandidateStatus).not.toHaveBeenCalled();
+
+    // 放弃后打开另一条线索的表单，同时只有一个。
+    await user.click(renameButton("Beta"));
+    await user.click(screen.getByRole("button", { name: "放弃并离开" }));
+    expect(field()).toHaveValue("Beta");
+    expect(field()).toHaveFocus();
+    expect(leads.renameLeadCandidate).not.toHaveBeenCalled();
+
+    // 保存失败留在原处；成功后继续刚才的操作，焦点留在触发它的按钮。
+    vi.mocked(leads.renameLeadCandidate)
+      .mockRejectedValueOnce({ code: "LEAD_NOT_FOUND", message: "线索不存在" })
+      .mockResolvedValueOnce({ ...beta, name: "Beta GmbH" });
+    await user.type(field(), " GmbH");
+    await user.click(screen.getByRole("button", { name: "已忽略（0）" }));
+    await user.click(screen.getByRole("button", { name: "保存后离开" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("线索不存在");
+    expect(field()).toHaveValue("Beta GmbH");
+
+    const evaluate = screen.getAllByRole("button", {
+      name: "评估与转为客户",
+    })[1];
+    await user.click(evaluate);
+    await user.click(screen.getByRole("button", { name: "保存后离开" }));
+    expect(await screen.findByLabelText("人工备注")).toBeVisible();
+    expect(leads.renameLeadCandidate).toHaveBeenLastCalledWith(10, "Beta GmbH");
+    expect(screen.getByText("Beta GmbH")).toBeVisible();
+    expect(form()).not.toBeInTheDocument();
+    await waitFor(() => expect(evaluate).toHaveFocus());
+
+    // 放弃后表单关闭，名称不变。
+    await user.click(renameButton("Beta GmbH"));
+    await user.type(field(), "!");
+    await user.click(evaluate);
+    await user.click(screen.getByRole("button", { name: "放弃并离开" }));
+    expect(form()).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("人工备注")).not.toBeInTheDocument();
+    expect(screen.getByText("Beta GmbH")).toBeVisible();
+  });
+
+  it("protects and closes the form when search results change its lead", async () => {
+    const ignored = { ...candidate, status: "ignored" as const };
+    vi.mocked(leads.searchLeads).mockResolvedValue({
+      ...result,
+      groups: [
+        {
+          ...result.groups[0],
+          pool: { candidateId: 9, status: "ignored", name: candidate.name },
+        },
+      ],
+    });
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([ignored]);
+    const user = userEvent.setup();
+    render(
+      <UnsavedChangesProvider>
+        <LeadWorkspace />
+      </UnsavedChangesProvider>,
+    );
+    await user.type(screen.getByLabelText("产品或服务"), "flask");
+    await user.click(screen.getByRole("button", { name: "生成搜索语句" }));
+    await user.click(
+      await screen.findByRole("button", { name: "搜索公开企业" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "已忽略（1）" }),
+    );
+    await user.click(renameButton("Alpha Trading GmbH"));
+    await user.type(field(), "!");
+    const restore = await screen.findByRole("button", {
+      name: "恢复并保存到线索池",
+    });
+    await user.click(restore);
+    await user.click(screen.getByRole("button", { name: "继续编辑" }));
+    expect(field()).toHaveValue("Alpha Trading GmbH!");
+    expect(leads.markLeadCandidate).not.toHaveBeenCalled();
+
+    // 未改动时直接恢复；线索再回到这一页时表单已关闭。
+    await user.type(field(), "{Backspace}");
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([candidate]);
+    await user.click(restore);
+    expect(await screen.findByText("没有已忽略的线索。")).toBeVisible();
+    vi.mocked(leads.markLeadCandidate).mockResolvedValue(ignored);
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([ignored]);
+    await user.click(screen.getByRole("button", { name: "忽略" }));
+    await screen.findByRole("button", { name: "已忽略（1）" });
+    expect(form()).not.toBeInTheDocument();
+
+    // 改成域名等于没有确认过名称，恢复前要重新填写。
+    vi.mocked(leads.renameLeadCandidate).mockResolvedValue({
+      ...ignored,
+      name: ignored.domain,
+    });
+    await user.click(renameButton("Alpha Trading GmbH"));
+    await user.clear(field());
+    await user.type(field(), "alpha-trading.de{Enter}");
+    expect(await screen.findByLabelText(/^企业名称（保存前/)).toBeVisible();
+    expect(screen.getByLabelText(/^企业名称（恢复前/)).toBeVisible();
+  });
+
+  it("keeps the edited lead visible while filtering and hands focus to the filter once it drops out", async () => {
+    const user = await edit(candidate, beta);
+    const filter = screen.getByLabelText("检索线索池");
+    await user.type(field(), " & Co");
+    await user.type(filter, "no match");
+    expect(field()).toHaveValue("Alpha Trading GmbH & Co");
+    vi.mocked(leads.renameLeadCandidate).mockResolvedValueOnce({
+      ...candidate,
+      name: "Alpha AG",
+    });
+    await user.click(save());
+    expect(await screen.findByText(/的企业名称改为「Alpha AG」/)).toBeVisible();
+    expect(screen.getByText("没有符合检索条件的线索。")).toBeVisible();
+    expect(filter).toHaveFocus();
+    // 线索重新出现时不抢走检索框的焦点。
+    await user.clear(filter);
+    expect(renameButton("Alpha AG")).toBeVisible();
+    expect(filter).toHaveFocus();
+  });
+
+  it("offers renaming for ignored leads only once they have a confirmed name", async () => {
+    const user = await edit(
+      candidate,
+      { ...beta, status: "ignored" },
+      {
+        ...beta,
+        id: 11,
+        domain: "gamma.example",
+        name: "gamma.example",
+        status: "ignored",
+      },
+    );
+    // 没有改动，切换时直接关闭表单。
+    await user.click(screen.getByRole("button", { name: "已忽略（2）" }));
+    expect(renameButton("Beta")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "修改名称：gamma.example" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("企业名称（恢复前确认）")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "已保存（1）" }));
+    expect(renameButton("Alpha Trading GmbH")).toBeVisible();
+    expect(form()).not.toBeInTheDocument();
+  });
+
+  it("uses the new name in an open conversion preview without asking about it", async () => {
+    vi.mocked(leads.previewLeadConversion).mockResolvedValue(preview);
+    const user = await edit(candidate);
+    await user.click(screen.getByRole("button", { name: "评估与转为客户" }));
+    await user.click(
+      await screen.findByRole("button", { name: "预览转为客户" }),
+    );
+    expect(await screen.findByLabelText("公司名称")).toHaveValue(
+      "Alpha Trading GmbH",
+    );
+    await user.clear(field());
+    await user.type(field(), "Alpha Handels GmbH{Enter}");
+    expect(await screen.findByText(/的企业名称改为/)).toBeVisible();
+    expect(screen.getByLabelText("公司名称")).toHaveValue("Alpha Handels GmbH");
+    expect(screen.getByRole("button", { name: "关联此客户" })).toBeVisible();
+    // 预览没有被手动改过，收起时不提示未保存。
+    await user.click(screen.getByRole("button", { name: "收起评估" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("公司名称")).not.toBeInTheDocument();
+  });
+
+  it("keeps the new name when a list refresh that started earlier ends later", async () => {
+    vi.mocked(leads.previewLeadConversion).mockResolvedValue(preview);
+    const user = await edit(candidate);
+    await user.type(screen.getByLabelText("产品或服务"), "flask");
+    await user.click(screen.getByRole("button", { name: "生成搜索语句" }));
+    await user.click(screen.getByRole("button", { name: "评估与转为客户" }));
+    await user.click(
+      await screen.findByRole("button", { name: "预览转为客户" }),
+    );
+    expect(await screen.findByLabelText("公司名称")).toHaveValue(
+      "Alpha Trading GmbH",
+    );
+
+    // 搜索结束后的刷新已读到旧名称，评估还没有返回。
+    let finish!: (value: leads.LeadReview[]) => void;
+    vi.mocked(leads.listLeadReviews).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "搜索公开企业" }));
+    await screen.findByText("搜索结果 · 1 个网站");
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([renamed]);
+    vi.mocked(leads.listLeadSearches).mockResolvedValue([
+      { id: 3, query: "flask", retrievedAt: result.retrievedAt, domains: 1 },
+    ]);
+    await user.clear(field());
+    await user.type(field(), "Alpha Handels GmbH{Enter}");
+    expect(await screen.findByText(/的企业名称改为/)).toBeVisible();
+    await act(async () => finish([]));
+
+    expect(renameButton("Alpha Handels GmbH")).toBeVisible();
+    expect(screen.getByLabelText("公司名称")).toHaveValue("Alpha Handels GmbH");
+    // 这次刷新要带回的搜索历史没有丢。
+    expect(screen.getByRole("button", { name: /^flask · 1/ })).toBeVisible();
+  });
+
+  it("does not ask about other drafts while the open form has no changes", async () => {
+    vi.mocked(leads.searchLeads).mockResolvedValue({
+      ...result,
+      groups: [
+        {
+          ...result.groups[0],
+          domain: "beta.example",
+          pool: { candidateId: 10, status: "saved", name: "Beta" },
+        },
+      ],
+    });
+    // 早期按 120 字符截取的名称可能以空格结尾，打开表单不算改动。
+    const legacy = { ...candidate, name: "Alpha Trading GmbH " };
+    const user = await edit(beta, legacy);
+    await user.type(screen.getByLabelText("产品或服务"), "flask");
+    await user.click(screen.getByRole("button", { name: "生成搜索语句" }));
+    await user.click(
+      await screen.findByRole("button", { name: "搜索公开企业" }),
+    );
+    await screen.findByText("搜索结果 · 1 个网站");
+    await user.click(
+      screen.getAllByRole("button", { name: "评估与转为客户" })[1],
+    );
+    const note = await screen.findByLabelText("人工备注");
+    await user.type(note, "展会认识");
+
+    await user.click(renameButton("Alpha Trading GmbH"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(field()).toHaveValue("Alpha Trading GmbH ");
+    expect(save()).toBeDisabled();
+    await user.click(renameButton("Beta"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    // 放弃过的改动不影响之后打开的表单。
+    await user.type(field(), "!{Escape}");
+    await user.click(renameButton("Alpha Trading GmbH"));
+    await user.click(renameButton("Beta"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(field()).toHaveValue("Beta");
+
+    // 在搜索结果中忽略正在改名（未改动）的线索时也不询问。
+    const ignored = { ...beta, status: "ignored" as const };
+    vi.mocked(leads.markLeadCandidate).mockResolvedValue(ignored);
+    vi.mocked(leads.listLeadCandidates).mockResolvedValue([ignored, legacy]);
+    await user.click(screen.getAllByRole("button", { name: "忽略" })[0]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(await screen.findByText(/^已忽略 beta\.example/)).toBeVisible();
+    expect(form()).not.toBeInTheDocument();
+    expect(note).toHaveValue("展会认识");
+  });
+
+  it("opens beside unsaved review notes without asking and waits for the panel to finish", async () => {
+    let finish!: (value: leads.LeadSourceChange) => void;
+    vi.mocked(leads.addLeadSource).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const user = await edit(candidate, beta);
+    // 忽略正在改名（未改动）的线索后，改名随之结束。
+    await user.click(screen.getAllByRole("button", { name: "忽略" })[0]);
+    await user.click(
+      await screen.findByRole("button", { name: "评估与转为客户" }),
+    );
+    await user.type(screen.getByLabelText("人工备注"), "展会认识");
+    await user.click(renameButton("Beta"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.type(field(), " GmbH");
+
+    await user.click(screen.getByText("补充一条来源", { selector: "summary" }));
+    await user.type(screen.getByLabelText("来源名称"), "名片");
+    await user.type(screen.getByLabelText("原文摘录"), "Importer");
+    await user.type(screen.getByLabelText("看到的日期"), "2026-11-29");
+    await user.click(screen.getByRole("button", { name: "保存补充来源" }));
+    expect(save()).toBeDisabled();
+    await act(async () =>
+      finish({
+        candidate: beta,
+        review: {
+          candidateId: 10,
+          evaluationError: null,
+          evaluation: null,
+          review: null,
+          brief: null,
+          link: null,
+        },
+      }),
+    );
+    expect(save()).toBeEnabled();
+    expect(field()).toHaveValue("Beta GmbH");
+    expect(screen.getByLabelText("人工备注")).toHaveValue("展会认识");
+  });
 });

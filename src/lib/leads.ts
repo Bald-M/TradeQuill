@@ -172,6 +172,14 @@ export async function setLeadCandidateStatus(
   });
 }
 
+/** 只改线索名称；失败时返回 `{ code, message }`。 */
+export async function renameLeadCandidate(
+  candidateId: number,
+  name: string,
+): Promise<LeadCandidate> {
+  return invoke<LeadCandidate>("rename_lead_candidate", { candidateId, name });
+}
+
 export async function listLeadCandidates(): Promise<LeadCandidate[]> {
   return invoke<LeadCandidate[]>("list_lead_candidates");
 }
