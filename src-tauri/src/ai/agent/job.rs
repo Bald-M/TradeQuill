@@ -3,6 +3,7 @@
 //! 名额、开始条件和收尾与选品任务相同。
 
 mod figures;
+mod fit;
 mod host;
 mod notes;
 pub(crate) mod quote;

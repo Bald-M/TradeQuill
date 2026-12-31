@@ -15,7 +15,7 @@ use amazon_ops::{
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Map, Value};
 
-use super::{blocking, notes::Notes, retry, Background, JobRuntime};
+use super::{blocking, fit, notes::Notes, retry, Background, JobRuntime};
 use crate::{
     agents::{
         dispatch::{self, Identity},
@@ -270,6 +270,23 @@ impl JobHost {
         }
     }
 
+    /// 太长的结果删减后再交给模型。阶段和审计按完整结果，在这之前已经记下。
+    pub(super) fn deliver(&self, name: &str, data: Value) -> Result<Value, ToolError> {
+        let data = fit::fit(data);
+        let paged = |tool: &ToolSpec| {
+            let properties = tool.schema.get("properties");
+            tool.name == name && properties.is_some_and(|list| list.get("pageSize").is_some())
+        };
+        // 能分页的工具由循环提示分页。
+        if fit::fits(&data) || self.tools.iter().any(paged) {
+            return Ok(data);
+        }
+        Err(ToolError::new(
+            "result_too_large",
+            "已经执行，但结果超过 32 KiB，没有交给你。重新调用也一样，请用现有资料继续；缺少必需的内容时用 task_fail 说明。",
+        ))
+    }
+
     fn business<T>(
         &self,
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, ToolError>,
@@ -389,7 +406,7 @@ impl ToolHost for JobHost {
             }
         };
         self.observe(name, &result);
-        result
+        result.and_then(|data| self.deliver(name, data))
     }
 
     fn limits(&self) -> Limits {
