@@ -14,6 +14,7 @@ fn plan(provider: Provider, endpoint: &str) -> TestPlan {
             model: "synthetic-model".into(),
         },
         &store,
+        Ledger::untracked(),
     )
     .unwrap();
     plan.endpoint = endpoint.into();

@@ -58,7 +58,7 @@ schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 
 
 迁移只在没有期限参数时新增 `logistics_policy/quote_window` 的建议值与平台审计。未预置货代或 FBA 价格。生效费率写入 `ops_params`，重算追加到 `ops_calculations`。旧的 `save_ops_param` 入口拒绝直接写入这些费率与期限参数。升级前的旧参数由负责人通过 `retire_legacy_ops_rate` 追加缩短或作废的版本。详见[录入、权限和重算规则](logistics-rates.md)。
 
-备份、恢复与手动加载会校验原件内容摘要，按已确认的报价重建应发布的参数，并逐项核对表名、参数键、值、生效期、状态、原件和版本引用。待确认记录不能引用已发布参数。缺失、重复、错配或孤立的发布记录都会阻止交接。通用参数保存 IPC 返回结构化业务错误，尝试直接修改受管费率会返回 `rate_review_required`。
+备份、恢复与手动加载会校验原件内容摘要，按已确认的报价重建应发布的参数，并逐项核对表名、参数键、值、生效期、状态、原件和版本引用。待确认记录不能引用已发布参数。缺失、重复、错配或孤立的发布记录都会阻止交接。通用参数保存 IPC 返回结构化业务错误，尝试直接修改受管费率会返回 `rate_review_required`。模型单价（`model.price`，#70）也存在 `ops_params`，由设置页的专用接口保存，通用 IPC 返回 `model_price_form_required`，规则见 [AI 服务设置](ai-settings.md#模型用量与每月上限)。
 
 `list_ops_rates` 返回本机日期、权限、期限、导入模板、旧版参数及总量和状态计数。不超过 30 条时同时返回当前记录。较大库通过 `list_ops_rate_page` 按分区或同键历史查询，`page` 从 1 开始，每页固定 30 条，返回 `entries`、`total`、`page`、`pageSize`。附件内容另按原件编号读取，列表不传文件字节。
 

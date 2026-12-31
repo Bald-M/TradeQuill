@@ -1,6 +1,7 @@
 //! Local MCP service: Streamable HTTP on 127.0.0.1 with bearer-token auth,
 //! Host/Origin checks and an audit row per tool call or rejection.
 
+use super::dispatch::{self, audit_label, record, Identity, UNKNOWN_TOOL};
 use super::registry::{hash_token, TokenIndex, TokenMatch};
 use super::store;
 use super::*;
@@ -34,7 +35,6 @@ pub const DEFAULT_PORT: u16 = 47823;
 const SETTINGS_FILE: &str = "agent-settings.json";
 const MAX_REJECTED_BODY: usize = 64 * 1024;
 const MAX_REQUEST_BODY: usize = 128 * 1024;
-const UNKNOWN_TOOL: &str = "unknown";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,6 +234,13 @@ impl Caller {
             id: self.agent.id.clone(),
             unique_name: self.unique_name.clone(),
             can_submit: self.agent.permission == Permission::ReadSubmit,
+        }
+    }
+
+    fn identity(&self) -> Identity {
+        Identity {
+            ops: self.ops(),
+            token_hash: self.token_hash.clone(),
         }
     }
 }
@@ -523,38 +530,6 @@ fn attempted_tool(body: &[u8]) -> String {
     }
 }
 
-/// 只记录已知方法和工具名，避免把误填在方法名里的令牌或业务数据写入日志。
-fn audit_label(name: &str) -> String {
-    if matches!(
-        name,
-        "initialize"
-            | "notifications/initialized"
-            | "ping"
-            | "tools/list"
-            | "tools/call"
-            | "whoami"
-    ) || tools::TOOLS.iter().any(|t| t.name == name)
-    {
-        name.to_string()
-    } else {
-        UNKNOWN_TOOL.into()
-    }
-}
-
-/// Appends an audit row (and touches `last_call_at` for `touch`) off the
-/// async runtime. Failures are swallowed: audit must not break the call.
-async fn record(dir: Arc<PathBuf>, entry: AuditEntry, touch: Option<String>) {
-    let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let conn = store::open(&dir)?;
-        store::append_audit(&conn, &entry)?;
-        if let Some(id) = touch {
-            store::touch_last_call(&conn, &id)?;
-        }
-        Ok(())
-    })
-    .await;
-}
-
 #[derive(Clone)]
 struct McpHandler {
     dir: Arc<PathBuf>,
@@ -591,83 +566,25 @@ impl McpHandler {
         McpHandler { dir }
     }
 
-    async fn invoke(
+    /// Keep the original self-test contract independent of business storage.
+    async fn whoami(
         &self,
         request: CallToolRequestParams,
-        caller: &Caller,
+        agent: &AgentRecord,
     ) -> Result<CallToolResult, ToolError> {
-        if request.name == "whoami" {
-            if request
-                .arguments
-                .as_ref()
-                .is_some_and(|args| !args.is_empty())
-            {
-                return Err(ToolError::new("invalid_arguments", "whoami 不接受参数。"));
-            }
-            // Keep the original self-test contract independent of business storage.
-            let agent = &caller.agent;
-            return Ok(CallToolResult::structured(serde_json::json!({
+        let started = Instant::now();
+        let outcome = if request.arguments.is_some_and(|args| !args.is_empty()) {
+            Err(ToolError::new("invalid_arguments", "whoami 不接受参数。"))
+        } else {
+            Ok(CallToolResult::structured(serde_json::json!({
                 "name": agent.name, "client": agent.client, "platform": agent.platform,
                 "permission": agent.permission,
                 "server": format!("TradeQuill {}", env!("CARGO_PKG_VERSION")),
-            })));
-        }
-        let tool = tools::TOOLS
-            .iter()
-            .find(|t| t.name == request.name)
-            .ok_or_else(|| ToolError::new("unknown_tool", "工具不存在。"))?;
-        let token_hash = caller.token_hash.clone();
-        let caller = caller.ops();
-        if !tool.allowed(&caller) {
-            return Err(ToolError::new(
-                "permission_denied",
-                "当前 Agent 无权调用此工具。",
-            ));
-        }
-        // 同机排队后重新读缓存。即使客户端断开，已发出的请求也要完成记账。
-        static SOURCE_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let slot = if tool.uses_source() {
-            Some(SOURCE_QUEUE.lock().await)
-        } else {
-            None
+            })))
         };
-        let dir = self.dir.clone();
-        let data = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let _query_lock = tool
-                .uses_source()
-                .then(|| crate::sources::access::query_lock(&dir))
-                .transpose()?;
-            let auth = if tool.uses_source() {
-                let local = store::open(&dir)?;
-                crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
-                Some(local)
-            } else {
-                None
-            };
-            let _access = crate::storage::shared_access()?;
-            let mut db = crate::storage::open((*dir).clone())?;
-            let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
-            let result = tool.call_with_source(&mut db, &caller, args, |conn, query| {
-                crate::sources::query::Proxy {
-                    dir: &dir,
-                    caller: &caller,
-                    token_hash: &token_hash,
-                    store: &crate::source_keys(),
-                    endpoint: crate::sources::ENDPOINT,
-                }
-                .send(conn, query)
-            });
-            if let Some(local) = auth {
-                crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
-            }
-            result
-        })
-        .await
-        .map_err(|_| ToolError::unavailable())??;
-        Ok(CallToolResult::structured(
-            serde_json::json!({"ok":true,"data":data}),
-        ))
+        let error = outcome.as_ref().err();
+        dispatch::audit(self.dir.clone(), agent.id.clone(), "whoami", started, error).await;
+        outcome
     }
 }
 
@@ -705,25 +622,15 @@ impl ServerHandler for McpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let started = Instant::now();
-        let tool = audit_label(&request.name);
         let caller = caller_of(&context)?;
-        let agent_id = caller.agent.id.clone();
-        let outcome = self.invoke(request, caller).await;
-        let reason = outcome.as_ref().err().map(|e| e.code);
-        let result = match reason {
-            None => AuditResult::Ok,
-            Some("permission_denied" | "lease_invalid") => AuditResult::Denied,
-            Some(_) => AuditResult::Error,
+        let outcome = if request.name == "whoami" {
+            self.whoami(request, &caller.agent).await
+        } else {
+            let args = request.arguments.unwrap_or_default();
+            dispatch::call(self.dir.clone(), &caller.identity(), &request.name, args)
+                .await
+                .map(|data| CallToolResult::structured(serde_json::json!({"ok":true,"data":data})))
         };
-        let entry = AuditEntry {
-            agent_id: Some(agent_id.clone()),
-            tool,
-            result,
-            reason,
-            duration_ms: started.elapsed().as_millis() as u64,
-        };
-        record(self.dir.clone(), entry, outcome.is_ok().then_some(agent_id)).await;
         Ok(outcome
             .unwrap_or_else(|error| {
                 CallToolResult::structured_error(serde_json::json!({"ok":false, "error":error}))

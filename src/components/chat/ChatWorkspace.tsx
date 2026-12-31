@@ -83,6 +83,14 @@ function without<T>(record: Record<number, T>, id: number) {
   return next;
 }
 const tokens = (value: number | null) => (value === null ? "未知" : value);
+/** Only the platform prices a request; without its amount the cost is unknown, never 0. */
+function costText({ costUsd, inputTokens, outputTokens }: ChatMessage) {
+  if (costUsd) return `估算 $${costUsd}`;
+  if (costUsd === null) return "费用未知（未填单价）";
+  return inputTokens === null || outputTokens === null
+    ? "费用未知（没有收到用量）"
+    : "费用未知（没有记录）";
+}
 
 /** Vendors that can be used now: AI is enabled and the vendor's key is saved. */
 function usableProviders(status: AiStatus): AiProvider[] {
@@ -882,7 +890,8 @@ export function ChatWorkspace({
               </div>
               <p className="text-xs text-muted-foreground">
                 只发送你输入的内容和本会话历史，不附带客户、报价等业务数据；发往{" "}
-                {providerLabels[session.provider]}。
+                {providerLabels[session.provider]}
+                。费用按你在设置页填写的单价估算，未计缓存优惠，以厂商账单为准。
               </p>
             </div>
           </>
@@ -930,6 +939,7 @@ function MessageItem({
           输入 {tokens(message.inputTokens)} · 输出{" "}
           {tokens(message.outputTokens)} tokens
         </span>
+        <span>{costText(message)}</span>
         <span className="flex gap-1">
           <Button
             size="xs"
