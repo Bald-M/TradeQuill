@@ -21,7 +21,7 @@ macOS 与 Windows 原生桌面已在 GitHub 的机器上实测通过，见 [macO
 
 ### 合并 #168 之后
 
-2026-12-31 合并 #168 到提交 `7d72949`，商品档案的迁移由 schema 22 改为 23，排在事件与流程任务之后。代码为提交 `aa61d09`，之后只改了文档。环境与合并之前相同。
+2026-12-31 合并 #168 到提交 `7d72949`，商品档案的迁移由 schema 22 改为 23，排在事件与流程任务之后。代码为提交 `aa61d09`，之后的修复见后面几节。环境与合并之前相同。
 
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked --workspace` 通过 674 项，包括上表列出的全部 Rust 用例。`amazon-ops` 有 166 项，其中商品档案 38 项、事件与流程任务 21 项。另有 3 项原本就默认跳过。
 - `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 通过，`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings` 没有警告。
@@ -51,7 +51,7 @@ macOS 与 Windows 原生桌面已在 GitHub 的机器上实测通过，见 [macO
 
 ### 依据顺序和焦点再次修复之后
 
-上面的检查做完后又修了两处代码，下面是修复后的结果。2026-12-31，环境与上面相同。代码为提交 `69399c5`，之后只改了文档。
+上面的检查做完后又修了两处代码，下面是修复后的结果。2026-12-31，环境与上面相同。代码为提交 `69399c5`。之后的产品改动只有 `e98a7c5` 的两处滚动条样式，改后商品档案页面 43 项测试、`pnpm typecheck` 和 `pnpm format:check` 通过。
 
 - 本机只运行受影响的检查，全部通过：商品档案的 Rust 测试 40 项、`product_commands` 1 项，上面列出的格式、类型和 Clippy 检查，以及前端全量测试 40 个文件共 450 项，其中商品档案页面 43 项。
 - 没有在这个提交上跑完双平台的完整检查。合并 #168 之后的完整检查见 PR。
