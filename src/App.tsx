@@ -1107,9 +1107,11 @@ function Workspace() {
               hidden={!chatShown}
               role={panelShown ? "region" : undefined}
               aria-labelledby={panelShown ? "chat-panel-title" : undefined}
+              // The last class is the scroll lock's: it holds the place of the page's scrollbar
+              // while a dialog or list is open.
               className={
                 panelShown
-                  ? "fixed inset-y-0 right-0 z-40 m-0 flex w-96 max-w-full flex-col gap-3 border-l bg-background p-4 shadow-lg outline-none xl:shadow-none"
+                  ? "fixed inset-y-0 right-0 z-40 m-0 flex w-96 max-w-full flex-col gap-3 border-l bg-background p-4 shadow-lg outline-none xl:shadow-none right-scroll-bar-position"
                   : "outline-none"
               }
               onKeyDown={(event) => {

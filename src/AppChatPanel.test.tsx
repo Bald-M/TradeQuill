@@ -599,6 +599,30 @@ it("docks beside wide pages, covers narrow ones and stays off personal pages", a
   ).toBeNull();
 });
 
+it("stays in place while a dialog takes the page's scrollbar away", async () => {
+  // jsdom has no layout, so the page gets a scrollbar 15px wide.
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(
+    window.innerWidth - 15,
+  );
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
+  const user = await openBoard();
+  await user.click(toggle());
+  await input();
+  const panel = screen.getByRole("region", { name: "对话" });
+  const right = getComputedStyle(panel).right;
+  await user.click(screen.getByRole("button", { name: "已附对话" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(getComputedStyle(panel).right).toBe("15px");
+  await user.keyboard("{Escape}");
+  expect(dialog).not.toBeInTheDocument();
+  expect(getComputedStyle(panel).right).toBe(right);
+});
+
 it("forgets the offered task once another database is loaded", async () => {
   const user = await openBoard();
   await user.click(screen.getByRole("button", { name: "在对话里问" }));
