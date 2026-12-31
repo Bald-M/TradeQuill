@@ -2,7 +2,7 @@
 
 验证范围为四类事件的合成样例、去重、汇总与阻塞原因、写入中断后的恢复，以及任务看板里的「流程任务」。全部使用合成数据，未连接真实店铺、消息来源、团队服务器或外部模型。用法和限制见[事件与流程任务](../workflow-events.md)。
 
-**macOS 与 Windows 原生桌面尚未验证**，步骤见[待协调者实测](#待协调者实测)。
+macOS 与 Windows 原生桌面已在 GitHub 的机器上实测通过，见 [macOS 与 Windows 原生桌面](#macos-与-windows-原生桌面)。没有测到的内容见[未验证](#未验证)。
 
 ## 2026-12-31 本机检查
 
@@ -16,7 +16,7 @@
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked -p tradequill`：库测试 379 项通过，3 项原有的测试按设置跳过（需要真实客户端、模型或系统钥匙串）。`rate_ocr` 2 项和 `pdf_process` 通过。
 - `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 和 `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings`：通过。
 
-合并前的提交 `0a8bacc` 在 GitHub 的 macOS 和 Windows 机器上通过完整检查，见[运行 52898438874](https://github.com/Bald-M/TradeQuill/actions/runs/52898438874)。合并之后还没有在 Windows 上运行，以 PR 的 CI 为准。
+合并前的提交 `0a8bacc` 在 GitHub 的 macOS 和 Windows 机器上通过完整检查，见[运行 52898438874](https://github.com/Bald-M/TradeQuill/actions/runs/52898438874)。提交 `7d72949` 也在两个平台通过完整检查，见 PR 的[运行 52942178903](https://github.com/Bald-M/TradeQuill/actions/runs/52942178903)，其中 `tradequill` 库测试 macOS 383 项、Windows 374 项通过，各跳过 3 项。
 
 覆盖内容：
 
@@ -95,69 +95,136 @@
 
 以上检查都由假数据应答业务命令，没有经过 Rust 和 Tauri IPC，也没有在 WebView2 上运行，不能代替原生桌面验收。
 
-## 待协调者实测
+## macOS 与 Windows 原生桌面
 
-macOS 和 Windows 各做一遍，分别记录日期、提交、系统版本和截图。使用独立标识（例如 `com.tradequill.issue168.qa`）、独立数据目录和合成数据，不打开正式业务库。除另有说明外，改库前先退出应用。
+2026-12-31 在 GitHub 的机器上启动真实的桌面应用，受测产品提交为 `7d72949`：
 
-### 升级
+- macOS 26.7.3，arm64，WKWebView。
+- Windows Server 2025（10.0.26100），x64，WebView2。
 
-- [ ] 用含选品任务和运行记录的 schema 21 合成库首次启动。`user_version` 变为 22，选品看板与升级前一致，`safety-backups/` 新增一份升级前备份。再次启动不再新增备份，数据不变。
-- [ ] 在另一份 schema 21 副本中先执行 `CREATE TABLE ops_task_origins(blocker TEXT);` 再启动。应提示失败，`user_version` 仍为 21，原有数据不变。执行 `DROP TABLE ops_task_origins;` 后重试，升级成功，`user_version` 为 22。
-- [ ] 把一份副本的 `user_version` 改为 23（比当前版本大 1）再启动。应拒绝打开，数据库文件摘要不变。
+应用使用临时数据目录和合成数据，操作经过真实的界面、IPC 和 SQLite。验收脚本只在一次性分支里，不进产品。下表的断言和截图是每个平台的数量，两个平台的断言逐条相同，全部通过。每个阶段启动一次应用。
 
-### 正常路径
+| 场景                                                                                                                                                                  | 运行                                                                         | 阶段 | 断言 | 截图 |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---- | ---- | ---- |
+| [旧库升级](https://github.com/Bald-M/TradeQuill/blob/f1892de199e521cd2767dfc74f2eb6bffaa0858e/src-tauri/src/qa/scenarios/s168up.js)（`s168up`）                       | [52942265528](https://github.com/Bald-M/TradeQuill/actions/runs/52942265528) | 4    | 68   | 23   |
+| [强制结束后备份](https://github.com/Bald-M/TradeQuill/blob/f1892de199e521cd2767dfc74f2eb6bffaa0858e/src-tauri/src/qa/scenarios/s168left.js)（`s168left`）             | [52942265528](https://github.com/Bald-M/TradeQuill/actions/runs/52942265528) | 3    | 3    | 3    |
+| [旧库旁留有空日志时升级](https://github.com/Bald-M/TradeQuill/blob/f1892de199e521cd2767dfc74f2eb6bffaa0858e/src-tauri/src/qa/scenarios/s168leftup.js)（`s168leftup`） | [52942265528](https://github.com/Bald-M/TradeQuill/actions/runs/52942265528) | 2    | 1    | 2    |
+| [流程任务](https://github.com/Bald-M/TradeQuill/blob/f1892de199e521cd2767dfc74f2eb6bffaa0858e/src-tauri/src/qa/scenarios/s168.js)（`s168`）                           | [52944856580](https://github.com/Bald-M/TradeQuill/actions/runs/52944856580) | 13   | 240  | 92   |
 
-- [ ] 进入「任务看板」，默认显示选品任务。切到「流程任务」，空库显示空状态。
-- [ ] 四类样例各回放两次。首次生成 1、1、2、3 个任务，第二次提示「这个事件已经处理过，没有重复生成任务。」，`ops_events`、`ops_tasks`、`ops_task_origins` 的行数不变。
-- [ ] 用「人工操作」样例依次回放 `sample-store-a` 版本 1、`sample-store-b` 版本 1、`sample-store-a` 版本 2。三条流程互不影响。
-- [ ] 只完成图片准备，「待汇总」列出文案原因。文案报告失败后显示原因和说明。点「已处理」再标记完成，只生成一个刊登资料汇总。
-- [ ] 分别暂停和取消一个任务，核对阻塞原因。继续、重跑后可以完成。
-- [ ] 创建完整备份并恢复，流程任务和选品任务都在。
+强制结束后不能备份和升级的缺陷，修复前由[运行 52928578041](https://github.com/Bald-M/TradeQuill/actions/runs/52928578041) 在两个平台复现，修复后同样的脚本在运行 52942265528 通过。
 
-### 中断与失败
+在 `7d72949` 上，`s168` 的前两次运行没有在两个平台都通过，原因都在脚本，产品代码没有改动：
 
-- [ ] 退出应用后插入一个未完成的事件，再启动。「核对厂家批次」出现一次，再次启动数量不变。
+- 运行 52942265528 的一条断言写错了期望的错误文字，两个平台都停在第 3 阶段，所以这次运行整体显示失败。
+- [运行 52943547444](https://github.com/Bald-M/TradeQuill/actions/runs/52943547444) 中 Windows 通过。macOS 的脚本在文字已显示、焦点还没移到提示上时就检查，停在第 3 阶段。改为最多等 2 秒后，焦点约 0.2 秒到位。
 
-  ```sql
-  INSERT INTO ops_events
-    (uid, team_id, scope_kind, scope_id, object_type, object_id, object_version, rule_version,
-     source_kind, source_key, event_type, payload, occurred_at, received_at, updated_by, updated_at)
-  VALUES
-    ('019401ab-19ef-7249-8223-000000000168', 'local', 'launchPool', 'sample-pool', 'supplierBatch',
-     'SAMPLE-BATCH-9', '1', 1, 'externalMessage', 'sample-message-9', 'supplier.batchReceived', '{}',
-     '2027-01-05T02:00:00.000Z', '2027-01-05T02:00:01.000Z', 'human:local', '2027-01-05T02:00:01.000Z');
-  ```
+多数点击和填写由脚本触发，每个平台另有 8 次点击和全部按键是投递给窗口的输入事件。
 
-- [ ] 用下面的触发器阻止生成任务，启动后回放一条还没用过的样例。应提示事件已保存、任务尚未生成，点「继续处理」后说明还有 1 条未能处理。退出并删除触发器（`DROP TRIGGER qa_stop;`），再次启动后任务自动出现。
+### 结果
 
-  ```sql
-  CREATE TRIGGER qa_stop BEFORE INSERT ON ops_task_origins
-  BEGIN SELECT RAISE(ABORT, 'qa'); END;
-  ```
+| 类别       | 检查                                                             | 结果                                                                                                                                                                                                                                                    |
+| ---------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 升级       | 用 schema 21 的旧库首次启动，再重启                              | 版本变为 22。7 个选品任务和 5 条运行记录与升级前一致，其余旧表逐列相同。生成 1 份升级前备份。重启后数据不变，不新增备份。恢复这份备份后旧数据都在，待确认的导入预览除外，它按设计不进备份。                                                             |
+| 升级       | 占用新表名，让升级中途失败，再重试                               | 提示升级失败，数据库文件逐字节不变，版本仍为 21，不留备份。删掉占用的表后点「重试」，升级到 22，旧数据一致。                                                                                                                                            |
+| 升级       | 打开版本为 23 的库                                               | 提示升级应用，任务看板和客户管理都不显示业务内容。数据库文件逐字节不变，不生成备份。                                                                                                                                                                    |
+| 升级       | 旧库旁留有强制结束时的空日志                                     | 两次启动都能打开，工作台显示旧库的客户、询盘、报价和样品。没有逐列比较。                                                                                                                                                                                |
+| 正常路径   | 进入任务看板                                                     | 默认显示选品任务。空库的「流程任务」显示空状态。                                                                                                                                                                                                        |
+| 正常路径   | 四类样例各回放两次                                               | 首次分别生成 1、1、2、3 个任务。第二次提示「这个事件已经处理过，没有重复生成任务。」，业务库所有表都不变。每个任务都能查到来源、触发时间、规则版本和因果链。                                                                                            |
+| 正常路径   | 「人工操作」样例回放到 A 店版本 1、B 店版本 1、A 店版本 2        | 生成三条流程。完成其中一条的图片准备，另外两条不变。                                                                                                                                                                                                    |
+| 正常路径   | 只完成图片准备，文案报告失败后再完成                             | 「待汇总」先列出文案尚未完成，再列出失败原因和说明。点「已处理」后标记完成，只生成 1 个刊登资料汇总。图片和文案同时完成时也只生成 1 个。                                                                                                                |
+| 正常路径   | 暂停和取消任务                                                   | 都列为阻塞原因，任务不能标记完成。继续、重跑后可以完成并生成汇总。                                                                                                                                                                                      |
+| 正常路径   | 创建完整备份并恢复                                               | 流程任务和选品任务都回到备份时的内容。备份里未完成的事件在恢复后自动处理。                                                                                                                                                                              |
+| 中断与失败 | 退出后插入一个未完成的事件，再启动                               | 「核对厂家批次」出现 1 次，再次启动数量不变。                                                                                                                                                                                                           |
+| 中断与失败 | 用触发器阻止生成任务                                             | 提示事件已保存、任务尚未生成。点「继续处理」后说明还有 1 条未能处理。删除触发器后点「继续处理」，或重新启动，任务都会补上，没有重复。                                                                                                                   |
+| 中断与失败 | 强制结束进程 7 次                                                | 3 次停在写入中途（生成任务、启动后恢复、完成任务），4 次在连续回放和完成时。重启后[未完成事件和重复任务的查询](#验收用的-sql)都为 0，按规则应有的任务不缺不多。结束前已确认的完成（两个平台各 23 次）和新任务（macOS 59 个，Windows 56 个）都没有丢失。 |
+| 中断与失败 | 完成任务写到一半时强制结束，再创建备份                           | 任务仍是待处理。重启两次后备份成功。                                                                                                                                                                                                                    |
+| 中断与失败 | 应用运行时把 `ops_events` 改名                                   | 点「刷新」后保留上次内容并停用操作。重新进入只显示读取失败和「重试」。改回后重试恢复。                                                                                                                                                                  |
+| 中断与失败 | 写入失败，或任务已在别处修改                                     | 回放、完成和报告失败都不写入任何内容，已填的内容保留。版本过期的任务不会标记完成，刷新后显示新状态。                                                                                                                                                    |
+| 中断与失败 | 全部结束后                                                       | `PRAGMA integrity_check` 返回 `ok`。恢复 4 次后 `safety-backups/` 只留 3 份。                                                                                                                                                                           |
+| 界面       | 浅色和深色，1280 × 820 和 900 × 600                              | 14 个画面都没有横向滚动。64 字符的商品和店铺编号、128 字符的来源编号都完整显示。                                                                                                                                                                        |
+| 界面       | 两份完整的失败说明，选「保存后离开」                             | 两份都保存后才离开。                                                                                                                                                                                                                                    |
+| 界面       | 最上面的任务填好失败说明，最下面的任务没选原因，选「保存后离开」 | 填好的一份已保存。页面停在另一份的「失败原因」，能看到「请选择失败原因。」。选了原因但没写说明时，停在说明框。                                                                                                                                          |
+| 界面       | 草稿被平台拒绝或内容已过期，选「保存后离开」                     | 留在原页，草稿保留，错误写明是哪条流程的哪个任务。                                                                                                                                                                                                      |
+| 界面       | 写锁被占用时标记完成最上面的任务，随即到最下面的任务写说明       | 标记完成失败，错误显示在原任务里。说明框仍在视口内，焦点和输入都在。macOS 上说明框下移 32 像素，Windows 上位置不变。                                                                                                                                    |
+| 界面       | 用鼠标把最下面一条流程的任务标记完成                             | 流程排到最前，页面滚动到该任务，焦点在该任务上。                                                                                                                                                                                                        |
+| 界面       | 只用键盘回放、标记完成、报告失败和取消                           | 全部完成。处理中按钮不丢焦点，按 Tab 到后面的控件。39 处焦点停留都完整可见。                                                                                                                                                                            |
 
-- [ ] 连续回放样例和完成任务时强制结束进程，重复几次。重启后下面两条查询都应为 0。
+### 截图
 
-  ```sql
-  SELECT count(*) FROM ops_events WHERE status = 'pending';
-  SELECT count(*) FROM (
-    SELECT 1 FROM ops_task_origins
-    GROUP BY scope_kind, scope_id, object_type, object_id, object_version, rule_version, step
-    HAVING count(*) > 1);
-  ```
+| Windows                                                                                              | macOS                                                                                                          |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| ![流程任务主界面，浅色 1280 × 820](issue168/board-light-windows.png)<br>主界面，重复回放不再生成任务 | ![流程的事件和任务，深色 900 × 600](issue168/board-dark-small-macos.png)<br>900 × 600 深色，事件和它生成的任务 |
+| ![文案准备失败，待汇总列出原因](issue168/blockers-windows.png)<br>阻塞原因                           | ![读取流程任务失败，只有重试按钮](issue168/read-failed-macos.png)<br>读取失败，只能重试                        |
+| ![继续处理后提示已处理 2 条未完成事件](issue168/resumed-windows.png)<br>点「继续处理」后补上任务     | ![页面停在没选失败原因的任务](issue168/draft-kept-macos.png)<br>「保存后离开」停在缺原因的那一份               |
+| ![数据管理显示备份已完成](issue168/backup-after-kill-windows.png)<br>强制结束后备份成功              | ![选品任务看板显示旧库的任务](issue168/upgraded-board-macos.png)<br>从 schema 21 升级后的选品看板              |
 
-- [ ] 打开「流程任务」并保持应用运行，用外部工具把 `ops_events` 临时改名。点「刷新」后保留上次内容并停用操作。离开再进入时显示读取失败，把表名改回后点「重试」恢复。
-- [ ] 全部结束后，`PRAGMA integrity_check` 返回 `ok`，`safety-backups/` 不超过 3 份。
+### 实测时看到的原有问题
 
-### 界面
+下面这些行为在本单之前就有，没有改动：
 
-- [ ] 浅色和深色，1280 × 820 和 900 × 600，页面没有横向滚动。
-- [ ] 在两个任务上各写一份失败说明，切换到其他页面并选「保存后离开」。两份都保存后才离开。
-- [ ] 回放几条样例，让页面需要滚动。先在最上面的任务填好一份失败说明，再在最下面的任务只写说明、不选原因，切换到其他页面并选「保存后离开」。第一份保存，页面停在第二份的「失败原因」，能看到「请选择失败原因。」。
-- [ ] 让页面需要滚动。先在最下面的任务打开「报告失败」并写几个字，用外部工具执行 `BEGIN IMMEDIATE;` 占住写锁（先不提交），再在最上面的任务点「标记完成」，随即回到说明框继续写。约 5 秒后标记完成失败，说明框仍在原处，焦点和输入都在，最上面的任务显示错误。最后执行 `ROLLBACK;`。
-- [ ] 用鼠标把最下面一条流程的任务标记完成。流程排到最前，页面滚动到该任务，焦点在该任务上。
-- [ ] 只用键盘完成回放、标记完成、报告失败和取消确认。处理中按钮不丢失焦点，按 Tab 不会回到页面开头。
+- 出错字段获得键盘焦点后，外观没有变化。
+- 浅色主题下「失败」标签和危险按钮的红字对比度为 3.97:1，低于 4.5:1。
+- Windows 深色主题下，页面的主滚动条是白色。
+- 数据库被占用时，错误里带英文原文 `database is locked`。
+- 库打不开时，工作台的卡片仍写「正在读取客户与业务记录」。
+- 升级失败并还原后，提示让用户保留备份，但那份备份已经删除。
+- 侧栏写「只有亚马逊运营同步到团队」，团队同步还没有接入。
+
+### 验收用的 SQL
+
+建占用表、改版本号和插入事件前先退出应用，其余语句可以在应用运行时执行。
+
+```sql
+-- 升级中途失败：在 schema 21 的库里占用新表名，重试前删掉。
+CREATE TABLE ops_task_origins(blocker TEXT);
+DROP TABLE ops_task_origins;
+
+-- 更高版本的库：比当前版本大 1。
+PRAGMA user_version = 23;
+
+-- 未完成的事件。
+INSERT INTO ops_events
+  (uid, team_id, scope_kind, scope_id, object_type, object_id, object_version, rule_version,
+   source_kind, source_key, event_type, payload, occurred_at, received_at, updated_by, updated_at)
+VALUES
+  ('019401ab-19ef-7249-8223-000000000168', 'local', 'launchPool', 'sample-pool', 'supplierBatch',
+   'SAMPLE-BATCH-9', '1', 1, 'externalMessage', 'sample-message-9', 'supplier.batchReceived', '{}',
+   '2027-01-05T02:00:00.000Z', '2027-01-05T02:00:01.000Z', 'human:local', '2027-01-05T02:00:01.000Z');
+
+-- 阻止生成任务，看完删除触发器。
+CREATE TRIGGER qa_stop BEFORE INSERT ON ops_task_origins
+BEGIN SELECT RAISE(ABORT, 'qa'); END;
+DROP TRIGGER qa_stop;
+
+-- 强制结束并重启后，未完成的事件和重复的任务都应为 0。
+SELECT count(*) FROM ops_events WHERE status = 'pending';
+SELECT count(*) FROM (
+  SELECT 1 FROM ops_task_origins
+  GROUP BY scope_kind, scope_id, object_type, object_id, object_version, rule_version, step
+  HAVING count(*) > 1);
+
+-- 读取失败：应用运行时改名，看完改回。
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE ops_events RENAME TO qa_hidden_ops_events;
+ALTER TABLE qa_hidden_ops_events RENAME TO ops_events;
+
+-- 写锁：应用运行时占用，出现错误后放开。
+BEGIN IMMEDIATE;
+ROLLBACK;
+
+PRAGMA integrity_check;
+```
 
 ## 未验证
 
-- 上面的原生桌面步骤，以及安装包升级。
+- 真正由 v0.2.0 产生的旧库和日志文件。旧库按已发布的迁移顺序建立，日志文件由脚本制作。
+- 断电和系统崩溃，只测了强制结束进程。
+- 磁盘写满，写入失败用触发器模拟。
+- 安装包升级和系统钥匙串。
+- 实体 Windows 电脑和 Windows 10/11，测试机器是 Windows Server 2025。
+- 完整显示在屏幕里的 macOS 1280 × 820 窗口。机器的屏幕放不下，窗口下沿在屏幕外，页面和截图仍是 1280 × 820。
+- 系统的文件选择对话框，由驱动代选。
+- 实体鼠标和键盘，以及用中文输入法填写失败说明。
+- 留有空日志时恢复备份或加载数据库文件，只有 Rust 自动测试。
+- 与同样提升库版本的 #170 合并后的升级。
 - 真实的定时与消息来源、团队同步和多台电脑合并，均不在本单范围。
