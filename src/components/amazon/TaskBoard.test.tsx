@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { listAgentJobs } from "@/lib/agent-jobs";
@@ -218,6 +218,31 @@ it("shows the quota estimate before creating a task and validates the ASIN field
   });
   expect(await screen.findByRole("region", { name: "任务看板" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "创建任务" })).toBeNull();
+});
+
+it("leaves what is being typed beside the board alone when creating is slow", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([card()]);
+  let created!: () => void;
+  vi.mocked(api.createSelectionTask).mockReturnValue(
+    new Promise((resolve) => {
+      created = () => resolve(undefined);
+    }),
+  );
+  const user = userEvent.setup();
+  render(
+    <>
+      <TaskBoard onOpenSettings={vi.fn()} />
+      <input aria-label="旁边的输入框" />
+    </>,
+  );
+  await user.click(await screen.findByRole("button", { name: "新建任务" }));
+  await user.type(screen.getByRole("textbox", { name: "类目节点" }), "Kitchen");
+  await user.click(screen.getByRole("button", { name: "创建任务" }));
+  await user.type(screen.getByLabelText("旁边的输入框"), "甲");
+  await act(async () => created());
+  expect(screen.queryByRole("button", { name: "创建任务" })).toBeNull();
+  await user.keyboard("乙");
+  expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
 });
 
 it("keeps the form and shows the error when creating fails", async () => {

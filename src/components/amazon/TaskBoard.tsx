@@ -36,6 +36,7 @@ import {
   type TaskAction,
 } from "@/lib/amazon-ops";
 import { taskContext, type ChatContext } from "@/lib/chat";
+import { fillingOutside } from "@/lib/focus";
 import type { SettingsPage } from "./AgentJobDialog";
 import { AgentReadError } from "./AgentProgress";
 import { HandOverDialog, TaskRun, claimable } from "./TaskAgent";
@@ -150,7 +151,7 @@ export function TaskBoard({
   useEffect(() => {
     if (!creating && focusCreate.current) {
       focusCreate.current = false;
-      createButton.current?.focus();
+      if (!fillingOutside()) createButton.current?.focus();
     }
     // 卡片的 effect 先执行。这时还没被取走的，说明卡片不在页面上，不留到以后再抢焦点。
     focusTask.current = "";
