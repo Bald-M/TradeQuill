@@ -98,6 +98,18 @@ fn a_task_whose_products_are_all_excluded_waits_until_the_owner_drops_them() {
 }
 
 #[test]
+fn products_ruled_out_by_people_do_not_end_the_task_without_a_verdict() {
+    let mut case = reviewing();
+    exclude(&mut case, 0);
+    assert_eq!(now_at(&case), Stage::Reviewing);
+    // 两个产品都被人判为「排除」，但负责人还没有给过结论，已砍又不能撤回。
+    exclude(&mut case, 1);
+    assert_eq!(now_at(&case), Stage::Reviewing);
+    conclude(&mut case, 1, Verdict::Drop).unwrap();
+    assert_eq!(now_at(&case), Stage::Dropped);
+}
+
+#[test]
 fn excluding_the_last_open_product_moves_the_board_in_the_same_transaction() {
     use Verdict::*;
     let expected = [
@@ -191,6 +203,24 @@ fn a_product_excluded_after_it_was_finalized_still_counts_as_finalized() {
     finalize(&mut case, &input, Some(&plan)).unwrap();
     assert_eq!(now_at(&case), Stage::Vetting);
     revoke(&mut case, released);
+    assert_eq!(now_at(&case), Stage::Vetting);
+    conclude(&mut case, 1, Verdict::Drop).unwrap();
+    assert_eq!(now_at(&case), Stage::Finalized);
+}
+
+#[test]
+fn a_finalized_product_does_not_end_the_task_while_another_can_be_released_again() {
+    let mut case = drafted();
+    let released = release(&mut case, 1);
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (report, plan) = vet(&mut case);
+    conclude(&mut case, 1, Verdict::Undecided).unwrap();
+    revoke(&mut case, released);
+    let input = finalizing(&case, &report, &COMPETITORS);
+    finalize(&mut case, &input, Some(&plan)).unwrap();
+    // 已定款的任务不能再打开，另一个产品重新放行后还要能继续评审。
+    assert_eq!(now_at(&case), Stage::Vetting);
+    release_again(&mut case, 1);
     assert_eq!(now_at(&case), Stage::Vetting);
     conclude(&mut case, 1, Verdict::Drop).unwrap();
     assert_eq!(now_at(&case), Stage::Finalized);

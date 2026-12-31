@@ -401,8 +401,9 @@ fn judge_liquid(case: &mut Case, index: usize, decision: shortlist::P2Decision) 
     let risk_id: String = case
         .db
         .query_row(
-            "SELECT uid FROM ops_candidate_risks WHERE code='liquid_paste_powder'",
-            [],
+            "SELECT uid FROM ops_candidate_risks
+             WHERE code='liquid_paste_powder' AND candidate_id=?1",
+            [&case.candidates[index]],
             |r| r.get(0),
         )
         .unwrap();
