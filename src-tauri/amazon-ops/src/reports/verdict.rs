@@ -483,6 +483,15 @@ fn sentences(blockers: &[Blocker]) -> String {
     blockers.iter().map(|b| b.message.as_str()).collect()
 }
 
+fn sampled(conn: &Connection, report_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT json_extract(content, '$.sample.evidenceId') IS NOT NULL
+         FROM ops_reports WHERE uid = ?1",
+        [report_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// 选「留」和定款要用的报告状态。读出来之后规则不再访问数据库。
 pub(super) struct State {
     report_id: String,
@@ -494,6 +503,8 @@ pub(super) struct State {
     excluded: bool,
     pub(super) ship_passed: bool,
     pub(super) stale: bool,
+    /// 本版没有竞品抽样，定款时选不出对标竞品。
+    unsampled: bool,
     /// 见 [`Target::rescore`]。
     pub(super) rescore: bool,
     /// 任务里还有产品没有在最新版上给出结论。
@@ -527,6 +538,7 @@ impl State {
             excluded: target.changing() && risks.excludes(&report.candidate_id),
             ship_passed: target.changing() && report.options.ship_on < today,
             stale: is_stale(tx, target)?,
+            unsampled: target.changing() && !sampled(tx, &report.id)?,
             rescore,
             open: tally(tx, task, &risks)?.open,
             vetting: checklist(tx, decision.as_ref())?,
@@ -551,6 +563,11 @@ impl State {
         }
         if self.stale {
             add("stale", "数据或参数已变化，请先生成新版本。".into());
+        }
+        // 离开待评审后不能再重跑，所以选「留」之前就要补齐。
+        if self.unsampled {
+            let message = "本版没有竞品抽样，定款时选不出对标竞品。请先在任务看板重跑，让 Agent 提交这个精准类目的完整 Top100 样本。";
+            add("sample", message.into());
         }
         limits
     }

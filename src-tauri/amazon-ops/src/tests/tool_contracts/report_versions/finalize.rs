@@ -456,6 +456,37 @@ fn sources_with(text: &str) -> Vec<String> {
     found
 }
 
+/// 对标竞品只能从本版的抽样里挑。市场数据不是来自完整 Top100 时没有抽样，离开待评审后又不能重跑，
+/// 所以要在选「留」之前拦住，不能等到定款才发现选不出来。
+#[test]
+fn a_report_without_sampled_competitors_cannot_be_kept_until_the_task_is_rerun() {
+    let mut case = drafted();
+    // 商品自己的证据也能带市场指标，但里面没有排名靠前的其他商品。
+    let changed = case.db.execute(
+        "UPDATE ops_metrics SET evidence_id=?1 WHERE name='rank5_monthly_units'",
+        [&case.evidence],
+    );
+    assert_eq!(changed.unwrap(), 2);
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (report, _) = latest(&case.db, &case.candidates[0]);
+    reports::score(&mut case.db, &human(), &scoring(&report, STRONG)).unwrap();
+
+    let shown = view(&mut case.db, &report);
+    assert_eq!(shown["content"]["sample"]["competitors"], json!([]));
+    let message = "本版没有竞品抽样，定款时选不出对标竞品。请先在任务看板重跑，让 Agent 提交这个精准类目的完整 Top100 样本。";
+    let expected = json!([{"code":"sample","message":message}]);
+    assert_eq!(shown["keepBlockers"], expected);
+    assert!(array(&shown["blockers"]).contains(&expected[0]));
+    let before = fingerprint(&case.db);
+    let refused = conclude(&mut case, 0, Verdict::Keep).unwrap_err();
+    assert!(refused.message.contains(message), "{}", refused.message);
+    assert_eq!(fingerprint(&case.db), before);
+
+    // 砍和待定不受影响。
+    conclude(&mut case, 0, Verdict::Undecided).unwrap();
+    act(&mut case.db, &case.task, Action::Rerun).unwrap();
+}
+
 /// 进入「定款」只有一条路：人在报告里提交，逐项核对后由报告模块推进。
 #[test]
 fn the_report_is_the_only_way_into_finalized() {
