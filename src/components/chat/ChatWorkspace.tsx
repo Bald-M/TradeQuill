@@ -657,42 +657,22 @@ export function ChatWorkspace({
     modelOptions.unshift({ id: session.model, label: session.model });
   const offers = session ? contextOffers(suggestion, session) : [];
 
+  // Without the list a new session could not be shown, and each click would leave another one.
+  const canCreate = !busy && sessions.kind === "ready";
   const newButton = (
     <Button
       size="sm"
       variant="outline"
+      className="aria-disabled:opacity-50"
       data-focus-key="new-session"
-      aria-disabled={busy}
+      aria-disabled={!canCreate}
       onClick={() => {
-        if (!busy) void newSession();
+        if (canCreate) void newSession();
       }}
     >
       <MessageSquarePlus aria-hidden="true" />
       新建对话
     </Button>
-  );
-  const sessionsNotice = (
-    <>
-      {sessions.kind === "loading" && (
-        <p role="status" className="px-2 text-sm text-muted-foreground">
-          正在读取会话…
-        </p>
-      )}
-      {sessions.kind === "error" && (
-        <div className="space-y-2 px-2">
-          <p role="alert" className="text-sm text-destructive">
-            读取会话失败：{sessions.message}
-          </p>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => void refreshSessions()}
-          >
-            重试
-          </Button>
-        </div>
-      )}
-    </>
   );
 
   return (
@@ -706,23 +686,20 @@ export function ChatWorkspace({
       onKeyDown={onKeyDown}
     >
       {panel ? (
-        <div className="space-y-2">
-          <div className="flex items-center justify-end gap-2">
-            {session && (
-              <SelectField
-                aria-label="会话"
-                className="flex-1"
-                value={String(session.id)}
-                options={sessionList.map((item) => ({
-                  value: String(item.id),
-                  label: item.title,
-                }))}
-                onValueChange={(value) => value && setSelectedId(Number(value))}
-              />
-            )}
-            {newButton}
-          </div>
-          {sessionsNotice}
+        <div className="flex items-center justify-end gap-2">
+          {session && (
+            <SelectField
+              aria-label="会话"
+              className="flex-1"
+              value={String(session.id)}
+              options={sessionList.map((item) => ({
+                value: String(item.id),
+                label: item.title,
+              }))}
+              onValueChange={(value) => value && setSelectedId(Number(value))}
+            />
+          )}
+          {newButton}
         </div>
       ) : (
         <Card className="shadow-none lg:h-[max(28rem,calc(100vh-17rem))]">
@@ -731,7 +708,6 @@ export function ChatWorkspace({
             {newButton}
           </div>
           <div className="max-h-48 min-h-0 flex-1 overflow-y-auto px-2 lg:max-h-none dark:scheme-dark">
-            {sessionsNotice}
             {sessions.kind === "ready" && sessionList.length === 0 && (
               <p className="px-2 text-sm leading-6 text-muted-foreground">
                 还没有对话。点击「新建对话」开始。
@@ -870,7 +846,29 @@ export function ChatWorkspace({
         className={`shadow-none ${panel ? "min-h-0 flex-1" : "h-[max(28rem,calc(100vh-17rem))]"}`}
         style={{ "--card-spacing": "0px" } as CSSProperties}
       >
-        {!session ? (
+        {sessions.kind !== "ready" ? (
+          // At the top, so that a small window shows the reason and the button without scrolling.
+          <div className="space-y-2 p-4">
+            {sessions.kind === "loading" ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                正在读取会话…
+              </p>
+            ) : (
+              <>
+                <p role="alert" className="text-sm leading-6 text-destructive">
+                  读取会话失败：{sessions.message}
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void refreshSessions()}
+                >
+                  重试
+                </Button>
+              </>
+            )}
+          </div>
+        ) : !session ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <Bot className="size-8 text-muted-foreground" aria-hidden="true" />
             <p className="max-w-sm text-sm leading-6 text-muted-foreground">

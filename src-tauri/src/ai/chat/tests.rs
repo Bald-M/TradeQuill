@@ -117,6 +117,26 @@ fn sessions_are_created_renamed_switched_and_deleted_with_their_messages() {
     assert!(messages(&db, session.id).is_err());
 }
 
+/// The page shows these reasons as they are.
+#[test]
+fn a_failed_read_or_write_does_not_quote_the_database() {
+    let mut db = database();
+    let pick = choice(Provider::Deepseek, "deepseek-chat");
+    let id = create_session(&db, pick.clone()).unwrap().id;
+    db.execute_batch("DROP TABLE chat_messages; DROP TABLE chat_sessions;")
+        .unwrap();
+    for reason in [
+        list_sessions(&db).unwrap_err(),
+        create_session(&db, pick.clone()).unwrap_err(),
+        rename_session(&db, id, "邮件改写").unwrap_err(),
+        set_session_model(&db, id, pick.clone()).unwrap_err(),
+        messages(&db, id).unwrap_err(),
+        delete_session(&mut db, id).unwrap_err(),
+    ] {
+        assert_eq!(reason, context::unavailable().message);
+    }
+}
+
 #[test]
 fn session_delete_is_atomic_and_scoped_without_foreign_keys() {
     let mut db = database();

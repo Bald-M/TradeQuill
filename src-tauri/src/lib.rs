@@ -738,8 +738,10 @@ async fn chat_task<T: Send + 'static>(
     app: &tauri::AppHandle,
     operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let data_dir = app_data_dir(app)?;
-    storage_task(move || operation(&mut storage::open(data_dir)?))
+    // The page shows these reasons as they are, and the raw ones quote paths and SQL.
+    let unavailable = |_| ai::chat::context::unavailable().message;
+    let data_dir = app_data_dir(app).map_err(unavailable)?;
+    storage_task(move || operation(&mut storage::open(data_dir).map_err(unavailable)?))
         .await
         .map_err(|_| "本地对话记录任务未完成，请重试。".to_string())?
 }
@@ -785,7 +787,7 @@ async fn list_chat_messages(
     app: tauri::AppHandle,
     session_id: i64,
 ) -> Result<Vec<ai::chat::Message>, String> {
-    let dir = app_data_dir(&app)?;
+    let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable().message)?;
     chat_task(&app, move |db| {
         let mut messages = ai::chat::messages(db, session_id)?;
         // 账本读不出来时，对话仍可查看，只是费用未知。

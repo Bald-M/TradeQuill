@@ -196,8 +196,9 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn db_error(error: rusqlite::Error) -> String {
-    format!("读写本地对话记录失败：{error}")
+/// The page shows this as it is, so the database's own words stay out.
+fn db_error(_: rusqlite::Error) -> String {
+    context::unavailable().message
 }
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {

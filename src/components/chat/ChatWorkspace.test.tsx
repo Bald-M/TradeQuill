@@ -355,9 +355,8 @@ describe("ChatWorkspace", () => {
       title: "术语解释",
     });
     renderChat();
-    await userEvent.click(
-      await screen.findByRole("button", { name: "新建对话" }),
-    );
+    await screen.findByRole("heading", { name: "邮件改写" });
+    await userEvent.click(screen.getByRole("button", { name: "新建对话" }));
     expect(createChatSession).toHaveBeenCalledWith({
       provider: "deepseek",
       model: "deepseek-chat",
@@ -982,24 +981,57 @@ describe("ChatWorkspace", () => {
     expect(area.scrollTop).toBe(1100);
   });
 
-  it("shows loading, failure and an empty start in the panel", async () => {
+  it.each(["page", "panel"] as const)(
+    "tells loading and failure apart from an empty start in the %s",
+    async (layout) => {
+      const first = deferred<ChatSession[]>();
+      vi.mocked(listChatSessions)
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce([]);
+      renderChat({ layout });
+      const start = () => screen.queryByText(/新建一个对话，就可以/);
+      expect(await screen.findByText("正在读取会话…")).toBeVisible();
+      expect(start()).toBeNull();
+      await waitFor(() => expect(listChatSessions).toHaveBeenCalled());
+      first.reject("本地对话记录任务未完成，请重试。");
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "读取会话失败：本地对话记录任务未完成，请重试。",
+      );
+      expect(start()).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(start()).toBeVisible());
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("button", { name: "新建对话" })).toBeVisible();
+      expect(
+        screen.queryByRole("combobox", { name: "会话" }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("creates no session while the list to show it in is missing", async () => {
     const first = deferred<ChatSession[]>();
-    vi.mocked(listChatSessions)
-      .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce([]);
-    renderChat({ layout: "panel" });
-    expect(await screen.findByText("正在读取会话…")).toBeVisible();
-    await waitFor(() => expect(listChatSessions).toHaveBeenCalled());
+    vi.mocked(listChatSessions).mockReturnValueOnce(first.promise);
+    vi.mocked(createChatSession).mockResolvedValue({
+      ...session,
+      id: 2,
+      title: "新对话",
+    });
+    renderChat();
+    const create = await screen.findByRole("button", { name: "新建对话" });
+    await userEvent.click(create);
     first.reject("本地对话记录任务未完成，请重试。");
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "读取会话失败：本地对话记录任务未完成，请重试。",
-    );
+    await screen.findByRole("alert");
+    await userEvent.click(create);
+    await userEvent.click(create);
+    expect(createChatSession).not.toHaveBeenCalled();
+
     await userEvent.click(screen.getByRole("button", { name: "重试" }));
-    expect(await screen.findByText(/新建一个对话，就可以/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "新建对话" })).toBeVisible();
+    await screen.findByRole("heading", { name: "邮件改写" });
+    await userEvent.click(create);
+    expect(createChatSession).toHaveBeenCalledOnce();
     expect(
-      screen.queryByRole("combobox", { name: "会话" }),
-    ).not.toBeInTheDocument();
+      await screen.findByRole("heading", { name: "新对话" }),
+    ).toBeVisible();
   });
 
   it("attaches a reply and its question to a task, then says where to find it", async () => {
