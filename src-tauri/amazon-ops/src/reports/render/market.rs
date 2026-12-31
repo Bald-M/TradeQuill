@@ -44,12 +44,15 @@ impl Sample {
         let id = match self.bsr_sample() {
             Ok(Some(id)) => id,
             Ok(None) => return Figure::missing(key, label, NO_BSR),
-            Err(reason) => return invalid(key, label, reason),
+            Err(reason) => return Figure::invalid(key, label, reason),
         };
+        if self.invalid_price() {
+            return Figure::invalid(key, label, "BSR 前 100 中有商品的美元售价不是有效的正数。");
+        }
         let prices = self
             .rows
             .iter()
-            .map(|row| row.price)
+            .map(|row| row.price.as_ref()?.as_ref().ok().copied())
             .collect::<Option<Vec<_>>>();
         match prices.and_then(|prices| price_range(prices.into_iter())) {
             Some(range) => Figure::ready(key, label, range, "", from_evidence(id)),
@@ -67,7 +70,7 @@ impl Sample {
         let id = match self.bsr_sample() {
             Ok(Some(id)) => id,
             Ok(None) => return Figure::missing(key, label, NO_BSR),
-            Err(reason) => return invalid(key, label, reason),
+            Err(reason) => return Figure::invalid(key, label, reason),
         };
         Figure::ready(
             key,
@@ -89,7 +92,7 @@ impl Sample {
             .iter()
             .any(|row| matches!(row.retail, Some(Err(_))))
         {
-            return invalid(key, label, "样本中是否为亚马逊自营的标记必须是布尔值。");
+            return Figure::invalid(key, label, "样本中是否为亚马逊自营的标记必须是布尔值。");
         }
         if self.rows.iter().any(|row| row.retail.is_none()) {
             return Figure::missing(
@@ -113,13 +116,6 @@ impl Sample {
             .notes
             .push("自营份额按月销量前百的畅销代表变体计算，用自营销量除以前百总销量。".into());
         figure
-    }
-}
-
-fn invalid(key: &str, label: &str, reason: &str) -> Figure {
-    Figure {
-        state: "error",
-        ..Figure::missing(key, label, reason)
     }
 }
 
@@ -236,7 +232,7 @@ impl Attached {
     pub(super) fn figure(&self, key: &str, label: &str, unit: &str, missing: &str) -> Figure {
         match self.values.get(key) {
             Some(Ok((value, id))) => Figure::ready(key, label, value, unit, from_evidence(id)),
-            Some(Err(reason)) => invalid(key, label, reason),
+            Some(Err(reason)) => Figure::invalid(key, label, reason),
             None => Figure::missing(key, label, missing),
         }
     }

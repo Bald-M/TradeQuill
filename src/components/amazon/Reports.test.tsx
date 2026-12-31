@@ -184,6 +184,7 @@ it("shows loading, a failure with retry, then the empty state", async () => {
   const empty = await screen.findByText(/还没有带候选产品的选品任务/);
   expect(empty).toBeVisible();
   expect(empty).toHaveTextContent("在任务看板新建任务");
+  expect(empty).toHaveTextContent("未被风险规则排除的候选产品");
   expect(api.getReportOverview).not.toHaveBeenCalled();
 });
 
@@ -2363,15 +2364,16 @@ const target = {
 /** 打开定款表单，选三个竞品并写好理由，停在提交之前。 */
 async function fillFinalize(user: ReturnType<typeof userEvent.setup>) {
   await user.click(press("定款", "定款交接"));
-  const panel = within(region("定款交接"));
+  const panel = within(within(region("定款交接")).getByRole("form"));
   for (const rank of ["01", "20", "70"]) {
     await user.click(panel.getByLabelText(new RegExp(`· B0SAMPLE${rank} ·`)));
-    await user.type(
-      panel.getByLabelText(`B0SAMPLE${rank} 入选理由`),
-      `参照 ${rank}`,
-    );
+    fireEvent.change(panel.getByLabelText(`B0SAMPLE${rank} 入选理由`), {
+      target: { value: `参照 ${rank}` },
+    });
   }
-  await user.type(panel.getByLabelText("定款理由（必填）"), "清单已完成");
+  fireEvent.change(panel.getByLabelText("定款理由（必填）"), {
+    target: { value: "清单已完成" },
+  });
 }
 const planFigures = (panel: HTMLElement) =>
   within(panel)
@@ -2607,33 +2609,35 @@ it("shows the unit cost of the saved first batch in the cost section", async () 
 it("finalizes with three to seven reasoned competitors after a confirmation", async () => {
   const user = await show(sample.kept({ access: "unbound" }));
   await user.click(press("定款", "定款交接"));
+  const form = within(within(region("定款交接")).getByRole("form"));
+  const submit = form.getByRole("button", { name: "提交定款" });
   const pick = (rank: string) =>
-    screen.getByRole("checkbox", { name: new RegExp(`B0SAMPLE${rank}`) });
+    form.getByRole("checkbox", { name: new RegExp(`B0SAMPLE${rank}`) });
   await user.click(pick("20"));
   await user.click(pick("70"));
-  await user.click(press("提交定款", "定款交接"));
-  const [first] = screen.getAllByRole("checkbox", { name: /B0SAMPLE/ });
+  await user.click(submit);
+  const [first] = form.getAllByRole("checkbox", { name: /B0SAMPLE/ });
   expectBlamed(
     first,
     "请选 3 到 7 个对标竞品，现在是 2 个。",
-    screen.getByRole("group", { name: /^对标竞品/ }),
+    form.getByRole("group", { name: /^对标竞品/ }),
   );
   await user.click(pick("01"));
   for (const rank of ["01", "20", "70"]) {
-    const why = screen.getByLabelText(`B0SAMPLE${rank} 入选理由`);
-    await user.click(press("提交定款", "定款交接"));
+    const why = form.getByLabelText(`B0SAMPLE${rank} 入选理由`);
+    await user.click(submit);
     expectBlamed(why, `请填写 B0SAMPLE${rank} 的入选理由。`);
     await user.type(why, `参照 ${rank}`);
   }
-  await user.click(press("提交定款", "定款交接"));
-  const reason = screen.getByLabelText("定款理由（必填）");
+  await user.click(submit);
+  const reason = form.getByLabelText("定款理由（必填）");
   expectBlamed(reason, "请填写定款理由。");
   await user.type(reason, "清单已完成");
-  await user.click(press("提交定款", "定款交接"));
-  const owner = screen.getByRole("checkbox", { name: /我是负责人/ });
+  await user.click(submit);
+  const owner = form.getByRole("checkbox", { name: /我是负责人/ });
   expectBlamed(owner, "请确认你是负责人，再提交定款。");
   await user.click(owner);
-  await user.click(press("提交定款", "定款交接"));
+  await user.click(submit);
   expect(screen.getByRole("dialog")).toHaveTextContent(
     "确认定款「硅胶烘焙垫」",
   );
@@ -2641,10 +2645,14 @@ it("finalizes with three to seven reasoned competitors after a confirmation", as
     within(screen.getByRole("dialog")).getByRole("button", { name: "取消" }),
   ).toHaveFocus();
   await user.keyboard("{Escape}");
-  await waitFor(() => expect(press("提交定款", "定款交接")).toHaveFocus());
+  await waitFor(() => expect(submit).toHaveFocus());
   expect(api.finalizeCandidate).not.toHaveBeenCalled();
-  await user.click(press("提交定款", "定款交接"));
-  await user.click(press("确认定款"));
+  await user.click(submit);
+  await user.click(
+    within(screen.getByRole("dialog")).getByRole("button", {
+      name: "确认定款",
+    }),
+  );
   expect(api.finalizeCandidate).toHaveBeenCalledWith({
     reportId: "report-1",
     taskVersion: 9,
@@ -2929,20 +2937,20 @@ it.each(["定款", "砍掉"])(
     }
     const write =
       action === "定款" ? api.finalizeCandidate : api.concludeReport;
+    const refresh = screen.getByText("刷新", { selector: "button" });
     async function leave() {
-      await user.click(press("刷新"));
-      await user.click(press("保存后离开"));
-      const confirm = await screen.findByRole("button", {
-        name: `确认${action}`,
-      });
-      await waitFor(() =>
-        expect(
-          within(screen.getByRole("dialog")).getByRole("button", {
-            name: "取消",
-          }),
-        ).toHaveFocus(),
+      await user.click(refresh);
+      const unsaved = within(screen.getByRole("dialog"));
+      await user.click(unsaved.getByRole("button", { name: "保存后离开" }));
+      const confirm = within(
+        await screen.findByRole("dialog", {
+          name: new RegExp(`^确认${action}`),
+        }),
       );
-      return confirm;
+      await waitFor(() =>
+        expect(confirm.getByRole("button", { name: "取消" })).toHaveFocus(),
+      );
+      return confirm.getByRole("button", { name: `确认${action}` });
     }
     await leave();
     await user.keyboard("{Escape}");

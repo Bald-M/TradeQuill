@@ -172,6 +172,13 @@ impl Figure {
         }
     }
 
+    fn invalid(key: impl Into<String>, label: impl Into<String>, reason: &str) -> Self {
+        Self {
+            state: "error",
+            ..Self::missing(key, label, reason)
+        }
+    }
+
     fn failed(key: impl Into<String>, label: impl Into<String>, error: &CoreError) -> Self {
         Self {
             state: shortlist::error_status(error),
@@ -635,8 +642,18 @@ impl Sample {
         }
     }
 
+    fn invalid_price(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| matches!(row.price, Some(Err(_))))
+    }
+
     fn prices(&self) -> Vec<Figure> {
-        let mut prices: Vec<Decimal> = self.rows.iter().filter_map(|row| row.price).collect();
+        let mut prices: Vec<Decimal> = self
+            .rows
+            .iter()
+            .filter_map(|row| row.price.as_ref()?.as_ref().ok().copied())
+            .collect();
         prices.sort_unstable();
         let labels = [
             ("min", "最低售价"),
@@ -647,10 +664,16 @@ impl Sample {
         let (Some(id), Some(&min), Some(&max)) = (&self.evidence_id, prices.first(), prices.last())
         else {
             let reason = self.reason.as_deref().unwrap_or("样本没有美元售价。");
+            let invalid = self.invalid_price();
             return labels
                 .into_iter()
                 .map(|(code, label)| {
-                    Figure::missing(key(code), format!("月销量 Top100 {label}"), reason)
+                    let label = format!("月销量 Top100 {label}");
+                    if invalid {
+                        Figure::invalid(key(code), label, "样本中的美元售价有误，没有可用的报价。")
+                    } else {
+                        Figure::missing(key(code), label, reason)
+                    }
                 })
                 .collect();
         };
@@ -689,9 +712,12 @@ impl Sample {
                 .filter_map(|(tier, rank)| {
                     let row = self.rows.get(rank.checked_sub(1)?)?;
                     let key = |field: &str| format!("sample.{rank}.{field}");
-                    let price = match row.price {
-                        Some(price) => {
-                            Figure::ready(key("price"), "售价", d(price), "USD", from_evidence(id))
+                    let price = match &row.price {
+                        Some(Ok(price)) => {
+                            Figure::ready(key("price"), "售价", d(*price), "USD", from_evidence(id))
+                        }
+                        Some(Err(_)) => {
+                            Figure::invalid(key("price"), "售价", "美元售价应是有效的正数。")
                         }
                         None => Figure::missing(key("price"), "售价", "样本没有美元售价。"),
                     };

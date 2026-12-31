@@ -164,10 +164,9 @@ pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fie
 pub(crate) struct SampleRow {
     pub(crate) asin: String,
     pub(crate) title: Option<String>,
-    /// 只认美元售价，没有或币种不符时为空。
-    pub(crate) price: Option<Decimal>,
     pub(crate) monthly_sales: u32,
-    /// 补充字段缺失和格式错误须分别显示，都不影响已核验的月销量。
+    /// 缺失和格式错误须分别显示，都不影响已核验的月销量。非美元商品没有美元报价。
+    pub(crate) price: Option<Result<Decimal>>,
     pub(crate) bsr: Option<Result<u64>>,
     pub(crate) retail: Option<Result<bool>>,
 }
@@ -258,7 +257,7 @@ pub(crate) fn market_rows(row: &evidence::Evidence, task_input: &Value) -> Optio
             price: item
                 .price
                 .filter(|_| usd)
-                .and_then(|raw| value_for("price", "USD", &raw).ok()),
+                .map(|raw| value_for("price", "USD", &raw)),
             monthly_sales: item.monthly_sales,
             bsr: item.bsr.map(|raw| {
                 value_for("bsr", "名", &raw)?

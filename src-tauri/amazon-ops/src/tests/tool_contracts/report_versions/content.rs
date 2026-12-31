@@ -1157,3 +1157,36 @@ fn malformed_sample_fields_and_classification_remain_distinct_from_a_missing_ser
     }
     assert_eq!(figure(content, "lifecycle.trend.2026-01")["value"], "0");
 }
+
+#[test]
+fn invalid_us_prices_are_not_silently_treated_as_missing_or_non_us_prices() {
+    let mut case = drafted_with(
+        |_| {},
+        |n, item| {
+            item["bsr"] = json!(n);
+            match n {
+                20 => item["price"] = Value::Null,
+                30 => item["currency"] = json!("EUR"),
+                70 => item["price"] = json!(0),
+                90 => item["price"] = json!("bad"),
+                _ => {}
+            }
+        },
+    );
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    let result = view(&mut case.db, &first);
+    let content = &result["content"];
+    for key in ["sample.70.price", "sample.90.price", "cost.bsrPriceRange"] {
+        let shown = figure(content, key);
+        assert_eq!(shown["state"], "error", "{key}");
+        assert!(shown["reason"].as_str().unwrap().contains("美元售价"));
+    }
+    for key in ["sample.20.price", "sample.30.price"] {
+        assert_eq!(figure(content, key)["state"], "missing", "{key}");
+    }
+    let min = figure(content, "sample.prices.min");
+    assert_eq!(min["value"], "10.5");
+    assert!(min["label"].as_str().unwrap().contains("96 个"));
+    assert_eq!(figure(content, "competition.bsrUnits")["value"], "55450");
+}

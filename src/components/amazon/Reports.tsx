@@ -320,7 +320,7 @@ export function Reports({
       <div className="space-y-3 rounded-md border border-dashed p-6 text-sm leading-6">
         <p className="text-muted-foreground">
           还没有带候选产品的选品任务。在任务看板新建任务，Agent
-          提交候选产品并推进到「待评审」后，平台为每个候选产品生成一份报告。
+          提交候选产品并推进到「待评审」后，平台为未被风险规则排除的候选产品生成报告。
         </p>
         <Button variant="outline" onClick={() => void loadTasks()}>
           刷新
@@ -341,7 +341,7 @@ export function Reports({
       : null;
 
   return (
-    <div className="space-y-5">
+    <div id="selection-report" className="space-y-5">
       <Selectors
         tasks={tasks.tasks}
         selection={selection}
