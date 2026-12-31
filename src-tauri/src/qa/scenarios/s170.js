@@ -1630,8 +1630,8 @@ async function factorySpecs() {
   await check(
     (await reasons("F-300", "红")) ===
       [
-        red + "同厂家同款号，厂家规格是「大红」",
         red + past("", day(-3), "已更正"),
+        red + "同厂家同款号，厂家规格是「大红」",
       ].join("\n"),
     "changing-only-the-spec-is-a-correction",
   );
@@ -1670,6 +1670,20 @@ async function factorySpecs() {
         ].join("\n"),
     "ended-spec-comes-before-other-specs",
   );
+
+  // 停用后又重新关联的规格只写它在用，不再写它停用过。
+  await openStyle();
+  await bind(RED, "厂家款号", { ...article("F-300"), [spec]: "大红" });
+  await check(
+    (await reasons("F-300", "红")) ===
+      [
+        red + past("", day(-3), "已更正"),
+        red + "同厂家同款号，厂家规格是「大红」",
+        red + past("蓝", TODAY, "停用"),
+      ].join("\n"),
+    "spec-in-use-is-not-listed-as-ended",
+  );
+  await snap("spec-in-use");
 
   // 两个子款各用一种规格，都停用后查哪种规格，用过它的子款就排在前面。
   await openStyle();
@@ -2069,6 +2083,44 @@ async function focusLeftAlone() {
     "rename-leaves-the-other-card-alone",
   );
   await snap("focus-other-card", false);
+
+  // 新店铺还在保存，就到另一张卡片里输入。名称重复被拒绝时只提示，焦点和输入都留在那里。
+  const duplicate = "店铺名称已存在。";
+  const add = await enter("添加店铺", { 店铺名称: STORE });
+  const store = field("店铺名称", add);
+  const saving = () => visible("正在保存…", add);
+  await held(async () => {
+    await press(button("添加店铺", add));
+    await wait(saving, "away-adding", 2000);
+    fill(other, "示例厂");
+  });
+  await wait(() => visible(duplicate, add), "away-rejected");
+  await pause(300);
+  await type("34");
+  await check(
+    focused(other) &&
+      other.value === "示例厂34" &&
+      store.value === STORE &&
+      clean(find('[role="alert"]', add)[0]?.textContent) === duplicate,
+    "rejected-save-leaves-the-other-card-alone",
+  );
+  await snap("focus-other-card-rejected", false);
+
+  // 选“保存后离开”时，对话框会把焦点放回另一张卡片；被拒绝后仍要移到出错的名称。
+  // macOS 上点按钮不会带走焦点，这里两个平台都这样点。
+  fill(other, "");
+  button("商品", region("商品档案分区")).click();
+  await unsavedDialog();
+  await held(async () => {
+    await press(button("保存后离开", dialog()));
+    await wait(() => saving() && focused(other), "away-leaving", 2000);
+  });
+  await wait(() => blames(store, duplicate), "away-leave-rejected");
+  await check(
+    inView(store) && store.value === STORE,
+    "rejected-leave-focuses-the-blamed-field",
+  );
+  await snap("focus-rejected-leave", false);
   await section("商品", "away-leave");
   await leave("放弃并离开", "away-owners-discard");
 
