@@ -27,6 +27,7 @@ import {
   type SendResult,
 } from "@/lib/chat";
 import { getCommerceSnapshot } from "@/lib/commerce";
+import { listFlows } from "@/lib/workflow";
 import { getWorkspaceStatus, importDatabase } from "@/lib/workspace";
 import App from "./App";
 
@@ -54,6 +55,10 @@ vi.mock("@/lib/ai", async (original) => ({
 vi.mock("@/lib/amazon-ops", async (original) => ({
   ...(await original<typeof import("@/lib/amazon-ops")>()),
   listBoard: vi.fn(),
+}));
+vi.mock("@/lib/workflow", async (original) => ({
+  ...(await original<typeof import("@/lib/workflow")>()),
+  listFlows: vi.fn(),
 }));
 vi.mock("@/lib/chat", async (original) => ({
   ...(await original<typeof import("@/lib/chat")>()),
@@ -230,6 +235,85 @@ it("keeps the reply and an unsent draft while a personal page hides the panel", 
   expect(box).toHaveValue("下一条");
   expect(screen.getByText("第一段")).toBeVisible();
   expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("keeps a flow task's draft and the unsent message whichever way the panel closes", async () => {
+  vi.mocked(listFlows).mockResolvedValue({
+    entries: [
+      {
+        scope: { kind: "store", id: "sample-store-a" },
+        object: { kind: "product", id: "SAMPLE-STYLE-1", version: "1" },
+        ruleVersion: 1,
+        synthetic: true,
+        events: [],
+        tasks: [
+          {
+            id: "f1",
+            step: "listing.images",
+            label: "图片准备",
+            eventId: "e1",
+            status: "pending",
+            hold: null,
+            exception: null,
+            holdNote: null,
+            assignee: null,
+            version: 1,
+            updatedBy: "platform",
+            updatedAt: "2026-12-31T00:00:00.000Z",
+          },
+        ],
+        joins: [],
+      },
+    ],
+    total: 1,
+    pendingEvents: 0,
+    page: 1,
+    pageSize: 30,
+  });
+  const user = await openBoard();
+  const section = (name: string) =>
+    within(screen.getByRole("navigation", { name: "任务类型" })).getByRole(
+      "button",
+      { name },
+    );
+  await user.click(section("流程任务"));
+  await user.click(await screen.findByRole("button", { name: "报告失败" }));
+  // Only selection tasks go with a chat.
+  expect(screen.queryByRole("button", { name: "在对话里问" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "已附对话" })).toBeNull();
+  const note = screen.getByRole("textbox", { name: /失败说明/ });
+  await user.type(note, "缺少白底主图");
+
+  await user.click(toggle());
+  const box = await input();
+  const panel = screen.getByRole("region", { name: "对话" });
+  await user.type(box, "下一条");
+  await user.keyboard("{Escape}");
+  expect(panel).not.toBeVisible();
+  // Covering the form, it gives way as soon as the draft is continued.
+  layOut(900, () => [note]);
+  await user.click(toggle());
+  act(() => note.focus());
+  await waitFor(() => expect(panel).not.toBeVisible());
+  await user.keyboard("，已联系供应商");
+
+  // Closing the panel never asks; leaving the view or the page does.
+  await user.click(toggle());
+  for (const leave of [section("选品任务"), nav("AI 对话")]) {
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(leave);
+    expect(
+      screen.getByRole("dialog", { name: "有未保存的内容" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "继续编辑" }));
+    expect(note).toHaveValue("缺少白底主图，已联系供应商");
+    expect(panel).toBeVisible();
+  }
+  await user.click(nav("AI 对话"));
+  await user.click(screen.getByRole("button", { name: "放弃并离开" }));
+  expect(note).not.toBeInTheDocument();
+  expect(await input()).toBe(box);
+  expect(box).toHaveValue("下一条");
 });
 
 it("stops the reply with the first Escape and closes the panel with the next", async () => {
