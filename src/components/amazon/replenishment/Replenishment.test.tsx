@@ -1208,6 +1208,22 @@ it("asks before leaving with unsaved input and can discard or save it", async ()
   expect(calls("save_ops_first_batch")).toHaveLength(1);
 });
 
+it("leaves what is being typed beside the page alone when saving before leaving is slow", async () => {
+  const late = deferred<FirstBatch>();
+  render(<input aria-label="旁边的输入框" />);
+  const user = await openPlan({ save_ops_first_batch: [late.promise] });
+  const beside = screen.getByLabelText("旁边的输入框");
+  await user.type(screen.getByLabelText("下单件数（件）"), "600");
+  await user.click(button("返回列表"));
+  await user.click(button("保存后离开"));
+  await waitFor(() => expect(calls("save_ops_first_batch")).toHaveLength(1));
+  await user.type(beside, "甲");
+  await act(async () => late.resolve(saved()));
+  expect(await screen.findByRole("table")).toBeVisible();
+  await user.keyboard("乙");
+  expect(beside).toHaveValue("甲乙");
+});
+
 it("stays on the page when saving before leaving is rejected", async () => {
   const leave = vi.fn();
   const user = await openPlan(
