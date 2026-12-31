@@ -87,7 +87,12 @@ impl Case {
 
     /// 界面和报告显示的能否定款。
     fn finalizable(&self) -> Result<(), String> {
-        plans::require_finalizable(&self.db, &self.task, &self.candidate, self.today)
+        let standing =
+            plans::require_finalizable(&self.db, &self.task, &self.candidate, self.today).unwrap();
+        match standing {
+            None => Err(plans::MISSING.into()),
+            Some(standing) => standing.refusal().map_or(Ok(()), Err),
+        }
     }
 
     /// 定款关口：按当天重算。
@@ -944,7 +949,8 @@ fn finalizing_uses_the_numbers_recomputed_for_the_current_day() {
     assert_eq!(refused.code, "first_batch_blocked");
     assert_eq!(
         refused.message,
-        "按今天（2026-03-12）重新测算：资金占用最高 15,184.10 元，超过上限 15,000 元，超出 184.10 元"
+        "首批方案按今天（2026-03-12）重新测算：\
+         资金占用最高 15,184.10 元，超过上限 15,000 元，超出 184.10 元"
     );
     // 首批发出日已过、换季以后，不用重算就拒绝。
     for (day, reason) in [("2026-03-24", "首批发出日"), ("2026-04-01", "现在是旺季")] {
@@ -974,7 +980,7 @@ fn finalizing_is_refused_when_the_plan_can_no_longer_be_computed() {
     assert_eq!(refused.code, "first_batch_blocked");
     assert_eq!(
         refused.message,
-        "按今天（2026-03-20）重新测算：\
+        "首批方案按今天（2026-03-20）重新测算：\
          参数 storage_monthly/standard 的值无效：缺少 2026-09 的月仓储费率"
     );
 }

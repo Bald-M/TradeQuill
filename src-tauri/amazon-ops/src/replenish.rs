@@ -209,6 +209,13 @@ impl Draft {
                 "任务已定款或已淘汰，不能再保存首批方案。",
             ));
         }
+        // 任务可能还在等另一个产品，已定款的产品同样不能换方案。
+        if crate::reports::finalized(tx, &candidate.id).map_err(|_| storage())? {
+            return Err(Error::new(
+                "task_closed",
+                "该产品已定款，不能再保存首批方案。",
+            ));
+        }
         if !self.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
                 "first_batch_changed",
@@ -266,13 +273,13 @@ pub fn record(
 // ---------- 读取保存过的方案 ----------
 
 /// 一条保存过的方案。
-struct Saved {
-    id: String,
-    at: String,
-    by: String,
+pub(crate) struct Saved {
+    pub(crate) id: String,
+    pub(crate) at: String,
+    pub(crate) by: String,
     record: Record,
     refs: Vec<ParamRefView>,
-    outcome: Outcome,
+    pub(crate) outcome: Outcome,
 }
 
 const SAVED: &str = "SELECT uid, updated_at, updated_by, input, param_refs, output
@@ -332,12 +339,13 @@ fn shorten<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
 impl Saved {
     /// 所用参数、淡旺季分段和证据只要有一项不是现在这一版，或者现在取数会用到别的来源，
     /// 就要重新测算。这里只取数，不重排方案；过了几天占用有没有变，由定款关口重算。
-    fn stale_reason(
+    /// 逐条返回过期的原因，没有过期时为空。
+    fn stale_reasons(
         &self,
         conn: &Connection,
         records: &[ParamRecord],
         today: NaiveDate,
-    ) -> Result<Option<String>> {
+    ) -> Result<Vec<String>> {
         let mut reasons = Vec::new();
         let candidate = candidate(conn, &self.record.candidate_id)?;
         let mut now = gather(conn, &candidate, &self.record.options, records, today)?;
@@ -401,10 +409,12 @@ impl Saved {
                     reasons.push(format!("保存后有了新的来源：{}", shorten(added)));
                 }
             }
-            Err(gaps) if reasons.is_empty() => reasons.push(gap_text(gaps)),
+            Err(gaps) if reasons.is_empty() => {
+                reasons.extend(gaps.into_iter().map(|gap| gap.message));
+            }
             Err(_) => {}
         }
-        Ok((!reasons.is_empty()).then(|| format!("{}。", reasons.join("；"))))
+        Ok(reasons)
     }
 
     fn brief(&self, conn: &Connection, records: &[ParamRecord], today: NaiveDate) -> Result<Brief> {
@@ -417,7 +427,7 @@ impl Saved {
             peak: plan.peak.clone(),
             complete_per_unit: plan.complete_per_unit.clone(),
             finalizable: self.outcome.finalizable,
-            stale: self.stale_reason(conn, records, today)?.is_some(),
+            stale: !self.stale_reasons(conn, records, today)?.is_empty(),
         })
     }
 
@@ -427,7 +437,7 @@ impl Saved {
         records: &[ParamRecord],
         today: NaiveDate,
     ) -> Result<FirstBatch> {
-        let stale_reason = self.stale_reason(conn, records, today)?;
+        let reasons = self.stale_reasons(conn, records, today)?;
         let breakdown: String = conn.query_row(
             "SELECT breakdown FROM ops_calculations WHERE uid = ?1",
             [&self.id],
@@ -437,8 +447,8 @@ impl Saved {
             calculation_id: Some(self.id),
             calculated_at: Some(self.at),
             calculated_by: Some(self.by),
-            stale: stale_reason.is_some(),
-            stale_reason,
+            stale: !reasons.is_empty(),
+            stale_reason: (!reasons.is_empty()).then(|| format!("{}。", reasons.join("；"))),
             outcome: self.outcome,
             inputs: self.record.inputs,
             lines: serde_json::from_str(&breakdown)?,
@@ -553,40 +563,54 @@ pub fn detail(conn: &mut Connection, candidate_id: &str, today: NaiveDate) -> Re
 
 // ---------- 定款 ----------
 
+/// 没有方案时的说法。这一节的原因都不带句号，由显示的一方接成句子。
+pub(crate) const MISSING: &str = "还没有人保存过首批方案";
+
 fn blocked(reason: impl Into<String>) -> Error {
     Error::new("first_batch_blocked", reason)
 }
 
-/// 最近一次人保存的方案。没有、已过期或有阻止项时给出原因。
-fn current(
-    conn: &Connection,
-    task_id: &str,
-    candidate_id: &str,
-    today: NaiveDate,
-) -> Result<Saved> {
-    let saved = latest_saved(conn, task_id, candidate_id)?
-        .ok_or_else(|| blocked("还没有人保存过首批方案"))?;
-    let records = param_store::records(conn)?;
-    if let Some(reason) = saved.stale_reason(conn, &records, today)? {
-        let reason = reason.trim_end_matches('。');
-        return Err(blocked(format!("首批方案已过期（{reason}）")));
-    }
-    if !saved.outcome.finalizable {
-        return Err(blocked(saved.outcome.plan.blocking()));
-    }
-    Ok(saved)
+/// 最近一次人保存的方案，以及它现在不能定款的原因。
+pub(crate) struct Standing {
+    pub(crate) saved: Saved,
+    pub(crate) stale: bool,
+    /// 过期时是过期的原因，其余要重新测算才知道；没有过期时是方案的阻止项。空列表才能定款。
+    pub(crate) reasons: Vec<String>,
 }
 
-/// 候选能否定款，供界面和报告显示：要有人保存过方案、没有阻止项，并且没有过期。
-/// 不能时返回给人看的原因。这里不重算，写入定款要用 [`Finalizable`]。
-pub fn require_finalizable(
+impl Standing {
+    /// 不能定款的原因合成一句，能定款时为空。
+    pub(crate) fn refusal(&self) -> Option<String> {
+        let reasons = self.reasons.join("；");
+        if self.stale {
+            Some(format!("首批方案已过期（{reasons}）"))
+        } else {
+            (!reasons.is_empty()).then(|| format!("首批方案有阻止项：{reasons}"))
+        }
+    }
+}
+
+/// 候选能否定款，供界面和报告显示：要有人保存过方案、没有过期，也没有阻止项。
+/// 没有人保存过方案时返回空。这里不重算，写入定款要用 [`Finalizable`]。
+pub(crate) fn require_finalizable(
     conn: &Connection,
     task_id: &str,
     candidate_id: &str,
     today: NaiveDate,
-) -> std::result::Result<(), String> {
-    let saved = current(conn, task_id, candidate_id, today);
-    saved.map(|_| ()).map_err(|error| error.message)
+) -> Result<Option<Standing>> {
+    let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
+        return Ok(None);
+    };
+    let mut reasons = saved.stale_reasons(conn, &param_store::records(conn)?, today)?;
+    let stale = !reasons.is_empty();
+    if !stale {
+        reasons = saved.outcome.plan.blocking();
+    }
+    Ok(Some(Standing {
+        saved,
+        stale,
+        reasons,
+    }))
 }
 
 /// 已按当天重算、可以定款的候选。推迟下单会改变批次日期，占用可能越过上限，
@@ -608,16 +632,21 @@ impl Finalizable {
     ) -> Result<Self> {
         let (saved, inputs) = {
             let tx = conn.transaction()?;
-            let saved = current(&tx, task_id, candidate_id, today)?;
+            let standing = require_finalizable(&tx, task_id, candidate_id, today)?;
+            let standing = standing.ok_or_else(|| blocked(MISSING))?;
+            if let Some(reason) = standing.refusal() {
+                return Err(blocked(reason));
+            }
+            let saved = standing.saved;
             let candidate = candidate(&tx, candidate_id)?;
             let inputs = read(&tx, &candidate, &saved.record.options, today)?;
             (saved, inputs)
         };
-        let refused = |reason| blocked(format!("按今天（{today}）重新测算：{reason}"));
+        let refused = |reason| blocked(format!("首批方案按今天（{today}）重新测算：{reason}"));
         let draft = Draft::new(inputs).map_err(|error| refused(error.message))?;
         let outcome = &draft.calculation.result;
         if !outcome.finalizable {
-            return Err(refused(outcome.plan.blocking()));
+            return Err(refused(outcome.plan.blocking().join("；")));
         }
         Ok(Self {
             calculation_id: saved.id,

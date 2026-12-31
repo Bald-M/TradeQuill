@@ -124,11 +124,10 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 阻止定款的原因。
-    pub(super) fn blocking(&self) -> String {
+    /// 阻止定款的原因，逐条列出。
+    pub(super) fn blocking(&self) -> Vec<String> {
         let blocking = self.issues.iter().filter(|issue| issue.blocking);
-        let reasons: Vec<_> = blocking.map(|issue| issue.message.as_str()).collect();
-        reasons.join("；")
+        blocking.map(|issue| issue.message.clone()).collect()
     }
 }
 

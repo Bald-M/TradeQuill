@@ -45,6 +45,12 @@ export interface FirstBatchEntry {
   latest: FirstBatchBrief | null;
 }
 
+/** 打开某个候选的方案要带的内容，读到方案之前先用它显示标题。 */
+export type FirstBatchTarget = Pick<
+  FirstBatchEntry,
+  "candidateId" | "asin" | "title" | "taskTitle" | "stage"
+>;
+
 export interface FirstBatchPage {
   entries: FirstBatchEntry[];
   total: number;

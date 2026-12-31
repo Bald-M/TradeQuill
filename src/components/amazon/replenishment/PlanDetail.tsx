@@ -12,7 +12,7 @@ import {
   saveFirstBatch,
   type FirstBatch,
   type FirstBatchDetail,
-  type FirstBatchEntry,
+  type FirstBatchTarget,
 } from "@/lib/first-batch";
 import { DefaultRulesButton } from "../Shortlist";
 import {
@@ -32,7 +32,7 @@ export function PlanDetail({
   entry,
   onBack,
 }: {
-  entry: FirstBatchEntry;
+  entry: FirstBatchTarget;
   onBack: () => void;
 }) {
   const { candidateId } = entry;

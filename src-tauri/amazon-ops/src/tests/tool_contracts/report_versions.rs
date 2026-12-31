@@ -2,11 +2,11 @@
 use super::cost::LocalKey;
 use super::*;
 use crate::rates::OwnerStore;
+use crate::replenish;
 use crate::reports::{
-    self, finalize_in, Access, CompetitorInput, ConcludeInput, DimensionInput, FinalizeInput,
-    FirstBatch, ReportOptions, ReviewInput, ScoreInput, Verdict, VettingInput,
+    self, CompetitorInput, ConcludeInput, DimensionInput, FinalizeInput, ReportOptions,
+    ReviewInput, ScoreInput, Verdict, VettingInput,
 };
-use amazon_core::{Currency, Money};
 
 const CATEGORY: &str = "123:456";
 const SHIP: &str = "2026-05-01";
@@ -90,8 +90,14 @@ fn write_sections(db: &mut Connection, lease: &Value, candidate: &str, evidence:
 fn drafted() -> Case {
     let mut db = test_database(true);
     activate_rules(&mut db);
-    cost::cost_parameters(&mut db);
-    let fixture: Value = serde_json::from_str(include_str!("../fixtures/agent_cost.json")).unwrap();
+    // 首批方案还要用补货参数，月仓储费要录到最后一批卖完。
+    shortlist::load_default_rules(&mut db, &human(), date("2026-01-01")).unwrap();
+    let mut fixture = cost::sample_parameters();
+    for month in 7..=12 {
+        fixture["storage_monthly"]["standard"]["per_ft3_usd"][format!("2026-{month:02}")] =
+            json!("0.70");
+    }
+    cost::load_parameters(&mut db, &fixture, Some("2026-07-01"));
     let plan = fixture["selection.costPlan"]["US/B0TEST0001"].clone();
     configure(&mut db, "selection.costPlan", "US/B0TEST0002", plan);
     for asin in ["US/B0TEST0001", "US/B0TEST0002"] {
@@ -1338,25 +1344,27 @@ fn blockers(view: &Value) -> Vec<String> {
         .collect()
 }
 
-fn cny(amount: i64) -> Money {
-    Money::new(amount.into(), Currency::Cny)
-}
-
-/// 只差定款的候选，以及一份可以通过的首批方案。另一个候选已砍。
-fn vetted() -> (Case, String, FirstBatch) {
+/// 只差定款的候选，首批方案已经保存。另一个候选已砍。
+fn vetted() -> (Case, String) {
     let mut case = reviewing();
-    let (report, plan) = vet(&mut case);
+    let report = vet(&mut case, 0);
     conclude(&mut case, 1, Verdict::Drop).unwrap();
-    (case, report, plan)
+    (case, report)
 }
 
-/// 给第一个候选评分、选「留」并完成排雷清单。
-fn vet(case: &mut Case) -> (String, FirstBatch) {
-    let (report, _) = latest(&case.db, &case.candidates[0]);
+/// 评分、选「留」、完成排雷清单，并由人保存首批方案。
+fn vet(case: &mut Case, index: usize) -> String {
+    let report = check_off(case, index);
+    save_plan(case, index);
+    report
+}
+
+/// 评分、选「留」并完成排雷清单，还没有首批方案。
+fn check_off(case: &mut Case, index: usize) -> String {
+    let (report, _) = latest(&case.db, &case.candidates[index]);
     reports::score(&mut case.db, &human(), &scoring(&report, STRONG)).unwrap();
-    conclude(case, 0, Verdict::Keep).unwrap();
-    let kept = view(&mut case.db, &report);
-    for item in array(&kept["vetting"]) {
+    conclude(case, index, Verdict::Keep).unwrap();
+    for item in array(&view(&mut case.db, &report)["vetting"]) {
         let tick = VettingInput {
             id: item["id"].as_str().unwrap().into(),
             version: 1,
@@ -1365,20 +1373,22 @@ fn vet(case: &mut Case) -> (String, FirstBatch) {
         };
         reports::update_vetting(&mut case.db, &human(), &tick).unwrap();
     }
-    let plan = FirstBatch {
-        calculation_id: kept["content"]["cost"]["calculationId"]
-            .as_str()
-            .unwrap()
-            .into(),
-        peak: cny(18000),
-        cap: cny(18000),
-        finalizable: true,
-        stale: false,
-        reasons: Vec::new(),
-        complete_per_unit: Money::new("7.5".parse().unwrap(), Currency::Usd),
-        lines: Vec::new(),
-    };
-    (report, plan)
+    report
+}
+
+/// 人按默认项保存一份首批方案，返回计算编号。
+fn save_plan(case: &mut Case, index: usize) -> String {
+    let plan = plan_by(case, &human(), index).unwrap();
+    plan.calculation_id.unwrap()
+}
+
+fn plan_by(
+    case: &mut Case,
+    actor: &Actor,
+    index: usize,
+) -> Result<replenish::FirstBatch, replenish::Error> {
+    let (candidate, options) = (&case.candidates[index], replenish::Options::default());
+    replenish::record(&mut case.db, actor, candidate, &options, date(TODAY))
 }
 
 fn finalizing(case: &Case, report: &str, asins: &[&str]) -> FinalizeInput {
@@ -1399,31 +1409,20 @@ fn finalizing(case: &Case, report: &str, asins: &[&str]) -> FinalizeInput {
 
 const COMPETITORS: [&str; 3] = ["B0TEST0001", "B0TEST0005", "B0TEST0020"];
 
-/// 提交一次定款；拒绝时返回信息并确认没有写入。
-fn finalize(
-    case: &mut Case,
-    input: &FinalizeInput,
-    plan: Option<&FirstBatch>,
-) -> Result<(), reports::Error> {
-    finalize_on(case, input, plan, TODAY)
+/// 从正式入口提交一次定款；拒绝时返回信息并确认没有写入。
+fn finalize(case: &mut Case, input: &FinalizeInput) -> Result<(), reports::Error> {
+    finalize_by(case, &human(), input, TODAY)
 }
 
-fn finalize_on(
+fn finalize_by(
     case: &mut Case,
+    actor: &Actor,
     input: &FinalizeInput,
-    plan: Option<&FirstBatch>,
     today: &str,
 ) -> Result<(), reports::Error> {
     let before = fingerprint(&case.db);
-    let tx = case
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .unwrap();
-    let result = finalize_in(&tx, &human(), Access::Owner, input, plan, date(today));
-    if result.is_ok() {
-        tx.commit().unwrap();
-    } else {
-        drop(tx);
+    let result = reports::finalize(&mut case.db, &LocalKey, actor, input, date(today));
+    if result.is_err() {
         assert_eq!(fingerprint(&case.db), before);
     }
     result
@@ -1431,52 +1430,12 @@ fn finalize_on(
 
 #[test]
 fn each_unmet_condition_alone_blocks_finalization() {
-    let (mut case, report, plan) = vetted();
+    let (mut case, report) = vetted();
     let input = finalizing(&case, &report, &COMPETITORS);
-    // 目前还读不到首批方案，正式入口必须拒绝。
     let shown = view(&mut case.db, &report);
-    assert_eq!(blockers(&shown), ["planMissing"]);
-    assert!(shown["handoff"]["plan"].is_null());
-    assert_eq!(shown["handoff"]["planReason"], "尚未保存首批备货方案。");
+    assert_eq!(shown["blockers"], json!([]));
     assert_eq!(shown["handoff"]["competitorMin"], 3);
     assert_eq!(shown["handoff"]["competitorMax"], 7);
-    let refused =
-        reports::finalize(&mut case.db, &LocalKey, &human(), &input, date(TODAY)).unwrap_err();
-    assert_eq!(refused.code, "OPS_FINALIZE_BLOCKED");
-    assert!(refused.message.contains("尚未保存首批备货方案"));
-
-    let changed = |edit: fn(&mut FirstBatch)| {
-        let mut plan = plan.clone();
-        edit(&mut plan);
-        Some(plan)
-    };
-    for (plan, expected) in [
-        (None, "尚未保存首批备货方案"),
-        (
-            changed(|p| p.peak = cny(18001)),
-            "18001 CNY 超过上限 18000 CNY",
-        ),
-        (
-            changed(|p| p.cap = Money::new(99999.into(), Currency::Usd)),
-            "超过上限 99999 USD",
-        ),
-        (changed(|p| p.stale = true), "请重新保存方案"),
-        (
-            changed(|p| {
-                p.finalizable = false;
-                p.reasons = vec!["缺少头程报价".into()];
-            }),
-            "缺少头程报价",
-        ),
-    ] {
-        let error = finalize(&mut case, &input, plan.as_ref()).unwrap_err();
-        assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
-        assert!(error.message.contains(expected), "{}", error.message);
-    }
-
-    let unknown = changed(|p| p.calculation_id = "missing".into());
-    let error = finalize(&mut case, &input, unknown.as_ref()).unwrap_err();
-    assert!(error.message.contains("关联的记录不存在"));
 
     // 竞品数量、来源、重复和理由。
     let eight = [
@@ -1499,18 +1458,18 @@ fn each_unmet_condition_alone_blocks_finalization() {
         (&["B0TEST0001", "B0TEST0005", "B0TEST0001"][..], "不能重复"),
     ] {
         let input = finalizing(&case, &report, asins);
-        let error = finalize(&mut case, &input, Some(&plan)).unwrap_err();
+        let error = finalize(&mut case, &input).unwrap_err();
         assert!(error.message.contains(expected), "{}", error.message);
     }
     let mut silent = finalizing(&case, &report, &COMPETITORS);
     silent.competitors[1].reason = " ".into();
-    assert!(finalize(&mut case, &silent, Some(&plan)).is_err());
+    assert!(finalize(&mut case, &silent).is_err());
     let mut silent = finalizing(&case, &report, &COMPETITORS);
     silent.reason = String::new();
-    assert!(finalize(&mut case, &silent, Some(&plan)).is_err());
+    assert!(finalize(&mut case, &silent).is_err());
     let mut outdated = finalizing(&case, &report, &COMPETITORS);
     outdated.task_version -= 1;
-    let error = finalize(&mut case, &outdated, Some(&plan)).unwrap_err();
+    let error = finalize(&mut case, &outdated).unwrap_err();
     assert_eq!(error.code, "OPS_REPORT_CHANGED");
 
     // 报告自身的条件：逐项破坏再恢复。
@@ -1521,8 +1480,8 @@ fn each_unmet_condition_alone_blocks_finalization() {
             "排雷清单还有 1 项未完成",
         ),
         (
-            "UPDATE ops_metrics SET value='12.40' WHERE name='price'",
-            "UPDATE ops_metrics SET value='12.39' WHERE name='price'",
+            "UPDATE ops_metrics SET value='124' WHERE name='bsr'",
+            "UPDATE ops_metrics SET value='123' WHERE name='bsr'",
             "请先生成新版本",
         ),
         (
@@ -1549,12 +1508,12 @@ fn each_unmet_condition_alone_blocks_finalization() {
         ),
     ] {
         case.db.execute(broken, []).unwrap();
-        let error = finalize(&mut case, &input, Some(&plan)).unwrap_err();
+        let error = finalize(&mut case, &input).unwrap_err();
         assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
         assert!(error.message.contains(expected), "{}", error.message);
         case.db.execute(restored, []).unwrap();
     }
-    finalize(&mut case, &input, Some(&plan)).unwrap();
+    finalize(&mut case, &input).unwrap();
 }
 
 #[test]
@@ -1570,13 +1529,13 @@ fn open_or_failed_gates_block_finalization() {
             "门禁未通过：G4 竞品",
         ),
     ] {
-        let (mut case, _, plan) = vetted();
+        let (mut case, _) = vetted();
         case.db.execute(metric, []).unwrap();
         let next =
             reports::generate(&mut case.db, &human(), &case.candidates[0], &options(SHIP)).unwrap();
         assert_eq!(next.report_no, 2);
         let input = finalizing(&case, &next.id, &COMPETITORS);
-        let error = finalize(&mut case, &input, Some(&plan)).unwrap_err();
+        let error = finalize(&mut case, &input).unwrap_err();
         assert!(error.message.contains(expected), "{}", error.message);
         assert!(error.message.contains("第 1 版"), "{}", error.message);
     }
@@ -1584,19 +1543,9 @@ fn open_or_failed_gates_block_finalization() {
 
 #[test]
 fn finalizing_stores_the_handoff_and_closes_the_task_once() {
-    let (mut case, report, plan) = vetted();
+    let (mut case, report) = vetted();
     let input = finalizing(&case, &report, &COMPETITORS);
-    let tx = case.db.transaction().unwrap();
-    let by_agent = finalize_in(
-        &tx,
-        &agent(),
-        Access::Owner,
-        &input,
-        Some(&plan),
-        date(TODAY),
-    );
-    assert_eq!(by_agent.unwrap_err().code, "OPS_FINALIZE_BLOCKED");
-    drop(tx);
+    let plan = view(&mut case.db, &report)["handoff"]["plan"].clone();
     // 单步推进不能绕过核对。
     let version = tasks::get(&case.db, &case.task).unwrap().version;
     let advanced = tasks::advance(
@@ -1607,7 +1556,7 @@ fn finalizing_stores_the_handoff_and_closes_the_task_once() {
         Stage::Finalized,
     );
     assert!(advanced.is_err());
-    finalize(&mut case, &input, Some(&plan)).unwrap();
+    finalize(&mut case, &input).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Finalized);
     let shown = view(&mut case.db, &report);
     let handoff = &shown["finalization"];
@@ -1615,10 +1564,7 @@ fn finalizing_stores_the_handoff_and_closes_the_task_once() {
     assert_eq!(handoff["reportNo"], 1);
     assert_eq!(handoff["reason"], "首批小单试卖");
     assert_eq!(handoff["finalizedBy"], "human:local");
-    assert_eq!(
-        handoff["plan"]["peak"],
-        json!({"amount":"18000","currency":"CNY"})
-    );
+    assert_eq!(handoff["plan"], plan);
     assert_eq!(
         handoff["competitors"][1],
         json!({"asin":"B0TEST0005","title":"样本 5","reason":"同款同价位"})
@@ -1626,7 +1572,7 @@ fn finalizing_stores_the_handoff_and_closes_the_task_once() {
     assert_eq!(shown["stale"], false);
     assert!(shown["lockedReason"].as_str().unwrap().contains("已定款"));
     let again = finalizing(&case, &report, &COMPETITORS);
-    let error = finalize(&mut case, &again, Some(&plan)).unwrap_err();
+    let error = finalize(&mut case, &again).unwrap_err();
     assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
     let error = conclude(&mut case, 0, Verdict::Undecided).unwrap_err();
     assert_eq!(error.code, "OPS_REPORT_CHANGED");
@@ -1641,10 +1587,10 @@ fn finalizing_stores_the_handoff_and_closes_the_task_once() {
 
 #[test]
 fn a_finalized_candidate_waits_for_the_undecided_one() {
-    let (mut case, report, plan) = vetted();
+    let (mut case, report) = vetted();
     conclude(&mut case, 1, Verdict::Undecided).unwrap();
     let input = finalizing(&case, &report, &COMPETITORS);
-    finalize(&mut case, &input, Some(&plan)).unwrap();
+    finalize(&mut case, &input).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
     let overview = overview(&mut case);
     assert_eq!(overview["candidates"][0]["finalized"], true);
@@ -1682,4 +1628,5 @@ fn a_configured_checklist_replaces_the_builtin_one_and_a_broken_one_is_reported(
 }
 
 mod content;
+mod finalize;
 mod stages;

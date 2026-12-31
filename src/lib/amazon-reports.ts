@@ -35,8 +35,9 @@ export type Origin = "review" | "rateUpdate" | "manual";
 export type Access = "owner" | "unbound" | "member" | "unavailable";
 
 export interface ReportMoney {
-  amount: string;
-  currency: "USD" | "CNY";
+  value: string;
+  /** 币种，例如 CNY。 */
+  unit: string;
 }
 
 export type FigureSource =
@@ -176,22 +177,29 @@ export interface VettingItem {
   updatedAt: string;
 }
 
-/** 首批备货方案（#61）里定款要用的部分。 */
-export interface FirstBatch {
+/** 最近保存的首批备货方案（#61）里定款要用的部分。 */
+export interface ReportFirstBatch {
   calculationId: string;
+  savedAt: string;
+  savedBy: string;
+  /** 首单总件数。 */
+  units: number;
+  batches: number;
+  /** 资金占用最高点。 */
   peak: ReportMoney;
   cap: ReportMoney;
+  completePerUnit: ReportMoney;
   finalizable: boolean;
   stale: boolean;
+  /** 不能定款或已过期的原因。 */
   reasons: string[];
-  completePerUnit: ReportMoney;
   lines: LineView[];
 }
 
 export interface Handoff {
   competitorMin: number;
   competitorMax: number;
-  plan: FirstBatch | null;
+  plan: ReportFirstBatch | null;
   planReason: string | null;
 }
 
@@ -200,7 +208,7 @@ export interface Finalization {
   reportNo: number;
   reason: string;
   competitors: { asin: string; title: string; reason: string }[];
-  plan: FirstBatch | null;
+  plan: ReportFirstBatch | null;
   finalizedBy: string;
   finalizedAt: string;
 }

@@ -5,22 +5,23 @@
 
 use std::collections::BTreeSet;
 
-use amazon_core::{Money, ParamSnapshot};
+use amazon_core::ParamSnapshot;
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::handoff::{self, FirstBatch};
+use super::handoff;
 use super::template::{self, Template, RECALCULATE};
 use super::{
     access, all_gates, changed, content, finalized, is_stale, latest, risks, scored, task_lock,
-    transact, Access, Error, GateView, Result, Target, RESCORE,
+    transact, Access, Error, GateView, Result, Stored, Target, RESCORE,
 };
 use crate::candidates::{self, Candidate};
 use crate::params as param_store;
 use crate::rates::OwnerStore;
-use crate::shortlist::{d, review_reason, RiskReview};
+use crate::replenish::Finalizable;
+use crate::shortlist::{review_reason, RiskReview};
 use crate::tasks::{self, Stage, Task};
 use crate::tools::text_ok;
 use crate::{audit, expect_current, new_id, now, require_reference, Actor};
@@ -486,6 +487,7 @@ fn sentences(blockers: &[Blocker]) -> String {
 pub(super) struct State {
     report_id: String,
     latest: bool,
+    finalized: bool,
     lock: Option<&'static str>,
     stage: Stage,
     /// 当天的风险规则排除了该产品。
@@ -519,6 +521,7 @@ impl State {
         Ok(Self {
             report_id: report.id.clone(),
             latest: target.latest,
+            finalized: target.finalized,
             lock: target.lock(),
             stage: task.status,
             excluded: target.changing() && risks.excludes(&report.candidate_id),
@@ -573,16 +576,17 @@ impl State {
         blockers
     }
 
-    /// 还不能定款的原因，空列表才能定款。对标竞品在提交时另外核对。
-    pub(super) fn blockers(&self, plan: Option<&FirstBatch>) -> Vec<Blocker> {
+    /// 还不能定款的原因，空列表才能定款。`plan` 是首批方案不能用的原因。
+    /// 对标竞品在提交时另外核对。
+    pub(super) fn blockers(&self, plan: Option<Blocker>) -> Vec<Blocker> {
         let mut blockers = Vec::new();
         if let Some(reason) = self.lock {
             blockers.push(Blocker {
                 code: "locked",
                 message: reason.into(),
             });
-            // 旧版上什么都做不了，其余原因要到最新版上看。
-            if !self.latest {
+            // 旧版上什么都做不了，其余原因要到最新版上看；已定款的产品不再核对条件。
+            if !self.latest || self.finalized {
                 return blockers;
             }
         }
@@ -638,39 +642,9 @@ impl State {
         if let Err(reason) = &self.template {
             add("template", reason.clone());
         }
-        match plan {
-            None => add("planMissing", handoff::MISSING.into()),
-            Some(plan) => {
-                if plan.stale {
-                    add(
-                        "planStale",
-                        "首批备货方案保存后数据或参数有变化，请重新保存方案。".into(),
-                    );
-                }
-                // 币种不同时无法比较，同样不放行。
-                if plan.peak.currency != plan.cap.currency || plan.peak.amount > plan.cap.amount {
-                    add(
-                        "planOverCap",
-                        format!(
-                            "首批资金占用最高点 {} 超过上限 {}，不能定款。",
-                            amount(plan.peak),
-                            amount(plan.cap)
-                        ),
-                    );
-                } else if !plan.finalizable {
-                    add(
-                        "planNotFinalizable",
-                        format!("首批备货方案还不能定款：{}", plan.reasons.join("；")),
-                    );
-                }
-            }
-        }
+        blockers.extend(plan);
         blockers
     }
-}
-
-fn amount(money: Money) -> String {
-    format!("{} {}", d(money.amount), money.currency)
 }
 
 /// 处于某个状态的门禁名称。
@@ -736,29 +710,23 @@ fn pick_competitors(
         .collect()
 }
 
-/// 核对全部条件后定款，保存对标竞品和首批备货方案。
-pub fn finalize(
-    conn: &mut Connection,
-    store: &impl OwnerStore,
-    actor: &Actor,
-    input: &FinalizeInput,
-    today: NaiveDate,
-) -> Result<()> {
-    transact(conn, |tx| {
-        let candidate_id = super::find(tx, &input.report_id)?.candidate_id;
-        let plan = handoff::first_batch(tx, &candidate_id)?;
-        finalize_in(tx, actor, access(tx, store)?, input, plan.as_ref(), today)
-    })
+/// 全部条件都满足时，定款要写入的内容。
+struct Ready {
+    report: Stored,
+    task: Task,
+    plan: Value,
+    competitors: Value,
+    reason: String,
 }
 
-pub(crate) fn finalize_in(
+/// 逐条核对定款条件。首批方案只看保存的结果，按当天重算见 [`Finalizable`]。
+fn ready(
     tx: &Transaction<'_>,
     actor: &Actor,
     access: Access,
     input: &FinalizeInput,
-    plan: Option<&FirstBatch>,
     today: NaiveDate,
-) -> Result<()> {
+) -> Result<Ready> {
     actor.require_human("定款").map_err(blocked)?;
     require_owner(access, input.owner_confirmed)?;
     let reason = review_reason(&input.reason, "定款理由").map_err(blocked)?;
@@ -766,15 +734,63 @@ pub(crate) fn finalize_in(
     same_task(&target.task, input.task_version)?;
     let score = scored(tx, &target.task.id, &target.report.id)?;
     let state = State::read(tx, &target, score.as_ref(), today)?;
-    let blockers = state.blockers(plan);
+    let Target { report, task, .. } = target;
+    let (plan, blocker) = handoff::first_batch(tx, &task.id, &report.candidate_id, today)?;
+    let blockers = state.blockers(blocker);
     let (true, Some(plan), Ok(template)) = (blockers.is_empty(), plan, &state.template) else {
         return Err(blocked(format!("还不能定款：{}", sentences(&blockers))));
     };
-    let sample = &content(tx, &target.report.id)?["sample"];
+    let sample = &content(tx, &report.id)?["sample"];
     let competitors = pick_competitors(template, sample, &input.competitors).map_err(blocked)?;
-    let Target { report, task, .. } = target;
-    record_finalization(tx, actor, &report.id, plan, &competitors, &reason)?;
-    settle(tx, actor, &task, today)
+    Ok(Ready {
+        report,
+        task,
+        plan,
+        competitors,
+        reason,
+    })
+}
+
+/// 核对全部条件后定款，保存对标竞品和首批方案。
+/// 方案按当天重算可能要几秒，所以放在事务外；写入前在同一事务里再核对一遍。
+pub fn finalize(
+    conn: &mut Connection,
+    store: &impl OwnerStore,
+    actor: &Actor,
+    input: &FinalizeInput,
+    today: NaiveDate,
+) -> Result<()> {
+    let Ready { report, task, .. } = {
+        let tx = conn.transaction()?;
+        ready(&tx, actor, access(&tx, store)?, input, today)?
+    };
+    let checked = Finalizable::check(conn, &task.id, &report.candidate_id, today)?;
+    transact(conn, |tx| {
+        finalize_in(tx, actor, access(tx, store)?, input, &checked, today)
+    })
+}
+
+/// `checked` 是同一候选在事务外重算过的方案，之后有更新就不写入。
+pub(crate) fn finalize_in(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    access: Access,
+    input: &FinalizeInput,
+    checked: &Finalizable,
+    today: NaiveDate,
+) -> Result<()> {
+    let ready = ready(tx, actor, access, input, today)?;
+    let calculation_id = checked.confirm(tx, today)?;
+    record_finalization(
+        tx,
+        actor,
+        &ready.report.id,
+        &calculation_id,
+        &ready.plan,
+        &ready.competitors,
+        &ready.reason,
+    )?;
+    settle(tx, actor, &ready.task, today)
 }
 
 /// 只保存交接内容，条件由 [`finalize_in`] 核对。
@@ -782,12 +798,13 @@ pub(crate) fn record_finalization(
     tx: &Transaction<'_>,
     actor: &Actor,
     report_id: &str,
-    plan: &FirstBatch,
+    calculation_id: &str,
+    plan: &Value,
     competitors: &Value,
     reason: &str,
 ) -> Result<()> {
     let candidate_id = super::find(tx, report_id)?.candidate_id;
-    require_reference(tx, "ops_calculations", Some(&plan.calculation_id))?;
+    require_reference(tx, "ops_calculations", Some(calculation_id))?;
     let id = new_id();
     tx.execute(
         "INSERT INTO ops_finalizations
@@ -798,9 +815,9 @@ pub(crate) fn record_finalization(
             id,
             candidate_id,
             report_id,
-            plan.calculation_id,
+            calculation_id,
             competitors.to_string(),
-            plan.view().to_string(),
+            plan.to_string(),
             reason,
             actor.to_string(),
             now()
@@ -809,7 +826,7 @@ pub(crate) fn record_finalization(
     let detail = json!({
         "candidateId": candidate_id,
         "reportId": report_id,
-        "planCalculationId": plan.calculation_id,
+        "planCalculationId": calculation_id,
         "competitors": competitors,
         "reason": reason,
     });

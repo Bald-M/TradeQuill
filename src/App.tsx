@@ -77,6 +77,7 @@ import {
   type CommerceSnapshot,
   type CommerceRoute,
 } from "@/lib/commerce";
+import type { FirstBatchTarget } from "@/lib/first-batch";
 import "./App.css";
 import { version } from "../package.json";
 
@@ -131,10 +132,11 @@ function Workspace() {
   const guard = useGuardedNavigation();
   const formSaving = useNavigationSaving();
   const [page, setPageNow] = useState<Page>("overview");
-  // 看板、简化表和报告互相打开时带的参数，从导航进入时清空。
+  // 看板、简化表、报告和补货计划之间打开时带的参数，从导航进入时清空。
   const [opsLink, setOpsLink] = useState<{
     reportTaskId?: string;
     shortlist?: ShortlistPreset;
+    firstBatch?: FirstBatchTarget;
   }>({});
   const openOps = (next: Page, link: typeof opsLink) =>
     guard(() => {
@@ -857,6 +859,9 @@ function Workspace() {
               onOpenShortlist={(shortlist) =>
                 openOps("ops-shortlist", { shortlist })
               }
+              onOpenFirstBatch={(firstBatch) =>
+                openOps("ops-replenishment", { firstBatch })
+              }
             />
           )}
           {page === "ops-products" && storage.kind === "ready" && (
@@ -866,7 +871,7 @@ function Workspace() {
             <RateLibrary key={attempt} />
           )}
           {page === "ops-replenishment" && storage.kind === "ready" && (
-            <Replenishment key={attempt} />
+            <Replenishment key={attempt} initialTarget={opsLink.firstBatch} />
           )}
 
           {page === "ops-agents" && <AgentAccessCard />}
