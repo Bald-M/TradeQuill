@@ -942,9 +942,13 @@ fn a_quote_only_has_to_be_in_force_when_the_batch_ships() {
     // 晚一天生效，只能换成首批更多、03-24 才贴完标的拆法。每种拆法都来不及时写明缺哪份报价。
     case.today = today();
     starts(&case, "2026-03-24");
-    let later = case.preview(&Options::default()).unwrap().outcome.plan;
+    let later = case.save(&human()).outcome.plan;
     assert_eq!(later.batches[0].ship_on, "2026-03-24");
     assert!(later.batches[0].units > saved.batches[0].units);
+    // 03-23 就发的拆法因为缺报价没有比较。那份报价保存时已经知道，生效了也不算新补的。
+    case.today = date("2026-03-24");
+    assert_eq!(case.stale_reason(), None);
+    case.today = today();
     starts(&case, "2026-05-01");
     let error = case.preview(&Options::default()).unwrap_err();
     assert!(error.message.contains("freight_quote/sea/off_peak"));
