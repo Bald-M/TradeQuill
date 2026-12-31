@@ -600,7 +600,7 @@ fn request_body(plan: &TestPlan, turns: &[Turn]) -> serde_json::Value {
 pub struct Outcome {
     pub reply: Option<Reply>,
     pub error: Option<String>,
-    /// The ledger entry of the request, if one was sent.
+    /// The ledger entry of the request, if one was reserved.
     pub request: Option<String>,
 }
 
@@ -793,14 +793,13 @@ async fn stream(
         &plan.key,
     )
     .header("content-type", "application/json")
-    .header("accept", "text/event-stream")
-    .body(body.to_string());
+    .header("accept", "text/event-stream");
 
     let reserved = plan.ledger.reserve(plan.provider, &plan.model, &body).await;
     // A stop requested while preparing takes effect here, before anything is sent.
     if cancelled.try_recv().is_ok() {
         if let Ok(reservation) = reserved {
-            reservation.release().await;
+            reservation.settle(Reported::default()).await;
         }
         return state.end(Some(STOPPED.into()));
     }
@@ -808,6 +807,7 @@ async fn stream(
         Ok(reservation) => reservation,
         Err(error) => return state.end(Some(error.message)),
     };
+    let request = request.body(reservation.body(&body));
     let sent = tokio::select! {
         biased;
         _ = &mut *cancelled => None,
@@ -816,11 +816,6 @@ async fn stream(
     let error = match sent {
         None => Some(STOPPED.into()),
         Some(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
-        Some(Ok(Err(error))) if error.is_connect() => {
-            // Never connected, so nothing was sent or billed.
-            reservation.release().await;
-            return state.end(Some(classify_transport(&error)));
-        }
         Some(Ok(Err(error))) => Some(classify_transport(&error)),
         Some(Ok(Ok(response))) => receive(&mut state, response, cancelled, on_text).await,
     };

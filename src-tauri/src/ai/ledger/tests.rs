@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ai::{
         chat::{self, ModelChoice, Turn},
-        generation, load_settings, plan_test, run_test, save_settings, set_credential,
+        client, generation, load_settings, plan_test, run_test, save_settings, set_credential,
         tests::{http, serve_once, MemoryStore},
         AiRuntime, TestPlan,
     },
@@ -14,7 +14,7 @@ use serde_json::json;
 use std::{
     io::{ErrorKind, Read, Write},
     net::TcpListener,
-    sync::{mpsc, Barrier},
+    sync::{mpsc, Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
@@ -85,6 +85,23 @@ impl Device {
         assert_eq!(self.rows(), rows);
     }
 
+    /// 等后台记完账，返回每次请求的用途和状态。
+    fn outcomes(&self) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let outcomes: Vec<_> = self
+                .rows()
+                .iter()
+                .map(|row| row.split(' ').take(2).collect::<Vec<_>>().join(" "))
+                .collect();
+            let running = outcomes.iter().any(|row| row.ends_with("pending"));
+            if !running || started.elapsed() > Duration::from_secs(10) {
+                return outcomes;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// 启用 AI 并保存合成密钥。
     fn enable(&self) -> MemoryStore {
         let settings = AiSettings {
@@ -140,6 +157,50 @@ fn untouched(listener: &TcpListener) -> bool {
     listener
         .accept()
         .is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
+}
+
+/// 收到第一段数据就取消请求，不作应答。返回断开前收到的全部数据。
+fn cancel_on_data(scheme: &str, runtime: &Arc<AiRuntime>) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("{scheme}://{}/v1", listener.local_addr().unwrap());
+    let runtime = runtime.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut data = vec![0; 4096];
+        let size = stream.read(&mut data).unwrap();
+        data.truncate(size);
+        assert!(runtime.cancel());
+        let _ = stream.read_to_end(&mut data);
+        String::from_utf8_lossy(&data).into_owned()
+    });
+    (url, server)
+}
+
+/// 连接测试、内容生成和对话依次发起，各自在服务收到第一段数据时取消。
+fn cancel_each(device: &Device, store: &MemoryStore, scheme: &str) -> [String; 3] {
+    let runtime = Arc::new(AiRuntime::default());
+    let (url, test) = cancel_on_data(scheme, &runtime);
+    let plan = to(&url, plan_test(device.path(), store));
+    let error = block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+
+    let (url, generated) = cancel_on_data(scheme, &runtime);
+    let settings = load_settings(device.path()).unwrap();
+    let plan = to(&url, generation::plan(device.path(), store, &settings));
+    let error = block_on(generation::run(&runtime, async { Ok((plan, context())) })).unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+
+    let (url, chat) = cancel_on_data(scheme, &runtime);
+    let plan = to(&url, chat::plan(device.path(), store, choice()));
+    let (outcome, ()) = block_on(chat::run(
+        &runtime,
+        async { Ok((plan, turns(), ())) },
+        |_| {},
+    ))
+    .unwrap();
+    let error = outcome.error.unwrap();
+    assert!(error.contains("已停止生成"), "{error}");
+    [test, generated, chat].map(|server| server.join().unwrap())
 }
 
 fn reply(input: u64, output: u64) -> String {
@@ -590,10 +651,103 @@ fn only_requests_that_never_connected_are_released() {
 }
 
 #[test]
+fn cancelling_returns_the_reservation_only_if_no_content_was_sent() {
+    let device = Device::new();
+    let store = device.enable();
+    device.price("1", "1", "2026-12-01");
+    device.cap("1");
+    // 只接受 TCP、不完成 TLS 握手，请求内容还没有发出。
+    for data in cancel_each(&device, &store, "https") {
+        assert!(!data.is_empty() && !data.contains(MODEL));
+    }
+    assert_eq!(
+        device.outcomes(),
+        ["test released", "generation released", "chat released"]
+    );
+    let returned = usage(device.path()).unwrap();
+    assert_eq!(returned.pending, "0");
+    assert_eq!(returned.remaining.as_deref(), Some("1"));
+
+    // 服务已经收到内容，可能已经计费。
+    for data in cancel_each(&device, &store, "http") {
+        assert!(data.contains(MODEL), "{data}");
+    }
+    assert_eq!(
+        device.outcomes()[3..],
+        ["test unknown", "generation unknown", "chat unknown"]
+    );
+    assert_eq!(usage(device.path()).unwrap().unknown_count, 3);
+}
+
+#[test]
+fn cancelling_while_the_ledger_is_locked_returns_the_reservation() {
+    let device = Device::new();
+    let store = device.enable();
+    let runtime = AiRuntime::default();
+    let (url, listener) = silent();
+    let plan = to(&url, plan_test(device.path(), &store));
+    let lock = open(device.path()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // 取消在开始等待账本之后才生效，这时还没有登记预留。
+    let error = block_on(run_test(&runtime, async {
+        assert!(runtime.cancel());
+        Ok(plan)
+    }))
+    .unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+    let reserved: u32 = lock
+        .query_row("SELECT count(*) FROM model_requests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reserved, 0);
+    lock.execute_batch("ROLLBACK").unwrap();
+    device.wait_for(&["test released - - -/-"]);
+    assert!(untouched(&listener));
+}
+
+#[test]
+fn content_still_held_for_sending_is_not_returned() {
+    let device = Device::new();
+    let ledger = Ledger::new(device.path(), Purpose::Chat);
+    let body = json!({"max_tokens":10});
+    let reserve = || block_on(ledger.reserve(Provider::Deepseek, MODEL, &body)).unwrap();
+    // 没有读取就丢弃，不会再发出。
+    let reservation = reserve();
+    drop(reservation.body(&body));
+    drop(reservation);
+    device.wait_for(&["chat released - - -/-"]);
+    // 连接还拿着请求体，随时可能发出。
+    let reservation = reserve();
+    let content = reservation.body(&body);
+    drop(reservation);
+    device.wait_for(&["chat released - - -/-", "chat unknown - - -/-"]);
+    drop(content);
+}
+
+#[test]
+fn a_tracked_body_is_sent_as_the_same_bytes() {
+    let device = Device::new();
+    let ledger = Ledger::new(device.path(), Purpose::Chat);
+    let content = "长文本 ".repeat(20_000);
+    let body = json!({"max_tokens":10,"messages":[{"role":"user","content":content}]});
+    let sent = |body: reqwest::Body| {
+        let (url, server) = serve_once(http("200 OK", "{}"));
+        block_on(client().unwrap().post(&url).body(body).send()).unwrap();
+        let port = url::Url::parse(&url).unwrap().port().unwrap();
+        let request = server.join().unwrap();
+        request.replacen(&port.to_string(), "PORT", 1)
+    };
+    let reservation = block_on(ledger.reserve(Provider::Deepseek, MODEL, &body)).unwrap();
+    let tracked = sent(reservation.body(&body));
+    assert_eq!(tracked, sent(body.to_string().into()));
+    let length = format!("content-length: {}\r\n", body.to_string().len());
+    assert!(tracked.contains(&length) && !tracked.contains("transfer-encoding"));
+}
+
+#[test]
 fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
     let device = Device::new();
     let store = device.enable();
-    let runtime = std::sync::Arc::new(AiRuntime::default());
+    let runtime = Arc::new(AiRuntime::default());
 
     // 发送前就停止：没有连接，预留退回。
     let (url, listener) = silent();
@@ -611,15 +765,12 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
     assert!(untouched(&listener));
     device.wait_for(&["chat released - - -/-"]);
 
-    // 等待回复时取消，请求会被直接丢弃。
+    // 服务收到内容后取消，请求会被直接丢弃。
+    let (url, server) = cancel_on_data("http", &runtime);
     let plan = to(&url, plan_test(device.path(), &store));
-    let task = {
-        let runtime = runtime.clone();
-        tauri::async_runtime::spawn(async move { run_test(&runtime, async { Ok(plan) }).await })
-    };
-    device.wait_for(&["chat released - - -/-", "test pending - - -/-"]);
-    assert!(runtime.cancel());
-    assert!(block_on(task).unwrap().unwrap_err().contains("已取消"));
+    let error = block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+    assert!(server.join().unwrap().contains(MODEL));
     device.wait_for(&["chat released - - -/-", "test unknown - - -/-"]);
 
     // 收到一部分文字后停止：文字保留，用量未知。

@@ -8,12 +8,20 @@ use crate::{
 };
 use amazon_ops::model_prices::{self, NewPrice, Price, PriceView};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use tauri::async_runtime::spawn_blocking;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tauri::async_runtime::{spawn_blocking, JoinHandle};
 
 /// 金额以微美元记账，即 6 位小数的美元。
 const USD_PLACES: u32 = 6;
@@ -203,6 +211,7 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
         dir: dir.to_owned(),
         uid: uuid::Uuid::now_v7().to_string(),
         price,
+        sent: Arc::default(),
     };
     let price = entry.price.as_ref();
     tx.execute(
@@ -232,6 +241,8 @@ struct Entry {
     dir: PathBuf,
     uid: String,
     price: Option<Price>,
+    /// 请求体开始发送时置位。
+    sent: Arc<AtomicBool>,
 }
 
 impl Entry {
@@ -277,27 +288,39 @@ impl Reservation {
         self.0.as_ref().map(|entry| entry.uid.clone())
     }
 
-    pub(super) async fn settle(mut self, reported: Reported) {
-        if let Some(entry) = self.0.take() {
-            let _ = spawn_blocking(move || entry.settle(&reported)).await;
-        }
+    /// 这次请求的请求体。内容必须从这里发出，才知道有没有开始发送。
+    pub(super) fn body(&self, body: &Value) -> reqwest::Body {
+        let entry = self.0.as_ref();
+        let sent = entry.map(|entry| entry.sent.clone()).unwrap_or_default();
+        let body = Full::<Bytes>::from(body.to_string());
+        reqwest::Body::wrap(body.inspect_frame(move |_| sent.store(true, Ordering::Relaxed)))
     }
 
-    /// 只在没有连上服务、内容没有发出时调用。
-    pub(super) async fn release(mut self) {
-        if let Some(entry) = self.0.take() {
-            let _ =
-                spawn_blocking(move || entry.close("released", None, &Reported::default())).await;
+    /// 请求体已经丢弃而且从未读取，说明内容没有发出，也不会再发，退回预留。
+    /// 其余情况厂商可能已经收到，按用量结算，没有用量的留作待核实。
+    fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Result<()>>> {
+        let mut entry = self.0.take()?;
+        let unsent = Arc::get_mut(&mut entry.sent).is_some_and(|sent| !*sent.get_mut());
+        Some(spawn_blocking(move || {
+            if unsent {
+                entry.close("released", None, &reported)
+            } else {
+                entry.settle(&reported)
+            }
+        }))
+    }
+
+    pub(super) async fn settle(mut self, reported: Reported) {
+        if let Some(task) = self.finish(reported) {
+            let _ = task.await;
         }
     }
 }
 
 impl Drop for Reservation {
-    /// 取消会直接丢弃等待中的请求。内容可能已经发出，按待核实处理。
+    /// 取消会直接丢弃等待中的请求，这时没有用量。
     fn drop(&mut self) {
-        if let Some(entry) = self.0.take() {
-            spawn_blocking(move || entry.settle(&Reported::default()));
-        }
+        self.finish(Reported::default());
     }
 }
 
