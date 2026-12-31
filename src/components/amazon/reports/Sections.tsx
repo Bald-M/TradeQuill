@@ -336,7 +336,7 @@ function Sample({
         </p>
       )}
       {competitors.length > 0 && (
-        <div className="overflow-x-auto rounded-md border">
+        <div className="overflow-x-auto rounded-md border dark:scheme-dark">
           <table
             aria-labelledby="report-sample"
             className="w-full border-collapse text-sm"
