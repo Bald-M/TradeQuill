@@ -334,6 +334,8 @@ fn agents_can_only_call_the_listed_tools() {
             "cache_lookup",
             "source_query",
             "cost_estimate",
+            "replenish_simulate",
+            "replenish_plan_get",
             "quote_get",
             "quote_draft_submit",
             "data_query",
