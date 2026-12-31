@@ -10,6 +10,7 @@ import {
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
 import { jobResult } from "@/lib/agent-jobs";
+import { fillingOutside } from "@/lib/focus";
 import {
   bindRateOwner,
   listRates,
@@ -215,7 +216,9 @@ export function RateLibrary({
     setBindPrompt(false);
     setBindError("");
     setNotice("");
-    requestAnimationFrame(() => container.current?.focus());
+    requestAnimationFrame(() => {
+      if (!fillingOutside(container.current)) container.current?.focus();
+    });
   }
   async function reload(section: Tab, message: string) {
     show({ page: "list" }, section);
