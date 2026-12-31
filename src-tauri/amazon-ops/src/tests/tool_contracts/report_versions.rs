@@ -115,6 +115,14 @@ fn write_sections(db: &mut Connection, lease: &Value, candidate: &str, evidence:
 
 /// 两个数据齐全、门槛都通过的候选，报告段落已写完，等待提交评审。
 fn drafted() -> Case {
+    drafted_with(|_| {}, |_, _| {})
+}
+
+/// 只给第一件产品补充证据，方便核对同一份原文里另一件产品的数字不会串用。
+fn drafted_with(
+    product_fields: impl Fn(&mut Value),
+    sample_fields: impl Fn(usize, &mut Value),
+) -> Case {
     let mut db = test_database(true);
     activate_rules(&mut db);
     // 首批方案还要用补货参数，月仓储费要录到最后一批卖完。
@@ -148,17 +156,21 @@ fn drafted() -> Case {
             "brandTop3Units":3000,"brandTop100Units":10000,"sellerTop3Units":3000,
             "sellerTop100Units":10000,"amazonRetailTop5":0,"amazonBasicsInHead":0,"vcInHead":0})
     };
+    let mut first = product("B0TEST0001");
+    product_fields(&mut first);
     let evidence = source(
         &mut db,
         &task,
         json!({"marketplace":"US","keyword":"kitchen"}),
-        json!({"items":[product("B0TEST0001"), product("B0TEST0002")]}),
+        json!({"items":[first, product("B0TEST0002")]}),
     );
     let rows: Vec<Value> = (1..=100)
         .map(|n| {
-            json!({"asin":format!("B0TEST{n:04}"),"title":format!("样本 {n}"),
+            let mut item = json!({"asin":format!("B0TEST{n:04}"),"title":format!("样本 {n}"),
                 "price":format!("{}.5", 10 + n % 5),"nodeIdPath":CATEGORY,
-                "monthlySales":1000 - 9 * (n - 1),"monthlySalesScope":"representative_variant"})
+                "monthlySales":1000 - 9 * (n - 1),"monthlySalesScope":"representative_variant"});
+            sample_fields(n, &mut item);
+            item
         })
         .collect();
     let sample = source(

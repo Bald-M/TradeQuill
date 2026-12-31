@@ -869,7 +869,7 @@ function Report({
       </p>
       <ScoreCard report={report} editor={editor} onFocus={onFocus} />
       <Sections content={content} handoff={report.handoff} onFocus={onFocus} />
-      <Reviews report={report} editor={editor} />
+      <Reviews report={report} editor={editor} onFocus={onFocus} />
       <VerdictPanel report={report} title={title} editor={editor} />
       <Vetting report={report} editor={editor} />
       <HandoffPanel

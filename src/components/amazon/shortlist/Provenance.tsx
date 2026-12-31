@@ -84,7 +84,12 @@ export function Provenance({
             </Dialog.Close>
           </div>
           {focus.kind === "evidence" && (
-            <SourceDetail evidenceId={focus.evidenceId} />
+            <>
+              {focus.value && (
+                <p className="font-medium tabular-nums">{focus.value}</p>
+              )}
+              <SourceDetail evidenceId={focus.evidenceId} />
+            </>
           )}
           {focus.kind === "parameter" && (
             <SourceDetail parameter={focus.parameter} />

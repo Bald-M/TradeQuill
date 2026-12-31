@@ -65,6 +65,12 @@ pub(super) fn first_batch(
         "savedBy": saved.by,
         "units": plan.units,
         "batches": plan.batches.len(),
+        "shipments": plan.batches.iter().map(|batch| json!({
+            "number": batch.number,
+            "units": batch.units,
+            "channel": batch.channel,
+            "shipOn": batch.ship_on,
+        })).collect::<Vec<_>>(),
         "peak": figure(&plan.peak),
         "cap": figure(&saved.outcome.cap),
         "completePerUnit": figure(&plan.complete_per_unit),

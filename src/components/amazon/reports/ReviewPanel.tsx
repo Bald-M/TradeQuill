@@ -1,5 +1,4 @@
-import { useId, useRef, useState } from "react";
-import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
+import { useId, useState } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Textarea } from "@/components/ui/input";
 import { actorLabel } from "@/lib/amazon-ops";
@@ -12,7 +11,7 @@ import {
   type Review,
   type Verdict,
 } from "@/lib/amazon-reports";
-import { shortTime } from "../shortlist/common";
+import { NumberButton, shortTime, type OpenFocus } from "../shortlist/common";
 import {
   Block,
   EditButton,
@@ -70,14 +69,48 @@ export function OwnerConfirm({
   );
 }
 
+/** 平均分由平台按本版评审计算，报告正文和版本对比使用相同的依据。 */
+export function ReviewAverage({
+  averageRating,
+  reviews,
+  onFocus,
+}: Pick<ReportView, "averageRating" | "reviews"> & { onFocus: OpenFocus }) {
+  if (averageRating === null) return "本版还没有人评分。";
+  const average = `平均 ${averageRating} 分（${reviews.length} 人）`;
+  return (
+    <NumberButton
+      label={average}
+      onClick={() =>
+        onFocus({
+          kind: "calculation",
+          label: "团队评审 · 本版平均分",
+          calculationId: null,
+          value: `${average}。本版评分之和除以人数，姓名由评审人自填。`,
+          lines: reviews.map((review) => ({
+            item: `${review.reviewer} · ${shortTime(review.updatedAt)}`,
+            value: String(review.rating),
+            unit: "分",
+            params: [],
+          })),
+        })
+      }
+    >
+      {average}
+    </NumberButton>
+  );
+}
+
 export function Reviews({
   report,
   editor,
+  onFocus,
 }: {
   report: ReportView;
   editor: Editor;
+  onFocus: OpenFocus;
 }) {
   const { reviews, averageRating, lockedReason } = report;
+
   return (
     <Block
       id="report-reviews"
@@ -89,9 +122,11 @@ export function Reviews({
       }
     >
       <p className="text-sm">
-        {averageRating === null
-          ? "本版还没有人评分。"
-          : `平均 ${averageRating} 分（${reviews.length} 人）`}
+        <ReviewAverage
+          averageRating={averageRating}
+          reviews={reviews}
+          onFocus={onFocus}
+        />
         <span className="block text-xs leading-5 text-muted-foreground">
           姓名由填写人自填，未经登录核实。评分只属于这一版，只保存在本机。
         </span>
@@ -332,8 +367,6 @@ function VerdictForm({
   const [verdict, setVerdict] = useState<Verdict | "">("");
   const [reason, setReason] = useState("");
   const [ownerConfirmed, setOwnerConfirmed] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const submit = useRef<HTMLButtonElement>(null);
   /** 出错时焦点所在的选项：已选的，或第一个能选的。 */
   const target = verdict || (keepBlockers.length ? "undecided" : "keep");
   const open = gates.filter(
@@ -371,12 +404,16 @@ function VerdictForm({
       form={form}
       title={`「${title}」的结论`}
       submitLabel="保存结论"
-      submitRef={submit}
-      onSubmit={async (leaving) => {
-        if (verdict !== "drop") return form.save(leaving);
-        if (form.valid()) setConfirming(true);
-        return false;
-      }}
+      confirmation={
+        verdict === "drop"
+          ? {
+              title: `确认砍掉「${title}」？`,
+              description:
+                "砍掉后不再排雷和定款。任务里的候选产品都砍掉时，任务进入「已砍」，结论不能再改。",
+              confirmLabel: "确认砍掉",
+            }
+          : undefined
+      }
     >
       <fieldset
         role="radiogroup"
@@ -455,19 +492,6 @@ function VerdictForm({
         access={access}
         checked={ownerConfirmed}
         onChange={setOwnerConfirmed}
-      />
-      <ConfirmationDialog
-        open={confirming}
-        returnFocus={submit}
-        title={`确认砍掉「${title}」？`}
-        description="砍掉后不再排雷和定款。任务里的候选产品都砍掉时，任务进入「已砍」，结论不能再改。"
-        busy={false}
-        confirmLabel="确认砍掉"
-        onCancel={() => setConfirming(false)}
-        onConfirm={() => {
-          setConfirming(false);
-          void form.save();
-        }}
       />
     </ReportForm>
   );

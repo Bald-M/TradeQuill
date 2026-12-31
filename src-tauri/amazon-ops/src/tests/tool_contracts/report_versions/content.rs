@@ -566,6 +566,25 @@ fn the_latest_ship_date_needs_the_receiving_days_the_first_batch_plan_uses() {
 }
 
 #[test]
+fn an_extreme_return_rate_shock_is_reported_without_aborting_the_report() {
+    let mut case = reviewing();
+    renew(
+        &mut case,
+        "screen_rule/sensitivity_return_rate_pp",
+        |value| {
+            *value = Content::Number(rust_decimal::Decimal::MAX.to_string());
+        },
+    );
+    let (_, shown) = generate(&mut case, &options(SHIP));
+    let shock = figure(&shown, "scenario.shock.returnRate");
+    assert_eq!(shock["state"], "unavailable");
+    assert!(shock["reason"]
+        .as_str()
+        .unwrap()
+        .contains("sensitivity_return_rate_pp"));
+}
+
+#[test]
 fn an_unusable_parameter_reads_as_not_computed_and_only_bad_data_as_an_error() {
     let mut case = reviewing();
     for text in [
@@ -594,6 +613,105 @@ fn an_unusable_parameter_reads_as_not_computed_and_only_bad_data_as_an_error() {
     let cpc = figure(&shown, "competition.cpcMultiple");
     assert_eq!(cpc["state"], "error");
     assert!(cpc["reason"].as_str().unwrap().contains("单位应为 USD"));
+}
+
+#[test]
+fn report_uses_verified_search_and_category_evidence_for_the_selected_product_only() {
+    let mut case = drafted_with(
+        |item| {
+            item["coreKeywordMonthlySearches"] = json!(34567);
+            item["coreKeywordSearchResults"] = json!("231");
+            item["keywordConcentrationRatio"] = json!("0.218");
+            item["searchPagePricesUsd"] = json!([["11.55", "9.99"], [13.2, "10.50"]]);
+            item["lifecycleType"] = json!("季节型");
+            item["monthlySearchTrend"] = json!([
+                {"month":"2026-01","searches":20500},
+                {"month":"2026-02","searches":34567}
+            ]);
+        },
+        |n, item| {
+            item["bsr"] = json!(101 - n);
+            item["isAmazonRetail"] = json!(n == 10);
+        },
+    );
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    let (second, _) = latest(&case.db, &case.candidates[1]);
+    let first = view(&mut case.db, &first);
+    let second = view(&mut case.db, &second);
+    let content = &first["content"];
+    for (key, expected) in [
+        ("competition.searchVolume", "34567"),
+        ("competition.searchResults", "231"),
+        ("competition.keywordConcentration", "0.218"),
+        ("cost.searchPriceRange", "9.99–13.2 USD"),
+        ("lifecycle.type", "季节型"),
+        ("lifecycle.trend.2026-02", "34567"),
+    ] {
+        let shown = figure(content, key);
+        assert_eq!(shown["value"], expected, "{key}");
+        assert_eq!(shown["source"]["evidenceId"], case.evidence, "{key}");
+        assert!(!figures(&second["content"])
+            .iter()
+            .any(|f| f["key"] == key && f["state"] == "ready"));
+    }
+    let sample = &content["sample"]["evidenceId"];
+    for (key, expected) in [
+        ("cost.bsrPriceRange", "10.5–14.5 USD"),
+        ("competition.bsrUnits", "55450"),
+        ("competition.retailShare", "0.0165734896302975653742110009"),
+    ] {
+        let shown = figure(content, key);
+        assert_eq!(shown["value"], expected, "{key}");
+        assert_eq!(shown["source"]["evidenceId"], *sample, "{key}");
+    }
+}
+
+#[test]
+fn incomplete_or_invalid_evidence_never_substitutes_sales_rank_for_bsr_or_missing_fields_for_zero()
+{
+    let mut case = drafted_with(
+        |item| {
+            item["coreKeywordMonthlySearches"] = json!(-2);
+            item["coreKeywordSearchResults"] = json!(1.5);
+            item["keywordConcentrationRatio"] = json!("2");
+            item["searchPagePricesUsd"] = json!([["11.55"], ["not a price"]]);
+            item["lifecycleType"] = json!("随意填写");
+            item["monthlySearchTrend"] = json!([
+                {"month":"2026-01","searches":20},{"month":"2026-01","searches":30}
+            ]);
+        },
+        |n, item| {
+            item["bsr"] = json!(n.min(99));
+            if n != 100 {
+                item["isAmazonRetail"] = json!(false);
+            }
+        },
+    );
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    let result = view(&mut case.db, &first);
+    let content = &result["content"];
+    for key in [
+        "competition.searchVolume",
+        "competition.searchResults",
+        "competition.keywordConcentration",
+        "cost.searchPriceRange",
+        "cost.bsrPriceRange",
+        "competition.bsrUnits",
+        "lifecycle.type",
+        "competition.retailShare",
+    ] {
+        let shown = figure(content, key);
+        assert!(
+            shown["value"].is_null() && shown["source"].is_null(),
+            "{key}"
+        );
+    }
+    assert!(!figures(content)
+        .iter()
+        .any(|f| f["key"].as_str().unwrap().starts_with("lifecycle.trend.")));
+    assert_eq!(figure(content, "sample.prices.min")["value"], "10.5");
 }
 
 #[test]
@@ -865,6 +983,51 @@ fn versions_with_the_same_content_are_reported_as_identical() {
 }
 
 #[test]
+fn identical_report_sections_do_not_hide_different_scores_or_ratings() {
+    let mut case = reviewing();
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    reports::score(&mut case.db, &human(), &scoring(&first, STRONG)).unwrap();
+    generate(&mut case, &options("2026-05-02"));
+    let (third, _) = generate(&mut case, &options(SHIP));
+    reports::score(&mut case.db, &human(), &scoring(&third, STRONG)).unwrap();
+    let same = compare(&mut case, &first, &third);
+    assert_eq!(same["identical"], true, "只换了计算记录编号");
+    assert!(same["assessments"].is_null());
+
+    let mut another = scoring(&third, ["17", "14", "13", "17", "17", "9"]);
+    another.calculation_id = shown_id(&view(&mut case.db, &third)["score"]["calculationId"]);
+    reports::score(&mut case.db, &human(), &another).unwrap();
+    let changed = compare(&mut case, &first, &third);
+    assert_eq!(changed["identical"], false, "总分相同，维度得分不同");
+    assert_eq!(changed["base"]["total"], changed["target"]["total"]);
+    assert!(array(&changed["gates"]).is_empty());
+    assert_eq!(
+        changed["assessments"][0]["score"]["dimensions"][0]["score"],
+        "18"
+    );
+    assert_eq!(
+        changed["assessments"][1]["score"]["dimensions"][0]["score"],
+        "17"
+    );
+
+    let mut original = scoring(&third, STRONG);
+    original.calculation_id = shown_id(&view(&mut case.db, &third)["score"]["calculationId"]);
+    reports::score(&mut case.db, &human(), &original).unwrap();
+    let rating = ReviewInput {
+        report_id: third.clone(),
+        reviewer: "甲".into(),
+        rating: 4,
+        comment: "样品还要复核".into(),
+        version: None,
+    };
+    reports::review(&mut case.db, &human(), &rating).unwrap();
+    let reviewed = compare(&mut case, &first, &third);
+    assert_eq!(reviewed["identical"], false, "只改了团队评审");
+    assert_eq!(reviewed["target"]["averageRating"], "4");
+    assert_eq!(reviewed["assessments"][1]["reviews"][0]["rating"], 4);
+}
+
+#[test]
 fn a_comparison_shows_the_gate_the_report_page_shows() {
     let mut case = reviewing();
     let (first, _) = latest(&case.db, &case.candidates[0]);
@@ -904,4 +1067,38 @@ fn a_comparison_says_how_each_risk_was_settled() {
         text.contains("风险 P2 ") && text.contains("：有条件继续，补充了说明"),
         "{text}"
     );
+}
+
+#[test]
+fn report_only_supplementary_data_obeys_the_same_limits_as_product_measurements() {
+    let mut case = drafted_with(
+        |item| {
+            item["coreKeywordMonthlySearches"] = json!("1000000000001");
+            item["coreKeywordSearchResults"] = json!(0);
+            item["keywordConcentrationRatio"] = json!(0);
+            item["searchPagePricesUsd"] = json!([[15], ["1000000000001"]]);
+            item["monthlySearchTrend"] = json!([
+                {"month":"2026-02","searches":12},{"month":"2026-01","searches":1000000000001_u64}
+            ]);
+            item["lifecycleType"] = json!("刚需型");
+        },
+        |_, _| {},
+    );
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    let result = view(&mut case.db, &first);
+    let content = &result["content"];
+    for key in [
+        "competition.searchVolume",
+        "cost.searchPriceRange",
+        "lifecycle.type",
+    ] {
+        assert_eq!(figure(content, key)["state"], "missing", "{key}");
+    }
+    for key in [
+        "competition.searchResults",
+        "competition.keywordConcentration",
+    ] {
+        assert_eq!(figure(content, key)["value"], "0", "{key}");
+    }
 }

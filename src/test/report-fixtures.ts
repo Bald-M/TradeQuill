@@ -278,7 +278,7 @@ export function content(
     ],
   };
   return {
-    templateVersion: 2,
+    templateVersion: 3,
     candidate: {
       asin: "B0TEST0001",
       marketplace: "US",
@@ -644,6 +644,10 @@ export function plan(
     savedBy: "human:local",
     units: 1540,
     batches: 2,
+    shipments: [
+      { number: 1, channel: "空运", units: 540, shipOn: "2026-12-20" },
+      { number: 2, channel: "海运", units: 1000, shipOn: "2026-12-23" },
+    ],
     peak: { value: "42300", unit: "CNY" },
     cap: { value: "50000", unit: "CNY" },
     completePerUnit: { value: "5.31", unit: "USD" },
@@ -848,6 +852,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
     },
     unchanged: 41,
     identical: false,
+    assessments: null,
     ...overrides,
   };
 }

@@ -123,6 +123,16 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | 市场与集中度 | `top100MonthlyUnits`、`rank5MonthlyUnits`，以及 `listing`、`brand`、`seller` 分别加 `Top3Units` 和 `Top100Units` |
 | 自营         | `amazonRetailTop5`、`amazonBasicsInHead`、`vcInHead`                                                             |
 
+### 选品报告可读取的补充证据
+
+以下是[报告](selection-report.md#六部分)可识别的原始字段。现有数据源不一定提供，缺少或无效时页面说明原因。Agent 只能引用已有证据编号，不能把这些字段作为工具参数提交。报告不另发联网请求。
+
+- 成本、需求与竞争、生命周期各自只查本段引用且已核验的美国站商品证据，按任务和 ASIN 唯一匹配。
+- `searchPagePricesUsd` 为前两页或前三页的美元售价，按页分组。各页必须非空、价格必须是正数。平台从全部价格计算区间。
+- `coreKeywordMonthlySearches` 和 `coreKeywordSearchResults` 是非负整数。`keywordConcentrationRatio` 是数据源提供的 0–1 比率。平台按百分比显示，保留原始值供核对。
+- `monthlySearchTrend` 至少包含两个月的 `{ month: "YYYY-MM", searches: 123 }`，月份不能重复，搜索量为非负整数。只采纳同一份趋势证据里的 `lifecycleType`，可为「刚需型」「季节型」「爆发型」「不稳定型」。
+- 精准类目月销量前百样本中，`bsr` 完整覆盖第 1–100 名时才统计 BSR 前百。每条样本都有布尔值 `isAmazonRetail` 且总销量大于零时，按代表变体销量计算自营份额。
+
 ## 查数与核对试算
 
 `scope` 至少给出 `taskId`、`category`、`candidateId` 之一，同时提供时取交集。`category` 匹配类目选品任务的完整输入值。`page` 从 1 开始，`pageSize` 为 1–50，通常默认 20，成本列表默认 1。`hasMore` 表示仍有下一页。

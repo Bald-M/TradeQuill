@@ -144,13 +144,51 @@ export function ScoreCard({
             </thead>
             <tbody>
               {rows.map(({ code, label, max, min, param, item }) => {
+                const showLimits = () =>
+                  onFocus({
+                    kind: "calculation",
+                    label: `${label} · 满分与最低分`,
+                    calculationId: null,
+                    value: `满分 ${max} 分，最低 ${min} 分`,
+                    lines: [
+                      {
+                        item: `${label}满分`,
+                        value: max,
+                        unit: "分",
+                        params: param ? [param] : [],
+                      },
+                      {
+                        item: `${label}最低分`,
+                        value: min,
+                        unit: "分",
+                        params: param ? [param] : [],
+                      },
+                    ],
+                  });
+                const points = `${item?.score ?? "—"} / ${max}`;
                 return (
                   <tr key={code} className="border-b last:border-b-0">
                     <th scope="row" className={`${td} text-left font-medium`}>
                       {label}
                     </th>
                     <td className={`${td} w-44 tabular-nums`}>
-                      {item ? `${item.score} / ${max}` : `— / ${max}`}
+                      <NumberButton
+                        label={`${label} 得分 ${points}`}
+                        onClick={
+                          item && score
+                            ? () =>
+                                onFocus({
+                                  kind: "calculation",
+                                  label: `${label} · 维度得分`,
+                                  calculationId: score.calculationId,
+                                  value: `${points} 分 · ${item.reason}`,
+                                  lines: score.lines,
+                                })
+                            : showLimits
+                        }
+                      >
+                        {points}
+                      </NumberButton>
                       <span
                         aria-hidden="true"
                         className="relative mt-1.5 block h-1.5 rounded-full bg-muted"
@@ -175,22 +213,7 @@ export function ScoreCard({
                     <td className={`${td} tabular-nums`}>
                       <NumberButton
                         label={`${label} 最低分 ${min}`}
-                        onClick={() =>
-                          onFocus({
-                            kind: "calculation",
-                            label: `${label} · 满分与最低分`,
-                            calculationId: null,
-                            value: `满分 ${max} 分，最低 ${min} 分`,
-                            lines: [
-                              {
-                                item: `${label}最低分`,
-                                value: min,
-                                unit: "分",
-                                params: param ? [param] : [],
-                              },
-                            ],
-                          })
-                        }
+                        onClick={showLimits}
                       >
                         {min}
                       </NumberButton>

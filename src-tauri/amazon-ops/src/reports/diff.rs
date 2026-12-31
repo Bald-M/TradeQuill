@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::render::{check_label, COST_FIELDS, SECTIONS};
-use super::{all_gates, content, scored, version_view, GateView, ReportVersion, Result, Target};
+use super::{
+    all_gates, content, reviews, score_view, scored, version_summary, ReportVersion, Result,
+    Review, Target,
+};
 use crate::shortlist::ParamRefView;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -63,18 +66,46 @@ pub struct TextDiff {
     pub after: Option<String>,
 }
 
+/// 评分和团队评审不在生成时的六部分里，比较时在同一事务读取。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Assessment {
+    pub score: Option<Value>,
+    pub reviews: Vec<Review>,
+}
+
+impl Assessment {
+    /// 不把新计算编号、评审时间或录入顺序当作内容变化。
+    fn same(&self, other: &Self) -> bool {
+        let scores_match = match (&self.score, &other.score) {
+            (None, None) => true,
+            (Some(a), Some(b)) => ["total", "band", "dimensions", "lines", "g8Pass"]
+                .iter()
+                .all(|key| a[*key] == b[*key]),
+            _ => false,
+        };
+        fn by_name(reviews: &[Review]) -> BTreeMap<&str, (i64, &str)> {
+            reviews
+                .iter()
+                .map(|r| (r.reviewer.as_str(), (r.rating, r.comment.as_str())))
+                .collect()
+        }
+        scores_match && by_name(&self.reviews) == by_name(&other.reviews)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportDiff {
     pub base: ReportVersion,
     pub target: ReportVersion,
+    pub assessments: Option<[Assessment; 2]>,
     pub figures: Vec<FigureDiff>,
     pub gates: Vec<GateDiff>,
     pub texts: Vec<TextDiff>,
     /// 换了版本，但没有随某个有变化的数字列出的参数。
     pub params: ParamsDiff,
     pub unchanged: usize,
-    /// 两版的内容摘要相同。为 false 而各项都没有列出时，变化在没有单独列出的依据里。
+    /// 报告摘要、门禁、评分和团队评审内容都相同。没有单列的依据变化也会返回 false。
     pub identical: bool,
 }
 
@@ -86,14 +117,24 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
         return Err("只能对比同一产品的两版报告。".to_string().into());
     }
     // 与报告页同一套门禁，评分规则变化后也一致。
-    let gates = |version: &Target| -> Result<Vec<GateView>> {
+    let read = |version: &Target| -> Result<_> {
         let score = scored(&tx, &version.task.id, &version.report.id)?;
         let rescore = version.rescore(score.as_ref(), &version.snapshot(&tx)?);
-        Ok(all_gates(&version.report, score.as_ref(), rescore))
+        let reviews = reviews(&tx, &version.report.id)?;
+        let summary = version_summary(&version.report, score.as_ref(), &reviews);
+        let gates = all_gates(&version.report, score.as_ref(), rescore);
+        let assessment = Assessment {
+            score: score.as_ref().map(score_view),
+            reviews,
+        };
+        Ok((summary, gates, assessment))
     };
-    let gates = gates(&base)?
+    let (left, left_gates, left_scores) = read(&base)?;
+    let (right, right_gates, right_scores) = read(&target)?;
+    let assessments = (!left_scores.same(&right_scores)).then_some([left_scores, right_scores]);
+    let gates: Vec<_> = left_gates
         .into_iter()
-        .zip(gates(&target)?)
+        .zip(right_gates)
         .filter(|(before, after)| {
             (&before.status, &before.reasons) != (&after.status, &after.reasons)
         })
@@ -110,13 +151,16 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
     let (figures, unchanged) = figures(&before, &after);
     Ok(ReportDiff {
         params: params_diff(&before, &after, &figures),
+        identical: base.report.content_hash == target.report.content_hash
+            && gates.is_empty()
+            && assessments.is_none(),
+        assessments,
         figures,
         gates,
         texts: texts(&before, &after),
         unchanged,
-        identical: base.report.content_hash == target.report.content_hash,
-        base: version_view(&tx, &base.task.id, &base.report)?,
-        target: version_view(&tx, &target.task.id, &target.report)?,
+        base: left,
+        target: right,
     })
 }
 

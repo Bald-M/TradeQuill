@@ -106,6 +106,9 @@ fn the_report_shows_the_saved_plan_and_every_reason_it_cannot_be_used() {
         "savedBy": "human:local",
         "units": plan.units,
         "batches": plan.batches.len(),
+        "shipments": plan.batches.iter().map(|batch| json!({
+            "number": batch.number, "units": batch.units, "channel": batch.channel, "shipOn": batch.ship_on,
+        })).collect::<Vec<_>>(),
         "peak": figure(&plan.peak),
         "cap": {"value":"50000","unit":"CNY"},
         "completePerUnit": figure(&plan.complete_per_unit),

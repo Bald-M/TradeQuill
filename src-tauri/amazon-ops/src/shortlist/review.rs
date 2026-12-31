@@ -44,6 +44,9 @@ impl ReleaseBasis {
 #[derive(Default)]
 pub(crate) struct RiskReview {
     pub pending: i64,
+    pending_candidates: BTreeSet<String>,
+    /// 无法对应到具体产品的历史 P2，须先处理才能判断影响范围。
+    unassigned: bool,
     /// 被排除的候选和逐条原因。
     excluded: BTreeMap<String, BTreeSet<String>>,
     /// 人已把 P2 判为「排除」，不能再改判。P0/P1 没有放行时之后还能放行，不在此列。
@@ -51,6 +54,19 @@ pub(crate) struct RiskReview {
 }
 
 impl RiskReview {
+    fn add_pending(&mut self, candidate: Option<String>) {
+        self.pending += 1;
+        if let Some(id) = candidate {
+            self.pending_candidates.insert(id);
+        } else {
+            self.unassigned = true;
+        }
+    }
+
+    pub(crate) fn pending_for(&self, candidate_id: &str) -> bool {
+        self.unassigned || self.pending_candidates.contains(candidate_id)
+    }
+
     pub(crate) fn allows_pricing(&self, candidate_id: &str) -> bool {
         self.pending == 0 && !self.excludes(candidate_id)
     }
@@ -119,7 +135,7 @@ pub(crate) fn risk_reviews_on(
                 review.rule_out(id, &risk, item.reason.as_deref().unwrap_or_default());
             }
             (Some(P2Decision::ContinueWithConditions), Some(_)) => {}
-            _ => review.pending += 1,
+            (_, candidate) => review.add_pending(candidate),
         }
     }
     let mut stmt = conn
@@ -180,12 +196,12 @@ pub(crate) fn risk_reviews_on(
                         let reason: Option<String> = row.get(8).map_err(db_error)?;
                         review.rule_out(candidate, &risk, reason.as_deref().unwrap_or_default());
                     }
-                    _ => review.pending += 1,
+                    _ => review.add_pending(Some(candidate)),
                 }
             }
             Some("P3") => {}
             // 不能确认风险级别时也不能静默推进。
-            _ => review.pending += 1,
+            _ => review.add_pending(Some(candidate)),
         }
     }
     if let Some(params) = rules {

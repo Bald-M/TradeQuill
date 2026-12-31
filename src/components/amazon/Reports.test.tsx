@@ -715,6 +715,42 @@ it("names every gate status and opens the rules behind a gate", async () => {
   ).toBeVisible();
 });
 
+it("opens the calculation of a scored dimension and the evidence for a sample rank", async () => {
+  const user = await show(sample.kept());
+  await user.click(press("市场与 Top5 得分 18 / 20：查看出处", "综合评分"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("市场与 Top5的打分依据");
+  expect(ops.getCalculationSource).toHaveBeenCalledWith("calc-score");
+  await user.keyboard("{Escape}");
+  await user.click(press("B0SAMPLE01 排名 1：查看出处"));
+  expect(ops.getEvidence).toHaveBeenCalledWith("evidence-top100");
+  const source = screen.getByRole("dialog");
+  expect(source).toHaveTextContent("B0SAMPLE01 · 排名");
+  expect(source).toHaveTextContent("月销量排名第 1 名");
+  await user.keyboard("{Escape}");
+  await user.click(press("B0SAMPLE01 售价 9.01 USD：查看出处"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("9.01 USD");
+});
+
+it("shows who contributed to the local average and when", async () => {
+  const reviews = ["评审人甲", "评审人乙"].map((reviewer, index) => ({
+    id: `review-${index}`,
+    version: 1,
+    reviewer,
+    rating: 3 + index,
+    comment: "",
+    updatedAt: "2026-12-15T08:00:00.000Z",
+  }));
+  const user = await show(sample.report({ reviews, averageRating: "3.5" }));
+  await user.click(press("平均 3.5 分（2 人）：查看出处", "团队评审"));
+  const detail = screen.getByRole("dialog");
+  expect(detail).toHaveTextContent("评分之和除以人数");
+  for (const review of reviews) {
+    expect(detail).toHaveTextContent(review.reviewer);
+    expect(detail).toHaveTextContent(shortTime(review.updatedAt));
+    expect(detail).toHaveTextContent(`${review.rating} 分`);
+  }
+});
+
 it("shows six dimensions with minimums, the total and the band", async () => {
   await show(sample.scored());
   const card = region("综合评分");
@@ -1041,6 +1077,57 @@ it("says which version left out the cost parameters instead of no change", async
   expect(recorded).not.toHaveTextContent(missing);
 });
 
+it("compares scores and ratings even when the report sections did not change", async () => {
+  twoVersions();
+  const version = sample.version({
+    id: "report-2",
+    reportNo: 2,
+    total: "82",
+    band: "conditional",
+    averageRating: "4",
+    ratings: 1,
+  });
+  const user = await show(sample.report({ version }));
+  const before = {
+    ...sample.score("9"),
+    calculationId: "score-old",
+    total: "85",
+    band: "strong" as const,
+  };
+  const review = {
+    id: "r1",
+    version: 1,
+    reviewer: "评审人甲",
+    rating: 4,
+    comment: "核对实物",
+    updatedAt: "2026-12-15T08:00:00.000Z",
+  };
+  vi.mocked(api.compareReports).mockResolvedValue(
+    sample.diff({
+      base: sample.version({ total: "85", band: "strong" }),
+      target: version,
+      figures: [],
+      gates: [],
+      texts: [],
+      params: { before: [], after: [] },
+      assessments: [
+        { score: before, reviews: [] },
+        { score: sample.score(), reviews: [review] },
+      ],
+    }),
+  );
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  const panel = region("版本对比");
+  expect(await within(panel).findByText("85 分 · 强推荐")).toBeVisible();
+  expect(panel).toHaveTextContent("82 分 · 有条件通过");
+  expect(panel).toHaveTextContent("执行与合规");
+  expect(panel).toHaveTextContent("平均 4 分（1 人）");
+  expect(panel).not.toHaveTextContent("都相同");
+  expect(panel).not.toHaveTextContent("没有影响");
+  await user.click(within(panel).getByText("85 分 · 强推荐"));
+  expect(ops.getCalculationSource).toHaveBeenCalledWith("score-old");
+});
+
 it("never calls two versions the same while their basis differs", async () => {
   twoVersions();
   const user = await show(
@@ -1249,6 +1336,12 @@ it("names the version that a verdict was given for", async () => {
   expect(screen.getByText("结论：留（针对第 1 版）")).toBeVisible();
   const picker = screen.getByRole("combobox", { name: "候选产品" });
   expect(picker).toHaveTextContent("（留，待重新确认）");
+  const checklist = region("定款前排雷清单");
+  expect(checklist).toHaveTextContent("这份清单针对第 1 版");
+  const update = () => press("更新「试发布观察 2–3 天」", "定款前排雷清单");
+  expect(update()).toHaveAttribute("aria-disabled", "true");
+  await user.click(update());
+  expect(within(checklist).queryByRole("checkbox")).toBeNull();
 
   vi.mocked(api.getReportOverview).mockResolvedValue(list("report-2"));
   vi.mocked(api.getReport).mockResolvedValue(
@@ -1260,6 +1353,7 @@ it("names the version that a verdict was given for", async () => {
   await user.click(press("刷新"));
   expect(await screen.findByText("结论：留")).toBeVisible();
   expect(picker).toHaveTextContent("（留）");
+  expect(update()).toHaveAttribute("aria-disabled", "false");
 });
 
 const excludedReason = "该产品已被风险规则排除，不能选「留」。";
@@ -2236,7 +2330,13 @@ it("shows a first batch that can be finalized and opens it in the plan page", as
     "资金占用最高点 42,300.00 CNY：查看出处",
     "资金上限 50,000.00 CNY：查看出处",
     "单件完整成本 5.31 USD：查看出处",
+    "第 1 批 · 空运 · 540 件 · 2026-12-20 发货：查看出处",
+    "第 2 批 · 海运 · 1,000 件 · 2026-12-23 发货：查看出处",
   ]);
+  await user.click(press(/第 2 批 · 海运/, "定款交接"));
+  expect(screen.getByRole("dialog")).toHaveTextContent("1,000 件");
+  expect(ops.getCalculationSource).toHaveBeenCalledWith("calc-plan");
+  await user.keyboard("{Escape}");
   expect(panel).toHaveTextContent(
     `${shortTime("2026-12-14T08:00:00.000Z")} · 本机保存`,
   );
@@ -2754,6 +2854,48 @@ it("moves focus to a chosen part of the page", async () => {
   await user.click(within(jumps).getByRole("button", { name: "团队评审" }));
   expect(screen.getByRole("heading", { name: "团队评审" })).toHaveFocus();
 });
+
+it.each(["定款", "砍掉"])(
+  "resumes navigation only after confirming and saving %s",
+  async (action) => {
+    const user = await show(sample.kept());
+    if (action === "定款") await fillFinalize(user);
+    else {
+      await user.click(press("修改结论", "负责人结论"));
+      await user.click(screen.getByRole("radio", { name: "砍" }));
+      await user.type(screen.getByLabelText("理由（必填）"), "头部集中");
+    }
+    const write =
+      action === "定款" ? api.finalizeCandidate : api.concludeReport;
+    async function leave() {
+      await user.click(press("刷新"));
+      await user.click(press("保存后离开"));
+      const confirm = await screen.findByRole("button", {
+        name: `确认${action}`,
+      });
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("dialog")).getByRole("button", {
+            name: "取消",
+          }),
+        ).toHaveFocus(),
+      );
+      return confirm;
+    }
+    await leave();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(write).not.toHaveBeenCalled();
+    expect(ops.listBoard).toHaveBeenCalledTimes(1);
+    const saving = hold(write);
+    await user.click(await leave());
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(ops.listBoard).toHaveBeenCalledTimes(1);
+    await saving.answer();
+    await waitFor(() => expect(ops.listBoard).toHaveBeenCalledTimes(2));
+    expect(write).toHaveBeenCalledTimes(1);
+  },
+);
 
 it.each([
   ["定款", "定款交接"],

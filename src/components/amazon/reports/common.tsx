@@ -5,8 +5,8 @@ import {
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
 } from "react";
+import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useUnsavedChanges } from "@/components/ui/unsaved-changes";
@@ -103,8 +103,15 @@ export function figureFocus(
   if (source.kind === "metric")
     return { kind: "metric", label, metric: source.metric };
   if (source.kind === "rule") return ruleFocus(content, source.rule, label);
+  const original =
+    unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`.trim();
   if (source.kind === "evidence")
-    return { kind: "evidence", label, evidenceId: source.evidenceId };
+    return {
+      kind: "evidence",
+      label,
+      evidenceId: source.evidenceId,
+      value: original,
+    };
   return {
     kind: "calculation",
     label,
@@ -112,7 +119,7 @@ export function figureFocus(
     costCalculationId: /^scenario\.\w+\.(base|stressed)\./.test(figure.key)
       ? (source.costCalculationId ?? null)
       : undefined,
-    value: unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`,
+    value: original,
     lines: lines ?? source.lines,
   };
 }
@@ -425,21 +432,38 @@ export function ReportForm({
   form,
   title,
   submitLabel,
-  submitRef,
-  onSubmit = form.save,
+  confirmation,
   children,
 }: {
-  form: Omit<ReturnType<typeof useReportForm>, "valid" | "invalid">;
+  form: Omit<ReturnType<typeof useReportForm>, "invalid">;
   title: string;
   submitLabel: string;
-  /** 需要二次确认的表单改为先打开确认框，关闭后焦点回到 submitRef。 */
-  submitRef?: RefObject<HTMLButtonElement | null>;
-  onSubmit?: (leaving?: boolean) => Promise<boolean>;
+  confirmation?: { title: string; description: string; confirmLabel: string };
   children: ReactNode;
 }) {
   const id = useId();
   const area = useRef<HTMLFormElement>(null);
   const alert = useRef<HTMLParagraphElement>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+  const [question, setQuestion] = useState<{
+    resolve: (confirmed: boolean) => void;
+  } | null>(null);
+  const answer = (confirmed: boolean) => {
+    setQuestion(null);
+    question?.resolve(confirmed);
+  };
+  // “保存后离开”要等二次确认和写入都成功。取消、写入失败或重读失败都留在原页。
+  const onSubmit = async (leaving = false) => {
+    if (form.busy || question) return false;
+    if (confirmation) {
+      if (!form.valid()) return false;
+      const confirmed = await new Promise<boolean>((resolve) =>
+        setQuestion({ resolve }),
+      );
+      if (!confirmed) return false;
+    }
+    return form.save(leaving);
+  };
   const { problem } = form;
   // 保存时输入框会禁用而失去焦点，出错后要把人带回问题所在。
   useEffect(() => {
@@ -461,8 +485,7 @@ export function ReportForm({
       className="space-y-3 rounded-md border bg-muted/30 p-4"
       onSubmit={(event) => {
         event.preventDefault();
-        // 处理中再点提交没有反应，需要二次确认的也不再弹出确认框。
-        if (!form.busy) void onSubmit();
+        void onSubmit();
       }}
     >
       <p id={id} className="text-sm font-medium">
@@ -500,6 +523,16 @@ export function ReportForm({
           取消
         </Button>
       </div>
+      {confirmation && (
+        <ConfirmationDialog
+          {...confirmation}
+          open={!!question}
+          returnFocus={submitRef}
+          busy={false}
+          onCancel={() => answer(false)}
+          onConfirm={() => answer(true)}
+        />
+      )}
     </form>
   );
 }

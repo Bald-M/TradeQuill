@@ -1083,11 +1083,18 @@ pub struct ReportVersion {
 fn version_view(conn: &Connection, task_id: &str, report: &Stored) -> Result<ReportVersion> {
     let reviews = reviews(conn, &report.id)?;
     let score = scored(conn, task_id, &report.id)?;
+    Ok(version_summary(report, score.as_ref(), &reviews))
+}
+
+fn version_summary(
+    report: &Stored,
+    score: Option<&param_store::CalculationRecord>,
+    reviews: &[Review],
+) -> ReportVersion {
     let band = score
-        .as_ref()
         .and_then(|score| conclusion(&all_gates(report, Some(score), false), score))
         .map(|conclusion| conclusion.band);
-    Ok(ReportVersion {
+    ReportVersion {
         id: report.id.clone(),
         report_no: report.report_no,
         origin: report.origin.clone(),
@@ -1097,10 +1104,10 @@ fn version_view(conn: &Connection, task_id: &str, report: &Stored) -> Result<Rep
         created_by: report.created_by.clone(),
         created_at: report.created_at.clone(),
         ratings: reviews.len(),
-        average_rating: average(&reviews),
+        average_rating: average(reviews),
         total: score.and_then(|s| s.output["total"].as_str().map(String::from)),
         band,
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1283,17 +1290,16 @@ pub fn get(
         Err(reason) => (Vec::new(), Some(reason)),
     };
     let reviews = reviews(&tx, report_id)?;
-    // 模板参数无效时仍要能打开报告，数量按内置模板显示，定款由阻止项拦住。
-    let template = state
-        .template
-        .clone()
-        .unwrap_or_else(|_| template::builtin());
     let mut content = content(&tx, report_id)?;
+    // 旧版沿用当时的对标数量。早期报告没有记录模板，无效参数另由阻止项拦住。
+    let template = template::saved(&content)
+        .or_else(|| state.template.as_ref().ok().cloned())
+        .unwrap_or_else(template::builtin);
     if let Some(fields) = content.as_object_mut() {
         fields.remove("gates");
     }
     Ok(ReportView {
-        version: version_view(&tx, &target.task.id, &target.report)?,
+        version: version_summary(&target.report, score.as_ref(), &reviews),
         candidate_id: target.report.candidate_id.clone(),
         task: TaskRef::from(&target.task),
         access,

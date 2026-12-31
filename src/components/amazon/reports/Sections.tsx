@@ -328,7 +328,7 @@ function Sample({
   content: ReportContent;
   onFocus: OpenFocus;
 }) {
-  const { reason, competitors } = content.sample;
+  const { reason, competitors, evidenceId } = content.sample;
   return (
     <div className="space-y-2">
       <h3 id="report-sample" className="text-sm font-medium">
@@ -359,7 +359,23 @@ function Sample({
                 ({ asin, title, rank, tier, price, monthlySales }) => (
                   <tr key={asin} className="border-b last:border-b-0">
                     <td className={td}>
-                      {rank} · {tiers[tier]}
+                      {evidenceId ? (
+                        <NumberButton
+                          label={`${asin} 排名 ${rank}`}
+                          onClick={() =>
+                            onFocus({
+                              kind: "evidence",
+                              label: `${asin} · 排名`,
+                              value: `月销量排名第 ${rank} 名`,
+                              evidenceId,
+                            })
+                          }
+                        >
+                          {rank} · {tiers[tier]}
+                        </NumberButton>
+                      ) : (
+                        `${rank} · ${tiers[tier]}`
+                      )}
                     </td>
                     <th scope="row" className={`${tdWrap} text-left`}>
                       <span className="font-normal">{title}</span>

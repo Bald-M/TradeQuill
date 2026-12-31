@@ -380,10 +380,8 @@ fn a_stage_that_cannot_be_saved_rolls_back_the_exclusion() {
     assert_eq!(overview(&mut case)["candidates"][1]["excluded"], false);
 }
 
-#[test]
-fn finalizing_checks_the_risk_rules_of_that_day() {
-    let mut case = drafted();
-    // 风险规则分两段生效，放行只在后一段有效。
+/// 让当日风险分级和发货日的分级可以不同。
+fn rules_before_april(case: &mut Case, edit: impl FnOnce(&mut Value)) {
     case.db
         .execute(
             "UPDATE ops_params SET effective_from='2026-04-01' WHERE param_key='risk_levels'",
@@ -395,7 +393,54 @@ fn finalizing_checks_the_risk_rules_of_that_day() {
     let mut earlier = param(None, 1, "0", Status::Active);
     (earlier.key, earlier.content) = ("risk_levels".into(), rule.unwrap().content);
     earlier.effective_to = Some("2026-04-01".into());
+    let Content::Json(rules) = &mut earlier.content else {
+        unreachable!()
+    };
+    edit(rules);
     params::save(&mut case.db, &human(), earlier).unwrap();
+}
+
+#[test]
+fn unresolved_risks_today_only_block_the_affected_product() {
+    let mut case = drafted();
+    let code = "head_concentration";
+    rules_before_april(&mut case, |rules| {
+        rules["P3"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item != code);
+        rules["P2"].as_array_mut().unwrap().push(json!(code));
+    });
+    let risk = shortlist::NewRisk {
+        candidate_id: case.candidates[0].clone(),
+        code: code.into(),
+        evidence_id: case.evidence.clone(),
+        note: None,
+    };
+    shortlist::flag_risk(&mut case.db, &agent(), risk, date(SHIP)).unwrap();
+    progress(&mut case.db, &case.lease, "reviewing");
+    let report = vet(&mut case, 0);
+    let other = vet(&mut case, 1);
+    let today = "2026-03-15";
+    let input = finalizing(&case, &report, &COMPETITORS);
+    let before = fingerprint(&case.db);
+    let shown = view_on(&mut case.db, &report, today);
+    assert_eq!(shown["stale"], false);
+    assert_eq!(keep_blockers(&shown), ["riskPending"]);
+    assert_eq!(blockers(&shown), ["riskPending"]);
+    assert!(conclude_on(&mut case, 0, Verdict::Keep, today).is_err());
+    let error = finalize_by(&mut case, &human(), &input, today).unwrap_err();
+    assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
+    assert_eq!(fingerprint(&case.db), before);
+    assert!(blockers(&view_on(&mut case.db, &other, today)).is_empty());
+    assert!(blockers(&view(&mut case.db, &report)).is_empty());
+}
+
+#[test]
+fn finalizing_checks_the_risk_rules_of_that_day() {
+    let mut case = drafted();
+    // 风险规则分两段生效，放行只在后一段有效。
+    rules_before_april(&mut case, |_| {});
     release(&mut case, 0);
     progress(&mut case.db, &case.lease, "reviewing");
     let report = vet(&mut case, 0);
@@ -561,6 +606,76 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
 fn done(view: &Value) -> Vec<bool> {
     let items = array(&view["vetting"]);
     items.iter().map(|i| i["done"].as_bool().unwrap()).collect()
+}
+
+#[test]
+fn changed_checklist_requirements_need_a_new_report_and_new_evidence() {
+    let (mut case, report) = vetted();
+    let input = finalizing(&case, &report, &COMPETITORS);
+    let old = view(&mut case.db, &report);
+    assert!(blockers(&old).is_empty());
+    // 只改拿样要求，抽样名次和对标数量没变。
+    let template = json!({
+        "items": [
+            {"code":"samples","label":"至少 5 家供应商拿样"},
+            {"code":"negotiate","label":"砍价"}
+        ],
+        "competitorMin":3,"competitorMax":7,
+        "sampleRanks":{"head":[1,2,5],"mid":[20,30],"tail":[70,90]}
+    });
+    configure(&mut case.db, "selection.vetting", "checklist", template);
+    let before = fingerprint(&case.db);
+    assert!(finalize(&mut case, &input)
+        .unwrap_err()
+        .message
+        .contains("生成新版本"));
+    assert_eq!(fingerprint(&case.db), before);
+    let stale = view(&mut case.db, &report);
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["vetting"], old["vetting"]);
+    let next =
+        reports::generate(&mut case.db, &human(), &case.candidates[0], &options(SHIP)).unwrap();
+    assert!(next.created);
+    let diff = json!(reports::compare(&mut case.db, &report, &next.id).unwrap());
+    assert!(array(&diff["params"]["after"])
+        .iter()
+        .any(|entry| entry["table"] == "selection.vetting"
+            && entry["key"] == "checklist"
+            && entry["version"] == 1));
+    conclude(&mut case, 0, Verdict::Keep).unwrap();
+    let now = view(&mut case.db, &next.id);
+    assert_eq!(done(&now), [false, true]);
+    assert_eq!(now["vetting"][0]["note"], "");
+    assert_eq!(now["vetting"][1]["note"], "已核对第 1 版");
+    // 同样内容另存一个参数版本，也能追溯换过版本。
+    renew(&mut case, "selection.vetting/checklist", |_| {});
+    assert_eq!(view(&mut case.db, &next.id)["stale"], true);
+}
+
+#[test]
+fn a_checklist_from_an_older_report_is_read_only() {
+    let (mut case, report) = vetted();
+    let old = view(&mut case.db, &report);
+    let item = &old["vetting"][0];
+    let edit = VettingInput {
+        id: item["id"].as_str().unwrap().into(),
+        version: item["version"].as_i64().unwrap(),
+        done: false,
+        note: "在旧窗口修改".into(),
+    };
+    let next = reports::generate(
+        &mut case.db,
+        &human(),
+        &case.candidates[0],
+        &options("2026-05-02"),
+    )
+    .unwrap();
+    assert!(next.created);
+    let before = fingerprint(&case.db);
+    let err = reports::update_vetting(&mut case.db, &human(), &edit).unwrap_err();
+    assert_eq!(err.code, "OPS_REPORT_CHANGED");
+    assert_eq!(fingerprint(&case.db), before);
+    assert_eq!(view(&mut case.db, &next.id)["vetting"], old["vetting"]);
 }
 
 #[test]

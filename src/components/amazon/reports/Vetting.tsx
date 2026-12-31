@@ -1,5 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
+import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Textarea } from "@/components/ui/input";
@@ -13,7 +12,8 @@ import {
   type ReportView,
   type VettingItem,
 } from "@/lib/amazon-reports";
-import { shortTime, type OpenFocus } from "../shortlist/common";
+import { units } from "../replenishment/format";
+import { NumberButton, shortTime, type OpenFocus } from "../shortlist/common";
 import {
   Block,
   EditButton,
@@ -34,7 +34,8 @@ export function Vetting({
   report: ReportView;
   editor: Editor;
 }) {
-  const { vetting, lockedReason } = report;
+  const { vetting, lockedReason, decision } = report;
+  const otherVersion = decision && decision.reportId !== report.version.id;
   return (
     <Block id="report-vetting" title="定款前排雷清单">
       {vetting.length === 0 ? (
@@ -43,6 +44,12 @@ export function Vetting({
         </p>
       ) : (
         <>
+          {otherVersion && (
+            <p className="text-sm text-muted-foreground">
+              这份清单针对第 {decision.reportNo} 版，只供查看。
+              {report.latest && "请在本版重新确认「留」后再更新清单。"}
+            </p>
+          )}
           <p className="text-sm">
             已完成 {vetting.filter((item) => item.done).length} /{" "}
             {vetting.length}
@@ -57,7 +64,7 @@ export function Vetting({
                   <EditButton
                     editor={editor}
                     form={`vetting:${item.id}`}
-                    blocked={!!lockedReason}
+                    blocked={!!lockedReason || !!otherVersion}
                     aria-label={`更新「${item.label}」`}
                   >
                     更新
@@ -272,6 +279,38 @@ function Plan({
               </div>
             ))}
           </dl>
+          {plan.shipments ? (
+            <ul
+              aria-label="分批发货"
+              className="space-y-1 text-sm tabular-nums"
+            >
+              {plan.shipments.map((batch) => {
+                const route = `第 ${batch.number} 批 · ${batch.channel} · ${units(batch.units)} · ${batch.shipOn} 发货`;
+                return (
+                  <li key={batch.number} className="wrap-anywhere">
+                    <NumberButton
+                      label={route}
+                      onClick={() =>
+                        onFocus({
+                          kind: "calculation",
+                          label: "首批备货方案 · 分批发货",
+                          calculationId: plan.calculationId,
+                          value: route,
+                          lines: plan.lines,
+                        })
+                      }
+                    >
+                      {route}
+                    </NumberButton>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              这份交接没有记录各批次的发货明细。
+            </p>
+          )}
           <p className="text-xs text-muted-foreground">
             {shortTime(plan.savedAt)} · {actorLabel(plan.savedBy)}保存
           </p>
@@ -360,8 +399,6 @@ function FinalizeForm({
   const [picked, setPicked] = useState<Record<string, string>>({});
   const [reason, setReason] = useState("");
   const [ownerConfirmed, setOwnerConfirmed] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const submit = useRef<HTMLButtonElement>(null);
   // 按样本排名提交，与勾选先后无关。
   const chosen = competitors.filter(({ asin }) => asin in picked);
   const form = useReportForm({
@@ -419,10 +456,10 @@ function FinalizeForm({
       form={form}
       title={`定款「${title}」`}
       submitLabel="提交定款"
-      submitRef={submit}
-      onSubmit={async () => {
-        if (form.valid()) setConfirming(true);
-        return false;
+      confirmation={{
+        title: `确认定款「${title}」？`,
+        description: `定款后，结论、清单和竞品名单都不能再改。${plan ? `首批方案的资金占用最高点是 ${planText(plan, "peak")}，上限 ${planText(plan, "cap")}。` : ""}`,
+        confirmLabel: "确认定款",
       }}
     >
       <fieldset {...form.invalid(`${id}-competitors`)} className="space-y-2">
@@ -502,19 +539,6 @@ function FinalizeForm({
         access={access}
         checked={ownerConfirmed}
         onChange={setOwnerConfirmed}
-      />
-      <ConfirmationDialog
-        open={confirming}
-        returnFocus={submit}
-        title={`确认定款「${title}」？`}
-        description={`定款后，结论、清单和竞品名单都不能再改。${plan ? `首批方案的资金占用最高点是 ${planText(plan, "peak")}，上限 ${planText(plan, "cap")}。` : ""}`}
-        busy={false}
-        confirmLabel="确认定款"
-        onCancel={() => setConfirming(false)}
-        onConfirm={() => {
-          setConfirming(false);
-          void form.save();
-        }}
       />
     </ReportForm>
   );

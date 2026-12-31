@@ -3,6 +3,8 @@
 //! 只读。先算出全部内容和摘要，与上一版不同才由调用方落库。缺数据时写明原因，不补零；
 //! 每个算得出的数字都带出处。
 
+mod market;
+
 use std::collections::BTreeMap;
 
 use amazon_core::{
@@ -36,7 +38,7 @@ use crate::tools::{
 use crate::{params, Actor};
 
 /// 报告模板的版本。段落、字段或摘要口径变化时加大。
-pub(super) const TEMPLATE_VERSION: i64 = 2;
+pub(super) const TEMPLATE_VERSION: i64 = 3;
 
 pub(super) const SECTIONS: [(&str, &str); 6] = [
     ("product", "产品基本情况"),
@@ -65,9 +67,7 @@ const SHOCKS: [(&str, &str, &str); 7] = [
 ];
 
 const NO_SOURCE: &str = "没有可核对的来源数据。";
-const NO_KEYWORDS: &str = "当前数据源未提供，关键词数据还没有接入。";
-const NO_SELLERS: &str =
-    "数据源的商品列表没有卖家类型，算不出销量占比。自营在 Top5 里的个数另列，不能当作份额。";
+const NO_KEYWORDS: &str = "当前数据源未提供可核对的关键词数据。";
 
 /// 生成一版报告的条件。渠道和日销为空时按产品方案。
 #[derive(Debug, Clone, PartialEq)]
@@ -300,12 +300,19 @@ impl Scenarios {
         let shocks = SHOCKS
             .into_iter()
             .map(|(code, label, key)| {
-                let value = snapshot.number(&ParamKey::new(SCREEN_RULE_TABLE, key)).map(
-                    |(value, reference)| match code {
-                        "returnRate" => (value * Decimal::ONE_HUNDRED, "个百分点", reference),
-                        _ => (value, "比例", reference),
-                    },
-                );
+                let key = ParamKey::new(SCREEN_RULE_TABLE, key);
+                let value = snapshot.number(&key).and_then(|(value, reference)| {
+                    if code != "returnRate" {
+                        return Ok((value, "比例", reference));
+                    }
+                    let points = value.checked_mul(Decimal::ONE_HUNDRED).ok_or_else(|| {
+                        CoreError::InvalidParamValue {
+                            key,
+                            reason: "退货率冲击换算为百分点后超出范围。".into(),
+                        }
+                    })?;
+                    Ok((points, "个百分点", reference))
+                });
                 Shock { code, label, value }
             })
             .collect();
@@ -642,20 +649,22 @@ impl Sample {
             let reason = self.reason.as_deref().unwrap_or("样本没有美元售价。");
             return labels
                 .into_iter()
-                .map(|(code, label)| Figure::missing(key(code), format!("Top100 {label}"), reason))
+                .map(|(code, label)| {
+                    Figure::missing(key(code), format!("月销量 Top100 {label}"), reason)
+                })
                 .collect();
         };
         let middle = prices.len() / 2;
         let median = if prices.len().is_multiple_of(2) {
-            (prices[middle - 1] + prices[middle]) / Decimal::TWO
+            prices[middle - 1] + (prices[middle] - prices[middle - 1]) / Decimal::TWO
         } else {
             prices[middle]
         };
         // 样本里有商品没标价时写明实际参与的数量。
         let scope = if prices.len() == self.rows.len() {
-            "Top100".to_string()
+            "月销量 Top100".to_string()
         } else {
-            format!("Top100 中 {} 个有售价商品的", prices.len())
+            format!("月销量 Top100 中 {} 个有售价商品的", prices.len())
         };
         labels
             .into_iter()
@@ -776,6 +785,7 @@ pub(super) struct Draft<'a> {
     trial: Result<Trial, &'static str>,
     scenarios: Scenarios,
     sample: Sample,
+    attached: market::Attached,
 }
 
 impl<'a> Draft<'a> {
@@ -810,6 +820,7 @@ impl<'a> Draft<'a> {
             options,
             row,
             checks: checks(row, &drafts),
+            attached: market::Attached::read(tx, &board.task.id, &row.asin, &drafts),
             drafts,
             sample: Sample::read(tx, &board.task, row),
             scenarios,
@@ -936,6 +947,7 @@ impl<'a> Draft<'a> {
             "cost": cost,
             "scenarios": self.scenarios.view(scenario_id, cost_id, &self.board.snapshot),
             "sample": self.sample.view(&self.board.template),
+            "vettingTemplate": self.board.template.as_ref().ok().map(Template::snapshot),
             "rules": row.rules,
             "metrics": row.metrics,
             "gates": self.gates(),
@@ -1031,11 +1043,15 @@ impl<'a> Draft<'a> {
                 figures.push(self.metric(section, "bsr", "BSR 排名", false));
                 figures
             }
-            "cost" => vec![Figure::missing(
-                "cost.searchPriceRange",
-                "搜索结果前几页的售价区间",
-                NO_KEYWORDS,
-            )],
+            "cost" => vec![
+                self.sample.bsr_prices(),
+                self.attached.figure(
+                    "cost.searchPriceRange",
+                    "搜索结果前几页的售价区间",
+                    "",
+                    "当前数据源未提供可核对的前两页或前三页美元售价。",
+                ),
+            ],
             "competition" => self.competition(),
             "lifecycle" => self.lifecycle(cost_id),
             "reviews" => vec![self.metric(section, "rating", "评分", false)],
@@ -1096,9 +1112,6 @@ impl<'a> Draft<'a> {
             })
             .estimated()
         };
-        let missing = |key: &str, label: &str| {
-            Figure::missing(format!("competition.{key}"), label, NO_KEYWORDS)
-        };
         vec![
             self.rule("top100Units", "Top100 月销量", "market", "件", |v| {
                 text(&v["top100Units"])
@@ -1144,20 +1157,34 @@ impl<'a> Draft<'a> {
                 "个",
                 |v| text(&v["vcInHead"]),
             ),
-            Figure::missing("competition.retailShare", "自营份额", NO_SELLERS),
-            missing("searchVolume", "核心词月搜索量"),
-            missing("keywordConcentration", "关键词集中度"),
-            missing("searchResults", "搜索结果数"),
+            self.sample.bsr_units(),
+            self.sample.retail_share(),
+            self.attached.figure(
+                "competition.searchVolume",
+                "核心词月搜索量",
+                "次",
+                NO_KEYWORDS,
+            ),
+            self.attached.figure(
+                "competition.keywordConcentration",
+                "关键词集中度",
+                "比例",
+                NO_KEYWORDS,
+            ),
+            self.attached
+                .figure("competition.searchResults", "搜索结果数", "个", NO_KEYWORDS),
         ]
     }
 
     /// 各渠道按计划发货时段的时效；填了旺季开始日期时倒推最晚发货日。
     fn lifecycle(&self, cost_id: Option<&str>) -> Vec<Figure> {
-        let mut figures = vec![Figure::missing(
+        let mut figures = vec![self.attached.figure(
             "lifecycle.type",
             "生命周期类型",
-            "搜索趋势数据还没有接入，类型见分析文字。",
+            "",
+            "本段证据缺少有效的搜索趋势或对应的生命周期类型。",
         )];
+        figures.extend(self.attached.trend.iter().cloned());
         let trial = match &self.trial {
             Ok(trial) => trial,
             Err(reason) => {

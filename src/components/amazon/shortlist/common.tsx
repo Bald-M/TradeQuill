@@ -111,7 +111,7 @@ export function shortTime(value: string) {
 }
 
 export type Focus =
-  | { kind: "evidence"; label: string; evidenceId: string }
+  | { kind: "evidence"; label: string; evidenceId: string; value?: string }
   | {
       kind: "parameter";
       label: string;

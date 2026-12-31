@@ -378,9 +378,12 @@ fn create_checklist(
     let carried = checklist(tx, last_keep)?;
     let same_report = last_keep.is_some_and(|last| last.report_id == report_id);
     for item in &template.items {
-        let kept = carried
-            .iter()
-            .find(|old| old.code == item.code && (same_report || item.code != RECALCULATE));
+        // 同一项的要求也可能提高，例如从三家拿样改为五家，旧备注和勾选不能作为新依据。
+        let kept = carried.iter().find(|old| {
+            old.code == item.code
+                && old.label == item.label
+                && (same_report || item.code != RECALCULATE)
+        });
         let (done, note) = kept.map_or((false, ""), |old| (old.done, old.note.as_str()));
         let id = new_id();
         tx.execute(
@@ -442,10 +445,9 @@ pub fn update_vetting(conn: &mut Connection, actor: &Actor, input: &VettingInput
         };
         let before = read()?.ok_or_else(|| changed("清单已更新，请刷新后重试。"))?;
         let report: String = tx.query_row(
-            "SELECT r.uid FROM ops_reports r
-             JOIN ops_report_decisions d ON d.candidate_id = r.candidate_id
+            "SELECT d.report_id FROM ops_report_decisions d
              JOIN ops_vetting_items i ON i.decision_id = d.uid
-             WHERE i.uid = ?1 ORDER BY r.report_no DESC LIMIT 1",
+             WHERE i.uid = ?1",
             [&input.id],
             |r| r.get(0),
         )?;
@@ -502,6 +504,8 @@ pub(super) struct State {
     stage: Stage,
     /// 当天的风险规则排除了该产品。
     excluded: bool,
+    /// 发货日的门禁通过后，今天的规则仍可能要求人工判定。
+    risk_pending: bool,
     pub(super) ship_passed: bool,
     pub(super) stale: bool,
     /// 见 [`Target::rescore`]。
@@ -535,6 +539,7 @@ impl State {
             lock: target.lock(),
             stage: task.status,
             excluded: target.changing() && risks.excludes(&report.candidate_id),
+            risk_pending: target.changing() && risks.pending_for(&report.candidate_id),
             ship_passed: target.changing() && report.options.ship_on < today,
             stale: is_stale(tx, target)?,
             rescore,
@@ -554,6 +559,12 @@ impl State {
             let message = format!("该产品已被风险规则排除，不能{action}。");
             add("excluded", message);
             return limits;
+        }
+        if self.risk_pending {
+            add(
+                "riskPending",
+                format!("按今天的规则还有风险待处理，请先在选品简化表核对后再{action}。"),
+            );
         }
         if self.ship_passed {
             let message = "计划发货日已过，请按新的发货日生成新版本。";

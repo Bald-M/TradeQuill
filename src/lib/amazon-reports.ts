@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { PlanBatch } from "@/lib/first-batch";
 import type {
   Check,
   Hold,
@@ -195,6 +196,8 @@ export interface ReportFirstBatch {
   /** 首单总件数。 */
   units: number;
   batches: number;
+  /** 早期交接只保存批次数，不能用后来的方案补写。 */
+  shipments?: Pick<PlanBatch, "number" | "channel" | "units" | "shipOn">[];
   /** 资金占用最高点。 */
   peak: ReportMoney;
   cap: ReportMoney;
@@ -361,9 +364,13 @@ export interface DiffValue {
   paramsRecorded: boolean;
 }
 
+export type Assessment = Pick<ReportView, "score" | "reviews">;
+
 export interface ReportDiff {
   base: ReportVersion;
   target: ReportVersion;
+  /** 只有综合评分或团队评审内容不同才附两版的评分与评审，顺序与 base、target 一致。 */
+  assessments: [Assessment, Assessment] | null;
   figures: {
     key: string;
     label: string;
