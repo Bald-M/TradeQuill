@@ -170,6 +170,27 @@ async function replay(sample, version, store) {
   return notice();
 }
 
+/**
+ * 用鼠标点。macOS 上是真实的鼠标事件，焦点落在哪里由 WebKit 决定，点击时的位置记在日志里。
+ * WebView2 里鼠标点按钮会让按钮获得焦点，和 press 一样，所以直接用它。
+ */
+async function mouse(el, tag) {
+  if (QA.os !== "macos") return press(el);
+  el.scrollIntoView({ block: "center" });
+  await pause(200);
+  let at;
+  const clicked = (event) => {
+    if (event.isTrusted) at = document.activeElement.tagName;
+  };
+  el.addEventListener("click", clicked, { once: true });
+  const { left, top, width, height } = el.getBoundingClientRect();
+  const point = [left + width / 2, top + height / 2].map(Math.round);
+  await mark("mouse-" + point.join("-"));
+  await wait(() => at, tag + "-by-mouse", 5000);
+  await mark(`${tag}-focus-on-${at}`);
+  await pause(150);
+}
+
 /** 整个在视口内，也没有被别的内容盖住。 */
 function seen(el) {
   if (!el) return false;
@@ -193,6 +214,8 @@ const overflowing = () =>
         (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1))
     );
   });
+/** 小窗口的第一屏放不下结果提示，滚到它再截图；大窗口从页面顶部截。 */
+const small = (read) => () => (innerWidth < 1000 ? read() : null);
 /** 四种窗口和主题各一张，并核对没有横向溢出。target 是要滚到的位置。 */
 async function views(name, target) {
   const wide = new Set();
@@ -606,7 +629,10 @@ async function readFailures() {
     !notice() && !(await changed("stale")).length,
     "stale-content-cannot-be-acted-on",
   );
-  await views("refresh-failed");
+  await views(
+    "refresh-failed",
+    small(() => find('[role="alert"]')[0]),
+  );
   await nav("overview");
   await nav("ops-board");
   await click("流程任务", "flows-tab");
@@ -916,35 +942,53 @@ async function reviewedDrafts() {
     "page-follows-a-task-from-the-second-page",
   );
 
-  // 用鼠标点按钮时，WebKit 把焦点放在任务上而不是按钮上。完成后流程排到最前，页面要跟过去。
-  const low = lot(12);
-  const target = button("标记完成", task(low, IMAGES));
-  task(low, IMAGES).focus();
-  target.click();
+  // 用鼠标完成最下面一条流程的任务：流程排到最前，页面跟过去，焦点在这个任务上。
+  const low = lot(9);
+  const rows = () => find('main li[id^="flow-task-"]');
+  await check(low().contains(rows().at(-1)), "last-flow-is-at-the-bottom");
+  await mouse(button("标记完成", task(low, IMAGES)), "low-complete");
   // 上一次的结果提示文字相同，先等这个任务自己变成已完成。
-  await wait(() => status(low, IMAGES) === "已完成", "low-complete");
-  await settled(`「${IMAGES}」已完成。`, "low-completed");
+  await wait(() => status(low, IMAGES) === "已完成", "low-completed");
+  await settled(`「${IMAGES}」已完成。`, "low-read");
+  await check(low().contains(rows()[0]), "completed-flow-moves-to-the-top");
   await check(
     focused(task(low, IMAGES)) && seen(task(low, IMAGES)),
     "page-follows-the-completed-task",
   );
+  await snap("completed-last-flow", false);
 }
 
 /**
  * 两份草稿，第一份完整，第二份缺原因或说明，选「保存后离开」。第一份照常保存；
  * 页面停下来，焦点在第二份缺的那一项上，字段和错误都看得见。
+ * 缺原因时，两份分别在页面最上面和最下面的任务里，用鼠标切换到其他页面。
  */
-async function unfinishedDraft(first, second, missing) {
+async function unfinishedDraft(first, label, second, missing) {
   const tag = "missing-" + missing;
   const saved = "先写好的草稿";
   await openFlows();
-  await draft(lot(first), IMAGES, saved);
+  await draft(lot(first), label, saved);
   await openFailure(lot(second), COPY);
   const form = () => present(task(lot(second), COPY)).querySelector("form");
-  if (missing === "reason") fill(note(form()), "没有选原因的草稿");
-  else await selectOption(reason(form()), DRAFT_REASON);
-  await click("选品任务", tag);
-  await answer("保存后离开", tag);
+  if (missing === "reason") {
+    fill(note(form()), "没有选原因的草稿");
+    const open = find('main li[id^="flow-task-"]').filter((el) =>
+      el.querySelector("form, button"),
+    );
+    await check(
+      open[0] === task(lot(first), label) &&
+        open.at(-1) === task(lot(second), COPY),
+      tag + "-drafts-are-at-both-ends",
+    );
+    await mouse(navButton("overview"), tag + "-leave");
+    await asks(tag);
+    await mouse(button("保存后离开", dialog()), tag + "-save");
+    await wait(() => !dialog(), tag + "-closed");
+  } else {
+    await selectOption(reason(form()), DRAFT_REASON);
+    await click("选品任务", tag);
+    await answer("保存后离开", tag);
+  }
   const [blamed, message] =
     missing === "reason"
       ? [reason, "请选择失败原因。"]
@@ -965,8 +1009,8 @@ async function unfinishedDraft(first, second, missing) {
     tag + "-field-and-error-are-in-view",
   );
   await check(
-    (await failure(first, IMAGES)) === saved &&
-      status(lot(first), IMAGES) === "失败：" + DRAFT_REASON &&
+    (await failure(first, label)) === saved &&
+      status(lot(first), label) === "失败：" + DRAFT_REASON &&
       (await failure(second, COPY)) === null &&
       status(lot(second), COPY) === "待处理",
     tag + "-saves-only-the-complete-draft",
@@ -1170,7 +1214,10 @@ async function blockedEvents() {
       focused(button("回放样例")),
     "saved-event-is-shown-as-unfinished",
   );
-  await views("unfinished-event");
+  await views(
+    "unfinished-event",
+    small(() => document.getElementById("flow-notice")),
+  );
   await click("继续处理 1 条未完成事件", "resume-fails");
   await settled("还有 1 " + STUCK, "resume-failed");
   await check(
@@ -1484,10 +1531,10 @@ const phases = {
     await paging();
     await unsavedDraft();
     await reviewedDrafts();
-    await unfinishedDraft(28, 20, "reason");
+    await unfinishedDraft(9, COPY, 10, "reason");
     await size(true);
     await theme(true);
-    await unfinishedDraft(27, 18, "note");
+    await unfinishedDraft(27, IMAGES, 18, "note");
     await keyboardOnly();
     await consistent("drafts");
   },

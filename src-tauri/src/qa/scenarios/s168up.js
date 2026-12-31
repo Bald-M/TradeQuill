@@ -94,7 +94,18 @@ async function upgraded() {
   await connected();
   await upgradedFrom("old", "upgrade");
   await oldBoard("upgraded");
-  await shots("board-upgraded");
+  await shots("board-upgraded", () => board().scrollIntoView());
+  // 「已留」「异常」「已取消」三列要横向滚动才看得到。
+  board().scrollIntoView();
+  for (const [name, value] of [
+    ["kept", "折叠水杯"],
+    ["last", "桌面收纳盒"],
+  ]) {
+    find("h3", board())
+      .find((el) => clean(el.textContent) === value)
+      .scrollIntoView({ block: "nearest", inline: "center" });
+    await snap("board-upgraded-" + name, false);
+  }
   const found = await backups();
   const [{ name, schemaVersion, content }] = found;
   await check(
