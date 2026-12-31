@@ -4,11 +4,11 @@
 // 附带任务资料的对话（#70 第二个 PR）。
 // 模型请求都发到回环服务，按脚本调用平台工具，见 qa/model.rs。单价固定为输入 $2、输出 $8。
 // 1：没有配置模型服务；在任务看板和选品简化表附带任务、改为候选、移除；保存失败；只用键盘。
-// 2：问成本：工具状态逐条出现，出处与简化表一致。
-// 3：重启后仍在；另外两家厂商；调用记录；只附带一个候选时发出的内容。
-// 4：停止、断开、额度不够、停用内置 Agent、保存失败。
-// 5：重启后仍能看到；读取失败；附到任务，在任务卡片查看和撤回。
-// 6：后台仍在生成；生成途中恢复备份、加载数据库、改模型设置；窄窗口的焦点；流程任务。
+// 2：问成本：工具状态逐条出现，出处与简化表一致；四种出处；单位和币种不符的数字。
+// 3：重启后仍在；另外两家厂商；只附带一个候选时发出的内容；调用记录。
+// 4：对话栏读取失败；停止、断开、额度不够、工具次数和输出到上限、停用内置 Agent、保存失败。
+// 5：重启后仍能看到；读取失败；附到任务，在任务卡片查看、翻页和撤回。
+// 6：生成途中重新加载界面、恢复备份、加载数据库、改模型设置；窄窗口的焦点；两边同时编辑；流程任务。
 // 7：附带的任务已删除；页面和对话栏并排时，一边保存完不打断另一边的输入。
 
 const MODEL = "qa-model";
@@ -52,6 +52,8 @@ const CALCULATED = `平台计算（cost.estimate，${SHIP_ON}）`;
 const DRAFT = "还没发送的一句话";
 /** 先说一句话再试算成本，多数回复的第一轮都这样。 */
 const TRY = { text: ["先试算成本。"], calls: [COST], end: "ok-2000-100" };
+/** 只读指标，每次都成功，用来凑请求次数。 */
+const METRICS = { name: "data_query", arguments: { kind: "metrics" } };
 /** 花掉 0.132 美元的用量：10000 × 2 + 14000 × 8 微美元。 */
 const BIG = "ok-10000-14000";
 const NEVER = { text: ["不应该收到这一句。"] };
@@ -59,6 +61,8 @@ const LATE = "迟到的回复。";
 const STOPPED = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
 const SWITCHED_OFF =
   "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。";
+const NO_MORE_CALLS =
+  "已达到单次回复的工具调用上限，回复可能不完整。可以缩小问题后再问。";
 /** 第 4 阶段各个会话的第一句话，会话就以它为名，重启后按它找。 */
 const ASKED = {
   escape: "生成途中按 Esc 停止",
@@ -70,6 +74,10 @@ const ASKED = {
   unsaved: "提问没有保存成功",
   off: "生成途中停用内置 Agent",
   plain: "停用后的普通对话",
+  repeated: "同一个工具一直失败",
+  rounds: "工具调用一直不停",
+  closing: "调用到上限后作答",
+  limited: "写到输出上限",
 };
 
 /** 回环模型服务之后怎样回答。 */
@@ -310,6 +318,24 @@ const overflowing = () =>
       );
     },
   );
+/**
+ * 更宽的一遍，只记录、不判定：整个窗口（有弹窗时是弹窗）里横向超出的内容，
+ * 以及被 overflow 裁掉、又滚不到的一截。
+ */
+const cutOff = () =>
+  find("body *").filter((el) => {
+    if (el.closest(".sr-only, .overflow-x-auto, .truncate, svg")) return false;
+    const { left, right } = el.getBoundingClientRect();
+    const { overflowY } = getComputedStyle(el);
+    // 表格外层用负边距给焦点框留位置。
+    const spare = el.querySelector(".overflow-x-auto.-mx-1") ? 4 : 1;
+    return (
+      left < -1 ||
+      right > innerWidth + 1 ||
+      (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + spare) ||
+      (/hidden|clip/.test(overflowY) && el.scrollHeight > el.clientHeight + 1)
+    );
+  });
 const beside = () => matchMedia("(min-width: 80rem)").matches;
 /** 对话栏与页面并排的宽度。总是显示滚动条的 macOS 上 1280 还不够，见步骤 wide。 */
 async function large() {
@@ -320,14 +346,26 @@ async function large() {
   await pause(300);
 }
 const spill = new Set();
+/** 已经记下的 cutOff，同一处只记一次。 */
+const recorded = new Set();
 /** 每种窗口和主题各一张，[窄窗口, 深色]。before 在每张图之前滚动或核对。 */
 async function capture(name, kinds, before) {
+  const more = [];
   for (const [small, dark] of kinds) {
     await (small ? size(true) : large());
     await theme(dark);
     await before?.();
     for (const el of overflowing())
       spill.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
+    for (const el of cutOff()) {
+      const { clientWidth, scrollWidth, clientHeight, scrollHeight } = el;
+      const line = `${innerWidth} ${el.tagName} ${clean(el.innerText).slice(0, 60)}`;
+      if (recorded.has(line)) continue;
+      recorded.add(line);
+      more.push(
+        `${line} | ${clientWidth}/${scrollWidth} × ${clientHeight}/${scrollHeight} | ${el.className}`,
+      );
+    }
     await snap(
       `${name}-${small ? "small" : "large"}-${dark ? "dark" : "light"}`,
       false,
@@ -335,6 +373,7 @@ async function capture(name, kinds, before) {
   }
   await large();
   await theme(false);
+  if (more.length) await mark("cutoff-" + name, more.join("\n"));
   if (spill.size) await mark("spill-" + name, [...spill].join("\n"));
   const fits = !spill.size;
   spill.clear();
@@ -800,6 +839,162 @@ async function sourceOfTheCost() {
   );
 }
 
+/** 回复里以 text 开头、能点开出处的数字。 */
+const cited = (text, scope = last()) =>
+  find(`button[aria-label^='${text}']`, scope)[0];
+/** 点开一个数字的出处，核对后按 Esc 关闭，焦点回到这个数字。 */
+async function openSource(text, tag, work) {
+  await press(cited(text));
+  await wait(
+    () => visible(`出处：${text}`, dialog()) && !visible("正在读取", dialog()),
+    tag,
+  );
+  await mark(tag + "-text", dialog().innerText);
+  await work();
+  await key("Escape");
+  await wait(() => !dialog() && focused(cited(text)), tag + "-closed");
+}
+
+/** 四种出处各打开一次：原始证据、筛选规则和货代报价的参数版本、当场汇总。单位或币种不符的不认。 */
+async function everySource() {
+  await nav("ops-board");
+  await wait(() => onCard(TASK), "sources-board");
+  await newChat();
+  await click("在对话里问", "sources-ask", onCard(TASK));
+  await press(await wait(() => offer(taskNamed(TASK)), "sources-offered"));
+  await wait(() => attached(taskNamed(TASK)), "sources-attached");
+  const quote = { channel: "air", shipOn: SHIP_ON, season: "peak" };
+  await script(
+    {
+      calls: [
+        { name: "data_query", arguments: { kind: "snapshots" } },
+        { name: "metrics_summary", arguments: { metric: "price" } },
+        { name: "rules_get" },
+        { name: "quote_get", arguments: quote },
+      ],
+    },
+    {
+      text: [
+        "样品甲售价 12.39 美元，平均 18.09 美元。",
+        "低价品的广告出价不超过 1.2 美元，旺季空运每公斤 12 元。",
+        "样品甲宽 12 厘米，不是 12 in，也不是 12 yd。墨西哥站卖 12.39 MXN。",
+      ],
+    },
+  );
+  await send("各种资料里的数字分别是多少？", "sources");
+  await answered("sources");
+  await mark("sources-reply", last().innerText);
+  await check(
+    has(
+      last(),
+      "平台工具：查询任务数据完成、汇总指标完成、读取筛选规则完成、读取货代报价完成",
+    ) &&
+      marked(last()) ===
+        "12.39:sourced,18.09:sourced,1.2:sourced,12:sourced,12:sourced,12:未核实,12:未核实,12.39:未核实",
+    "other-units-and-currencies-are-not-vouched-for",
+  );
+  await pair("other-units", toReply(last));
+
+  await openSource("12.39 美元", "source-evidence", async () => {
+    await check(
+      has(dialog(), "来源", "sellersprite · asin_list", "取数时间") &&
+        has(dialog(), "电脑 fixture · 消耗 0 次"),
+      "evidence-source-says-where-it-was-fetched",
+    );
+    await pair("source-evidence");
+  });
+  await openSource("1.2 美元", "source-rule", async () => {
+    await check(
+      has(dialog(), "screen_rule/cpc_low_price_max_usd") &&
+        has(dialog(), "第 1 版", "2026-01-01 起"),
+      "rule-source-says-which-version",
+    );
+    await pair("source-rule");
+  });
+  await openSource("12 元", "source-quote", async () => {
+    await check(
+      has(dialog(), "freight_quote/air/peak", "第 1 版", "2026-01-01 起"),
+      "quote-source-says-which-version",
+    );
+    await tight("source-quote");
+  });
+  await openSource("18.09 美元", "source-tool", async () => {
+    await check(
+      has(dialog(), "平台工具当场计算：汇总指标，") &&
+        has(dialog(), "没有单独存档，再次提问会重新计算。"),
+      "summary-source-says-it-is-not-stored",
+    );
+    await pair("source-tool");
+  });
+}
+
+/** 把淡旺季写反，两个数字仍各自对得上平台。记下从对话点开的出处能不能看出来。 */
+async function swappedSeasons() {
+  const peak = COST_TEXT.replace("offPeak", "peak");
+  await askFirst(
+    "淡季和旺季分别是多少？",
+    "swapped",
+    { calls: [COST] },
+    { text: [`旺季到岸成本是 ${COST_TEXT} 美元，`, `淡季是 ${peak} 美元。`] },
+  );
+  await answered("swapped");
+  await check(
+    marked(last()) === "1.36:sourced,1.44:sourced",
+    "both-seasons-match-the-platform",
+  );
+  const shown = [];
+  for (const [value, exact, tag] of [
+    ["1.36", LANDED, "swapped-off-peak"],
+    ["1.44", "1.4428", "swapped-peak"],
+  ])
+    await openSource(`${value} 美元`, tag, async () => {
+      const text = dialog().innerText;
+      const says = (name, words) =>
+        `${name}：${words.some((word) => text.includes(word)) ? "有" : "没有"}`;
+      shown.push([
+        text.slice(text.indexOf("平台计算")),
+        says("平台原值", [exact]),
+        says("候选名称", [FIRST.title]),
+        says("淡季或旺季", ["淡季", "旺季"]),
+      ]);
+      await tight(tag);
+    });
+  const same = shown[0][0] === shown[1][0];
+  await mark(
+    "swapped-seasons",
+    [
+      `除标题外，两个窗口的内容${same ? "完全相同" : "不同"}`,
+      ...shown.map(([, ...rest]) => rest.join("，")),
+    ].join("\n"),
+  );
+}
+
+/** 打开弹窗时页面的滚动条会消失，记下对话栏和页面因此移动了多少。 */
+async function dialogMovesThePanel() {
+  const lines = [];
+  for (const [name, resize] of [
+    ["small", () => size(true)],
+    ["default", () => size(false)],
+    ["wide", large],
+  ]) {
+    await resize();
+    const state = () => {
+      const { left, right } = chat().getBoundingClientRect();
+      const page = document.querySelector("main").getBoundingClientRect();
+      return `对话栏 ${Math.round(left)}–${Math.round(right)}，页面 ${Math.round(page.left)}–${Math.round(page.right)}，${beside() ? "并排" : "盖住页面"}`;
+    };
+    const closed = state();
+    await snap(`panel-before-dialog-${name}`, false);
+    await press(cited("1.36"));
+    await wait(() => visible(CALCULATED, dialog()), "shift-" + name);
+    await snap(`panel-behind-dialog-${name}`, false);
+    lines.push(`窗口 ${innerWidth}\n  打开前：${closed}\n  打开后：${state()}`);
+    await key("Escape");
+    await wait(() => !dialog(), "shift-closed-" + name);
+  }
+  await mark("panel-shift", lines.join("\n"));
+}
+
 // —— 会话 ——
 
 /** 会话名称是第一条消息的前 30 个字。 */
@@ -823,14 +1018,20 @@ async function switchTo(question) {
   await selectOption(field("会话", chat()), titled(question));
   await wait(() => visible(question, log()), "session-switched");
 }
-/** 附带第一个候选，按脚本回答，把问题发出去。 */
-async function askFirst(question, tag, ...rounds) {
+/** 新建会话，附带一个候选，按脚本回答，把问题发出去。 */
+async function askAbout(candidate, provider, question, tag, ...rounds) {
   if (navButton("ops-shortlist").getAttribute("aria-current") !== "page")
     await nav("ops-shortlist");
-  await newChat();
-  await attachCandidate(FIRST);
+  await newChat(provider);
+  await attachCandidate(candidate);
   await script(...rounds);
   await send(question, tag);
+}
+const askFirst = (...rest) => askAbout(FIRST, "deepseek", ...rest);
+/** 正常答完，没有错误。 */
+async function answered(tag) {
+  await wait(() => !answering() && last(), tag);
+  await check(!problem(), tag + "-without-an-error");
 }
 const received = (count, tag) =>
   wait(async () => (await posts()) === count, tag);
@@ -858,6 +1059,26 @@ async function replyIsKept() {
   await wait(() => visible(CALCULATED, dialog()), "kept-source");
   await check(true, "source-is-kept-after-restart");
   await click("关闭", "kept-source-close", dialog());
+}
+
+/** 「复制」得到回复原文。会覆盖剪贴板，所以只在 CI 上点。 */
+async function copyReply() {
+  if (!QA.ci) return;
+  await click("复制回复", "copy-reply", last());
+  await wait(() => button("已复制", last()), "copied");
+  const text = (await mark("clipboard")).replaceAll("\r\n", "\n");
+  await mark("copied-text", text);
+  const { id } = (await invoke("list_chat_sessions")).find(
+    ({ title }) => title === titled(QUESTION),
+  );
+  const { content } = (
+    await invoke("list_chat_messages", { sessionId: id })
+  ).at(-1);
+  await check(
+    text === content && text.includes("88.88"),
+    "copy-gives-the-reply-as-written",
+  );
+  await wait(() => button("复制回复", last()), "copy-again");
 }
 
 /** 三家的请求格式不同，成本数字、标注和费用都一样。DeepSeek 见上一阶段。 */
@@ -905,10 +1126,33 @@ async function auditNamesTheAgent() {
     ),
     "audit-lists-the-builtin-agent",
   );
+  await check(
+    rows().some(
+      ([name, tool, result]) =>
+        name === "内置 Agent" &&
+        tool === "cache_lookup" &&
+        result === "拒绝（permission_denied）",
+    ),
+    "audit-lists-the-refused-call",
+  );
   await click("关闭对话", "audit-panel-close", chat());
   await pair("audit", () =>
     part("audit-heading").scrollIntoView({ block: "start" }),
   );
+}
+
+/** 两个商品各自的编号、标题、售价和重量，发出的内容里有没有它们就看这几项。 */
+const TRACES = [
+  [FIRST.asin, FIRST.title, "12.39", "120.5"],
+  [SECOND.asin, SECOND.title, "23.79", "431.5"],
+];
+/** 任何请求里都不该有的：第二个候选的风险备注、个人业务数据的标记和密钥。 */
+const PRIVATE = ["合成风险备注乙", "SAMPLE-", KEY];
+/** 最近 count 个请求的全文，另存一份作证据。正文里只有合成数据和产品自己的规则说明。 */
+async function keepBodies(count, name) {
+  const list = await bodies(count);
+  await mark("file-" + name, JSON.stringify(list, null, 1));
+  return JSON.stringify(list);
 }
 
 /** 把每种资料都读一遍，发出的请求里没有同一任务的另一个商品，也没有个人业务数据和密钥。 */
@@ -944,7 +1188,7 @@ async function oneCandidateOnly() {
   );
   await wait(() => !answering() && last(), "one-candidate-ended");
   await mark("one-candidate-tools", last().innerText);
-  const text = JSON.stringify(await bodies(3));
+  const text = await keepBodies(3, "one-candidate-requests");
   await mark(
     "one-candidate-sizes",
     (await bodies(3)).map(({ body }) => JSON.stringify(body).length).join(),
@@ -952,16 +1196,17 @@ async function oneCandidateOnly() {
   await check(
     !problem() &&
       has(last(), "已经读完。") &&
-      text.includes(FIRST.asin) &&
-      text.includes(FIRST.title) &&
+      TRACES[0].every((own) => text.includes(own)) &&
       text.includes(note),
     "one-candidate-is-read-in-full",
   );
   await check(
-    ![SECOND.asin, SECOND.title, "SAMPLE-", KEY].some((other) =>
-      text.includes(other),
-    ),
+    ![...TRACES[1], ...PRIVATE].some((other) => text.includes(other)),
     "nothing-else-is-sent",
+  );
+  await check(
+    has(last(), "查找已有数据失败：没有权限"),
+    "looking-up-the-whole-task-is-refused",
   );
   await tight("one-candidate", toReply(last));
 
@@ -975,17 +1220,80 @@ async function oneCandidateOnly() {
     { text: ["已经读完。"] },
   );
   await ask("把整个任务的资料读一遍", "whole-task");
-  const whole = JSON.stringify(await bodies(2));
+  const whole = await keepBodies(2, "whole-task-requests");
   await check(
-    whole.includes(SECOND.asin) &&
-      whole.includes(SECOND.title) &&
+    TRACES.flat().every((own) => whole.includes(own)) &&
       !whole.includes(note) &&
-      !whole.includes("SAMPLE-"),
+      !PRIVATE.some((other) => whole.includes(other)),
     "whole-task-has-both-products",
   );
 }
 
+/** 另一个候选没有采购价和成本方案：试算失败，编造的成本标「未核实」，发出的内容里没有第一个商品。 */
+async function otherCandidate() {
+  await askAbout(
+    SECOND,
+    "deepseek",
+    "另一个候选的到岸成本是多少？",
+    "other-candidate",
+    { calls: [COST] },
+    { text: ["平台没有给出成本，", "大约是 2.50 美元。"] },
+  );
+  await answered("other-candidate");
+  await mark("other-candidate-reply", last().innerText);
+  const text = await keepBodies(2, "other-candidate-requests");
+  await check(
+    has(last(), "平台工具：试算成本失败：缺少证据或指标") &&
+      marked(last()) === "2.5:未核实",
+    "a-cost-the-platform-cannot-work-out-is-unverified",
+  );
+  await check(
+    text.includes(SECOND.asin) &&
+      ![...TRACES[0], ...PRIVATE].some((other) => text.includes(other)),
+    "the-first-product-is-not-sent",
+  );
+  await tight("other-candidate", toReply(last));
+}
+
 // —— 第 4 阶段：停止、断开、额度不够、停用 ——
+
+/** 右侧对话栏里读取会话、消息失败，说明原因，都能重试。 */
+async function panelReadsThatFail() {
+  await nav("ops-board");
+  await wait(() => onCard(TASK), "panel-board");
+  await mark("break-chat_sessions");
+  await openPanel("panel-fails");
+  const failed = () => visible("读取会话失败：", panel());
+  await wait(failed, "panel-sessions-failed");
+  await mark("panel-sessions-text", panel().innerText);
+  await pair("panel-sessions-failed");
+
+  // 先不点「重试」就新建对话，记下建没建成、界面有没有变化。
+  await mark("heal-chat_sessions");
+  const count = async () => Number(await mark("count-chat_sessions"));
+  const before = await count();
+  for (const n of [1, 2]) {
+    await click("新建对话", "new-while-failed-" + n, panel());
+    await pause(800);
+  }
+  await mark(
+    "new-while-failed",
+    `点了 2 次「新建对话」：会话从 ${before} 个变成 ${await count()} 个，读取失败的提示${failed() ? "还在" : "没有了"}，输入框${box() ? "出现了" : "没有出现"}`,
+  );
+  await snap("panel-new-while-failed", false);
+  await click("重试", "panel-sessions-retry", panel());
+  await wait(box, "panel-sessions-read");
+
+  await mark("break-chat_messages");
+  await selectOption(field("会话", chat()), titled(QUESTION));
+  await wait(() => visible("读取消息失败：", panel()), "panel-messages-failed");
+  await mark("panel-messages-text", log().innerText);
+  await pair("panel-messages-failed");
+  await mark("heal-chat_messages");
+  await click("重试", "panel-messages-retry", panel());
+  await wait(() => visible(QUESTION, log()) && last(), "panel-messages-read");
+  await check(marked(last()) === MARKS, "panel-reads-can-be-retried");
+}
 
 /** 已收到的内容保留，工具和费用照样列出，原因写在下面。 */
 async function stopped() {
@@ -1116,6 +1424,94 @@ async function overTheCap() {
   await saveCap("5", "cap-back");
 }
 
+const timesIn = (scope, text) => scope.innerText.split(text).length - 1;
+
+/** 工具次数的上限：同一工具连续 3 轮同样失败；第 8 次请求还要调用；第 8 次请求作答。 */
+async function toolLimits() {
+  const end = "ok-2000-100";
+  let before = await posts();
+  await askAbout(SECOND, "deepseek", ASKED.repeated, "repeated", {
+    text: ["再试一次。"],
+    calls: [COST],
+    end,
+  });
+  await ended("repeated");
+  await check(
+    (await posts()) === before + 3 &&
+      problem().startsWith(
+        "平台工具连续 3 次因同一原因失败，已停止。最后一次的说明：",
+      ) &&
+      has(last(), "再试一次。", "已中断", "估算 $0.0144") &&
+      timesIn(last(), "试算成本失败：缺少证据或指标") === 3,
+    "the-same-failure-three-times-stops",
+  );
+  await pair("repeated");
+
+  before = await posts();
+  await askFirst(ASKED.rounds, "rounds", {
+    text: ["继续查。"],
+    calls: [METRICS],
+    end,
+  });
+  await ended("rounds");
+  const [{ body }] = await bodies(1);
+  await check(
+    (await posts()) === before + 8 &&
+      problem() === NO_MORE_CALLS &&
+      body.tool_choice === "none" &&
+      body.messages.at(-1).content.startsWith("工具调用已到上限") &&
+      has(last(), "继续查。", "估算 $0.0384") &&
+      timesIn(last(), "查询任务数据完成") === 7,
+    "the-eighth-request-is-the-last",
+  );
+  // 停下的原因是工具次数，不是输出长度，记下标记写的是哪一种。
+  const badges = ["已中断", "已达输出上限"].filter((text) => has(last(), text));
+  await mark("rounds-badge", badges.join() || "没有标记");
+  await pair("rounds");
+
+  before = await posts();
+  await askFirst(
+    ASKED.closing,
+    "closing",
+    ...Array(7).fill({ calls: [METRICS], end }),
+    { text: ["样品甲售价 12.39 美元。"], end },
+  );
+  await answered("closing");
+  await check(
+    (await posts()) === before + 8 &&
+      marked(last()) === "12.39:sourced" &&
+      !has(last(), "已中断") &&
+      !has(last(), "已达输出上限"),
+    "the-eighth-request-can-still-answer",
+  );
+}
+
+/** 附带资料的回复写到输出上限。三家的结束原因写法不同，结果一样。 */
+async function outputLimit() {
+  for (const provider of ["deepseek", "openai", "anthropic"]) {
+    const tag = "limit-" + provider;
+    const question =
+      provider === "deepseek"
+        ? ASKED.limited
+        : `${LABELS[provider]}：${ASKED.limited}`;
+    const before = await posts();
+    await askAbout(FIRST, provider, question, tag, TRY, {
+      text: [`到岸成本是 ${COST_TEXT} 美元，`, "接下来"],
+      end: "length-4000-8192",
+    });
+    await answered(tag);
+    await check(
+      (await posts()) === before + 2 &&
+        marked(last()) === "1.36:sourced" &&
+        has(last(), "接下来", "已达输出上限", "平台工具：试算成本完成") &&
+        has(last(), "输入 6000 · 输出 8292 tokens", "估算 $0.078336") &&
+        Boolean(button("重新生成", last())),
+      tag + "-says-so-and-keeps-the-text",
+    );
+    await (provider === "deepseek" ? pair : tight)(tag, toReply(last));
+  }
+}
+
 /** 提问没有保存成功：不发送，文字回到输入框。 */
 async function unsavedQuestion() {
   await nav("ops-shortlist");
@@ -1242,20 +1638,21 @@ async function readsThatFail() {
 
 /** 第 4 阶段停下的回复，重启后正文、标记、工具和费用都在。 */
 async function stoppedRepliesAreKept() {
+  const done = "平台工具：试算成本完成";
   const kept = {
-    escape: ["淡季到岸成本是", "平台工具：试算成本完成"],
-    second: ["先试算成本。", "平台工具：试算成本完成", "估算 $0.132"],
-    empty: ["没有收到正文", "平台工具：试算成本完成", "估算 $0.132"],
-    off: ["先试算成本。", "试算成本失败：内置 Agent 已停用"],
+    escape: ["已中断", "淡季到岸成本是", done],
+    second: ["已中断", "先试算成本。", done, "估算 $0.132"],
+    empty: ["已中断", "没有收到正文", done, "估算 $0.132"],
+    off: ["已中断", "先试算成本。", "试算成本失败：内置 Agent 已停用"],
+    repeated: ["已中断", "再试一次。", "试算成本失败：缺少证据或指标"],
+    rounds: ["继续查。", "平台工具：查询任务数据完成", "估算 $0.0384"],
+    limited: ["已达输出上限", "接下来", done, "估算 $0.078336"],
   };
   for (const [name, texts] of Object.entries(kept)) {
     await openSession(ASKED[name]);
     const reply = await wait(() => replies()[0], "kept-" + name);
     await mark("kept-" + name, log().parentElement.innerText);
-    await check(
-      has(reply, "已中断", ...texts),
-      "stopped-reply-is-kept-" + name,
-    );
+    await check(has(reply, ...texts), "stopped-reply-is-kept-" + name);
     await tight(
       "kept-" + name,
       onPage(() => replies()[0], "end"),
@@ -1509,62 +1906,80 @@ async function copiesThatFail() {
   await click("关闭", "copies-empty-close", dialog());
 }
 
-// —— 第 6 阶段：后台仍在生成，生成途中替换数据，窄窗口，流程任务 ——
+/** 附到另一个任务；超过一页时翻页，把后一页撤回完就回到前一页。 */
+async function attachElsewhere() {
+  const question = `${LABELS.openai}：${QUESTION}`;
+  await openPanel("elsewhere");
+  await switchTo(question);
+  await wait(() => last() && marked(last()) === MARKS, "elsewhere-session");
+  await click("附到任务", "elsewhere-open", last());
+  const target = () => field("附到哪个任务", dialog());
+  await selectOption(await wait(target, "elsewhere-tasks"), EMPTY);
+  await wait(() => clean(target().textContent) === EMPTY, "elsewhere-chosen");
+  await tight("attach-elsewhere");
+  await click("附到任务", "elsewhere-save", dialog());
+  await wait(() => !dialog(), "elsewhere-attached");
+  await check(
+    has(chat(), `已附到任务「${EMPTY}」。`),
+    "attached-to-the-chosen-task",
+  );
+  await click("关闭对话", "elsewhere-panel-close", chat());
+  await press(copiesOf(TASK));
+  await wait(() => copy(QUESTION), "elsewhere-other-task");
+  await check(!copy(question), "the-other-task-does-not-get-it");
+  await click("关闭", "elsewhere-other-close", dialog());
 
-/** 界面在生成途中重新加载时才会出现。这里先用同一个命令发出去，再第一次打开对话。 */
-async function inTheBackground() {
-  const { id, provider } = (await invoke("list_chat_sessions")).find(
-    ({ title }) => title === ASKED.second,
-  );
-  const before = await posts();
-  await script(TRY, { end: "silent" });
-  const reply = invoke("send_chat_message", {
-    input: {
-      sessionId: id,
-      content: "在后台继续生成",
-      choice: { provider, model: MODEL },
-    },
-    onEvent:
-      "__CHANNEL__:" + window.__TAURI_INTERNALS__.transformCallback(() => {}),
-  });
-  await received(before + 2, "background-second");
-  await nav("ops-board");
-  await openPanel("background");
-  const waiting = () =>
-    visible("之前的一条回复仍在后台生成，完成后才能发送新消息。", chat());
-  await wait(waiting, "background-shown");
-  if (chosenIn("会话", chat()) !== ASKED.second) await switchTo(ASKED.second);
-  fill(box(), DRAFT);
-  box().focus();
-  await key("Enter");
+  // 同一段对话可以再附，这里直接用命令再附 11 次，凑够两页。
+  const idOf = async (command, title) =>
+    (await invoke(command)).find((item) => item.title === title).id;
+  const taskId = await idOf("list_ops_board", EMPTY);
+  const sessionId = await idOf("list_chat_sessions", titled(question));
+  const messages = await invoke("list_chat_messages", { sessionId });
+  const messageIds = messages.map(({ id }) => id);
+  for (let i = 0; i < 11; i++)
+    await invoke("attach_chat", {
+      sessionId,
+      taskId,
+      messageIds,
+      confirmed: true,
+    });
+  const copies = () => find("article", dialog()).length;
+  const onPageNumber = (n) => visible(`第 ${n} 页，共 2 页`, dialog());
+  await press(copiesOf(EMPTY));
+  await wait(() => onPageNumber(1), "copies-page-1");
   await check(
-    waiting() &&
-      !button("发送", chat()) &&
-      box().value === DRAFT &&
-      (await posts()) === before + 2,
-    "background-reply-blocks-sending",
+    copies() === 10 &&
+      !button("上一页", dialog()) &&
+      Boolean(button("下一页", dialog())),
+    "first-page-shows-ten-copies",
   );
-  await tight("background", () => panelFits("background"));
-  await click("停止", "background-stop", chat());
-  await reply;
-  await wait(() => button("发送", chat()), "background-stopped");
-  // 产品在停止后马上重读，这时中断的回复可能还没写完。先记下看到几条，再重新打开会话核对。
-  await pause(1000);
-  await mark(
-    "background-after-stop",
-    `停止 1 秒后显示 ${replies().length} 条回复，应当是 2 条`,
-  );
-  await snap("background-stopped", false);
-  fill(box(), "");
-  await switchTo(ASKED.escape);
-  await switchTo(ASKED.second);
-  await wait(() => replies().length === 2, "background-reopened");
+  await pair("copies-page-1");
+  await click("下一页", "copies-next", dialog());
+  await wait(() => onPageNumber(2), "copies-page-2");
   await check(
-    !waiting() &&
-      has(last(), "先试算成本。", "已中断", "平台工具：试算成本完成"),
-    "stopped-background-reply-is-kept",
+    copies() === 2 &&
+      !button("下一页", dialog()) &&
+      Boolean(button("上一页", dialog())),
+    "second-page-shows-the-rest",
   );
+  await tight("copies-page-2");
+  for (const left of [1, 0]) {
+    await click("撤回", "page-withdraw-" + left, dialog());
+    await click("确认撤回", "page-confirm-" + left, dialog());
+    await wait(
+      () => (left ? onPageNumber(2) && copies() === 1 : copies() === 10),
+      "page-withdrawn-" + left,
+    );
+  }
+  await wait(() => button("刷新", dialog()), "page-settled");
+  await check(
+    copies() === 10 && !visible("共 2 页", dialog()) && !visible("失败"),
+    "an-emptied-page-goes-back",
+  );
+  await click("关闭", "copies-page-close", dialog());
 }
+
+// —— 第 6 阶段：生成途中重新加载或替换数据，窄窗口，两边同时编辑，流程任务 ——
 
 async function copyAfterRestart() {
   await nav("ops-board");
@@ -1574,6 +1989,26 @@ async function copyAfterRestart() {
     "attached-copy-is-kept-after-restart",
   );
   await click("关闭", "restarted-copies-close", dialog());
+}
+
+/** 换过业务库之后，任务卡片里的副本和原来的回复都还在，数字仍能打开出处。 */
+async function stillTraceable(tag) {
+  await nav("ops-board");
+  await openCopies(tag + "-copies");
+  await check(unchanged(), tag + "-copy-is-kept");
+  await press(cited("1.36 美元", copy(QUESTION)));
+  await wait(() => visible(CALCULATED, dialog()), tag + "-copy-source");
+  await check(true, tag + "-copy-opens-its-source");
+  await click("关闭", tag + "-copy-source-close", dialog());
+  await click("关闭", tag + "-copies-close", dialog());
+
+  await openPanel(tag);
+  await wait(() => field("会话", chat()), tag + "-sessions");
+  await switchTo(`${LABELS.openai}：${QUESTION}`);
+  await wait(() => last() && marked(last()) === MARKS, tag + "-reply");
+  await openSource("1.36 美元", tag + "-reply-source", () =>
+    check(visible(CALCULATED, dialog()), tag + "-reply-opens-its-source"),
+  );
 }
 
 /** 只替换选文件这一步：由驱动固定选数据目录外的文件，其余都走产品代码。 */
@@ -1646,6 +2081,7 @@ async function replacedMidReply() {
     },
     kept,
   );
+  await stillTraceable("restored");
 
   await mark("seed-s70b-export");
   await changedMidReply(
@@ -1657,6 +2093,7 @@ async function replacedMidReply() {
     },
     kept,
   );
+  await stillTraceable("imported");
 
   // 改设置不替换数据：提问和已收到的部分都在，原因写在下面。
   await changedMidReply(
@@ -1763,6 +2200,195 @@ async function flowsStayApart() {
   await wait(() => onRow(FIRST), "flow-left");
 }
 
+const TYPED = "保存返回前已经在输入";
+/**
+ * 并排时，点 scope 里的 name 后不等返回，马上到另一边的 other 里输入。
+ * ended 为真表示已经返回，这时焦点和输入都应当还在 other。
+ */
+async function during(tag, name, scope, other, ended) {
+  await held(async () => {
+    await click(name, tag, scope);
+    fill(other(), TYPED);
+    await check(!ended(), tag + "-has-not-returned");
+  });
+  await wait(ended, tag + "-returned");
+  // 焦点最晚在返回后的下一帧移动，多等一会儿再看。
+  await pause(500);
+  await check(
+    beside() && focused(other()) && other().value === TYPED,
+    tag + "-leaves-the-other-side-alone",
+  );
+}
+
+/** 更换附带资料、放行、判定 P2 风险和保存报价，都是还没返回就到另一边输入。 */
+async function savesBesideTheChat() {
+  const gates = () => region("市场与竞争硬门槛");
+  const gate = ({ asin }) =>
+    find("tbody tr", gates()).find((el) => visible(asin, el));
+  await nav("ops-shortlist");
+  await newChat();
+  await press(await wait(() => onRow(FIRST), "beside-row"));
+  await wait(() => offer(named(FIRST)), "beside-offered");
+  await click(
+    "放行",
+    "beside-override",
+    await wait(() => gate(SECOND), "gate"),
+  );
+  const release = () => region(`放行「${SECOND.title}」的标红门槛`);
+  const why = () => field("放行理由（必填，写入审计日志）", release());
+  await wait(() => release() && why(), "beside-override-form");
+  await during("change-context", "附带当前" + named(FIRST), chat(), why, () =>
+    attached(named(FIRST)),
+  );
+  await during("save-override", "确认放行", release(), box, () =>
+    visible("已放行", gates()),
+  );
+
+  fill(box(), "");
+  await click("去判定 季节性强", "beside-p2", gate(SECOND));
+  const judge = () =>
+    find("form").find((el) => nameOf(el).startsWith(`判定「${SECOND.title}」`));
+  await press(
+    await wait(() => judge() && field("有条件继续", judge()), "beside-p2-form"),
+  );
+  fill(field("判定理由（必填）", judge()), "合成的判定理由");
+  await during("save-review", "保存判定", judge(), box, () =>
+    visible("· 有条件继续", gate(SECOND)),
+  );
+  await capture("beside-shortlist", [[false, false]], () =>
+    gate(SECOND).scrollIntoView({ block: "center" }),
+  );
+
+  fill(box(), "");
+  await nav("ops-rates");
+  const rates = () => region("物流费率库");
+  await click("录入报价", "beside-rate", await wait(rates, "beside-rates"));
+  fill(
+    await wait(() => field("报价原文", rates()), "beside-rate-form"),
+    [
+      "货代：示例货代；渠道：空派；目的地：美西；联系人：示例联系人；最低计费：21kg；时效：12天",
+      "除数：6000；包税；生效日：2027-01-01；结束日：2027-02-01",
+      "21kg+ 45.00元/kg，45kg+ 43.50元/kg",
+    ].join("；"),
+  );
+  await click("提取报价", "beside-rate-extract", rates());
+  await wait(() => visible("已填入可识别字段。", rates()), "beside-rate-read");
+  await during("save-rate", "保存到待确认", rates(), box, () =>
+    visible("已保存到待确认。", rates()),
+  );
+  await capture("beside-rates", [[false, false]]);
+  fill(box(), "");
+  await click("关闭对话", "beside-close", chat());
+  await wait(() => !panel(), "beside-closed");
+}
+
+/** 在上限不够的那个会话里再问一句，第二次请求按 second 回答。还没答完就重新加载界面。 */
+async function reloadMidReply(note, second) {
+  await nav("ops-board");
+  await openPanel(note);
+  await wait(() => field("会话", chat()), note + "-sessions");
+  if (chosenIn("会话", chat()) !== ASKED.second) await switchTo(ASKED.second);
+  const before = await posts();
+  await script(TRY, second);
+  await send("在后台继续生成", note);
+  await received(before + 2, note + "-second");
+  await reload(note);
+}
+const waiting = () =>
+  visible("之前的一条回复仍在后台生成，完成后才能发送新消息。", chat());
+/** 重新加载后打开对话栏，提示仍在生成，不能发送。返回这时显示几条回复。 */
+async function blockedByTheBackground(tag) {
+  const before = await posts();
+  await nav("ops-board");
+  await openPanel(tag);
+  await wait(waiting, tag + "-shown");
+  if (chosenIn("会话", chat()) !== ASKED.second) await switchTo(ASKED.second);
+  await wait(last, tag + "-session");
+  fill(box(), DRAFT);
+  box().focus();
+  await key("Enter");
+  await check(
+    waiting() &&
+      !button("发送", chat()) &&
+      box().value === DRAFT &&
+      (await posts()) === before,
+    tag + "-reply-blocks-sending",
+  );
+  return replies().length;
+}
+/** 换到别的会话再回来，读到的是已经保存的内容。 */
+async function reopened(count, tag) {
+  fill(box(), "");
+  await switchTo(ASKED.escape);
+  await switchTo(ASKED.second);
+  await wait(() => replies().length === count, tag + "-reopened");
+}
+
+/** 后台那条自己写完：先记下界面有没有跟着更新，再重新打开会话核对。 */
+async function finishedInTheBackground() {
+  const shown = await blockedByTheBackground("finishing");
+  await wait(
+    async () => !(await invoke("chat_reply_running")),
+    "finishing-ended",
+  );
+  await pause(3000);
+  await mark(
+    "background-after-finish",
+    [
+      `后台那条写完 3 秒后：「仍在后台生成」的提示${waiting() ? "还在" : "没有了"}`,
+      `「发送」${button("发送", chat()) ? "可用" : "不可用"}`,
+      `显示的回复从 ${shown} 条变成 ${replies().length} 条，应当多 1 条`,
+    ].join("，"),
+  );
+  await snap("background-finished", false);
+  if (waiting()) await click("停止", "finishing-stop", chat());
+  await wait(() => button("发送", chat()), "finishing-can-send");
+  await reopened(shown + 1, "finishing");
+  await check(
+    has(last(), "先试算成本。", "后台写完了") &&
+      marked(last()) === "1.36:sourced" &&
+      !has(last(), "已中断"),
+    "reply-is-stored-after-a-reload",
+  );
+}
+
+/** 后台那条一直没有写完：在提示旁边停止，已收到的内容还在。 */
+async function inTheBackground() {
+  const shown = await blockedByTheBackground("background");
+  await tight("background", () => panelFits("background"));
+  // 提示和「停止」在消息区末尾，滚到底才看得到。
+  await tight("background-end", async () => {
+    area().scrollTop = area().scrollHeight;
+    await pause(80);
+    const edge = area().getBoundingClientRect();
+    const [notice] = find('[role="status"]', area()).filter((el) =>
+      visible("仍在后台生成", el),
+    );
+    await check(
+      [notice, button("停止", notice)].every((el) => {
+        const { top, bottom } = el.getBoundingClientRect();
+        return top >= edge.top && bottom <= edge.bottom;
+      }),
+      "background-notice-and-stop-are-in-view",
+    );
+  });
+  await click("停止", "background-stop", chat());
+  await wait(() => button("发送", chat()), "background-stopped");
+  // 产品在停止后马上重读，这时中断的回复可能还没写完。先记下看到几条，再重新打开会话核对。
+  await pause(1000);
+  await mark(
+    "background-after-stop",
+    `停止 1 秒后显示 ${replies().length} 条回复，应当是 ${shown + 1} 条`,
+  );
+  await snap("background-stopped", false);
+  await reopened(shown + 1, "background");
+  await check(
+    !waiting() &&
+      has(last(), "先试算成本。", "已中断", "平台工具：试算成本完成"),
+    "stopped-background-reply-is-kept",
+  );
+}
+
 // —— 第 7 阶段：附带的任务已删除 ——
 
 async function deletedTask() {
@@ -1832,23 +2458,6 @@ async function deletedTask() {
 
 /** 并排时，一边的保存还没返回就到另一边输入：返回后焦点和输入都不动。 */
 async function neitherSideInterrupts() {
-  const typed = "保存返回前已经在输入";
-  /** 点 name 后不等返回，马上到 other 里输入。ended 为真表示已经返回。 */
-  const during = async (tag, name, scope, other, ended) => {
-    await held(async () => {
-      await click(name, tag, scope);
-      fill(other(), typed);
-      await check(!ended(), tag + "-has-not-returned");
-    });
-    await wait(ended, tag + "-returned");
-    // 焦点最晚在返回后的下一帧移动，多等一会儿再看。
-    await pause(500);
-    await check(
-      beside() && focused(other()) && other().value === typed,
-      tag + "-leaves-the-other-side-alone",
-    );
-  };
-
   const style = () => region("新建款式");
   const code = () => field("款式编号", style());
   const create = async (tag) => {
@@ -1913,14 +2522,16 @@ async function neitherSideInterrupts() {
 
 /** 一步失败后先记下并截图，再做后面的，一次运行能看到更多问题；这个阶段仍算失败。 */
 async function each(...steps) {
-  let first;
+  // 重新加载界面之后变量会清空，所以第一次失败记在 sessionStorage 里。
+  const failure = () => JSON.parse(sessionStorage.getItem("qa-failure"));
   for (const step of steps) {
     try {
       await step();
     } catch (error) {
       const at = stage;
-      first ??= [at, error];
       const reason = String(error?.code ?? error?.message ?? error);
+      if (!failure())
+        sessionStorage.setItem("qa-failure", JSON.stringify([at, reason]));
       await mark("shot-stopped-" + (step.name || "step"));
       await mark(
         `stopped-${at}`.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 90),
@@ -1932,9 +2543,10 @@ async function each(...steps) {
       await theme(false);
     }
   }
-  if (!first) return;
-  stage = first[0];
-  throw first[1];
+  if (!failure()) return;
+  const [at, reason] = failure();
+  stage = at;
+  throw Error(reason);
 }
 
 run(async () => {
@@ -1959,18 +2571,32 @@ run(async () => {
       numbersAreChecked,
       sourceOfTheCost,
       () => usageMatches("asked"),
+      everySource,
+      swappedSeasons,
+      dialogMovesThePanel,
+      () => usageMatches("sources"),
     );
   else if (PHASE === 3)
     await each(
       replyIsKept,
+      copyReply,
       otherVendors,
-      auditNamesTheAgent,
       oneCandidateOnly,
+      otherCandidate,
+      auditNamesTheAgent,
       () => usageMatches("vendors"),
     );
   else if (PHASE === 4)
-    await each(stopped, dropped, overTheCap, unsavedQuestion, agentOff, () =>
-      usageMatches("stopped"),
+    await each(
+      panelReadsThatFail,
+      stopped,
+      dropped,
+      overTheCap,
+      toolLimits,
+      outputLimit,
+      unsavedQuestion,
+      agentOff,
+      () => usageMatches("stopped"),
     );
   else if (PHASE === 5)
     await each(
@@ -1980,16 +2606,27 @@ run(async () => {
       copyStaysTheSame,
       withdrawByKeyboard,
       copiesThatFail,
+      attachElsewhere,
     );
-  else if (PHASE === 6)
+  else if (PHASE === 6 && !RELOADED)
     await each(
-      inTheBackground,
       copyAfterRestart,
       replacedMidReply,
       coveredControl,
+      savesBesideTheChat,
       flowsStayApart,
-      () => usageMatches("replaced"),
+      () =>
+        reloadMidReply("finishing", {
+          delay: 20000,
+          text: [`后台写完了，到岸成本是 ${COST_TEXT} 美元。`],
+        }),
     );
+  else if (PHASE === 6 && RELOADED === "finishing")
+    await each(finishedInTheBackground, () =>
+      reloadMidReply("background", { end: "silent" }),
+    );
+  else if (PHASE === 6)
+    await each(inTheBackground, () => usageMatches("replaced"));
   else
     await each(deletedTask, neitherSideInterrupts, () =>
       usageMatches("deleted"),

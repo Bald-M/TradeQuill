@@ -2,6 +2,7 @@
 //!
 //! 任务、候选、证据、指标和参数都由产品自己的函数写入，参数和 ai/agent/provenance/tests.rs 的相同。
 //! 两个候选共用一条类目列表证据，个人业务资料带标记，用来核对发出的内容里没有另一个商品和它们。
+//! 第二个候选没有采购价和成本方案，算不出成本；它有一条要判定的风险和一项可以放行的门槛。
 
 use super::super::{chosen, connect, logged, StepError, DATABASES};
 use amazon_ops::{
@@ -75,7 +76,8 @@ fn base(db: &mut Connection) -> Outcome<()> {
         "candidates_submit",
         json!({ "taskId": task, "leaseId": lease, "items": [
             { "asin": "B0TEST0001", "evidenceId": evidence },
-            { "asin": "B0TEST0002", "evidenceId": evidence },
+            { "asin": "B0TEST0002", "evidenceId": evidence,
+              "risks": [{ "code": "strong_seasonality", "note": "合成风险备注乙" }] },
         ] }),
     )?;
     call(
@@ -99,6 +101,9 @@ fn parameters(db: &mut Connection) -> Outcome<()> {
         "../../../amazon-ops/src/tests/fixtures/agent_cost.json"
     ))?;
     tables.extend(costs);
+    let rules = tables.entry("screen_rule".into()).or_default();
+    let levels = json!({ "P2": ["strong_seasonality"] });
+    rules.insert("risk_levels".into(), levels);
     for (table, entries) in tables {
         for (key, value) in entries {
             let content = match value.as_str() {
@@ -149,7 +154,7 @@ fn listing(db: &mut Connection, task: &str) -> Outcome<String> {
             { "asin": "B0TEST0002", "title": "合成样品乙 带盖可折叠收纳盒三件套 适合客厅卧室与办公室",
               "price": "23.79", "monthlyUnits": 650, "weightG": "431.5", "lengthCm": "28",
               "widthCm": "19", "heightCm": "7", "rating": "4.3", "bsr": 457,
-              "top100MonthlyUnits": 40123, "rank5MonthlyUnits": 1000 },
+              "coreKeywordCpcUsd": "4", "top100MonthlyUnits": 40123, "rank5MonthlyUnits": 1000 },
         ] })
         .to_string(),
         device: "fixture".into(),

@@ -1,5 +1,5 @@
 // 场景共用的页面函数。qa/mod.rs 把它和 scenarios/<名>.js 拼进同一个函数后注入页面，
-// 外层已经给出 `const QA = { scenario, phase, os, port }`。
+// 外层已经给出 `const QA = { scenario, phase, os, port, ci }`。
 // 标签（tag）会进公开的 CI 日志，只能用字母、数字、- 和 _。
 const PHASE = QA.phase;
 const invoke = (command, args) =>
@@ -21,6 +21,16 @@ async function script(...rounds) {
 /** 模型服务最近收到的 count 个 POST，先收到的在前，每个是 { request, body }。 */
 const bodies = async (count) => JSON.parse(await mark("bodies-" + count));
 const pageErrors = [];
+/** 上一次 reload 写下的说明，正常启动时是 null。 */
+const RELOADED = sessionStorage.getItem("qa-reloaded");
+/** 重新加载界面，Rust 一侧照常运行。之后场景从头执行，用 RELOADED 判断接着做哪一步。 */
+async function reload(note) {
+  if (pageErrors.length) throw Error("uncaught");
+  await mark("reload-" + note);
+  sessionStorage.setItem("qa-reloaded", note);
+  location.reload();
+  await new Promise(() => {});
+}
 window.addEventListener("error", (event) => {
   // 浏览器自己的布局提示，不是产品错误。
   if (!/^ResizeObserver loop/.test(event.message))
@@ -238,9 +248,11 @@ async function run(work) {
   try {
     await mark("start");
     await wait(() => navButton("overview"), "startup");
-    // 无痕窗口没有上次的 localStorage，每次启动都会出现导览。
-    await click("跳过", "tour-skip");
-    await wait(() => !dialog(), "tour-closed");
+    // 无痕窗口没有上次的 localStorage，每次启动都会出现导览；重新加载不算启动。
+    if (!RELOADED) {
+      await click("跳过", "tour-skip");
+      await wait(() => !dialog(), "tour-closed");
+    }
     await theme(false);
     await size(false);
     await work();
