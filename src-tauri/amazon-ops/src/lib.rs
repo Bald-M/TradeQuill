@@ -11,6 +11,7 @@ pub mod candidates;
 pub mod evidence;
 pub mod model_prices;
 pub mod params;
+pub mod products;
 pub mod rates;
 pub mod shortlist;
 pub mod suggestions;
@@ -74,6 +75,22 @@ pub const WORKFLOW_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_events", "cause_task_id", "ops_tasks", "uid"),
     ("ops_task_origins", "task_id", "ops_tasks", "uid"),
     ("ops_task_origins", "event_id", "ops_events", "uid"),
+];
+
+/// schema 23 新增的关联：商品档案（#170）。
+pub const PRODUCT_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    ("ops_variants", "style_id", "ops_styles", "uid"),
+    ("ops_factory_codes", "factory_id", "ops_factories", "uid"),
+    ("ops_factory_codes", "variant_id", "ops_variants", "uid"),
+    (
+        "ops_factory_codes",
+        "replaces_id",
+        "ops_factory_codes",
+        "uid",
+    ),
+    ("ops_store_skus", "store_id", "ops_stores", "uid"),
+    ("ops_store_skus", "variant_id", "ops_variants", "uid"),
+    ("ops_store_skus", "replaces_id", "ops_store_skus", "uid"),
 ];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
@@ -158,6 +175,11 @@ pub fn migrate_usage_runs(transaction: &Transaction<'_>) -> rusqlite::Result<()>
 /// schema 22：事件与流程任务（#168）。在 [`migrate_usage_runs`] 之后执行。
 pub fn migrate_workflow(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("workflow/schema.sql"))
+}
+
+/// schema 23：商品档案的款式、子款、店铺、厂家与编码映射（#170）。在 [`migrate_workflow`] 之后执行。
+pub fn migrate_products(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("products/schema.sql"))
 }
 
 fn new_id() -> String {

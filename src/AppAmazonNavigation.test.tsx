@@ -169,6 +169,18 @@ it("keeps the rate library unavailable until the desktop workspace connects", as
   expect(screen.queryByRole("button", { name: "录入报价" })).toBeNull();
 });
 
+it("keeps the product archive unavailable until the desktop workspace connects", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "商品档案" }));
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
+    "商品档案",
+  );
+  expect(screen.queryByText("商品档案尚未实现")).not.toBeInTheDocument();
+  expect(screen.getByText(/需要桌面环境/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "新建款式" })).toBeNull();
+});
+
 it.each(
   amazonPages.filter(
     ({ id }) =>
@@ -176,7 +188,8 @@ it.each(
       id !== "ops-board" &&
       id !== "ops-shortlist" &&
       id !== "ops-agents" &&
-      id !== "ops-rates",
+      id !== "ops-rates" &&
+      id !== "ops-products",
   ),
 )("marks $label as not implemented", async ({ label }) => {
   const user = userEvent.setup();

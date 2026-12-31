@@ -65,6 +65,7 @@ import {
   type WorkspaceStatus,
 } from "@/lib/workspace";
 import { AmazonOpsOverview } from "@/components/amazon/AmazonOpsOverview";
+import { ProductArchive } from "@/components/amazon/products/ProductArchive";
 import { Shortlist } from "@/components/amazon/Shortlist";
 import { RateLibrary } from "@/components/amazon/rates/RateLibrary";
 import { OpsBoard } from "@/components/amazon/OpsBoard";
@@ -99,6 +100,7 @@ const implementedAmazonPages = new Set<string>([
   "ops-overview",
   "ops-board",
   "ops-shortlist",
+  "ops-products",
   "ops-rates",
   "ops-agents",
 ]);
@@ -470,11 +472,13 @@ function Workspace() {
                               ? "跟进选品任务和事件生成的流程任务，处理暂停、异常和重跑。"
                               : page === "ops-shortlist"
                                 ? "看候选产品是否过市场与竞争硬门槛，判定 P2 风险，必要时写理由放行。"
-                                : page === "ops-rates"
-                                  ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
-                                  : page === "ops-agents"
-                                    ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
-                                    : "亚马逊运营模块的规划页面。"
+                                : page === "ops-products"
+                                  ? "维护款式与子款，关联厂家款号和店铺 SKU，按日期查当时的映射。"
+                                  : page === "ops-rates"
+                                    ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
+                                    : page === "ops-agents"
+                                      ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
+                                      : "亚马逊运营模块的规划页面。"
                           : "一个专注、轻量的本地外贸工作空间。"}
             </p>
           </div>
@@ -823,6 +827,9 @@ function Workspace() {
 
           {page === "ops-shortlist" && storage.kind === "ready" && (
             <Shortlist key={attempt} />
+          )}
+          {page === "ops-products" && storage.kind === "ready" && (
+            <ProductArchive key={attempt} />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
             <RateLibrary key={attempt} />

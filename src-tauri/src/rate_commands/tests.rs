@@ -145,6 +145,7 @@ fn copying_a_business_database_does_not_transfer_the_owner_credential() {
     amazon_ops::migrate_uids(&tx).unwrap();
     amazon_ops::migrate_usage_runs(&tx).unwrap();
     amazon_ops::migrate_workflow(&tx).unwrap();
+    amazon_ops::migrate_products(&tx).unwrap();
     tx.commit().unwrap();
     rates::bind(&mut db, &Actor::local_human(), &owner).unwrap();
     let today = chrono::Local::now().date_naive();
