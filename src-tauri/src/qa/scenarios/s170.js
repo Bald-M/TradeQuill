@@ -286,26 +286,29 @@ async function list() {
     "list-counts-current-codes",
   );
   const filter = field("筛选款式");
-  fill(filter, "SAMPLE-NOTHING");
-  await wait(() => visible("没有匹配的款式。"), "filter-empty");
-  await snap("filter-empty");
-  await click("清除筛选", "filter-clear");
-  await wait(() => button(STYLE) && focused(filter), "filter-cleared");
-  fill(filter, ASIN);
-  await wait(() => visible("共 1 款") && button(STYLE), "filter-by-asin");
+  // 每次先换成没有匹配的条件，避免把上一次的结果当成这一次的。
+  const search = async (text, tag) => {
+    fill(filter, "SAMPLE-NOTHING");
+    await wait(() => visible("没有匹配的款式。"), tag + "-cleared");
+    fill(filter, text);
+    await wait(() => visible("共 1 款") && button(STYLE), tag, 5000);
+  };
+  await search(ASIN, "filter-by-asin");
   await check(filter.value === ASIN, "filter-finds-style-by-asin");
   const { variants } = await saved();
   const ended = variants
     .flatMap(({ codes }) => codes)
     .find((row) => row.effectiveTo);
-  fill(filter, ended.id);
-  await wait(() => visible("共 1 款") && button(STYLE), "filter-by-mapping-id");
+  await search(ended.id, "filter-by-mapping-id");
   await check(
     filter.placeholder.includes("映射编号"),
     "filter-finds-style-by-mapping-id",
   );
-  fill(filter, "");
-  await wait(() => button(STYLE), "filter-reset");
+  fill(filter, "SAMPLE-NOTHING");
+  await wait(() => visible("没有匹配的款式。"), "filter-empty");
+  await snap("filter-empty");
+  await click("清除筛选", "filter-clear");
+  await wait(() => button(STYLE) && focused(filter), "filter-cleared");
 }
 
 async function duplicates() {
@@ -443,6 +446,15 @@ async function ownerDrafts() {
   const back = () => button("改名 " + STORE);
   await wait(() => focused(back()) && inView(back()), "rename-return", 2000);
   await check(!renaming(), "rename-cancel-returns-focus");
+  await click("改名 示例甲店", "rename-again");
+  const form2 = await enter("修改店铺 示例甲店", { 店铺名称: "示例甲店新名" });
+  await click("保存名称", "rename-save", form2);
+  await wait(
+    () => visible("已保存店铺名称。") && focused(button("改名 示例甲店新名")),
+    "rename-saved",
+    5000,
+  );
+  await check((await count("ops_stores")) === 6, "rename-save-returns-focus");
   await size(false);
 }
 
@@ -982,7 +994,11 @@ async function longContent() {
       attributes: [{ name: "尺寸", value: long("LONGSPEC", 80) }],
     },
   });
-  const { stores, factories } = await saved();
+  const storeName = long("LONG_STORE_", 100) + long("很长的店铺名称", 100);
+  const store = await invoke("save_ops_product_owner", {
+    input: { kind: "store", revision, name: storeName },
+  });
+  const { factories } = await saved();
   const mapping = {
     variantId,
     effectiveFrom: START,
@@ -990,7 +1006,7 @@ async function longContent() {
   };
   const storeSku = {
     kind: "storeSku",
-    storeId: stores[0].id,
+    storeId: store.id,
     sku: long("WIDE-SKU-", 40),
     asin: "B0TEST0002",
     fnsku: "X0TEST0002",
@@ -1008,11 +1024,13 @@ async function longContent() {
   await section("商品", "long-list");
   await wait(() => button(code), "long-listed");
   await views("list");
+  await section("店铺与厂家", "long-owners");
+  await views("long-owners", () => button("改名 " + storeName));
   await openStyle(code);
   await history(long("SAMPLE-WIDE-", 40));
   await views("long-content");
   await views("long-history", () => find("ol", archive())[0]);
-  await click(`更正 ${stores[0].name} ${storeSku.sku}`, "long-correct-open");
+  await click(`更正 ${storeName} ${storeSku.sku}`, "long-correct-open");
   await wait(() => region("更正店铺 SKU"), "long-correct-form");
   await views("long-correct", () => region("更正店铺 SKU"));
   await click("返回款式", "long-correct-back");
