@@ -245,6 +245,10 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
         }
         "small" => resize(&window, false, 0)?,
         "large" => resize(&window, true, 0)?,
+        // 滚动条占宽度时，WebKit 按剩下的宽度比较断点，1280 的窗口不算 1280 宽，对话栏会盖住页面。
+        "wide" => window
+            .set_size(tauri::LogicalSize::new(1320, 820))
+            .map_err(logged("QA_WINDOW", "无法调整窗口尺寸。"))?,
         "size" => {
             let (which, gap) = rest.split_once('-').unwrap_or_default();
             let gap = gap
