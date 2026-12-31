@@ -12,7 +12,7 @@ use amazon_core::{
     CoreError, Currency, Dimensions, Length, Money, ParamKey, ParamRecord, ParamSnapshot,
     ParamSource, ParamStatus, ParamValue, Weight,
 };
-use chrono::{Months, NaiveDate};
+use chrono::{Days, Months, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{json, Value};
 
@@ -945,7 +945,7 @@ fn suggestions_offer_more_batches_or_cheaper_channels_only_when_the_peak_drops()
         .find(|s| s.starts_with("增加批次"))
         .unwrap();
     assert!(more.starts_with(
-        "增加批次：2000 件分 3 批（air→air→air），资金占用最高 42,660 元，但仍不能定款："
+        "增加批次：2,000 件分 3 批（air→air→air），资金占用最高 42,660 元，但仍不能定款："
     ));
 
     // 07-10 下单 1,230 件，分 480 和 750。海运首批 09-07 上架，第 2 批为避开 10 月要提前到 10-07
@@ -962,7 +962,7 @@ fn suggestions_offer_more_batches_or_cheaper_channels_only_when_the_peak_drops()
     // 全海运：12,300 + 480 × 14.5 + 750 × 11，在 08-31。
     assert_eq!(
         out.suggestions.last().unwrap(),
-        "改用更便宜渠道：1230 件分 2 批（sea→sea），资金占用最高 27,510 元，但仍不能定款：\
+        "改用更便宜渠道：1,230 件分 2 批（sea→sea），资金占用最高 27,510 元，但仍不能定款：\
          资金占用最高 27,510 元，超过上限 27,000 元，超出 510 元；第 2 批上架后 93 天才卖完，超过 90 天"
     );
     assert!(!out.suggestions.iter().any(|s| s.starts_with("增加批次")));
@@ -992,6 +992,31 @@ fn a_batch_may_take_ninety_days_to_sell_but_not_ninety_one() {
         .map(|b| (b.units, b.days_to_sell))
         .collect();
     assert_eq!(days, [(460, 46), (450, 59)]);
+}
+
+/// 每天的件数除不尽时，正好卖完的那天不能因为逐日取整晚算一天，后一批也不能因此晚发。
+#[test]
+fn a_batch_that_sells_out_exactly_is_not_counted_a_day_late() {
+    let mut i = input();
+    i.optimistic = d("4") / d("3");
+    i.conservative = d("1") / d("3");
+    // 保守每天 10 ÷ 3 件，900 件正好卖 270 天。
+    let single = run(&i, &split_records(json!([["1"]])));
+    assert_eq!(
+        issue(&single.plan, "conservative_sell_out").unwrap().message,
+        "保守销量下第 1 批上架后 270 天才卖完，超过 90 天"
+    );
+    // 乐观每天 40 ÷ 3 件，首批 400 件正好卖 30 天。提前 7 天上架，减 7 天上架处理、10 天空派。
+    i.order_units = Some(1000);
+    let out = run(&i, &split_records(json!([["0.4", "0.6"]])));
+    let [first, second] = &out.plan.batches[..] else {
+        panic!("应有两批")
+    };
+    assert_eq!((first.units, second.units), (400, 600));
+    assert_eq!(
+        second.latest_ship_on,
+        Some(first.shelf_on + Days::new(30 - 7 - 7 - 10))
+    );
 }
 
 /// 默认首单按 90 天销量凑满整箱，一次发完会多卖几天。规则不变，原因里写明是凑整造成的。
@@ -1793,11 +1818,11 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
         ("第 2 批/单件在库成本", out.plan.batches[1].storage.amount),
         ("第 2 批/上架后卖完天数", d("73")),
         (
-            "对比/1000 件一次发出（sea）/单件完整成本",
+            "对比/1,000 件一次发出（sea）/单件完整成本",
             out.baseline.complete.amount,
         ),
         (
-            "对比/1000 件一次发出（sea）/资金占用最高点",
+            "对比/1,000 件一次发出（sea）/资金占用最高点",
             out.baseline.peak.amount,
         ),
     ] {
@@ -1845,7 +1870,7 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
         ("单件完整成本", "inbound_placement/box/optimized_usd"),
         ("单件在库成本", "storage_monthly/standard"),
         (
-            "对比/1000 件一次发出（sea）/单件在库成本",
+            "对比/1,000 件一次发出（sea）/单件在库成本",
             "storage_monthly/standard",
         ),
     ] {

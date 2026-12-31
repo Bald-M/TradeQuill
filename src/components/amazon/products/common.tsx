@@ -215,19 +215,24 @@ export function canMoveFocus(area: HTMLElement | null) {
 /**
  * 错误显示出来、表单恢复可用之后，把焦点移到出错的字段；没有对应字段时移到错误说明。
  * 由错误本身触发，不能只等一帧：平台返回得快时，那一帧常早于错误的渲染。
+ * 焦点已经在另一张表单里时不移动，否则接着输入的内容会进到出错的字段，按回车就存下去了。
+ * 选“保存后离开”（leaving）时，焦点可能是对话框放回另一张表单的，仍要移动。
  */
 export function useErrorFocus(
   form: RefObject<HTMLElement | null>,
   error: ProductError | undefined,
   busy: boolean,
+  leaving?: RefObject<boolean>,
 ) {
   useEffect(() => {
     if (!error || busy) return;
+    const focused = document.activeElement?.closest("form");
+    if (focused && focused !== form.current && !leaving?.current) return;
     const find = (selector: string) =>
       form.current?.querySelector<HTMLElement>(selector);
     focusOn(
       find(`[data-field="${error.field}"] [aria-invalid="true"]`) ??
-        find('[role="alert"]') ??
+        find('[role="alert"][tabindex]') ??
         find('[aria-invalid="true"]'),
     );
   }, [error, busy]);
@@ -262,8 +267,9 @@ export function useDraftForm<T extends object, R>({
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ProductError>();
+  const leaving = useRef(false);
   const dirty = useDraftChanged(draft);
-  useErrorFocus(ref, error, busy);
+  useErrorFocus(ref, error, busy, leaving);
   function set(fields: Partial<T>) {
     setDraft((current) => ({ ...current, ...fields }));
     setError(undefined);
@@ -272,8 +278,9 @@ export function useDraftForm<T extends object, R>({
     setError(problem);
     return false;
   }
-  async function save() {
+  async function save(leave = false) {
     if (busy) return false;
+    leaving.current = leave;
     const problem = check(draft);
     if (problem) return fail(problem);
     setBusy(true);
@@ -287,7 +294,12 @@ export function useDraftForm<T extends object, R>({
     }
   }
   // 选“放弃并离开”后，另一张卡片里的表单还在页面上，它的输入也要清掉。
-  useUnsavedChanges({ dirty, busy, save, discard: () => set(initial) });
+  useUnsavedChanges({
+    dirty,
+    busy,
+    save: () => save(true),
+    discard: () => set(initial),
+  });
   return {
     ref,
     draft,

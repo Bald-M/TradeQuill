@@ -497,6 +497,57 @@ fn manual_inputs_apply_to_this_plan_only_and_are_marked_as_manual() {
     assert_eq!(detail.latest.unwrap().inputs, plan.inputs);
 }
 
+/// 乐观日销 10.5 × 1.3 ÷ 1.05 正好是 13 件，第 14 天起 26 件：第 1 批 260 件在第 17 天卖完。
+/// 倍数取整会让每天少一点点，卖完日和第 2 批的最晚发出日都晚一天，安全天数就不够了。
+#[test]
+fn later_batches_are_scheduled_with_the_exact_sales_multiples() {
+    let mut case = ready();
+    case.today = date("2026-12-31");
+    let options = Options {
+        production_days: Some(10),
+        minimum_order: Some(100),
+        deposit_share: Some("0.4".into()),
+        ad_cost_usd: Some("2.5".into()),
+        ..Options::default()
+    };
+    let saved = case.save_with(&human(), &options);
+    let batches = &saved.outcome.plan.batches;
+    let units: Vec<_> = batches.iter().map(|b| b.units).collect();
+    assert_eq!(units, [260, 530, 780, 1050]);
+    // 2 月 23 日上架，第 17 天是 3 月 12 日；提前 7 天上架，再减上架 7 天和海运 23 天。
+    assert_eq!(batches[0].shelf_on, "2027-02-23");
+    let latest: Vec<_> = batches
+        .iter()
+        .map(|b| b.latest_ship_on.as_deref())
+        .collect();
+    assert_eq!(
+        latest,
+        [
+            None,
+            Some("2027-02-03"),
+            Some("2027-02-20"),
+            Some("2027-03-10")
+        ]
+    );
+
+    // 输入和明细都留完整的商，按记录能复算出同样的日期。
+    let id = saved.calculation_id.unwrap();
+    let calc = params::get_calculation(&case.db, &id).unwrap();
+    for (label, value) in [
+        ("乐观销量倍数", "1.2380952380952380952380952381"),
+        ("保守销量倍数", "0.6666666666666666666666666667"),
+    ] {
+        let named = |list: &Value, key: &str| -> Vec<String> {
+            let rows = list.as_array().unwrap().iter();
+            rows.filter(|row| row[key].as_str().unwrap().starts_with(label))
+                .map(|row| row["value"].as_str().unwrap().into())
+                .collect()
+        };
+        assert_eq!(named(&calc.input["inputs"], "label"), [value]);
+        assert_eq!(named(&calc.breakdown, "item"), [value, value]);
+    }
+}
+
 #[test]
 fn defaults_name_their_source_and_prefer_the_more_specific_one() {
     let mut case = ready();
@@ -797,7 +848,7 @@ fn a_plan_goes_stale_when_a_new_source_would_change_it() {
         (
             &nothing as Change,
             &assumptions as Change,
-            ["23288.8", "55664.3"],
+            ["23288.8", "55665.62"],
             "保存后有了新的来源：selection.microPlan/US/B0TEST0001。",
         ),
         (

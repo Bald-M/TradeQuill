@@ -24,7 +24,7 @@
 | 生产天数、定金比例 | 参数表                                                                                                                               | 0–365 天，0–1 的小数                                 |
 | 单件广告费（USD）  | `selection.microPlan` 的 `adCostUsd`，没有时取售价 × `ad_cost_share`                                                                 | 不小于 0，最多四位小数                               |
 
-乐观和保守日销按正常日销乘以倍数，倍数是 `scenario_upside_factor`、`scenario_conservative_factor` 分别除以 `top5_target_factor`。人工填写的值写进计算记录并标为人工填写，不改参数表。
+乐观和保守日销按正常日销乘以倍数，倍数是 `scenario_upside_factor`、`scenario_conservative_factor` 分别除以 `top5_target_factor`。倍数不取整，乘出来的每天件数保留 6 位小数。计算记录里是完整的商，页面上超过四位小数时写成「≈1.2381」这样的约数。人工填写的值写进计算记录并标为人工填写，不改参数表。
 
 ## 参数与默认值
 

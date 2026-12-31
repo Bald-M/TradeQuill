@@ -918,7 +918,7 @@ fn customer_names(root: &TempData) -> Vec<String> {
         .collect()
 }
 
-fn backup_customer_names(backup: &Path) -> Vec<String> {
+pub(super) fn backup_customer_names(backup: &Path) -> Vec<String> {
     let manifest = backup::verify_archive(backup).expect("safety backup verifies");
     assert_eq!(manifest.schema_version, SCHEMA_VERSION);
     let extracted = TempData::new();
@@ -1233,9 +1233,12 @@ fn backup_first_rolls_back_a_write_killed_after_it_reached_the_database() {
     .unwrap();
     let killed = files.each_ref().map(|file| fs::read(file).unwrap());
     drop(db);
-    for (file, bytes) in files.iter().zip(&killed) {
-        fs::write(file, bytes).unwrap();
-    }
+    let leave_killed = || {
+        for (file, bytes) in files.iter().zip(&killed) {
+            fs::write(file, bytes).unwrap();
+        }
+    };
+    leave_killed();
     assert!(killed[0] != before && killed[1][0] != 0);
     assert!(backup::unfinished_write(&root.0));
 
@@ -1245,6 +1248,17 @@ fn backup_first_rolls_back_a_write_killed_after_it_reached_the_database() {
     backup::create_backup(&root.0, &archive).unwrap();
     assert_eq!(backup_customer_names(&archive), ["Local contact"]);
     assert!(fs::read(&files[0]).unwrap() == before);
+
+    // 确认恢复之前不会重新初始化数据库，也要先回滚再判断。
+    let runtime = restore::RestoreRuntime::default();
+    let prepared = runtime.prepare_restore(&root.0, &archive).unwrap();
+    leave_killed();
+    let restored = runtime.confirm_restore(&root.0, &prepared.token).unwrap();
+    let safety = root.0.join(backup::SAFETY_BACKUPS);
+    assert_eq!(
+        backup_customer_names(&safety.join(restored.safety_backup_file_name)),
+        ["Local contact"]
+    );
 }
 
 #[test]

@@ -457,9 +457,12 @@ function RulesUnavailable({
 export function DefaultRulesButton({
   label = "载入 V1.1 默认规则",
   onLoaded,
+  onMessage,
 }: {
   label?: string;
   onLoaded?: () => Promise<boolean>;
+  /** 刷新后会移除这个按钮的页面，用它自己保存成功提示。 */
+  onMessage?: (message: string) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -479,9 +482,11 @@ export function DefaultRulesButton({
     try {
       const count = await loadDefaultRules();
       setConfirming(false);
-      setMessage(
-        count ? `已载入 ${count} 条默认规则。` : "已有规则，未重复写入。",
-      );
+      const text = count
+        ? `已载入 ${count} 条默认规则。`
+        : "已有规则，未重复写入。";
+      setMessage(text);
+      onMessage?.(text);
       await onLoaded?.();
     } catch (failure) {
       setError(errorText(failure));

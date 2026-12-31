@@ -699,6 +699,48 @@ it("scrolls to a failed action when nothing else is being filled in", async () =
   ]);
 });
 
+it("scrolls to a failed report while that task's own reasons are open", async () => {
+  const user = userEvent.setup();
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  const saving = deferred<void>();
+  invoke
+    .mockResolvedValueOnce(page([flow()]))
+    .mockImplementationOnce(() => saving.promise.then(refused));
+  render(<WorkflowPanel />);
+  await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+  await draftFailure(user, "图片准备", "缺图");
+  const task = row("图片准备");
+  await user.click(screen.getByRole("button", { name: "确认失败" }));
+  await user.click(screen.getByRole("combobox"));
+  const options = screen.getByRole("listbox");
+  scroll.mockClear();
+  await act(async () => saving.resolve());
+  expect(scroll.mock.contexts).toEqual([
+    within(task).getByRole("alert", { hidden: true }),
+  ]);
+  expect(options).toBeInTheDocument();
+});
+
+it("says next to a failure report that the page must be refreshed first", async () => {
+  const user = userEvent.setup();
+  invoke
+    .mockResolvedValueOnce(page([flow()]))
+    .mockImplementationOnce(async () => refused())
+    .mockResolvedValueOnce(page([flow()]));
+  render(<WorkflowPanel />);
+  await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+  await draftFailure(user, "图片准备", "缺图");
+  const save = screen.getByRole("button", { name: "确认失败" });
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  expect(save).not.toHaveAccessibleDescription();
+  await user.click(refresh);
+  expect(save).toHaveAttribute("aria-disabled", "true");
+  expect(save).toHaveAccessibleDescription("内容可能已过期，请先刷新。");
+  await user.click(refresh);
+  expect(save).not.toHaveAttribute("aria-disabled");
+  expect(save).not.toHaveAccessibleDescription();
+});
+
 it("scrolls to a completed task that already holds focus, as after a click in WebKit", async () => {
   invoke
     .mockResolvedValueOnce(page([flow()]))
