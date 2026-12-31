@@ -4,7 +4,23 @@
 
 **「对标竞品清单」和定款按钮由 #68 接入，两者合并后才算完整交付。**
 
+## 合并 #168、#170 之后
+
+2026-12-31 与 [#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 合到一起，代码为提交 `cfeed47`，之后只改了文档。首批方案没有改动数据库结构，业务库版本仍是 23。定款关口与流程任务的限制合在同一处检查，流程任务仍不能直接推进。环境与下一节相同。
+
+| 命令                                                                                                                                                      | 结果                               |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops`                                                                                  | 通过 193 项，失败 0 项             |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- amazon_ops_commands rate_commands product_commands storage:: agents::`                 | 主程序通过 176 项，按设置跳过 1 项 |
+| `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` | 通过                               |
+| `pnpm format:check`、`pnpm typecheck`                                                                                                                     | 通过                               |
+| `pnpm exec vitest run`，只跑应用导航、新手引导和亚马逊运营各页的 10 个文件                                                                                | 通过 232 项，失败 0 项             |
+
+没有在本机重跑全量测试、应用构建和浏览器预览。两个平台的完整检查以 PR 的检查为准。
+
 ## 2026-12-31 检查
+
+这一节是合并之前的结果，数量不含 #168 和 #170 的测试。
 
 功能代码截至 `claude/61-first-batch-plan` 分支的 `3b0410a`，之后只补了一条前端测试断言和文档。GitHub Actions 的 `check.yml` 在该提交上两个平台都通过（[运行记录](https://github.com/Bald-M/TradeQuill/actions/runs/52936733865)），包含格式、类型、Clippy、全量测试和不打包的应用构建。
 
