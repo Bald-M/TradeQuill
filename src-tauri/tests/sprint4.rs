@@ -12,14 +12,14 @@ use std::{
     fs::{self, File},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
 /// 应用自己的上限是 300 秒，见 qa/mod.rs。
 const LIMIT: Duration = Duration::from_secs(240);
 const STARTUP: Duration = Duration::from_secs(90);
-/// 内容正常的界面截图都比这大（最小的约 44 KB）；全白的大窗口约 20 KB。
+/// 内容正常的界面截图都比这大（最小的约 36 KB）；全白的大窗口约 20 KB。
 const SMALLEST_SHOT: u64 = 30_000;
 
 /// 无论怎样离开都结束自己启动的应用。
@@ -247,7 +247,7 @@ fn launch(
     print!("{}", fs::read_to_string(&output).unwrap_or_default());
     let last = fs::read_to_string(root.join("last")).unwrap_or_default();
     let outcome = fs::read_to_string(root.join("outcome")).unwrap_or_default();
-    if matches!(&ended, Ok(status) if status.success()) && outcome == "finish" {
+    if passed(&ended, &outcome) {
         return Ok(());
     }
     print!("{}", fs::read_to_string(&errors).unwrap_or_default());
@@ -262,6 +262,11 @@ fn launch(
         Ok(status) => format!("应用提前退出（{status}），停在 {failed}"),
         Err(reason) => format!("{reason}，停在 {failed}"),
     })
+}
+
+/// 写下 finish 之后，应用还要正常退出才算通过。
+fn passed(ended: &Result<ExitStatus, String>, outcome: &str) -> bool {
+    matches!(ended, Ok(status) if status.success()) && outcome == "finish"
 }
 
 fn evidence_file(path: &Path) -> bool {
@@ -296,4 +301,43 @@ fn collect(root: &Path, evidence: &Path) -> Vec<(String, u64)> {
     }
     shots.sort();
     shots
+}
+
+// 下面几条只测这个文件自己的判断，不启动应用。
+
+fn read_plan(script: &str) -> Plan {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.js");
+    fs::write(&path, script).unwrap();
+    Plan::read(&path)
+}
+
+#[test]
+fn phases_can_follow_other_leading_comments() {
+    let plan = read_plan("// 说明\n// phases: 2\nrun(async () => PHASE);\n");
+    assert_eq!(plan.phases, 2);
+    assert_eq!(read_plan("// 说明\nrun(async () => {});\n").phases, 1);
+}
+
+#[test]
+#[should_panic(expected = "用到了 PHASE")]
+fn a_script_that_uses_phase_must_declare_phases() {
+    read_plan("// 说明\nrun(async () => PHASE);\n");
+}
+
+#[test]
+fn a_crash_after_finish_does_not_pass() {
+    // 让本测试程序正常退出一次、因参数错误退出一次，得到真实的退出状态。
+    let exit = |argument| {
+        Command::new(env::current_exe().unwrap())
+            .arg(argument)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())
+    };
+    assert!(passed(&exit("--list"), "finish"));
+    assert!(!passed(&exit("--no-such-option"), "finish"));
+    assert!(!passed(&exit("--list"), "fail"));
+    assert!(!passed(&Err("超过 240 秒".into()), "finish"));
 }
