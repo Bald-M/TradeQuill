@@ -77,6 +77,10 @@ const PLAN_STALE = "首批方案已过期，原因见下方。";
 const PLAN_BLOCKED = "首批方案有阻止项，原因见下方。";
 const SAFETY = "所用参数已更新或失效：replenish_rule/safety_days";
 const CAP = "23,500.00 CNY";
+/** 打开页面之后又另存过方案：没看过新数字，不能直接定款。 */
+const RESAVED =
+  "首批方案已另存一份，请核对最新的方案后再定款。已重新读取，填写的内容还在。";
+const CLOSED_PRODUCT = "该产品已定款，不能再保存首批方案。";
 /** 定款区和补货计划页都要有的五个数字。 */
 const FIGURES = [
   "总件数",
@@ -219,8 +223,9 @@ const cutOff = () =>
       !nameOf(el).includes("可左右滚动") &&
       !(nameOf(el) === MATRIX && visible(SCROLLS)),
   );
-/** 小窗口里被截掉右边的表格，记下最多差多少像素。 */
+/** 小窗口里被截掉右边的表格，记下差多少像素；measured 是在小窗口里量过几次表格。 */
 const narrow = new Map();
+let measured = 0;
 /** 文字高出自己边框的按钮和选择框，会压到上下的内容。 */
 const spilling = () =>
   find("button", dialog() ?? document.querySelector("main")).filter((el) => {
@@ -255,6 +260,7 @@ async function views(name, target, full = false) {
         if (small) narrow.set(nameOf(el), line);
         else found.add(`${innerWidth} 表格 ${nameOf(el)} ${line}`);
       }
+      if (small) measured += find("main .overflow-x-auto").length;
       const look = `${small ? "small" : "large"}-${dark ? "dark" : "light"}`;
       await snap(`${name}-${look}`, !target);
     }
@@ -797,10 +803,12 @@ async function refusedBy(item, message, tag) {
 }
 /** 绕过页面直接提交，平台也拒绝，什么都不写入。 */
 async function refusedDirectly(name, index, message, tag) {
-  const { version, task, content } = await latest(name, index);
+  const report = await latest(name, index);
+  const { version, task, content } = report;
   const input = {
     reportId: version.id,
     taskVersion: task.version,
+    planCalculationId: report.handoff.plan?.calculationId ?? "",
     competitors: content.sample.competitors
       .slice(0, 3)
       .map(({ asin }) => ({ asin, reason: "售价接近" })),
@@ -996,6 +1004,27 @@ async function planInTheReport(plan) {
     );
 }
 
+/**
+ * 填错时焦点在出错的输入框上，只有这一项标为出错，原因写在它下面，读屏时一并读出。
+ * 多选按一组标出，焦点在第一个选项。返回焦点所在的输入框。
+ */
+function wrongField(item, message) {
+  const form = finalizeForm(item);
+  const el = document.activeElement;
+  const marked = [...(form?.querySelectorAll('[aria-invalid="true"]') ?? [])];
+  const [blamed] = marked;
+  if (marked.length !== 1 || !blamed.contains(el)) return null;
+  if (!el.matches("input, textarea")) return null;
+  const note = (blamed.getAttribute("aria-describedby") ?? "")
+    .split(" ")
+    .map((id) => id && document.getElementById(id))
+    .find((found) => found && clean(found.textContent) === message);
+  const below =
+    note &&
+    note.getBoundingClientRect().top >= blamed.getBoundingClientRect().top;
+  return below && inView(el) && inView(note) ? el : null;
+}
+
 /** 逐项填写，每次都先提交一次没填完的表单，再在确认框里取消一次，最后定款。 */
 async function finalizeByMouse(plan) {
   const form = () => finalizeForm(MAT);
@@ -1007,28 +1036,45 @@ async function finalizeByMouse(plan) {
   await verify(focused(rivals(MAT)[0]), "the-form-takes-focus");
   const picked = rivals(MAT).slice(0, 3);
   const asins = picked.map(rivalAsin);
-  const refusedAt = async (message, tag) => {
+  const refusedAt = async (message, target, tag) => {
     await mouse(button("提交定款", form()), tag);
-    await wait(() => refused(form(), message), tag + "-wrong", 2000).catch(
+    await wait(() => wrongField(MAT, message), tag + "-wrong", 2000).catch(
       () => {},
     );
+    const at = wrongField(MAT, message);
     await verify(
-      refused(form(), message) && !dialog(),
-      tag + "-is-explained",
+      Boolean(at) && !dialog() && (!target || at === target()),
+      tag + "-is-explained-at-the-field",
       `${nameOf(document.activeElement)}\n应为\n${message}`,
     );
   };
-  await refusedAt("请选 3 到 7 个对标竞品，现在是 0 个。", "finalize-empty");
+  await refusedAt(
+    "请选 3 到 7 个对标竞品，现在是 0 个。",
+    () => rivals(MAT)[0],
+    "finalize-empty",
+  );
   await snap("finalize-empty", false);
   for (const [index, el] of picked.entries())
     await mouse(el, "finalize-rival-" + index);
-  await refusedAt(`请填写 ${asins[0]} 的入选理由。`, "finalize-no-reason");
+  await refusedAt(
+    `请填写 ${asins[0]} 的入选理由。`,
+    () => rivalReason(MAT, asins[0]),
+    "finalize-no-reason",
+  );
   await snap("finalize-no-reason", false);
   for (const asin of asins)
     fill(rivalReason(MAT, asin), `${asin} 的售价和销量接近`);
-  await refusedAt("请填写定款理由。", "finalize-no-summary");
+  await refusedAt(
+    "请填写定款理由。",
+    () => reasonBox(MAT),
+    "finalize-no-summary",
+  );
   fill(reasonBox(MAT), REASON);
-  await refusedAt("请确认你是负责人，再提交定款。", "finalize-no-owner");
+  await refusedAt(
+    "请确认你是负责人，再提交定款。",
+    () => field(OWNER, form()),
+    "finalize-no-owner",
+  );
   await mouse(field(OWNER, form()), "finalize-owner");
   await views("finalize-form", form, true);
 
@@ -1144,11 +1190,8 @@ async function afterFinalizing(plan, calculation, asins) {
   );
   await snap("plan-list-finalized");
   await open(MAIN, MAT, 1, "closed-again");
-  await savingIsRefused(
-    MAT,
-    "任务已定款或已淘汰，不能再保存首批方案",
-    "closed-plan",
-  );
+  await planIsClosed(MAT, "main", "closed-plan");
+  await views("closed-plan", pane);
 }
 
 /** 简化表里到岸成本的出处写明：任务已结束，这是最后保存的方案。 */
@@ -1176,25 +1219,40 @@ async function closedCost(plan, tag, picture = false) {
   await verify(!text.includes("已过期"), tag + "-is-not-called-outdated", text);
 }
 
-/** 从报告打开已定款产品的方案页，保存被拒并写明原因，什么都不写入。 */
-async function savingIsRefused(item, reason, tag) {
+/**
+ * 从报告打开已定款产品的方案页：写明原因，只显示最后保存的方案，没有试算和保存。
+ * 绕过页面直接保存也被拒，什么都不写入。
+ */
+async function planIsClosed(item, name, tag) {
+  const plan = planInReport();
   await click("打开补货计划", tag + "-open", handoff());
   await wait(() => planOpened(item), tag + "-opened");
+  await verify(
+    !planForm() &&
+      !button("试算", pane()) &&
+      !button("保存方案", pane()) &&
+      find("p", pane()).some(
+        (el) => clean(el.textContent) === CLOSED_PRODUCT,
+      ) &&
+      visible("这是最后保存的方案，保存时没有阻止定款的问题。", pane()) &&
+      same(planOnPage(), plan),
+    tag + "-only-shows-the-last-plan",
+    [...planOnPage(), "应为", ...plan].join("\n"),
+  );
   const rows = await counts();
   await mark("keep-" + tag);
-  await click("保存方案", tag + "-save", planForm());
-  await wait(() => alertIn(planForm()), tag + "-answered");
+  const error = await savePlan(name, 0).then(
+    () => ({ message: "没有拒绝" }),
+    (reason) => reason,
+  );
   const tables = await changed(tag);
   await verify(
-    clean(alertIn(planForm()).textContent) ===
-      `保存失败：${reason}。输入已保留。` &&
+    error.message === CLOSED_PRODUCT &&
       !tables.length &&
       rows === (await counts()),
     tag + "-cannot-be-saved",
-    [clean(alertIn(planForm()).textContent), ...tables].join("\n"),
+    [error.code, error.message, ...tables].join("\n"),
   );
-  alertIn(planForm()).scrollIntoView({ block: "center" });
-  await snap(tag, false);
 }
 
 // —— 第 3 阶段：重启，走法和参数变化，定款之后再改 ——
@@ -1357,6 +1415,7 @@ async function changedOutside(name, index, item, tag, change, wanted) {
   await openFinalize(item, tag);
   await fillFinalize(item);
   const text = (await change()) ?? wanted.full;
+  await wanted.first?.();
   await refusedBy(item, NOT_READY + text, tag);
   await refreshAfterRefusal(tag);
   await finalizeOff(item, [wanted.shown ?? text], tag);
@@ -1385,7 +1444,20 @@ async function overCap() {
       await mark("over-cap-reasons", issues.join("\n"));
       return `首批方案有阻止项：${issues.join("；")}。`;
     },
-    { shown: PLAN_BLOCKED, plan: () => issues },
+    {
+      shown: PLAN_BLOCKED,
+      plan: () => issues,
+      first: async () => {
+        await refusedBy(BOX, RESAVED, "over-cap-resaved");
+        await verify(
+          shown("总件数", handoff()) === "6,000 件" &&
+            same(blockers(), [PLAN_BLOCKED]) &&
+            same(planReasons(), issues),
+          "the-page-shows-the-plan-saved-elsewhere",
+          [shown("总件数", handoff()), ...blockers()].join("\n"),
+        );
+      },
+    },
   );
   await verify(
     issues.some((text) =>
@@ -1438,8 +1510,12 @@ async function excluded() {
   );
   await verify(
     field("候选产品").textContent.includes("（已排除）") &&
-      visible("这个产品已被风险规则排除，不能选「留」"),
-    "the-page-says-the-product-is-excluded",
+      visible("这个产品已被风险规则排除，不能选「留」") &&
+      find("main li").some((el) =>
+        /^P1 .+：没有放行/.test(clean(el.innerText)),
+      ),
+    "the-page-says-which-risk-excludes-the-product",
+    head(),
   );
   await views("excluded-listed", handoff);
 }
@@ -1527,11 +1603,7 @@ async function finalizeOneOfTwo() {
   );
   await snap("pair-plan-list");
   await open(PAIR, PAD, 1, "pad-closed");
-  await savingIsRefused(
-    PAD,
-    "该产品已定款，不能再保存首批方案",
-    "finalized-plan",
-  );
+  await planIsClosed(PAD, "pair", "finalized-plan");
 }
 
 /** 本机 MCP 服务随应用启动，稍后才就绪。 */
@@ -1636,6 +1708,13 @@ async function dropTheOther() {
         .length === 1,
     "dropping-the-last-open-product-ends-the-task",
     JSON.stringify({ task, finalizations }, null, 1),
+  );
+  await verify(
+    visible("任务已结束，没有保存首批方案。", handoff()) &&
+      !button("去补货计划测算", handoff()) &&
+      !visible(NO_PLAN),
+    "an-ended-task-asks-for-no-new-plan",
+    clean(handoff().innerText),
   );
   await snap("pair-ended");
   await boardShows(PAIR, "定款", "the-board-shows-the-ended-task");
@@ -2304,9 +2383,10 @@ const phases = [
 run(async () => {
   if (PHASE > 1) await seed("state");
   await phases[PHASE - 1]();
-  if (narrow.size)
-    await mark(
-      "defect-tables-cut-off-at-900x600",
+  if (measured)
+    await verify(
+      !narrow.size,
+      "tables-fit-at-900x600",
       [...narrow].map((line) => line.join(" ")).join("\n"),
     );
   stage = "failed-" + failed.length;
