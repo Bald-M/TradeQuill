@@ -465,6 +465,24 @@ fn other_mistakes_are_explained_and_do_not_use_up_the_correction() {
     assert_eq!(desk.saved().len(), 2);
 }
 
+/// 核对时跳过读不出来的写法，靠平台拒绝。两边认得的写法要一直相同，否则编造的数字会漏过去。
+#[test]
+fn values_the_check_cannot_read_are_refused_by_the_platform() {
+    let desk = Desk::new();
+    let run = desk.hold_quote(&Previews::default(), pasted());
+    for rate in ["4.6e1", "46元", "４６", "四十六", ""] {
+        let mut draft = west();
+        draft["quote"]["bands"][0]["rate"] = json!(rate);
+        assert_eq!(refused(&run, drafts(&[draft])), "rate_invalid", "{rate}");
+    }
+    for day in ["2099/01/20", "20990120", "1月20日"] {
+        let mut draft = west();
+        draft["effectiveTo"] = json!(day);
+        assert_eq!(refused(&run, drafts(&[draft])), "rate_invalid", "{day}");
+    }
+    desk.assert_nothing_saved();
+}
+
 #[test]
 fn a_model_that_keeps_getting_it_wrong_is_stopped() {
     // 每轮换一种错误，最多四轮。
