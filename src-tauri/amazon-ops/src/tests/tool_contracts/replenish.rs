@@ -1190,6 +1190,27 @@ fn finalizing_is_refused_when_the_current_day_recommends_another_route() {
     let again = case.save(&human());
     let checked = case.check().unwrap();
     assert_eq!(Some(case.confirm(&checked).unwrap()), again.calculation_id);
+
+    // 渠道和批数都没变，只是各批件数不同，也算换了走法。
+    let mut case = ready();
+    peak_from(&mut case.db, "2026-04-05");
+    let splits = Content::Json(json!([["0.3", "0.7"], ["0.5", "0.5"]]));
+    set(&mut case.db, "replenish_rule", "split_options", splits);
+    let options = Options {
+        order_units: Some(900),
+        ..Options::default()
+    };
+    let saved = case.save_with(&human(), &options);
+    let expected = [270, 630].map(|units| ("sea".to_string(), units));
+    assert_eq!(route(&saved.outcome.plan).0, expected);
+    assert!(case.check().is_ok());
+    case.today = date("2026-03-05");
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    assert_eq!(
+        case.refused().message,
+        "按今天（2026-03-05）重新测算：推荐方案已变为 900 件分 2 批\
+         （sea 450 件、sea 450 件），请重新测算并保存"
+    );
 }
 
 #[test]
