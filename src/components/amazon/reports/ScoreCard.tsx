@@ -123,7 +123,7 @@ export function ScoreCard({
         </p>
       )}
       {rows.length > 0 && (
-        <div className="overflow-x-auto rounded-md border">
+        <div className="overflow-x-auto rounded-md border dark:scheme-dark">
           <table className="w-full border-collapse text-sm">
             <caption className="sr-only">六个维度的得分与最低分</caption>
             <thead className="bg-muted/60">

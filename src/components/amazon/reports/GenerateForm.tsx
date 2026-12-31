@@ -125,7 +125,7 @@ export function GenerateForm({
         </div>
       </div>
       <p className="text-xs leading-5 text-muted-foreground">
-        季节型产品填旺季开始日期后，平台按各渠道时效倒推最晚发货日。
+        季节型产品填旺季开始日期后，货要在这天或之前上架，平台按收货上架天数和各渠道时效倒推最晚发货日。
       </p>
     </ReportForm>
   );

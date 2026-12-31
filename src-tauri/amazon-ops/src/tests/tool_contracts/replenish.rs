@@ -1370,7 +1370,7 @@ fn finalizing_is_refused_when_the_current_day_recommends_another_route() {
         assert_eq!(
             refused.message,
             format!(
-                "按今天（{day}）重新测算：推荐方案已变为 2,620 件分 4 批\
+                "首批方案按今天（{day}）重新测算：推荐方案已变为 2,620 件分 4 批\
                  （air 260 件、air 530 件、air 780 件、air 1,050 件），请重新测算并保存"
             )
         );
@@ -1397,7 +1397,7 @@ fn finalizing_is_refused_when_the_current_day_recommends_another_route() {
     assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
     assert_eq!(
         case.refused().message,
-        "按今天（2026-03-05）重新测算：推荐方案已变为 900 件分 2 批\
+        "首批方案按今天（2026-03-05）重新测算：推荐方案已变为 900 件分 2 批\
          （sea 450 件、sea 450 件），请重新测算并保存"
     );
 }
