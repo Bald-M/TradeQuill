@@ -221,7 +221,7 @@ function VariantField({
                     ? `共 ${found.total} 款，只列出前 ${found.items.length} 款，请输入更完整的内容。`
                     : `找到 ${found.total} 款，选择后列出它的子款。`}
               </p>
-              <ul className="flex max-h-60 flex-wrap gap-2 overflow-y-auto p-1">
+              <ul className="flex max-h-60 flex-wrap gap-2 overflow-y-auto p-1 dark:scheme-dark">
                 {found.items.map(({ id, code, name }) => (
                   <li key={id} className="min-w-0">
                     <Button
