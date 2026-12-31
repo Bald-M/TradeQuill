@@ -1,7 +1,7 @@
 //! 任务、看板状态流转（#66）与运行记录。
 
 use amazon_core::{ParamKey, ParamSnapshot};
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,7 +98,7 @@ impl Stage {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|stage| stage.as_str() == value)
     }
 
@@ -131,7 +131,7 @@ impl Stage {
         !self.decided_by_human()
     }
 
-    fn closed(self) -> bool {
+    pub(crate) fn closed(self) -> bool {
         matches!(self, Self::Dropped | Self::Finalized)
     }
 }
@@ -688,6 +688,11 @@ pub(crate) fn advance_in(
         require_running(task, "推进")?;
         if !task.status.next().contains(&to) {
             return Err("任务不能从当前状态直接进入该状态。".into());
+        }
+        // 资金或销期超限、数据已变的方案不能定款（需求-01 F8）。
+        if to == Stage::Finalized && task.module == Module::Selection {
+            let today = Local::now().date_naive();
+            crate::replenish::require_any_finalizable(tx, id, today)?;
         }
         Ok(Task {
             status: to,

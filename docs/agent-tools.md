@@ -8,17 +8,19 @@
 
 MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用时会再次校验。业务工具和进程内调用共用 [amazon_ops::tools::TOOLS](../src-tauri/amazon-ops/src/tools/mod.rs)，不接受 Agent 编号或权限参数。内置对话入口由 #70 提供。
 
-| 工具              | 主要参数和行为                                                                                                       |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `task_claim`      | 可选 `taskId`。优先领取指派给自己的任务，同优先级按创建顺序。返回输入、当前阶段、说明书、`leaseId` 和 `expiresAt`。  |
-| `rules_get`       | 无参数。返回当地当天的 `screen_rule` 有效版本、不可用键及报告模板。                                                  |
-| `cache_lookup`    | `taskId`、`source`（`asin`、`keyword` 或 `category`）、`value`。精确匹配任务下的美国站证据，可分页。                 |
-| `source_query`    | `taskId`、`tool`、`arguments`。不带 `leaseId` 只查本任务。带当前租约时可复用其他选品任务的同参数证据或在授权下联网。 |
-| `rules_evaluate`  | `candidateId` 和 `rule`。支持 `market`、`concentration`、`cpc`、`amazonRetail`。返回规则结论、输入出处和参数明细。   |
-| `quote_get`       | `channel`、`shipOn`、`season`（`offPeak` 或 `peak`）。按发货日查已确认的渠道报价及版本。新报价用详情中展示的渠道键。 |
-| `cost_estimate`   | `candidateId` 和 `shipOn`。平台从已有指标和确认的参数试算，保存结果，返回 `calculationId`。                          |
-| `data_query`      | `scope` 与 `kind`。按范围查询快照、指标、成本、证据、用量和草稿。                                                    |
-| `metrics_summary` | `scope` 与 `metric`。平台计算计数、均值、分布和降序排名，列出出处。                                                  |
+| 工具                 | 主要参数和行为                                                                                                         |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `task_claim`         | 可选 `taskId`。优先领取指派给自己的任务，同优先级按创建顺序。返回输入、当前阶段、说明书、`leaseId` 和 `expiresAt`。    |
+| `rules_get`          | 无参数。返回当地当天的 `screen_rule` 有效版本、不可用键及报告模板。                                                    |
+| `cache_lookup`       | `taskId`、`source`（`asin`、`keyword` 或 `category`）、`value`。精确匹配任务下的美国站证据，可分页。                   |
+| `source_query`       | `taskId`、`tool`、`arguments`。不带 `leaseId` 只查本任务。带当前租约时可复用其他选品任务的同参数证据或在授权下联网。   |
+| `rules_evaluate`     | `candidateId` 和 `rule`。支持 `market`、`concentration`、`cpc`、`amazonRetail`。返回规则结论、输入出处和参数明细。     |
+| `quote_get`          | `channel`、`shipOn`、`season`（`offPeak` 或 `peak`）。按发货日查已确认的渠道报价及版本。新报价用详情中展示的渠道键。   |
+| `cost_estimate`      | `candidateId` 和 `shipOn`。平台从已有指标和确认的参数试算，保存结果，返回 `calculationId`。                            |
+| `replenish_simulate` | `candidateId`，可选 `options`。以当天为下单日测算[首批分批方案](first-batch-plan.md)，保存结果，返回 `calculationId`。 |
+| `replenish_plan_get` | `candidateId`。返回最近一次由人保存的首批方案，附能否定款、是否过期及原因。没有时返回 `plan_unavailable`。             |
+| `data_query`         | `scope` 与 `kind`。按范围查询快照、指标、成本、证据、用量和草稿。                                                      |
+| `metrics_summary`    | `scope` 与 `metric`。平台计算计数、均值、分布和降序排名，列出出处。                                                    |
 
 以上工具两个权限级别均可使用。领取、缓存命中记账和保存试算会写入本地记录。下列六项需要「只读 + 提交」且每次都要带当前身份领取的 `taskId`、`leaseId`。
 
@@ -38,7 +40,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 1. `task_claim` 从待领取进入 `screening`。通过 `rules_get` 查筛选标准，查缓存后按证据编号提交候选。平台从证据提取数值。仅任务指定的 Agent 编号或可唯一识别的名称能接手已指派任务。
 2. 需要补价时进入 `pricing`，所有候选已有采购价时也可直接进入 `shortlisted`。采购页链接采用 `https://detail.1688.com/offer/123.html` 形式。`priceCny` 是起订量对应的正十进制文本，`moq` 是正整数。`tiers` 最多 20 项，每项包含 `minQuantity` 和 `priceCny`，件数从起订量以上依次递增。
 3. 在 `shortlisted` 核对指标、规则和试算，进入 `reporting`。未判定和待补资料的 P2 都会阻止进入报告。未放行的 P0/P1、P2 判为排除的候选不能写入报告。所有候选都被排除时也不能推进。原先被排除的候选在 `shortlisted` 或 `reporting` 放行后，续租返回的说明书会列出 `missingPriceCandidateIds`。仅未录过价、现已符合风险要求且在清单中的候选可由持租约者补首笔采购价，已有报价不能在这两个阶段改写。
-4. 为每个候选提交 `product`、`cost`、`competition`、`lifecycle`、`ip`、`reviews` 六段草稿。每段附 1–20 条关联证据，最多引用 20 份本候选的有效试算。成本段必须引用至少一份，其他段可选。正文和理由只写分析，数值由平台根据引用提供。产品段的 `checks` 按 `rules_get` 模板填写，每项为 `{"passed":true,"reason":"…"}`。
+4. 为每个候选提交 `product`、`cost`、`competition`、`lifecycle`、`ip`、`reviews` 六段草稿。每段附 1–20 条关联证据，最多引用 20 份本候选的有效试算。成本段必须引用至少一份 `cost_estimate` 的试算，还可以引用 `replenish_simulate` 的首批方案，其他段可选。正文和理由只写分析，数值由平台根据引用提供。产品段的 `checks` 按 `rules_get` 模板填写，每项为 `{"passed":true,"reason":"…"}`。
 5. 交到 `reviewing` 前，平台重新检查每个候选本轮最新的六段和依据。重跑后旧稿保留，不能用来补齐新一轮。判断留、砍、待定和执行后续业务操作由人负责。
 
 租约从领取或最近一次 `task_progress` 起算 15 分钟。暂停、改派、挂起或重跑会使旧租约失效。遇到 `lease_invalid` 停止提交，重新领取后从返回的阶段继续。不可沿用旧编号。当前租约只在本机 SQLite 仲裁，跨设备由 #71 接入。
@@ -107,10 +109,14 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 `scope` 至少给出 `taskId`、`category`、`candidateId` 之一，同时提供时取交集。`category` 匹配类目选品任务的完整输入值。`page` 从 1 开始，`pageSize` 为 1–50，通常默认 20，成本列表默认 1。`hasMore` 表示仍有下一页。
 
-- `data_query.kind` 可取 `snapshots`（候选当前快照及指标）、`metrics`、`evidence`、`usage`、`reports`、`costs`、`costLines`。后者需再传 `calculationId`，按页核对完整试算明细。同一商品更新指标或补价后，按候选查证据和用量仍能看到旧来源。历史查询不会重记用量。
+- `data_query.kind` 可取 `snapshots`（候选当前快照及指标）、`metrics`、`evidence`、`usage`、`reports`、`costs`、`costLines`。后者需再传 `calculationId`，按页核对成本试算或首批方案的完整明细。`costs` 只列成本试算。同一商品更新指标或补价后，按候选查证据和用量仍能看到旧来源。历史查询不会重记用量。
 - `metrics_summary` 按 `metrics` 中的指标名查询，例如 `{"scope":{"category":"100:200:300"},"metric":"price"}`。单次汇总上限 2000 条，拒绝混合单位。计数与均值覆盖完整范围，分布和排名分页，等值并列。无数据时计数为零、均值为 `null`。每个排名项包含指标及关联的证据或计算出处。
 - `cost_estimate` 使用商品克重、三边厘米数、美元售价和人民币采购价。`shipOn` 是 `YYYY-MM-DD` 格式的计划发货日。负责人以 `US/<ASIN>` 为键在 `selection.costPlan` 中确认渠道、类目、包装、装箱、卖家和销售假设。参见[合成参数示例](../src-tauri/amazon-ops/src/tests/fixtures/agent_cost.json)，其中费率和假设仅供测试。
 - 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。成本段未附试算编号，或引用的试算没有可用结果时，提交和交审都会返回 `calculation_missing`。试算不存在、归属不符或输入证据失效时返回 `evidence_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
+
+- `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。返回内容不含逐行明细，`breakdownCount` 指示行数。
+- 测算失败时返回 `evidence_missing`、`cost_plan_unavailable`、`rules_unavailable`、`rate_unavailable`、`first_batch_changed`、`task_closed` 或 `invalid_arguments`。前四种需要补齐资料，请负责人处理，不要改用自填数字。
+- `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，报告里写「尚未测算首批方案」，不写零。
 
 ## 向选品简化表提供资料
 

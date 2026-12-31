@@ -1703,6 +1703,10 @@ pub fn run() {
             amazon_ops_commands::override_ops_rule,
             amazon_ops_commands::revoke_ops_override,
             amazon_ops_commands::decide_ops_p2,
+            amazon_ops_commands::list_ops_first_batches,
+            amazon_ops_commands::get_ops_first_batch,
+            amazon_ops_commands::preview_ops_first_batch,
+            amazon_ops_commands::save_ops_first_batch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TradeQuill");

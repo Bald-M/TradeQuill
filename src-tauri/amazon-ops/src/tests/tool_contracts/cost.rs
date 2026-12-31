@@ -1,13 +1,20 @@
 use super::*;
 
 pub(super) fn cost_parameters(db: &mut Connection) {
-    let records: Value = serde_json::from_str(include_str!("../fixtures/agent_cost.json")).unwrap();
+    load_parameters(db, &sample_parameters(), Some("2026-07-01"));
+}
+
+pub(super) fn sample_parameters() -> Value {
+    serde_json::from_str(include_str!("../fixtures/agent_cost.json")).unwrap()
+}
+
+pub(super) fn load_parameters(db: &mut Connection, records: &Value, until: Option<&str>) {
     for (table, entries) in records.as_object().unwrap() {
         for (key, value) in entries.as_object().unwrap() {
             let mut input = param(None, 1, "0", Status::Active);
             input.table = table.clone();
             input.key = key.clone();
-            input.effective_to = Some("2026-07-01".into());
+            input.effective_to = until.map(Into::into);
             input.content = match value
                 .as_str()
                 .filter(|v| v.parse::<rust_decimal::Decimal>().is_ok())

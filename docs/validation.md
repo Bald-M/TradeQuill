@@ -10,7 +10,7 @@
 
 本机工具层见 [Issue #64 选品、成本、数据分析与任务说明书](validation/issue64.md)。后续的[卖家精灵代理、真实类目和桌面验收](validation/issue63.md)覆盖实际回执、缓存复用和 Claude Code 提交六段初稿。
 
-核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)和 [Issue #60 选品门禁与压力测试](validation/issue60.md)。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
+核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)、[Issue #60 选品门禁与压力测试](validation/issue60.md)和 [Issue #61 首批备货分批方案](validation/issue61.md)（合成数据与浏览器预览，两端桌面和真实报价待验收）。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
 
 ## 已通过
 
