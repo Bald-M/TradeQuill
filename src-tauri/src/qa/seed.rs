@@ -3,6 +3,8 @@
 //! 需要种子的场景建 `seed/<场景>.rs`，在下面加一行分支。用产品自己的函数写入，
 //! 只用合成数据；不要造今天到期的跟进任务，它会弹出真实的系统通知。
 
+mod s168;
+mod s168up;
 mod s70a;
 mod s70b;
 mod s70bup;
@@ -31,6 +33,8 @@ pub(super) fn run(name: &str, dir: &Path) -> Result<Option<String>, StepError> {
             Some(("s70cq", step)) => s70cq::run(step, dir),
             Some(("s70cup", step)) => s70cup::run(step, dir),
             Some(("s70up", step)) => s70up::run(step, dir),
+            Some(("s168", step)) => s168::run(step, dir),
+            Some(("s168up", step)) => s168up::run(step, dir),
             _ => Err(fault("QA_SEED", "没有这个种子。")),
         },
     }

@@ -304,9 +304,22 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             .map_err(logged("QA_WINDOW", "无法显示窗口。"))?,
         "shot" => native::capture(&window, &unused(dir, step))?,
         "key" => native::press(&window, rest)?,
+        // 真实的鼠标单击。焦点落在哪里、有没有焦点框，两种 WebView 不同，脚本触发的点击测不出来。
+        "mouse" => {
+            let point = rest
+                .split_once('-')
+                .and_then(|(x, y)| Some((x.parse::<u16>().ok()?, y.parse::<u16>().ok()?)));
+            let (x, y) = point.ok_or(fault("QA_MOUSE", "点击位置不合法。"))?;
+            native::click(&window, x.into(), y.into())?;
+        }
+        // hold 连读取也挡住；hold-writes 只占写锁，和外部工具执行 BEGIN IMMEDIATE 一样。
         "hold" => {
             let db = connect(dir, DATABASES[0])?;
-            db.execute_batch("BEGIN EXCLUSIVE")?;
+            db.execute_batch(if rest == "writes" {
+                "BEGIN IMMEDIATE"
+            } else {
+                "BEGIN EXCLUSIVE"
+            })?;
             *locked(&HOLD) = Some(db);
         }
         "release" => drop(locked(&HOLD).take()),
@@ -422,6 +435,16 @@ fn unused(dir: &Path, step: &str) -> PathBuf {
 
 /// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用步骤 `size-` 补上。
 fn resize(window: &tauri::WebviewWindow, width: u32, height: u32) -> Result<(), StepError> {
+    // macOS 把可调整的窗口压到屏幕高度以内。固定大小后，屏幕矮也能得到完整的大窗口，下沿在屏幕外。
+    // 改窗口样式会把键盘焦点从页面上拿走，所以只改一次，并马上还给页面。
+    #[cfg(target_os = "macos")]
+    if window.is_resizable().unwrap_or(true) {
+        let page: &tauri::Webview = window.as_ref();
+        window
+            .set_resizable(false)
+            .and_then(|()| page.set_focus())
+            .map_err(logged("QA_WINDOW", "无法固定窗口尺寸。"))?;
+    }
     window
         .set_size(tauri::LogicalSize::new(width, height))
         .map_err(logged("QA_WINDOW", "无法调整窗口尺寸。"))
@@ -615,6 +638,48 @@ mod native {
             .map_err(logged("QA_VIEW", "无法访问页面。"))?;
         reply(ready)
     }
+
+    /// 在页面坐标 (x, y) 处投递一次真实的左键单击，和按键一样只发给自己的窗口。
+    pub(super) fn click(window: &tauri::WebviewWindow, x: f64, y: f64) -> Result<(), StepError> {
+        if !window.is_focused().unwrap_or(false) {
+            window
+                .set_focus()
+                .map_err(logged("QA_MOUSE", "无法激活窗口。"))?;
+        }
+        let (done, ready) = mpsc::channel();
+        window
+            .with_webview(move |webview| {
+                let host = webview.ns_window().cast::<AnyObject>();
+                // SAFETY: 主线程；指针来自仍打开的主窗口。
+                unsafe {
+                    let layout: NSRect = msg_send![host, contentLayoutRect];
+                    // 窗口坐标从左下角算起，页面从标题栏下面开始。
+                    let point = NSPoint::new(x, layout.origin.y + layout.size.height - y);
+                    let number: isize = msg_send![host, windowNumber];
+                    let process: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                    // 1 是按下，2 是抬起。
+                    for kind in [1usize, 2] {
+                        let time: f64 = msg_send![process, systemUptime];
+                        let event: *mut AnyObject = msg_send![
+                            class!(NSEvent),
+                            mouseEventWithType: kind,
+                            location: point,
+                            modifierFlags: 0usize,
+                            timestamp: time,
+                            windowNumber: number,
+                            context: null_mut::<AnyObject>(),
+                            eventNumber: 0isize,
+                            clickCount: 1isize,
+                            pressure: 1f32
+                        ];
+                        let _: () = msg_send![host, sendEvent: event];
+                    }
+                }
+                let _ = done.send(());
+            })
+            .map_err(logged("QA_VIEW", "无法访问页面。"))?;
+        reply(ready)
+    }
 }
 
 #[cfg(windows)]
@@ -696,6 +761,31 @@ mod native {
                 event["unmodifiedText"] = text.into();
             }
             devtools(window, "Input.dispatchKeyEvent", event)?;
+        }
+        Ok(())
+    }
+
+    /// 在页面坐标 (x, y) 处投递一次真实的左键单击，和按键一样只发给自己的页面。
+    pub(super) fn click(window: &tauri::WebviewWindow, x: f64, y: f64) -> Result<(), StepError> {
+        if !window.is_focused().unwrap_or(false) {
+            window
+                .set_focus()
+                .map_err(logged("QA_MOUSE", "无法激活窗口。"))?;
+        }
+        for (kind, button, buttons, count) in [
+            ("mouseMoved", "none", 0, 0),
+            ("mousePressed", "left", 1, 1),
+            ("mouseReleased", "left", 0, 1),
+        ] {
+            let event = json!({
+                "type": kind,
+                "x": x,
+                "y": y,
+                "button": button,
+                "buttons": buttons,
+                "clickCount": count,
+            });
+            devtools(window, "Input.dispatchMouseEvent", event)?;
         }
         Ok(())
     }
