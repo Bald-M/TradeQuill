@@ -1006,6 +1006,18 @@ impl Metrics<'_> {
     }
 }
 
+/// 参数缺失、过期、未生效或内容不可用时没有计算，与数据本身有误分开。
+pub(crate) fn error_status(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::MissingParam { .. }
+        | CoreError::ExpiredParam { .. }
+        | CoreError::NotYetEffective { .. }
+        | CoreError::ConflictingParams { .. }
+        | CoreError::InvalidParamValue { .. } => "unavailable",
+        _ => "error",
+    }
+}
+
 fn evaluated<T>(
     calc: Result<Calculation<T>, CoreError>,
     status: impl Fn(&T) -> RuleStatus,
@@ -1023,17 +1035,7 @@ fn evaluated<T>(
             inputs: Vec::new(),
             override_: None,
         },
-        Err(error) => {
-            let status = match error {
-                CoreError::MissingParam { .. }
-                | CoreError::ExpiredParam { .. }
-                | CoreError::NotYetEffective { .. }
-                | CoreError::ConflictingParams { .. }
-                | CoreError::InvalidParamValue { .. } => "unavailable",
-                _ => "error",
-            };
-            RuleCell::bare(status, vec![error.to_string()])
-        }
+        Err(error) => RuleCell::bare(error_status(&error), vec![error.to_string()]),
     }
 }
 

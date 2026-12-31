@@ -10,7 +10,8 @@ use amazon_core::{
     selection::{
         sensitivity, SensitivityInput, SensitivityResult, UnitEconomics, SCREEN_RULE_TABLE,
     },
-    Breakdown, BreakdownLine, Calculation, CoreError, Money, ParamKey, ParamRef, ParamSnapshot,
+    Breakdown, BreakdownLine, Calculation, CoreError, Money, ParamKey, ParamRecord, ParamRef,
+    ParamSnapshot,
 };
 use chrono::{Days, NaiveDate};
 use rusqlite::Transaction;
@@ -64,6 +65,8 @@ const SHOCKS: [(&str, &str, &str); 7] = [
 
 const NO_SOURCE: &str = "没有可核对的来源数据。";
 const NO_KEYWORDS: &str = "当前数据源未提供，关键词数据还没有接入。";
+const NO_SELLERS: &str =
+    "数据源的商品列表没有卖家类型，算不出销量占比。自营在 Top5 里的个数另列，不能当作份额。";
 
 /// 生成一版报告的条件。渠道和日销为空时按产品方案。
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +83,8 @@ pub(super) struct Board {
     pub(super) task: Task,
     pub(super) template: Result<Template, String>,
     snapshot: ParamSnapshot,
+    /// 淡旺季参数的各段记录，倒推发货日时要看其他日期属于哪个时段。
+    seasons: Vec<ParamRecord>,
     view: ShortlistView,
 }
 
@@ -95,6 +100,10 @@ impl Board {
             task: tasks::get(tx, task_id)?,
             template: template::load(&records, &snapshot),
             snapshot,
+            seasons: records
+                .into_iter()
+                .filter(|record| record.key == season_key())
+                .collect(),
             view: shortlist::view_with_options(
                 tx,
                 task_id,
@@ -105,6 +114,97 @@ impl Board {
                 },
             )?,
         })
+    }
+
+    fn season_on(&self, day: NaiveDate) -> Result<(Season, ParamRef), CoreError> {
+        let snapshot = ParamSnapshot::resolve(&self.seasons, day);
+        let (value, reference) = snapshot.json(&season_key())?;
+        match Season::deserialize(value) {
+            Ok(season) => Ok((season, reference)),
+            Err(_) => Err(CoreError::InvalidParamValue {
+                key: season_key(),
+                reason: "须为 off_peak 或 peak".into(),
+            }),
+        }
+    }
+
+    /// 某渠道在某个时段的报价时效。
+    fn transit(&self, channel: &str, season: Season) -> Result<(u32, ParamRef), CoreError> {
+        let period = match season {
+            Season::OffPeak => "off_peak",
+            Season::Peak => "peak",
+        };
+        let key = ParamKey::new("freight_quote", format!("{channel}/{period}"));
+        let (quote, reference) = self.snapshot.json(&key)?;
+        match quote["transit_days"].as_u64() {
+            Some(days @ 1..=3650) => Ok((days as u32, reference)),
+            _ => Err(CoreError::InvalidParamValue {
+                key,
+                reason: "时效须为 1–3650 整天".into(),
+            }),
+        }
+    }
+
+    /// 不晚于 `start` 到仓的最后一个发货日及其依据。时效随发货那天的时段变，所以逐日往回找，
+    /// 不直接相减。没有报价的时段按不快于已知时效处理：剩余天数比已知的最短时效还少的日子
+    /// 直接算赶不上；再往前，缺报价或缺时段参数都算不出。
+    fn latest_ship(
+        &self,
+        channel: &str,
+        start: NaiveDate,
+    ) -> Result<(NaiveDate, Vec<BreakdownLine>), String> {
+        let quotes = [Season::OffPeak, Season::Peak].map(|season| self.transit(channel, season));
+        let shortest = quotes.iter().flatten().map(|(days, _)| *days).min();
+        let mut later = None;
+        let mut left = shortest.unwrap_or(0);
+        loop {
+            let day = start
+                .checked_sub_days(Days::new(left.into()))
+                .ok_or("日期超出可用范围。")?;
+            let (season, season_ref) = self
+                .season_on(day)
+                .map_err(|error| format!("不知道 {day} 属于淡季还是旺季：{error}"))?;
+            let name = season_label(season);
+            let (days, quote) = quotes[season as usize]
+                .as_ref()
+                .map_err(|error| format!("{day} 属于{name}：{error}"))?;
+            let line =
+                |item: String, value: u32, unit: &str, params: Vec<ParamRef>| BreakdownLine {
+                    item,
+                    value: value.into(),
+                    unit: unit.into(),
+                    params,
+                };
+            if *days > left {
+                let item = format!(
+                    "再晚一天（{day}）属于{name}，按{name}报价时效赶不上旺季开始日 {start}"
+                );
+                later = Some(line(item, *days, "天", vec![quote.clone(), season_ref]));
+                left += 1;
+                continue;
+            }
+            let arrive = day + Days::new((*days).into());
+            let item = format!("最晚发货日 {day} 属于{name}，按{name}报价时效 {arrive} 到仓");
+            let peak = u32::from(season == Season::Peak);
+            let mut basis = vec![
+                line(item, *days, "天", vec![quote.clone()]),
+                line(format!("{day} 是否为旺季"), peak, "是=1", vec![season_ref]),
+            ];
+            // 到仓日早于旺季开始日，说明日期是被换季卡住的。
+            basis.extend(later.filter(|_| *days < left));
+            return Ok((day, basis));
+        }
+    }
+}
+
+fn season_key() -> ParamKey {
+    ParamKey::new("cost_rule", "season")
+}
+
+fn season_label(season: Season) -> &'static str {
+    match season {
+        Season::OffPeak => "淡季",
+        Season::Peak => "旺季",
     }
 }
 
@@ -117,6 +217,7 @@ struct Figure {
     unit: String,
     /// 第三方估算值。
     estimated: bool,
+    /// ready，或 missing（缺数据）、unavailable（参数不可用，没有计算）、error（数据有误）。
     state: &'static str,
     reason: Option<String>,
     source: Option<Value>,
@@ -159,10 +260,10 @@ impl Figure {
         }
     }
 
-    fn failed(key: impl Into<String>, label: impl Into<String>, reason: impl Into<String>) -> Self {
+    fn failed(key: impl Into<String>, label: impl Into<String>, error: &CoreError) -> Self {
         Self {
-            state: "error",
-            ..Self::missing(key, label, reason)
+            state: shortlist::error_status(error),
+            ..Self::missing(key, label, error.to_string())
         }
     }
 
@@ -266,7 +367,7 @@ struct Shock {
     code: &'static str,
     label: &'static str,
     /// 幅度、单位和参数版本，或参数不可用的原因。
-    value: Result<(Decimal, &'static str, ParamRef), String>,
+    value: Result<(Decimal, &'static str, ParamRef), CoreError>,
 }
 
 struct ScenarioRow {
@@ -285,13 +386,12 @@ impl Scenarios {
         let shocks = SHOCKS
             .into_iter()
             .map(|(code, label, key)| {
-                let value = snapshot
-                    .number(&ParamKey::new(SCREEN_RULE_TABLE, key))
-                    .map(|(value, reference)| match code {
+                let value = snapshot.number(&ParamKey::new(SCREEN_RULE_TABLE, key)).map(
+                    |(value, reference)| match code {
                         "returnRate" => (value * Decimal::ONE_HUNDRED, "个百分点", reference),
                         _ => (value, "比例", reference),
-                    })
-                    .map_err(|error| error.to_string());
+                    },
+                );
                 Shock { code, label, value }
             })
             .collect();
@@ -444,7 +544,7 @@ impl Scenarios {
                         let lines = pick(&format!("冲击：{label}"));
                         Figure::ready(key, *label, d(*value), *unit, from_calculation(id, lines))
                     }
-                    Err(reason) => Figure::failed(key, *label, reason),
+                    Err(error) => Figure::failed(key, *label, error),
                 }
             })
             .collect();
@@ -992,8 +1092,13 @@ impl<'a> Draft<'a> {
                 unit,
                 json!({ "kind": "rule", "rule": rule }),
             ),
-            None if cell.status == "missing" => Figure::missing(key, label, rule_reason(cell)),
-            None => Figure::failed(key, label, rule_reason(cell)),
+            None => Figure {
+                state: match cell.status {
+                    state @ ("missing" | "unavailable") => state,
+                    _ => "error",
+                },
+                ..Figure::missing(key, label, rule_reason(cell))
+            },
         }
     }
 
@@ -1053,6 +1158,7 @@ impl<'a> Draft<'a> {
                 "个",
                 |v| text(&v["vcInHead"]),
             ),
+            Figure::missing("competition.retailShare", "自营份额", NO_SELLERS),
             missing("searchVolume", "核心词月搜索量"),
             missing("keywordConcentration", "关键词集中度"),
             missing("searchResults", "搜索结果数"),
@@ -1069,11 +1175,11 @@ impl<'a> Draft<'a> {
         let trial = match &self.trial {
             Ok(trial) => trial,
             Err(reason) => {
-                figures.push(Figure::missing(
-                    "lifecycle.transitDays",
-                    "渠道时效",
-                    *reason,
-                ));
+                // 与成本表同一原因，写法也一致。
+                figures.push(Figure {
+                    state: "unavailable",
+                    ..Figure::missing("lifecycle.transitDays", "渠道时效", *reason)
+                });
                 return figures;
             }
         };
@@ -1085,58 +1191,45 @@ impl<'a> Draft<'a> {
                 Season::Peak => (&row.peak, "peak"),
             };
             let key = |field: &str| format!("lifecycle.{channel}.{field}");
-            let cost = match cost {
-                Ok(cost) => cost,
-                Err(error) => {
-                    figures.push(Figure::failed(
-                        key("transitDays"),
-                        format!("{channel} 时效"),
-                        error.to_string(),
-                    ));
-                    continue;
+            match cost {
+                Ok(cost) => {
+                    let formula = format!("{channel}/{prefix}/到仓日 ");
+                    let detail: Vec<LineView> = all
+                        .iter()
+                        .filter(|line| line.item.starts_with(&formula))
+                        .cloned()
+                        .collect();
+                    for (field, label) in [("transitDays", "时效"), ("arrivalOn", "到仓日")] {
+                        let (value, unit) = cost_value(cost, field);
+                        figures.push(Figure::ready(
+                            key(field),
+                            format!("{channel} {label}"),
+                            value,
+                            unit,
+                            from_calculation(cost_id, detail.clone()),
+                        ));
+                    }
                 }
-            };
-            let formula = format!("{channel}/{prefix}/到仓日 ");
-            let detail: Vec<LineView> = all
-                .iter()
-                .filter(|line| line.item.starts_with(&formula))
-                .cloned()
-                .collect();
-            for field in ["transitDays", "arrivalOn"] {
-                let (value, unit) = cost_value(cost, field);
-                let label = if field == "arrivalOn" {
-                    "到仓日"
-                } else {
-                    "时效"
-                };
-                figures.push(Figure::ready(
-                    key(field),
-                    format!("{channel} {label}"),
-                    value,
-                    unit,
-                    from_calculation(cost_id, detail.clone()),
-                ));
+                Err(error) => figures.push(Figure::failed(
+                    key("transitDays"),
+                    format!("{channel} 时效"),
+                    error,
+                )),
             }
             let Some(start) = self.options.peak_start_on else {
                 continue;
             };
-            let days = cost.freight.transit_days;
             let label = format!("{channel} 最晚发货日");
-            figures.push(match start.checked_sub_days(Days::new(days.into())) {
-                Some(latest) => {
-                    let mut detail = detail;
-                    for line in &mut detail {
-                        line.item = format!("最晚发货日 {latest} = 旺季开始日 {start} − 报价时效");
-                    }
-                    Figure::ready(
-                        key("latestShipOn"),
-                        label,
-                        latest.to_string(),
-                        "",
-                        from_calculation(cost_id, detail),
-                    )
+            figures.push(match self.board.latest_ship(channel, start) {
+                Ok((day, basis)) => {
+                    let basis = lines(&Breakdown {
+                        as_of: self.board.snapshot.as_of(),
+                        lines: basis,
+                    });
+                    let source = from_calculation(cost_id, basis);
+                    Figure::ready(key("latestShipOn"), label, day.to_string(), "", source)
                 }
-                None => Figure::failed(key("latestShipOn"), label, "日期超出可用范围。"),
+                Err(reason) => Figure::missing(key("latestShipOn"), label, reason),
             });
         }
         if self.options.peak_start_on.is_none() {

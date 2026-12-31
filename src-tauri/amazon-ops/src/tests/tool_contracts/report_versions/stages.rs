@@ -2,7 +2,7 @@
 use super::*;
 
 /// 标一条 P1 风险并放行，返回这次放行。
-fn release(case: &mut Case, index: usize) -> shortlist::RevokeInput {
+pub(super) fn release(case: &mut Case, index: usize) -> shortlist::RevokeInput {
     let risk = shortlist::NewRisk {
         candidate_id: case.candidates[index].clone(),
         code: "electronics".into(),
@@ -14,13 +14,17 @@ fn release(case: &mut Case, index: usize) -> shortlist::RevokeInput {
 }
 
 fn release_again(case: &mut Case, index: usize) -> shortlist::RevokeInput {
+    release_for(case, index, "已核实是不带电的配件")
+}
+
+pub(super) fn release_for(case: &mut Case, index: usize, reason: &str) -> shortlist::RevokeInput {
     let candidate = case.candidates[index].clone();
     let board = json!(shortlist::view(&case.db, &case.task, date(SHIP)).unwrap());
     let row = array(&board["rows"]).iter().find(|r| r["id"] == candidate);
     let input = shortlist::OverrideInput {
         candidate_id: candidate,
         rule: "risk".into(),
-        reason: "已核实是不带电的配件".into(),
+        reason: reason.into(),
         review_key: row.unwrap()["rules"]["risk"]["reviewKey"]
             .as_str()
             .unwrap()
@@ -37,16 +41,6 @@ fn release_again(case: &mut Case, index: usize) -> shortlist::RevokeInput {
 
 fn revoke(case: &mut Case, release: shortlist::RevokeInput) {
     shortlist::revoke_override(&mut case.db, &human(), release).unwrap();
-}
-
-/// 参数另存一个数值相同的新版本。
-fn renew(case: &mut Case, key: &str, edit: impl FnOnce(&mut Content)) {
-    let rules = params::list(&case.db).unwrap();
-    let rule = rules.into_iter().find(|rule| rule.key == key).unwrap();
-    let mut next = param(Some(&rule.id), rule.version + 1, "0", Status::Active);
-    (next.key, next.content) = (rule.key, rule.content);
-    edit(&mut next.content);
-    params::save(&mut case.db, &human(), next).unwrap();
 }
 
 fn now_at(case: &Case) -> Stage {
@@ -153,7 +147,7 @@ fn excluding_the_last_open_product_moves_the_board_in_the_same_transaction() {
         conclude(&mut case, 0, Keep).unwrap();
         assert_eq!(now_at(&case), Stage::Reviewing);
         if renewed {
-            renew(&mut case, "risk_levels", |_| {});
+            renew(&mut case, "screen_rule/risk_levels", |_| {});
         } else {
             revoke(&mut case, released);
         }
@@ -391,7 +385,7 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
     let (mut case, report, plan) = vetted();
     let scored = view(&mut case.db, &report);
     assert_eq!(scored["conclusion"]["band"], "strong");
-    renew(&mut case, "score_conditional_min", |value| {
+    renew(&mut case, "screen_rule/score_conditional_min", |value| {
         *value = Content::Number("80".into());
     });
     let shown = view(&mut case.db, &report);
@@ -414,7 +408,7 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
     reports::score(&mut case.db, &human(), &again).unwrap();
     assert_eq!(gate(&view(&mut case.db, &report), "G8")["status"], "pass");
     // 满分或最低分换版，同样要重新评分；旧版按当时的规则显示。
-    renew(&mut case, "score_dimensions", |_| {});
+    renew(&mut case, "screen_rule/score_dimensions", |_| {});
     let shown = view(&mut case.db, &report);
     assert_eq!(gate(&shown, "G8")["status"], "pending");
     let candidate = case.candidates[0].clone();

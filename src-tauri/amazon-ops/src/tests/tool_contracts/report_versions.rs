@@ -50,6 +50,20 @@ fn configure(db: &mut Connection, table: &str, key: &str, value: Value) {
     params::save(db, &human(), input).unwrap();
 }
 
+/// 参数按 `表/键` 另存一个新版本，生效期不变。
+fn renew(case: &mut Case, name: &str, edit: impl FnOnce(&mut Content)) {
+    let rule = params::list(&case.db)
+        .unwrap()
+        .into_iter()
+        .find(|rule| format!("{}/{}", rule.table, rule.key) == name)
+        .unwrap();
+    let mut next = param(Some(&rule.id), rule.version + 1, "0", Status::Active);
+    (next.table, next.key, next.content) = (rule.table, rule.key, rule.content);
+    (next.effective_from, next.effective_to) = (rule.effective_from, rule.effective_to);
+    edit(&mut next.content);
+    params::save(&mut case.db, &human(), next).unwrap();
+}
+
 fn progress(db: &mut Connection, lease: &Value, to: &str) {
     invoke(db, "task_progress", with(lease.clone(), json!({"to":to})));
 }
@@ -379,15 +393,23 @@ fn flag_liquid(case: &mut Case, index: usize) {
 
 /// 标记液体风险，并由人判定排除。
 fn exclude(case: &mut Case, index: usize) {
+    judge_liquid(case, index, shortlist::P2Decision::Exclude);
+}
+
+fn judge_liquid(case: &mut Case, index: usize, decision: shortlist::P2Decision) {
     flag_liquid(case, index);
     let risk_id: String = case
         .db
-        .query_row("SELECT uid FROM ops_candidate_risks", [], |r| r.get(0))
+        .query_row(
+            "SELECT uid FROM ops_candidate_risks WHERE code='liquid_paste_powder'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let judged = shortlist::P2DecisionInput {
         risk_id,
         version: 1,
-        decision: shortlist::P2Decision::Exclude,
+        decision,
         reason: "不做液体".into(),
     };
     shortlist::decide_p2(&mut case.db, &human(), judged, date(SHIP)).unwrap();
@@ -1658,4 +1680,5 @@ fn a_configured_checklist_replaces_the_builtin_one_and_a_broken_one_is_reported(
     assert!(blockers(&broken).contains(&"template".to_string()));
 }
 
+mod content;
 mod stages;

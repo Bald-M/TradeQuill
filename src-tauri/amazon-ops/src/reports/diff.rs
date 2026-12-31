@@ -1,16 +1,14 @@
-//! 同一产品两版报告的差异：有变化的数字、门禁和文字，以及数字引用的参数版本变化。
+//! 同一产品两版报告的差异：有变化的数字、门禁、文字和参数版本。
 
 use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::render::{check_label, COST_FIELDS, SECTIONS};
-use super::{
-    all_gates, content, find, scored, version_view, GateView, ReportVersion, Result, Stored,
-};
-use crate::shortlist::{self, ParamRefView};
+use super::{all_gates, content, scored, version_view, GateView, ReportVersion, Result, Target};
+use crate::shortlist::ParamRefView;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +39,16 @@ pub struct GateDiff {
     pub label: String,
     pub before: String,
     pub after: String,
+    /// 两版各自的原因，放行理由也在其中。状态相同时靠它看出变化。
+    pub before_reasons: Vec<String>,
+    pub after_reasons: Vec<String>,
+}
+
+/// 只有一版引用的参数版本。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ParamsDiff {
+    pub before: Vec<ParamRefView>,
+    pub after: Vec<ParamRefView>,
 }
 
 /// 一段里有变化的文字：分析、产品资料、打勾理由、风险判定和成本提示。
@@ -61,42 +69,103 @@ pub struct ReportDiff {
     pub figures: Vec<FigureDiff>,
     pub gates: Vec<GateDiff>,
     pub texts: Vec<TextDiff>,
+    /// 换了版本，但没有随某个有变化的数字列出的参数。
+    pub params: ParamsDiff,
     pub unchanged: usize,
+    /// 两版的内容摘要相同。为 false 而各项都没有列出时，变化在没有单独列出的依据里。
+    pub identical: bool,
 }
 
 pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<ReportDiff> {
     let tx = conn.transaction()?;
-    let base = find(&tx, base_id)?;
-    let target = find(&tx, target_id)?;
-    if base.candidate_id != target.candidate_id {
+    let base = Target::read(&tx, base_id)?;
+    let target = Target::read(&tx, target_id)?;
+    if base.report.candidate_id != target.report.candidate_id {
         return Err("只能对比同一产品的两版报告。".to_string().into());
     }
-    let task_id = shortlist::candidate_task(&tx, &base.candidate_id)?;
-    let gates = |report: &Stored| -> Result<Vec<GateView>> {
-        let score = scored(&tx, &task_id, &report.id)?;
-        Ok(all_gates(report, score.as_ref(), false))
+    // 与报告页同一套门禁，评分规则变化后也一致。
+    let gates = |version: &Target| -> Result<Vec<GateView>> {
+        let score = scored(&tx, &version.task.id, &version.report.id)?;
+        let rescore = version.rescore(score.as_ref(), &version.snapshot(&tx)?);
+        Ok(all_gates(&version.report, score.as_ref(), rescore))
     };
     let gates = gates(&base)?
         .into_iter()
         .zip(gates(&target)?)
-        .filter(|(before, after)| before.status != after.status)
+        .filter(|(before, after)| {
+            (&before.status, &before.reasons) != (&after.status, &after.reasons)
+        })
         .map(|(before, after)| GateDiff {
             gate: after.gate,
             label: after.label,
             before: before.status,
             after: after.status,
+            before_reasons: before.reasons,
+            after_reasons: after.reasons,
         })
         .collect();
     let (before, after) = (content(&tx, base_id)?, content(&tx, target_id)?);
     let (figures, unchanged) = figures(&before, &after);
     Ok(ReportDiff {
+        params: params_diff(&before, &after, &figures),
         figures,
         gates,
         texts: texts(&before, &after),
         unchanged,
-        base: version_view(&tx, &task_id, &base)?,
-        target: version_view(&tx, &task_id, &target)?,
+        identical: base.report.content_hash == target.report.content_hash,
+        base: version_view(&tx, &base.task.id, &base.report)?,
+        target: version_view(&tx, &target.task.id, &target.report)?,
     })
+}
+
+type Used = BTreeMap<(String, String, String, u32), ParamRefView>;
+
+/// 一版内容里引用过的全部参数版本，按表和键排列。
+fn used_params(value: &Value, used: &mut Used) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if name != "params" {
+                    used_params(value, used);
+                    continue;
+                }
+                for param in array(value).flat_map(ParamRefView::deserialize) {
+                    let ParamRefView {
+                        table,
+                        key,
+                        id,
+                        version,
+                        ..
+                    } = param.clone();
+                    used.insert((table, key, id, version), param);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| used_params(item, used)),
+        _ => {}
+    }
+}
+
+fn params_diff(base: &Value, target: &Value, figures: &[FigureDiff]) -> ParamsDiff {
+    let (mut before, mut after) = (Used::new(), Used::new());
+    used_params(base, &mut before);
+    used_params(target, &mut after);
+    // 只有一版有的数字不列参数变化，它用到的参数仍要在这里写出来。
+    let listed: Vec<&ParamRefView> = figures
+        .iter()
+        .filter_map(|figure| figure.before.as_ref().zip(figure.after.as_ref()))
+        .flat_map(|(before, after)| before.params.iter().chain(&after.params))
+        .collect();
+    let only = |used: &Used, other: &Used| -> Vec<ParamRefView> {
+        used.iter()
+            .filter(|(id, param)| !other.contains_key(*id) && !listed.contains(param))
+            .map(|(_, param)| param.clone())
+            .collect()
+    };
+    ParamsDiff {
+        before: only(&before, &after),
+        after: only(&after, &before),
+    }
 }
 
 struct Entry {
@@ -226,6 +295,16 @@ fn fact(key: String, label: &str, group: &str, value: &Value) -> Option<(String,
     Some((key, entry))
 }
 
+/// 微小市场财务门槛里的数字，不在各段的数字里。前四项由成本和参数算出，后两项直接取自假设。
+const FINANCE: [(&str, &str, &str); 6] = [
+    ("workflowGross", "流程毛利率", "比例"),
+    ("workflowNet", "流程净利率", "比例"),
+    ("breakEvenGross", "盈亏平衡毛利率", "比例"),
+    ("breakEvenNet", "盈亏平衡净利率", "比例"),
+    ("paybackDays", "回款周期", "天"),
+    ("investmentCny", "首批投入", "CNY"),
+];
+
 /// 一版里全部可对比的内容，按报告里的顺序。
 fn entries(content: &Value) -> Vec<(String, Entry)> {
     let mut all = Vec::new();
@@ -280,6 +359,16 @@ fn entries(content: &Value) -> Vec<(String, Entry)> {
         "三档情景",
         reason,
     ));
+    let finance = &content["rules"]["finance"];
+    for (field, label, unit) in FINANCE {
+        let assumed = matches!(field, "paybackDays" | "investmentCny");
+        let figure = json!({ "key": format!("finance.{field}"), "label": label, "unit": unit,
+            "state": "ready", "value": finance["details"][field] });
+        if figure["value"].is_string() {
+            let params = params(&finance["lines"], |item| !assumed || item == label);
+            all.push(entry(&figure, "微小市场财务", params));
+        }
+    }
     let mut add = |figure: &Value, group: &str| {
         all.push(entry(figure, group, source_params(content, figure)));
     };
@@ -366,10 +455,14 @@ fn parts(content: &Value, section: &str) -> Vec<String> {
         "ip" => {
             for risk in array(&content["risks"]) {
                 let level = risk["level"].as_str().unwrap_or("未分级");
-                let status = match risk["status"].as_str() {
-                    Some("pass") => "通过",
-                    Some("review") => "须复核",
-                    Some("exclude") => "排除",
+                // 与界面的 riskStatus 同一套说法。
+                let status = match (risk["decision"].as_str(), risk["status"].as_str()) {
+                    (Some("release"), _) => "已放行",
+                    (Some("continueWithConditions"), _) => "有条件继续",
+                    (Some("needMoreInfo"), _) => "待补资料",
+                    (_, Some("exclude")) => "排除",
+                    (_, Some("review")) => "须复核",
+                    (_, Some("pass")) => "通过",
                     _ => "待判定",
                 };
                 let mut line = format!("风险 {level} {}：{status}", text(&risk["label"]));
