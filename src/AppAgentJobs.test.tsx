@@ -4,7 +4,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { listAgentJobs, startAgentTask } from "@/lib/agent-jobs";
-import { getAiStatus, type AiStatus } from "@/lib/ai";
+import { getAiStatus } from "@/lib/ai";
 import { listBoard } from "@/lib/amazon-ops";
 import { getBusinessSnapshot } from "@/lib/business";
 import { getCommerceSnapshot } from "@/lib/commerce";
@@ -46,27 +46,30 @@ vi.mock("@/lib/model-usage", async (original) => ({
   getModelUsage: vi.fn(),
 }));
 
-const usage = (monthlyCap: string | null) =>
-  ({
-    policy: { monthlyCap, revision: 1 },
-    month: "2026-12",
-    used: "3.52",
-    pending: "0",
-    remaining: monthlyCap && "16.48",
-    prices: [
-      {
-        id: "m1",
-        version: 1,
-        provider: "deepseek",
-        model: "deepseek-chat",
-        input: "0.5",
-        output: "2",
-        effectiveFrom: "2026-12-01",
-        effectiveTo: null,
-        status: "active",
-      },
-    ],
-  }) as ModelUsage;
+// 「去设置」打开真正的设置页，用量卡片会读全部字段。
+const usage = (monthlyCap: string | null): ModelUsage => ({
+  policy: { monthlyCap, revision: 1 },
+  month: "2026-12",
+  used: "3.52",
+  pending: "0",
+  remaining: monthlyCap && "16.48",
+  unknownCount: 0,
+  unpricedCount: 0,
+  byModel: [],
+  prices: [
+    {
+      id: "m1",
+      version: 1,
+      provider: "deepseek",
+      model: "deepseek-chat",
+      input: "0.5",
+      output: "2",
+      effectiveFrom: "2026-12-01",
+      effectiveTo: null,
+      status: "active",
+    },
+  ],
+});
 
 beforeEach(() => {
   // Skip the first-launch tour; ProductTour.test.tsx covers it.
@@ -96,8 +99,10 @@ beforeEach(() => {
   });
   vi.mocked(getAiStatus).mockResolvedValue({
     settings: { enabled: true, provider: "deepseek", model: "deepseek-chat" },
-    credentials: [{ provider: "deepseek", stored: true }],
-  } as AiStatus);
+    credentials: [{ provider: "deepseek", stored: true, error: null }],
+    settingsError: null,
+    testRunning: false,
+  });
   vi.mocked(getModelUsage).mockResolvedValue(usage("20"));
   vi.mocked(listAgentJobs).mockResolvedValue({ running: null, latest: [] });
   vi.mocked(listBoard).mockResolvedValue([
@@ -141,6 +146,7 @@ it("opens the settings page when the monthly cap is missing", async () => {
   await vi.waitFor(() =>
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("设置"),
   );
+  expect(await screen.findByText("估算已用 $3.52 · 未设上限")).toBeVisible();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(startAgentTask).not.toHaveBeenCalled();
 });
