@@ -548,7 +548,7 @@ const MORE_UNITS: [(&str, &str); 91] = [
     ("dozen|doz|打", "打"),
     ("pallet|pallets|plt|plts|托", "托"),
     ("pp|percentage points", "百分点"),
-    ("percent|pct", "%"),
+    ("%|percent|pct", "%"),
     ("‰", "‰"),
     ("watt|watts|瓦", "瓦"),
     ("V|volt|volts|伏", "伏"),

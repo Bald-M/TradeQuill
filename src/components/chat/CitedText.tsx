@@ -27,7 +27,7 @@ function Original({ text, value, unit, place, others = [] }: Citation) {
   const amount = (value: string, unit?: string | null) =>
     unit && unit !== "比例"
       ? `${value} ${unit}`
-      : unit || text.endsWith("%")
+      : unit || /(?:%|％|percent|pct)\s*[)）]?$/i.test(text)
         ? `${value}（比率）`
         : value;
   return (

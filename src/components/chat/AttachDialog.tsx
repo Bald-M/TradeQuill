@@ -70,15 +70,18 @@ export function AttachDialog({
       ? `${card.title} · ${card.assignee || "未指派"} · ${card.id}`
       : card.title;
   const task = cards.find((card) => card.id === target);
-  const tooMany = chosen.length > 2048;
-  const blocked = busy || !task || chosen.length === 0 || tooMany;
+  const selected = new Set(chosen);
+  const ids = messages.map((m) => m.id).filter((id) => selected.has(id));
+  // 旧回复可能已被重新生成，不能默默只复制还找得到的那几条。
+  const changed = ids.length !== selected.size;
+  const tooMany = ids.length > 2048;
+  const blocked = busy || !task || ids.length === 0 || tooMany || changed;
 
   async function attach() {
     if (blocked) return;
     setBusy(true);
     setError("");
     try {
-      const ids = messages.map((m) => m.id).filter((m) => chosen.includes(m));
       await attachChat(session.id, task.id, ids, session.title);
       onAttached(label(task), ids);
     } catch (failure) {
@@ -166,7 +169,7 @@ export function AttachDialog({
 
           <div className="flex items-center justify-between gap-2">
             <p id={`${id}-preview`} className="min-w-0 font-medium">
-              将附上的内容 · 已选 {chosen.length} / {messages.length} 条
+              将附上的内容 · 已选 {ids.length} / {messages.length} 条
             </p>
             <Button
               size="xs"
@@ -178,6 +181,11 @@ export function AttachDialog({
               全选
             </Button>
           </div>
+          {changed && (
+            <p role="alert" className="text-destructive">
+              已选消息已变化，请重新勾选并核对预览。
+            </p>
+          )}
           {tooMany && (
             <p role="alert" className="text-destructive">
               一次最多选择 2048 条消息，请减少后重试。
@@ -198,13 +206,13 @@ export function AttachDialog({
                   <Checkbox
                     className="mt-0.5"
                     aria-label={`附上第 ${index + 1} 条`}
-                    checked={chosen.includes(message.id)}
+                    checked={selected.has(message.id)}
                     disabled={busy}
                     onChange={(event) =>
                       setChosen(
                         event.target.checked
-                          ? [...chosen, message.id]
-                          : chosen.filter((m) => m !== message.id),
+                          ? [...ids, message.id]
+                          : ids.filter((m) => m !== message.id),
                       )
                     }
                   />

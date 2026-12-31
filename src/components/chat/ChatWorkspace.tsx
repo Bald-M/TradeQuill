@@ -191,11 +191,11 @@ function disclosure(session: ChatSession, messages: Load<ChatMessage[]>) {
   return `只发送你输入的内容和本会话历史，不附带客户、报价等业务数据；发往 ${vendor}。`;
 }
 
-/** Vendors that can be used now: AI is enabled and the vendor's key is saved. */
 function replyChoice({ provider, model, taskId, candidateId }: ChatSession) {
   return { provider, model, taskId, candidateId };
 }
 
+/** Vendors that can be used now: AI is enabled and the vendor's key is saved. */
 function usableProviders(status: AiStatus): AiProvider[] {
   if (!status.settings.enabled) return [];
   return providers.filter(
@@ -1047,7 +1047,7 @@ export function ChatWorkspace({
                         : undefined
                     }
                     onAttach={
-                      running
+                      locked
                         ? undefined
                         : (opener) => {
                             attachOpener.current = opener;

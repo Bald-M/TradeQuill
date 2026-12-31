@@ -354,6 +354,40 @@ describe("ChatWorkspace", () => {
     );
   });
 
+  it("blocks sending and regenerating until the new model has been saved", async () => {
+    const saving = deferred<ChatSession>();
+    vi.mocked(setChatSessionModel).mockReturnValue(saving.promise);
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "第一条"),
+      answer(2, "答复"),
+    ]);
+    renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    await userEvent.type(input, "第二条");
+    expect(screen.getByRole("button", { name: "重新生成" })).toBeVisible();
+    await userEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    await userEvent.click(
+      await screen.findByRole("option", { name: "deepseek-reasoner" }),
+    );
+    expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    await userEvent.type(input, "{Enter}");
+    expect(sendChatMessage).not.toHaveBeenCalled();
+    expect(input).toHaveValue("第二条");
+    await act(async () =>
+      saving.resolve({ ...session, model: "deepseek-reasoner" }),
+    );
+    expect(screen.getByRole("button", { name: "重新生成" })).toBeVisible();
+    vi.mocked(sendChatMessage).mockReturnValue(new Promise(() => undefined));
+    await userEvent.type(input, "{Enter}");
+    expect(sendChatMessage).toHaveBeenCalledWith(
+      1,
+      "第二条",
+      expect.objectContaining({ model: "deepseek-reasoner" }),
+      expect.any(Function),
+    );
+  });
+
   it("ignores a reply's late session refresh after the attached material changes", async () => {
     const old = deferred<ChatSession[]>();
     vi.mocked(listChatSessions)
@@ -470,10 +504,12 @@ describe("ChatWorkspace", () => {
                 status: stopped ? "interrupted" : "complete",
               }),
             ]
-          : [user(1, "问成本")],
+          : [user(1, "问成本"), answer(3, "正在被替换的旧回复")],
       );
       renderChat();
       const notice = await screen.findByText(/之前的一条回复仍在后台生成/);
+      expect(await screen.findByText("正在被替换的旧回复")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "附到任务" })).toBeNull();
       const input = screen.getByRole("textbox", { name: "消息" });
       await userEvent.type(input, "下一条{Enter}");
       if (stopped)
@@ -488,6 +524,7 @@ describe("ChatWorkspace", () => {
         await screen.findByText("后台回复", {}, { timeout: 2500 }),
       ).toBeVisible();
       expect(notice).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "附到任务" })).toBeVisible();
       expect(input).toHaveValue("下一条");
       expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute(
         "aria-disabled",

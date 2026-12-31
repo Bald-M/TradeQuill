@@ -589,10 +589,17 @@ fn percentages_match_ratios_only() {
     // 英文百分号写法同样缩放，不能把 0.30 percent 当成三成。
     for unit in ["比例", ""] {
         let ratio = [fact("0.30", unit)];
-        for written in ["30 percent", "30 pct", "30 PCT"] {
+        for written in [
+            "30 percent",
+            "30 pct",
+            "30 PCT",
+            "30 (%)",
+            "30（％）",
+            "30 (pct)",
+        ] {
             check(written, &ratio, "", &[(written, Sourced)]);
         }
-        for written in ["0.30 percent", "0.30 pct"] {
+        for written in ["0.30 percent", "0.30 pct", "0.30 (%)", "0.30（％）"] {
             check(written, &ratio, "", &[(written, Unverified)]);
         }
     }
