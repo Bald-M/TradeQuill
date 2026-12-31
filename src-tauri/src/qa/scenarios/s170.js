@@ -45,7 +45,7 @@ async function saved(code = STYLE) {
   return invoke("get_ops_product", { styleId });
 }
 
-/** 超出视口，或内容比自己的框还宽的元素。 */
+/** 超出视口，或内容比自己的框还宽的元素。单行输入框里的长文字本来就能左右滚动，只看框。 */
 const overflowing = () =>
   find("*", dialog() ?? document.querySelector("main")).filter((el) => {
     const { left, right } = el.getBoundingClientRect();
@@ -53,18 +53,32 @@ const overflowing = () =>
       !el.closest(".sr-only") &&
       (left < -1 ||
         right > innerWidth + 1 ||
-        (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1))
+        (el.tagName !== "INPUT" &&
+          el.clientWidth > 0 &&
+          el.scrollWidth > el.clientWidth + 1))
     );
+  });
+/** 文字高出自己边框的按钮和选择框，会压到上下的内容。 */
+const spilling = () =>
+  find("button", dialog() ?? document.querySelector("main")).filter((el) => {
+    const box = el.getBoundingClientRect();
+    return [...el.children].some((child) => {
+      const { top, bottom } = child.getBoundingClientRect();
+      return top < box.top - 1 || bottom > box.bottom + 1;
+    });
   });
 /** 四种窗口和主题各一张，并核对没有横向溢出。target 是要滚到的位置。 */
 async function views(name, target) {
-  const wide = new Set();
+  const [wide, tall] = [new Set(), new Set()];
   await shots(name, async () => {
     window.scrollTo(0, 0);
     target?.().scrollIntoView({ block: "start" });
     for (const el of overflowing())
       wide.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
+    for (const el of spilling())
+      tall.add(`${innerWidth} ${el.offsetHeight} ${clean(el.innerText)}`);
   });
+  if (tall.size) await mark("tall-" + name, [...tall].join("\n"));
   if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
   await check(!wide.size, "fits-" + name);
 }
@@ -1099,6 +1113,27 @@ async function longContent() {
   await wait(() => region("更正店铺 SKU"), "long-correct-form");
   await views("long-correct", () => region("更正店铺 SKU"));
   await click("返回款式", "long-correct-back");
+
+  // 同一份表单直接在小窗口里打开，和先打开再缩窗口分开核对。
+  await size(true);
+  await click(`更正 ${names.store} ${storeSku.sku}`, "long-small-open");
+  const form = await wait(() => region("更正店铺 SKU"), "long-small-form");
+  form.scrollIntoView({ block: "start" });
+  await mark(
+    `small-form-spilling-${spilling().length}`,
+    find('[data-slot="select-trigger"]', form)
+      .map((el) => `${el.offsetHeight} ${clean(el.innerText)}`)
+      .join("\n"),
+  );
+  await snap("long-small-form", false);
+  field("店铺", form).focus();
+  await key("Enter");
+  await wait(() => find('[role="option"]').length > 6, "long-options");
+  await snap("long-options", false);
+  await escapeKey();
+  await wait(() => !find('[role="option"]').length, "long-options-closed");
+  await click("返回款式", "long-small-back");
+  await size(false);
 }
 
 /** 打开更正表单并填好，不保存。 */
