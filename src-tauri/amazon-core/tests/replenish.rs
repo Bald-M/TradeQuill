@@ -514,6 +514,7 @@ fn input() -> FirstBatchInput {
             from: date("2026-03-02"),
             season: Season::OffPeak,
         }],
+        season_until: None,
         order_units: Some(900),
         production_days: None,
         minimum_order: None,
@@ -1372,7 +1373,7 @@ fn complete_cost_weights_every_batch_and_includes_its_storage() {
 #[test]
 fn baseline_sends_everything_once_by_the_cheapest_channel() {
     let (i, p) = two_channels();
-    let baseline = run(&i, &p).baseline;
+    let baseline = run(&i, &p).baseline.unwrap();
     // 海运 03-26 发、04-25 签收、05-02 上架，卖 100 天；7 × 1000 + (1000 + … + 10) = 57,500 件·天。
     assert_eq!(route(&baseline), ["sea"]);
     assert_eq!(baseline.split, [d("1")]);
@@ -1760,15 +1761,45 @@ fn a_parameter_only_the_baseline_needs_is_listed_as_lacking() {
     // 海运贵到 28 元，比旺季走空派还贵。
     change(&mut p, "freight_quote", "sea/off_peak").value = ParamValue::Json(quote("28", 30));
     let complete = run(&i, &p);
-    assert_eq!(route(&complete.baseline), ["air"]);
+    assert_eq!(route(complete.baseline.as_ref().unwrap()), ["air"]);
     assert!(complete.lacking.is_empty());
 
     let peak = ParamKey::new("fba_fulfillment_fee", "general/box/peak_usd");
     p.retain(|r| r.key != peak);
     let out = run(&i, &p);
     assert_eq!((&out.plan, out.skipped.len()), (&complete.plan, 0));
-    assert_eq!(route(&out.baseline), ["sea"]);
+    assert_eq!(route(out.baseline.as_ref().unwrap()), ["sea"]);
     assert_eq!(out.lacking, [peak]);
+}
+
+#[test]
+fn an_excessive_search_never_returns_a_partial_recommendation() {
+    // 4 个同速渠道，两种 6 批拆法。一批发完本来可以排出来，也不能只比较前一部分就推荐。
+    let mut p = split_records(json!([
+        ["1"],
+        ["0.1", "0.1", "0.2", "0.2", "0.2", "0.2"],
+        ["0.2", "0.2", "0.2", "0.2", "0.1", "0.1"]
+    ]));
+    let mut i = input();
+    i.order_units = Some(100);
+    i.cost.channels.clear();
+    for n in 0..4 {
+        let name = format!("same-{n}");
+        p.push(entry(
+            "freight_quote",
+            &format!("{name}/off_peak"),
+            quote("14", 10),
+        ));
+        i.cost.channels.push(name);
+    }
+    let calculation = first_batch(&i, &snapshot(&p, i.cost.ship_on));
+    assert!(matches!(calculation,
+        Err(CoreError::InvalidInput {field, reason})
+        if field == "channels" && reason.contains("减少候选渠道或拆法")
+    ));
+    // 只留一条可报价渠道时，不能根据渠道名和拆法的数量误拦。
+    p.retain(|r| !r.key.key.starts_with("same-") || r.key.key == "same-0/off_peak");
+    assert_eq!(run(&i, &p).alternatives.len(), 3);
 }
 
 #[test]
@@ -1970,11 +2001,11 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
         ("第 2 批/上架后卖完天数", d("73")),
         (
             "对比/1,000 件一次发出（sea）/单件完整成本",
-            out.baseline.complete.amount,
+            out.baseline.as_ref().unwrap().complete.amount,
         ),
         (
             "对比/1,000 件一次发出（sea）/资金占用最高点",
-            out.baseline.peak.amount,
+            out.baseline.as_ref().unwrap().peak.amount,
         ),
     ] {
         assert_eq!(find(start).value, value, "{start}");

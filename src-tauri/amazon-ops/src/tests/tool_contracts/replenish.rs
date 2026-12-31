@@ -563,6 +563,107 @@ fn quotes_that_no_batch_can_use_do_not_count_and_the_reason_names_the_season() {
 // ---------- 试算与保存 ----------
 
 #[test]
+fn a_missing_comparison_quote_does_not_block_a_priced_split() {
+    let mut case = ready();
+    // 分两批时首批 450 件在 3 月 24 日发，下一批 4 月才发。
+    // 一次贴完 900 件要多两天，3 月 26 日只缺这一天所处的旺季报价。
+    peak_from(&mut case.db, "2026-03-25");
+    peak_until(&mut case.db, "2026-04-01");
+    only_quotes(&case.db, "off_peak");
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "split_options",
+        Content::Json(json!([["0.5", "0.5"]])),
+    );
+    let options = Options {
+        order_units: Some(900),
+        sales: Some(vec![Phase {
+            from_day: 0,
+            daily_units: "10".into(),
+        }]),
+        ..Options::default()
+    };
+    let preview = case.preview(&options).unwrap();
+    let saved = case.save_with(&human(), &options);
+    assert_eq!(saved.outcome, preview.outcome);
+    let batches = &saved.outcome.plan.batches;
+    assert_eq!(batches[0].ship_on, "2026-03-24");
+    assert!(batches[1].ship_on.as_str() >= "2026-04-01");
+    assert!(saved.outcome.baseline.is_none());
+    assert!(saved
+        .outcome
+        .skipped
+        .iter()
+        .any(|reason| reason.contains("一次全部发出") && reason.contains("旺季头程报价")));
+    assert_eq!(case.stale_reason(), None);
+    case.db
+        .execute(
+            "UPDATE ops_params SET status='active' WHERE param_key='air/peak'",
+            [],
+        )
+        .unwrap();
+    assert!(case.stale_reason().is_some());
+    let restored = case.preview(&options).unwrap();
+    assert!(restored.outcome.baseline.is_some());
+}
+
+#[test]
+fn a_season_assumption_counts_before_ranking_channels() {
+    let mut case = ready();
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "split_options",
+        Content::Json(json!([["1"]])),
+    );
+    let options = Options {
+        order_units: Some(100),
+        ..Options::default()
+    };
+    let first = case.preview(&options).unwrap();
+    assert_eq!(first.outcome.plan.batches[0].channel, "sea");
+    // 3 月 22 日发货，空运 3 月 31 日上架，较便宜的海运 4 月 21 日上架。
+    let sql = "UPDATE ops_params SET effective_to='2026-04-01' WHERE param_key='season'";
+    assert_eq!(case.db.execute(sql, []).unwrap(), 1);
+    let trial = case.preview(&options).unwrap();
+    assert_eq!(trial.outcome.plan.batches[0].channel, "air");
+    let comparison = trial.outcome.baseline.unwrap();
+    assert_eq!(comparison.batches[0].channel, "sea");
+    assert!(comparison.issues.iter().any(|i| i.code == "season_assumed"));
+}
+
+#[test]
+fn repeating_daily_sales_do_not_add_a_carton_or_a_sell_out_day() {
+    let mut case = ready();
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "split_options",
+        Content::Json(json!([["1"]])),
+    );
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "sales_ramp",
+        Content::Json(json!([{"fromDay":0,"share":"1"}])),
+    );
+    for (factor, units) in [("1.1", 3300), ("1", 3000)] {
+        set(
+            &mut case.db,
+            "screen_rule",
+            "top5_target_factor",
+            number(factor),
+        );
+        // 1,000 件 × 系数 ÷ 30 × 90 恰好是整箱，日销循环小数往上或往下舍入都会算错。
+        let trial = case.preview(&Options::default()).unwrap();
+        assert_eq!(trial.outcome.plan.units, units);
+        assert_eq!(trial.outcome.plan.batches[0].days_to_sell, 90);
+        assert!(trial.outcome.finalizable);
+    }
+}
+
+#[test]
 fn a_saved_plan_keeps_the_evidence_and_parameter_versions_behind_every_number() {
     let mut case = ready();
     let writes = case.db.total_changes();

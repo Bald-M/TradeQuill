@@ -20,6 +20,9 @@ pub(super) const EXPECTED: usize = 0;
 pub(super) const OPTIMISTIC: usize = 1;
 pub(super) const CONSERVATIVE: usize = 2;
 
+// 每一步都持有三条库存线和费用。限制单次搜索实际排出的批次，防止同速渠道组合耗尽桌面内存。
+const MAX_SCHEDULED_BATCHES: usize = 8192;
+
 pub(super) struct Planner<'a> {
     pub input: &'a FirstBatchInput,
     pub params: &'a ParamSnapshot,
@@ -343,32 +346,42 @@ impl<'a> Planner<'a> {
         steps: &[Rc<Step>],
         left: &[Vec<Decimal>; 3],
         search: &mut Search,
-    ) {
+    ) -> Result<()> {
         if steps.len() == split.cartons.len() {
-            return search.add(split, self, steps);
+            search.add(split, self, steps);
+            return Ok(());
         }
         for channel in 0..self.input.cost.channels.len() {
+            if search.rough.is_some() && !search.found.is_empty() {
+                break;
+            }
             let mut left = left.clone();
             match self.step(split, steps, channel, &mut left, search) {
                 Ok(Some(step)) => {
+                    search.scheduled += 1;
+                    if search.scheduled > MAX_SCHEDULED_BATCHES {
+                        return Err(invalid(
+                            "channels",
+                            "分批发货组合过多，请减少候选渠道或拆法后重试",
+                        ));
+                    }
                     let mut steps = steps.to_vec();
                     steps.push(Rc::new(step));
-                    // 粗算找到一个就够；首次结算前就超上限的不用再往下排。
-                    if search.rough.is_some()
-                        && (!search.found.is_empty() || self.over_before_payout(split, &steps))
-                    {
+                    // 粗算时首次结算前就超上限的不用再往下排。
+                    if search.rough.is_some() && self.over_before_payout(split, &steps) {
                         continue;
                     }
-                    self.extend(split, &steps, &left, search);
+                    self.extend(split, &steps, &left, search)?;
                 }
                 Ok(None) => {}
                 Err(error) => search.fail(self.channel(channel), error),
             }
         }
+        Ok(())
     }
 
-    pub fn explore(&self, split: &Split, search: &mut Search) {
-        self.extend(split, &[], &self.demand, search);
+    pub fn explore(&self, split: &Split, search: &mut Search) -> Result<()> {
+        self.extend(split, &[], &self.demand, search)
     }
 
     /// 排下一批。比上一批快的渠道不符合先快后慢，返回 `None`。

@@ -204,11 +204,9 @@ impl Draft {
             mut breakdown,
         } = first_batch(&inputs.core, &inputs.snapshot).map_err(|e| core_error(&e))?;
         breakdown.lines.extend(inputs.lines.iter().cloned());
-        let last = inputs.core.seasons.last();
-        let last = last.map_or(Season::OffPeak, |segment| segment.season);
         Ok(Self {
             calculation: Calculation {
-                result: Outcome::new(&result, (inputs.season_until, last)),
+                result: Outcome::new(&result),
                 breakdown,
             },
             lacking: result.lacking,

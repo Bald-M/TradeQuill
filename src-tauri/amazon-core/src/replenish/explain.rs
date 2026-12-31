@@ -31,7 +31,7 @@ impl Planner<'_> {
         result: &FirstBatch,
         best: &Candidate,
         alternatives: &[&Candidate],
-        baseline: &Candidate,
+        baseline: Option<&Candidate>,
         until: NaiveDate,
     ) -> Result<Vec<BreakdownLine>> {
         let (input, rules) = (self.input, &self.rules);
@@ -95,12 +95,14 @@ impl Planner<'_> {
             let prefix = format!("对比/{}/", other.plan.route());
             self.summary(&prefix, other, &self.cost_lines(other)?, &mut detail)?;
         }
-        let prefix = format!(
-            "对比/{} 件一次发出（{}）/",
-            grouped(&baseline.plan.units.to_string()),
-            baseline.plan.batches[0].channel
-        );
-        self.summary(&prefix, baseline, &self.cost_lines(baseline)?, &mut detail)?;
+        if let Some(baseline) = baseline {
+            let prefix = format!(
+                "对比/{} 件一次发出（{}）/",
+                grouped(&baseline.plan.units.to_string()),
+                baseline.plan.batches[0].channel
+            );
+            self.summary(&prefix, baseline, &self.cost_lines(baseline)?, &mut detail)?;
+        }
         self.compared(until, &mut detail)?;
 
         // 后一批的排期由前面各批何时卖完决定，参数出处逐批累加。

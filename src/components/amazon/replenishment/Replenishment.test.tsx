@@ -1037,6 +1037,21 @@ it("compares each split with shipping everything at once", async () => {
   expect(screen.getByText(/没有有效报价/)).toBeVisible();
 });
 
+it("keeps a priced split when the comparison has no quote", async () => {
+  const reason = "一次全部发出无法比较，缺少旺季头程报价";
+  const result = firstBatch({
+    baseline: null,
+    alternatives: [plan()],
+    skipped: [reason],
+  });
+  const user = await openPlan({ preview_ops_first_batch: [result] });
+  await user.click(button("试算"));
+  const table = within(await screen.findByRole("table", { name: "方案对比" }));
+  expect(table.getByRole("row", { name: /推荐/ })).toHaveTextContent("分 2 批");
+  expect(table.queryByRole("row", { name: /一次全部发出/ })).toBeNull();
+  expect(screen.getByText(reason)).toBeVisible();
+});
+
 it("writes every plan's blocking reasons in the comparison", async () => {
   const rounded =
     "第 1 批上架后 91 天才卖完，超过 90 天（首单按 90 天销量 2,611 件向上凑满整箱到 2,620 件，多卖 1 天）";
@@ -1548,16 +1563,21 @@ it("opens inputs with their evidence and parameter versions on demand", async ()
   expect(screen.getByText(/平台计算明细（1 项）/)).toBeVisible();
 });
 
-it("shortens repeating sales multiples in the inputs and the breakdown", async () => {
+it("shortens repeating daily sales and multiples in the inputs and the breakdown", async () => {
   const value = "1.2380952380952380952380952381";
+  const daily = "36.666666666666666666666666667";
   const label = "乐观销量倍数";
   const formula = `${label} = 乐观情景系数 ÷ 目标系数`;
   const user = await openPlan({
     get_ops_first_batch: [
       detail({
         latest: saved({
-          inputs: [{ ...manual(label, value, "倍"), origin: "rule" }],
+          inputs: [
+            { ...manual(label, value, "倍"), origin: "rule" },
+            { ...manual("日销", daily, "件/天"), origin: "rule" },
+          ],
           lines: [
+            { item: "目标日销", value: daily, unit: "件", params: [] },
             { item: formula, value, unit: "倍", params: [param] },
             { item: label, value, unit: "倍", params: [] },
             { item: "保守销量倍数", value: "0.5", unit: "倍", params: [] },
@@ -1572,6 +1592,8 @@ it("shortens repeating sales multiples in the inputs and the breakdown", async (
     `${formula}：≈1.2381 倍`,
     `${label}：≈1.2381 倍`,
     "保守销量倍数：0.5 倍",
+    "日销：≈36.6667 件/天 · 按规则推算",
+    "目标日销：≈36.6667 件",
   ])
     expect(screen.getByText(text)).toBeVisible();
 });

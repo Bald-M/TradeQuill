@@ -198,8 +198,6 @@ pub(super) struct Inputs {
     pub record: Record,
     /// 日销推算的明细，接在方案明细后面。
     pub lines: Vec<BreakdownLine>,
-    /// 淡旺季参数没有覆盖到的第一天，之后沿用最后一段。
-    pub season_until: Option<NaiveDate>,
 }
 
 /// 表单的默认值。推算不出来的留空。
@@ -501,7 +499,8 @@ impl Gatherer<'_> {
             }
             let rank5 = rank5.value;
             let target = market.result.target_monthly_units;
-            let daily = (target / Decimal::from(MONTH_DAYS)).round_dp(6);
+            // 保留完整商，按累计销量取整。提前舍入循环小数会多订一箱或晚一天卖完。
+            let daily = target / Decimal::from(MONTH_DAYS);
             let (factor, source) = self.snapshot.number(&screen(TARGET_FACTOR))?;
             self.inputs
                 .push(PlanInput::new("目标月销量", target, "件/月", Origin::Rule).cite(&source));
@@ -772,6 +771,7 @@ pub(super) fn gather(
             optimistic,
             conservative,
             seasons: segments.iter().map(|(segment, _)| *segment).collect(),
+            season_until,
             order_units: options.order_units,
             minimum_order,
             production_days: options.production_days,
@@ -793,7 +793,6 @@ pub(super) fn gather(
             rejected: Vec::new(),
         },
         lines: g.lines,
-        season_until,
         snapshot: snapshot.clone(),
     };
     Ok(Gathered {

@@ -7,6 +7,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use super::schedule::{add, Planner, Sold, Step, CONSERVATIVE, EXPECTED, OPTIMISTIC};
 use super::{Batch, CashEvent, CashPoint, Issue, Plan, Split, StockOutDays, FUNDING_CAP};
 use crate::cost::detail::{checked, invalid, Result};
+use crate::cost::Season;
 use crate::{Currency, Money};
 
 pub(super) struct Cash {
@@ -344,6 +345,21 @@ impl Planner<'_> {
             issues.push(Issue::note("stock_out", None, message));
         }
         issues.extend(self.notices.iter().cloned());
+        // 上架不早于发货，任一批上架时已超出确认区间就要在排序前计入提醒。
+        if let Some(until) = self
+            .input
+            .season_until
+            .filter(|day| batches.iter().any(|b| b.shelf_on >= *day))
+        {
+            let season = match self.season(until) {
+                Season::OffPeak => "淡季",
+                Season::Peak => "旺季",
+            };
+            let message = format!(
+                "淡旺季参数只确认到 {until} 之前，之后的批次暂按{season}估算，补录后要重新测算"
+            );
+            issues.push(Issue::note("season_assumed", None, message));
+        }
         Ok(issues)
     }
 
