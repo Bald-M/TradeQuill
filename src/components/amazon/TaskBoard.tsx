@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -152,7 +153,9 @@ export function TaskBoard({
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [announcement, setAnnouncement] = useState("");
 
-  useEffect(() => {
+  // focusTask 只对下一次渲染有效，清空和卡片里的取用都要在提交时执行。用 useEffect 会晚一步：
+  // 看板数据可能在渲染之后、effect 之前读到，刚记下的任务会被上一次渲染的 effect 取走。
+  useLayoutEffect(() => {
     if (!creating && focusCreate.current) {
       focusCreate.current = false;
       if (!fillingOutside()) createButton.current?.focus();
@@ -564,17 +567,18 @@ function TaskCard({
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [assigning, setAssigning] = useState(false);
   const [showingChats, setShowingChats] = useState(false);
-  const chatsButton = useRef<HTMLButtonElement>(null);
   const triggers = {
     assign: useRef<HTMLButtonElement>(null),
     cancel: useRef<HTMLButtonElement>(null),
     rerun: useRef<HTMLButtonElement>(null),
+    chats: useRef<HTMLButtonElement>(null),
   };
   const returnTo = useRef<keyof typeof triggers | null>(null);
 
   // Closing the inline confirm or assign form gives focus back to the button that opened it.
+  // 「已附对话」也在这里归还：对话框自己归还要等一个定时器，看板可能先重建了这张卡片。
   useEffect(() => {
-    if (confirming || assigning || !returnTo.current) return;
+    if (confirming || assigning || showingChats || !returnTo.current) return;
     triggers[returnTo.current].current?.focus();
     returnTo.current = null;
   });
@@ -586,7 +590,7 @@ function TaskCard({
   const handOverButton = useRef<HTMLButtonElement>(null);
   const result = useRef<HTMLParagraphElement>(null);
   // 有焦点的按钮随运行开始、结束或卡片重建而消失时，把焦点留在这个任务里。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (focus.current !== card.id) return;
     focus.current = "";
     if (document.activeElement !== document.body) return;
@@ -595,6 +599,11 @@ function TaskCard({
       handOverButton.current ??
       result.current ??
       triggers.assign.current;
+    // 卡片可能换到了窗口外的列，而浏览器聚焦时只露出按钮，所以先让整张卡片可见。
+    // 卡片比窗口高时顺序不能反，否则按钮又会滚出窗口。
+    target
+      ?.closest("li")
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     target?.focus();
   });
 
@@ -831,7 +840,7 @@ function TaskCard({
               <Button
                 size="sm"
                 variant="ghost"
-                ref={chatsButton}
+                ref={triggers.chats}
                 onClick={() => setShowingChats(true)}
               >
                 已附对话
@@ -842,8 +851,11 @@ function TaskCard({
         {showingChats && (
           <TaskConversations
             task={card}
-            returnFocus={chatsButton}
-            onClose={() => setShowingChats(false)}
+            returnFocus={triggers.chats}
+            onClose={() => {
+              returnTo.current = "chats";
+              setShowingChats(false);
+            }}
           />
         )}
       </CardContent>

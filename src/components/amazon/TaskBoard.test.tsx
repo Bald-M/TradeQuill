@@ -8,6 +8,7 @@ import * as api from "@/lib/amazon-ops";
 import type { BoardCard } from "@/lib/amazon-ops";
 import { listTaskConversations } from "@/lib/chat";
 import { chooseSelectOption } from "@/test/select";
+import { rendered, settled } from "@/test/timing";
 import { TaskBoard } from "./TaskBoard";
 
 vi.mock("@/lib/amazon-ops", async (original) => ({
@@ -243,6 +244,26 @@ it("leaves what is being typed beside the board alone when creating is slow", as
   expect(screen.queryByRole("button", { name: "创建任务" })).toBeNull();
   await user.keyboard("乙");
   expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
+});
+
+it("returns to the create button when the board is read right after creating", async () => {
+  vi.mocked(api.listBoard).mockResolvedValueOnce([card()]);
+  vi.mocked(api.createSelectionTask).mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: "新建任务" }));
+  await user.type(screen.getByRole("textbox", { name: "类目节点" }), "Garden");
+  const garden = card({
+    id: "t2",
+    input: { source: "category", value: "Garden" },
+  });
+  vi.mocked(api.listBoard).mockImplementationOnce(() =>
+    rendered().then(() => [card(), garden]),
+  );
+  screen.getByRole("button", { name: "创建任务" }).click();
+  await settled();
+  expect(screen.getByRole("heading", { name: "Garden" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "新建任务" })).toHaveFocus();
 });
 
 it("keeps the form and shows the error when creating fails", async () => {

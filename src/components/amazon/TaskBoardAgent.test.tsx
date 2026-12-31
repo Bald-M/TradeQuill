@@ -20,6 +20,7 @@ import {
   type ModelUsage,
 } from "@/lib/model-usage";
 import { chooseSelectOption } from "@/test/select";
+import { rendered, settled } from "@/test/timing";
 import { TaskBoard } from "./TaskBoard";
 
 vi.mock("@/lib/amazon-ops", async (original) => ({
@@ -154,7 +155,17 @@ const handOver = (title = "Kitchen") =>
   within(item(title)).getByRole("button", { name: HAND_OVER });
 const dialog = () => screen.getByRole("dialog", { name: /交给内置 Agent/ });
 const begin = () => within(dialog()).getByRole("button", { name: "开始" });
+const stopButton = () => screen.getByRole("button", { name: "停止" });
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+/** 下一次读看板，数据在渲染提交之后、它的 useEffect 执行之前返回。 */
+const answerRightAfterRender = (cards: BoardCard[]) =>
+  board.mockImplementationOnce(() => rendered().then(() => cards));
+/** 卡片到了这一列，焦点也到了这个元素上。 */
+async function landed(column: RegExp, target: () => HTMLElement) {
+  await settled();
+  expect(item("Kitchen").closest("section")).toHaveAccessibleName(column);
+  expect(target()).toHaveFocus();
+}
 const said = () =>
   document.querySelector("[aria-live=polite].sr-only")?.textContent;
 
@@ -367,6 +378,111 @@ it("moves the card with the stage and leaves a finished report for human review"
   await pass(10000);
   expect(jobs).toHaveBeenCalledTimes(reads);
 });
+
+it("keeps focus on the card when the board is read right after a render", async () => {
+  jobs.mockResolvedValue(running());
+  board.mockResolvedValue([card({ status: "screening", version: 2 })]);
+  mount();
+  await region();
+  (await screen.findByRole("button", { name: "停止" })).focus();
+  answerRightAfterRender([card({ status: "pricing", version: 3 })]);
+  jobs.mockResolvedValue(running({ stage: "pricing" }));
+  await vi.advanceTimersByTimeAsync(2000);
+  await landed(/待补价/, stopButton);
+
+  answerRightAfterRender([card({ status: "reviewing", version: 6 })]);
+  jobs.mockResolvedValue(ended({ status: "succeeded" }));
+  await vi.advanceTimersByTimeAsync(2000);
+  await landed(/待评审/, () =>
+    within(item("Kitchen")).getByText(/已提交报告草稿，待评审。/),
+  );
+});
+
+it("moves to stop when the board is read right after the dialog closes", async () => {
+  const { user } = mount();
+  await open(user);
+  start.mockResolvedValue(job());
+  answerRightAfterRender([card({ status: "screening", version: 2 }), garden()]);
+  jobs.mockResolvedValue(running());
+  begin().click();
+  await landed(/初筛中/, stopButton);
+});
+
+it("returns to the start button when the dialog closes right after a poll", async () => {
+  jobs.mockResolvedValue(running({ taskId: "t2" }));
+  const { user } = mount();
+  await region();
+  await screen.findByRole("group", { name: "内置 Agent 运行中" });
+  await open(user);
+  jobs.mockResolvedValue(running({ taskId: "t2", rounds: 4 }));
+  const cancel = within(dialog()).getByRole("button", { name: "取消" });
+  void rendered().then(() => cancel.click());
+  await vi.advanceTimersByTimeAsync(2000);
+  await landed(/待领取/, handOver);
+});
+
+it.each([
+  ["assign form", "指派", "取消"],
+  ["attached chats", "已附对话", "关闭"],
+])(
+  "keeps focus in the card when its %s closes and the waiting board is read at once",
+  async (_name, opener, closer) => {
+    jobs.mockResolvedValue(running());
+    board.mockResolvedValue([card({ status: "screening", version: 2 })]);
+    const { user } = mount();
+    await region();
+    await screen.findByRole("group", { name: "内置 Agent 运行中" });
+    await user.click(screen.getByRole("button", { name: opener }));
+    jobs.mockResolvedValue(running({ stage: "pricing" }));
+    await pass(2000);
+    answerRightAfterRender([card({ status: "pricing", version: 3 })]);
+    screen.getByRole("button", { name: closer }).click();
+    await landed(/待补价/, stopButton);
+  },
+);
+
+it("shows the whole card in its new column before focusing stop", async () => {
+  jobs.mockResolvedValue(running());
+  board.mockResolvedValue([card({ status: "screening", version: 2 })]);
+  mount();
+  await region();
+  (await screen.findByRole("button", { name: "停止" })).focus();
+  let focusedBefore: Element | null = null;
+  const scroll = vi
+    .spyOn(Element.prototype, "scrollIntoView")
+    .mockImplementation(() => {
+      focusedBefore = document.activeElement;
+    });
+  board.mockResolvedValue([card({ status: "pricing", version: 3 })]);
+  jobs.mockResolvedValue(running({ stage: "pricing" }));
+  await pass(2000);
+  expect(scroll.mock.contexts).toEqual([item("Kitchen")]);
+  expect(scroll).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+  // 反过来先聚焦再滚动，比窗口高的卡片会把按钮又滚出窗口。
+  expect(focusedBefore).toBe(document.body);
+  await landed(/待补价/, stopButton);
+});
+
+it.each([
+  ["a filter has focus", () => screen.getByRole("combobox", { name: "类目" })],
+  ["nothing has focus", () => document.body],
+])(
+  "neither moves focus nor scrolls to the card while %s",
+  async (_name, target) => {
+    jobs.mockResolvedValue(running());
+    board.mockResolvedValue([card({ status: "screening", version: 2 })]);
+    mount();
+    await region();
+    await screen.findByRole("group", { name: "内置 Agent 运行中" });
+    target().focus();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    answerRightAfterRender([card({ status: "pricing", version: 3 })]);
+    jobs.mockResolvedValue(running({ stage: "pricing" }));
+    await vi.advanceTimersByTimeAsync(2000);
+    await landed(/待补价/, target);
+    expect(scroll).not.toHaveBeenCalled();
+  },
+);
 
 it("drops the old result once people have decided", async () => {
   board.mockResolvedValue([card({ status: "kept" })]);
