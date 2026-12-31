@@ -83,6 +83,9 @@ async function usageMatches(tag) {
 
 // —— 设置页 ——
 
+const isOpen = (page) =>
+  navButton(page)?.getAttribute("aria-current") === "page";
+
 const part = (id) => find(`[aria-labelledby="${id}"]`)[0];
 
 const card = () => part("model-usage-heading");
@@ -117,18 +120,25 @@ async function saveCap(value, tag) {
   await wait(() => says("每月上限已保存。", capForm()), tag + "-saved");
 }
 
-async function savePrices() {
+async function savePrices(...providers) {
   const form = () => region("填写模型单价");
-  for (const provider of ["deepseek", "openai", "anthropic"]) {
+  const priced = async (provider) =>
+    (await invoke("model_usage")).prices.some(
+      (price) => price.provider === provider && price.status === "active",
+    );
+  if (!providers.length) providers = ["deepseek", "openai", "anthropic"];
+  for (const provider of providers) {
     const tag = "price-" + provider;
-    if (provider !== "deepseek")
+    if (clean(field("模型服务", form()).textContent) !== LABELS[provider])
       await selectOption(field("模型服务", form()), LABELS[provider]);
     const values = { model: MODEL, input: "2", output: "8" };
     for (const [name, value] of Object.entries(values))
       fill(document.getElementById("model-price-" + name), value);
     await click("保存单价", tag, form());
     await wait(
-      () => says(`${LABELS[provider]} · ${MODEL}`, region("当前单价")),
+      async () =>
+        says(`${LABELS[provider]} · ${MODEL}`, region("当前单价")) &&
+        (await priced(provider)),
       tag + "-saved",
     );
   }
@@ -318,7 +328,37 @@ const pair = (name, before) =>
 /** 最挤的一种：900×600，深色。 */
 const tight = (name, before) => capture(name, [[true, true]], before);
 
-/** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
+/**
+ * 元素被哪几边截断。能看见的范围是窗口和外面每一层滚动区的交集。
+ * 比这个范围还大的元素怎样都放不下，不算。
+ */
+function cutOff(el) {
+  const own = el.getBoundingClientRect();
+  const view = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+  for (let box = el.parentElement; box; box = box.parentElement) {
+    if (box === document.body || box === document.documentElement) break;
+    const { overflowX, overflowY } = getComputedStyle(box);
+    const edge = box.getBoundingClientRect();
+    if (overflowX !== "visible") {
+      view.left = Math.max(view.left, edge.left);
+      view.right = Math.min(view.right, edge.right);
+    }
+    if (overflowY !== "visible") {
+      view.top = Math.max(view.top, edge.top);
+      view.bottom = Math.min(view.bottom, edge.bottom);
+    }
+  }
+  const wide = own.width > view.right - view.left;
+  const tall = own.height > view.bottom - view.top;
+  return [
+    !wide && own.left < view.left - 1 && "左",
+    !wide && own.right > view.right + 1 && "右",
+    !tall && own.top < view.top - 1 && "上",
+    !tall && own.bottom > view.bottom + 1 && "下",
+  ].filter(Boolean);
+}
+
+/** 只按 Tab，直到焦点落在目标上；有焦点的控件每次都应当完整可见。 */
 const unseen = new Set();
 
 async function tabTo(target, tag, step = "Tab") {
@@ -327,9 +367,9 @@ async function tabTo(target, tag, step = "Tab") {
     await mark("key-" + step);
     await pause(60);
     const el = document.activeElement;
-    const { top, bottom, height } = el.getBoundingClientRect();
-    if (el !== document.body && height && (bottom < 1 || top > innerHeight - 1))
-      unseen.add(nameOf(el) || clean(el.textContent));
+    const sides = el === document.body ? [] : cutOff(el);
+    if (sides.length)
+      unseen.add(`${nameOf(el) || clean(el.textContent)}：${sides.join("")}`);
   }
   stage = tag;
   throw Error("unreachable");
@@ -347,7 +387,7 @@ async function focusStayedInView() {
   await check(!unseen.size, "keyboard-focus-stays-in-view");
 }
 
-// —— 隔离、内置 Agent 和代替文件对话框 ——
+// —— 隔离、内置 Agent 和代替选备份的窗口 ——
 
 async function isolation() {
   const root = await mark("dir");
@@ -378,20 +418,18 @@ async function switchAgent(action, state, tag) {
   );
 }
 
-/** 下一次加载数据库文件时，在确认框里点「取消」。 */
-let decline = false;
-/** 只替换选文件和确认这一步：由驱动固定选数据目录外的文件，其余都走产品代码。 */
-function chooseFiles() {
+/**
+ * 恢复备份时只替换选文件这一步：由驱动固定选数据目录外的文件，其余都走产品代码。
+ * 加载数据库不用它，见 qa/dialogs.rs。
+ */
+function chooseBackup() {
   const send = window.fetch;
-  const steps = { prepare_restore: "restore", import_database: "import" };
   window.fetch = async (url, options) => {
-    const step = steps[String(url).split("/").pop()];
-    if (!step) return send(url, options);
+    if (String(url).split("/").pop() !== "prepare_restore")
+      return send(url, options);
     let [body, status] = [undefined, "ok"];
     try {
-      // 取消时命令什么都不做，返回 null。
-      body = decline ? "null" : await mark(step);
-      decline = false;
+      body = await mark("restore");
     } catch (error) {
       [body, status] = [JSON.stringify(error.message), "error"];
     }
@@ -568,9 +606,27 @@ async function openDialog(title, tag) {
   await press(await wait(handOver, tag + "-hand-over"));
   await wait(loaded, tag + "-dialog");
 }
+/** 「厂商与模型」里列出的全部选项，看完关掉下拉框。 */
+async function choices(tag) {
+  const options = () =>
+    find('[role="option"]').map((el) => clean(el.textContent));
+  field("厂商与模型", dialog()).focus();
+  await pause(400);
+  await key("Enter");
+  const listed = await wait(() => options().length && options(), tag + "-open");
+  await mark(tag, listed.join("\n"));
+  await key("Escape");
+  await wait(() => !options().length && dialog(), tag + "-closed");
+  return listed;
+}
 async function closeDialog(tag) {
   await click("取消", tag + "-cancel", dialog());
   await wait(() => !dialog(), tag + "-closed");
+}
+/** 「去设置」关掉确认框，打开能改的那一页。 */
+async function goFix(page, tag) {
+  await click("去设置", tag, dialog());
+  await wait(() => !dialog() && isOpen(page), tag + "-page");
 }
 /** 在看板上开始一个任务，等进度出现。 */
 async function start(title, tag, { notes, provider = "deepseek" } = {}) {

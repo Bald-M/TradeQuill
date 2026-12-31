@@ -8,7 +8,7 @@
 //! - `shot-<名>`：截整个屏幕。系统窗口不在页面截图里。
 //!
 //! 只动这个进程自己的窗口：Windows 用窗口消息；macOS 在主线程上操作主窗口下面挂着的 sheet。
-//! macOS 的选文件窗口由另一个系统进程绘制，应用点不了它的「打开」，要请系统按回车。
+//! macOS 的选文件窗口由另一个系统进程绘制，应用点不了它的「打开」，要请系统按键。
 //! 按键和截屏只在 GitHub 的机器上执行，在本机会打扰用户。
 
 use super::{fault, unused, StepError};
@@ -162,7 +162,7 @@ mod native {
     /// 在主线程上取主窗口和它下面挂着的 sheet，没有时是空指针。
     fn with_sheet<T: Send + 'static>(
         window: &tauri::WebviewWindow,
-        work: impl FnOnce(Object, Object) -> T + Send + 'static,
+        work: impl FnOnce(Object) -> T + Send + 'static,
     ) -> Result<T, StepError> {
         let (done, ready) = mpsc::channel();
         window
@@ -170,7 +170,7 @@ mod native {
                 let host = webview.ns_window().cast::<AnyObject>();
                 // SAFETY: 主线程；指针来自仍打开的主窗口。
                 let sheet: Object = unsafe { msg_send![host, attachedSheet] };
-                let _ = done.send(work(host, sheet));
+                let _ = done.send(work(sheet));
             })
             .map_err(logged("QA_VIEW", "无法访问页面。"))?;
         reply(ready)
@@ -222,7 +222,7 @@ mod native {
         kind: Kind,
     ) -> Result<Option<String>, StepError> {
         // SAFETY: 主线程；sheet 在回调期间一直挂着。
-        with_sheet(window, move |_, sheet| unsafe {
+        with_sheet(window, move |sheet| unsafe {
             if kind == Kind::Picker {
                 return is_picker(sheet).then(|| {
                     let message: *mut NSString = msg_send![sheet, message];
@@ -239,7 +239,7 @@ mod native {
 
     pub(super) fn cancel(window: &tauri::WebviewWindow) -> Result<(), StepError> {
         // SAFETY: 同上。
-        with_sheet(window, |_, sheet| unsafe {
+        with_sheet(window, |sheet| unsafe {
             if is_picker(sheet) {
                 let _: () = msg_send![sheet, cancel: null_mut::<AnyObject>()];
             }
@@ -249,7 +249,7 @@ mod native {
     pub(super) fn answer(window: &tauri::WebviewWindow, load: bool) -> Result<(), StepError> {
         let name = if load { "加载" } else { "取消" };
         // SAFETY: 同上。
-        with_sheet(window, move |_, sheet| unsafe {
+        with_sheet(window, move |sheet| unsafe {
             for (is_button, title, button) in alert(sheet) {
                 if is_button && title == name {
                     let _: () = msg_send![button, performClick: null_mut::<AnyObject>()];
@@ -259,28 +259,12 @@ mod native {
         })
     }
 
-    /// 选文件窗口里现在选中的文件。
-    fn selected(window: &tauri::WebviewWindow) -> Result<Option<String>, StepError> {
-        // SAFETY: 同上。
-        with_sheet(window, |_, sheet| unsafe {
-            if !is_picker(sheet) {
-                return None;
-            }
-            let url: Object = msg_send![sheet, URL];
-            if url.is_null() {
-                return None;
-            }
-            let path: *mut NSString = msg_send![url, path];
-            Some(text(path))
-        })
-    }
-
     /// 请系统向这个应用按键。
     fn keys(lines: &str) -> Result<(), String> {
         let script = format!(
             "tell application \"System Events\"
                 set frontmost of (first process whose unix id is {}) to true
-                delay 0.5
+                delay 2
                 {lines}
             end tell",
             std::process::id()
@@ -288,59 +272,19 @@ mod native {
         tool(Command::new("/usr/bin/osascript").args(["-e", &script]))
     }
 
-    pub(super) fn choose(window: &tauri::WebviewWindow, file: &Path) -> Result<String, StepError> {
-        let path = file.to_string_lossy().into_owned();
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let target = path.clone();
-        // 地址是一个文件时，窗口转到它所在的文件夹并选中它。
-        // SAFETY: 同上。
-        with_sheet(window, move |_, sheet| unsafe {
-            if is_picker(sheet) {
-                let path = NSString::from_str(&target);
-                let url: Object = msg_send![class!(NSURL), fileURLWithPath: &*path];
-                let _: () = msg_send![sheet, setDirectoryURL: url];
-            }
-        })?;
-        let chosen = until(Duration::from_secs(8), || {
-            Ok(selected(window)?.filter(|path| path.ends_with(&*name)))
-        })?;
-        let mut log = vec![format!("选中 {}", chosen.is_some())];
-        let gone = || {
-            until(Duration::from_secs(5), || {
-                Ok(describe(window, Kind::Picker)?.is_none().then_some(()))
-            })
-        };
-        let pressed = if chosen.is_some() {
-            keys("key code 36")
-        } else {
-            keys(&format!(
-                "keystroke \"g\" using {{command down, shift down}}
-                delay 2
-                keystroke \"{path}\"
-                delay 1
-                key code 36
-                delay 2
-                key code 36"
-            ))
-        };
-        log.push(format!("系统按键 {pressed:?}"));
-        if gone()?.is_some() {
-            return Ok(log.join("；"));
-        }
-        // 系统按键没有生效时，只有已经选中文件才能由应用结束这个窗口。
-        let ended = with_sheet(window, |host, sheet| unsafe {
-            if !is_picker(sheet) {
-                return false;
-            }
-            let url: Object = msg_send![sheet, URL];
-            if url.is_null() {
-                return false;
-            }
-            let _: () = msg_send![host, endSheet: sheet, returnCode: 1isize];
-            true
-        })?;
-        log.push(format!("由应用结束 {ended}"));
-        Ok(log.join("；"))
+    pub(super) fn choose(_: &tauri::WebviewWindow, file: &Path) -> Result<String, StepError> {
+        // 在「前往文件夹」里输入路径，第一次回车选中文件，第二次才是「打开」。
+        let pressed = keys(&format!(
+            "keystroke \"g\" using {{command down, shift down}}
+            delay 2
+            keystroke \"{}\"
+            delay 1
+            key code 36
+            delay 2
+            key code 36",
+            file.display()
+        ));
+        Ok(format!("系统按键 {pressed:?}"))
     }
 }
 

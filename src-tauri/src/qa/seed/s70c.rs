@@ -6,7 +6,8 @@
 use super::super::{chosen, logged, snapshot, StepError};
 use super::s70b::{self, add_task, call, Outcome};
 use amazon_ops::{candidates, evidence, params, suggestions, tasks, Actor};
-use rusqlite::{Connection, OptionalExtension};
+use chrono::{Days, Local};
+use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,6 +48,20 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
                 "UPDATE ops_task_runs SET updated_at = '2026-01-01T00:00:00.000Z'
                  WHERE outcome = 'running'",
                 [],
+            )?;
+            Ok(Some(changed.to_string()))
+        }
+        // 这一家的单价到昨天为止，用来模拟确认框打开以后单价到期。返回改了几条。
+        ("lapse", provider) => {
+            let today = Local::now().date_naive();
+            let changed = open()?.execute(
+                "UPDATE ops_params SET effective_from = ?1, effective_to = ?2
+                 WHERE table_name = 'model.price' AND param_key LIKE ?3 || '/%'",
+                params_from_iter([
+                    (today - Days::new(7)).to_string(),
+                    today.to_string(),
+                    provider.to_owned(),
+                ]),
             )?;
             Ok(Some(changed.to_string()))
         }

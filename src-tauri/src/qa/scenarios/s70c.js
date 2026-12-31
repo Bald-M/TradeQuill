@@ -1,5 +1,6 @@
 // 任务看板上把选品任务交给内置 Agent：开始的条件、进度、停止和再次开始、资料不足、
-// 设置变化、恢复备份和加载数据库、第二个进程、锁定到期、退出后中断，以及发出和留下的内容。
+// 设置变化、恢复备份、第二个进程、锁定到期、退出后中断，以及发出和留下的内容。
+// 加载数据库在 s70cload.js，换阶段时的焦点在 s70cfocus.js，额度和厂商错误在 s70climit.js。
 // 断言名以 c 加两位数开头的，数字是 docs/validation/issue70.md「第三次交付待协调者实测」的条目。
 // phases: 7
 // prepare 1: s70c-base
@@ -29,8 +30,6 @@ const announced = (text) =>
   [...document.querySelectorAll('main [aria-live="polite"]')].some(
     (el) => clean(el.textContent) === text,
   );
-const isOpen = (page) =>
-  navButton(page)?.getAttribute("aria-current") === "page";
 const numbers = (which) => mark("seed-s70c-numbers-" + which);
 /** 类目 number 这个任务的请求，先收到的在前。 */
 const bodiesOf = async (number) =>
@@ -46,13 +45,9 @@ const LACKS = {
   price: "已保存密钥的厂商没有今天生效的单价。",
   cap: "还没有设置每月上限。",
 };
+const choice = (provider) => `${LABELS[provider]} · ${MODEL}`;
 const lacks = (...missing) =>
   visible("还不能开始：" + missing.join(""), dialog()) && !canStart();
-/** 「去设置」关掉确认框，打开能改的那一页。 */
-async function goFix(page, tag) {
-  await click("去设置", tag, dialog());
-  await wait(() => !dialog() && isOpen(page), tag + "-page");
-}
 
 async function nothingSetUp() {
   await openBoard(MAIN);
@@ -73,15 +68,28 @@ async function noPriceNoCap() {
   await openDialog(MAIN, "c04-no-price");
   await check(lacks(LACKS.price, LACKS.cap), "c04-price-and-cap-missing");
   await goFix("settings", "c04-fix-price");
+  await openUsage("c04-one-price");
+  await savePrices("deepseek");
+
+  // 三家的密钥都已保存，只有 DeepSeek 有单价。
+  await openBoard(MAIN);
+  await openDialog(MAIN, "c04-one-price");
+  await check(
+    lacks(LACKS.cap) &&
+      (await choices("c04-one-price-choices")).join() === choice("deepseek"),
+    "c04-only-the-vendor-with-a-price-is-offered",
+  );
+  await closeDialog("c04-one-price");
   await openUsage("c04-prices");
-  await savePrices();
+  await savePrices("openai", "anthropic");
 
   await openBoard(MAIN);
   await openDialog(MAIN, "c04-no-cap");
   await check(
     lacks(LACKS.cap) &&
-      clean(field("厂商与模型", dialog()).textContent) ===
-        `DeepSeek · ${MODEL}`,
+      clean(field("厂商与模型", dialog()).textContent) === choice("deepseek") &&
+      (await choices("c04-choices")).sort().join() ===
+        Object.keys(LABELS).map(choice).sort().join(),
     "c04-only-the-cap-missing",
   );
   await tight("dialog-no-cap");
@@ -249,14 +257,39 @@ async function refusedAtStart() {
   );
   await policy("20");
 
-  await switchAgent("停用", "已停用", "c04-agent-off");
+  // 打开以后单价到期：直接把生效期改到今天为止。
+  await openDialog(MAIN, "c04-price-ends");
+  await check(
+    (await mark("seed-s70c-lapse-deepseek")) === "1",
+    "c04-price-is-made-to-end",
+  );
+  await refused(
+    "c04-price-ended",
+    `已设每月上限，但 ${MODEL} 没有今天生效的单价，无法估算费用。请在设置页填写单价。`,
+    "settings",
+  );
+  await openDialog(MAIN, "c04-price-gone");
+  await check(
+    !(await choices("c04-price-gone-choices")).includes(choice("deepseek")) &&
+      canStart(),
+    "c04-vendor-without-a-price-today-is-not-offered",
+  );
+  await closeDialog("c04-price-gone");
+  await openUsage("c04-price-again");
+  await savePrices("deepseek");
+
+  const { agents } = await invoke("agent_overview");
+  const { id } = agents.find(({ client }) => client === "builtin");
+  const disabled =
+    "内置 Agent 已停用，不能运行后台任务。请在「Agent 与数据源」中启用。";
   await openBoard(MAIN);
   await openDialog(MAIN, "c04-agent");
-  await refused(
-    "c04-agent-disabled",
-    "内置 Agent 已停用，不能运行后台任务。请在「Agent 与数据源」中启用。",
-    "ops-agents",
-  );
+  await invoke("set_agent_status", { id, status: "disabled" });
+  await refused("c04-agent-disabled", disabled, "ops-agents");
+  // 先停用再打开，确认框里没有提示，点「开始」时同样拒绝。
+  await openDialog(MAIN, "c04-agent-before");
+  await check(canStart(), "c04-disabled-agent-is-not-shown-beforehand");
+  await refused("c04-agent-disabled-before", disabled, "ops-agents");
   await switchAgent("启用", "已启用", "c04-agent-on");
 
   // 卖家精灵没有授权时勾选联网。
@@ -520,6 +553,43 @@ async function numbersAgree() {
       refused[0][0] === "report_section_submit" &&
       JSON.stringify(refused[0][1]).includes("stage_invalid"),
     "c03-only-the-early-report-was-refused",
+  );
+  // 六段草稿的正文是模型提交的原样，证据和试算的编号是平台给它的那几个。
+  const [{ items }] = data("cache_lookup");
+  const [{ candidateIds }] = data("candidates_submit");
+  const [{ calculationId }] = data("cost_estimate");
+  const written = (await invoke("list_ops_suggestions")).filter(
+    ({ taskId }) => taskId === ids[MAIN],
+  );
+  await mark(
+    "c03-drafts",
+    JSON.stringify(
+      written.map(({ params, basis, status }) => ({ status, params, basis })),
+    ),
+  );
+  const draftOf = (name) =>
+    written.find(({ params }) => params.section === name);
+  await check(
+    written.length === SECTIONS.length &&
+      SECTIONS.every((name) => {
+        const { params, basis, status } = draftOf(name);
+        return (
+          status === "pending" &&
+          params.candidateId === candidateIds[0] &&
+          params.analysis === ANALYSIS &&
+          basis.evidence.join() === items[0].evidenceId &&
+          basis.calculations.join() === (name === "cost" ? calculationId : "")
+        );
+      }),
+    "c03-drafts-keep-the-text-and-their-sources",
+  );
+  const { checks } = draftOf("product").params;
+  await check(
+    Object.keys(checks).sort().join() === [...CHECKED].sort().join() &&
+      Object.values(checks).every(
+        ({ passed, reason }) => passed === false && reason === ANALYSIS,
+      ),
+    "c03-product-draft-keeps-its-six-checks",
   );
   const view = await invoke("get_ops_shortlist", {
     taskId: ids[MAIN],
@@ -873,7 +943,7 @@ async function priceMissing() {
   await cardShots(STOP, "no-submission");
 }
 
-// —— 第 5 阶段：运行中改设置、加载数据库、读取失败 ——
+// —— 第 5 阶段：运行中改设置、读取失败 ——
 
 /** 运行中改变一项：停下，写明原因，放回任务，不再发请求。 */
 async function changedWhileRunning(tag, change, reason, notices) {
@@ -948,43 +1018,6 @@ async function settingsChange() {
   );
   await cardShots(STOP, "stopped-by-agent-off");
   await switchAgent("启用", "已启用", "c09-agent-on");
-}
-
-/** 加载另一份数据库：在确认框取消时照常运行，确认后停止，换上的库不受影响。 */
-async function importedWhileRunning() {
-  await mark("seed-s70b-export");
-  await mark("keep-loaded");
-  const before = await posts();
-  await jobScript(
-    gated("declined", say(tool("rules_get"), lookup("301"))),
-    gated("loaded", say(tool("rules_get"))),
-  );
-  await openBoard(STOP);
-  await start(STOP, "c10", { notes: NOTES });
-  await received(before + 1, "c10-first-request");
-  await nav("settings");
-  decline = true;
-  await click("选择文件…", "c10-decline");
-  await wait(() => !decline, "c10-declined");
-  await pause(500);
-  await check(
-    !visible("已加载所选数据库。") && (await jobOf(STOP)).status === "running",
-    "c10-cancelling-the-choice-keeps-the-run",
-  );
-  await open("declined");
-  await received(before + 2, "c10-goes-on");
-  await click("选择文件…", "c10-import");
-  await wait(() => visible("已加载所选数据库。"), "c10-imported", 60000);
-  await unchangedSince("loaded", "c10-loaded-data-is-the-file");
-  await open("loaded");
-  await pause(3000);
-  await unchangedSince("loaded", "c10-nothing-from-the-run-in-it");
-  await openBoard(STOP);
-  await wait(() => result(STOP), "c10-result");
-  await check(
-    result(STOP).includes(GONE) && !running() && (await posts()) === before + 2,
-    "c10-loading-stops-the-run",
-  );
 }
 
 async function readsThatFail() {
@@ -1144,7 +1177,7 @@ async function interrupted() {
 
 run(async () => {
   await large();
-  chooseFiles();
+  chooseBackup();
   await readIds();
   if (PHASE === 1)
     await each(
@@ -1175,13 +1208,7 @@ run(async () => {
     await each(resultIsKept, restoredWhileRunning, anotherVendor);
   else if (PHASE === 4)
     await each(keyboardStop, priceMissing, focusStayedInView);
-  else if (PHASE === 5)
-    await each(
-      settingsChange,
-      importedWhileRunning,
-      readsThatFail,
-      thirdVendor,
-    );
+  else if (PHASE === 5) await each(settingsChange, readsThatFail, thirdVendor);
   else if (PHASE === 6)
     await each(secondProcess, leaseExpired, quitWhileRunning);
   else

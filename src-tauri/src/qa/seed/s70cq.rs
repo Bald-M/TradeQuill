@@ -7,7 +7,9 @@ use super::super::{logged, StepError};
 use super::s70b::{self, Outcome};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{Local, Months};
+use rusqlite::Connection;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Write},
     path::Path,
@@ -51,8 +53,23 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             Ok(None)
         }
         "workbook" => Ok(Some(STANDARD.encode(workbook()?))),
-        _ => Err("没有这个步骤。".into()),
+        _ => {
+            let id = step.strip_prefix("original-").ok_or("没有这个步骤。")?;
+            original(&crate::storage::open(dir.to_path_buf())?, id).map(Some)
+        }
     }
+}
+
+/// 保存的一份原件：内容、登记的 SHA-256，和按内容重新算的 SHA-256。
+fn original(db: &Connection, id: &str) -> Outcome<String> {
+    let (content, recorded): (Vec<u8>, String) = db.query_row(
+        "SELECT content, sha256 FROM ops_rate_sources WHERE uid = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let computed = format!("{:x}", Sha256::digest(&content));
+    let content = STANDARD.encode(content);
+    Ok(json!({ "content": content, "recorded": recorded, "computed": computed }).to_string())
 }
 
 /// 一份最小的 Excel 报价表。

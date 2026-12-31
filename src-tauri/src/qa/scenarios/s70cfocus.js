@@ -1,6 +1,7 @@
-// 后台任务换阶段时，键盘焦点应当一直留在「停止」上（#70 第三个 PR，清单第 5 条）。
+// 后台任务换阶段时，键盘焦点应当一直留在「停止」上；做到待评审后「停止」消失，焦点应当落在
+// 这张卡片的结果上。有焦点的控件应当完整可见（#70 第三个 PR，清单第 5 条）。
 // 每次换阶段前都先把焦点放在「停止」上，卡片换列 1 秒后再看。
-// 前三个任务照常运行，看板分别有 5、35 和 95 个任务。
+// 前三个任务照常运行，看板分别有 5、35 和 95 个任务，第一个在 900×600 的窗口里。
 // 最后一个任务让看板数据正好在渲染之后、effect 执行之前读到。照常运行时偶尔会这样，
 // 这里让每次换阶段都这样。
 // phases: 1
@@ -10,8 +11,11 @@ const STAGES = {
   pricing: "待补价",
   shortlisted: "简化表完成",
   reporting: "报告生成中",
+  reviewing: "待评审",
 };
+/** 每次换列后焦点在不在，和有焦点的控件被哪几边截断。 */
 const seen = [];
+const cut = [];
 
 async function watch(number, kind) {
   const title = "类目节点：100:200:" + number;
@@ -32,16 +36,21 @@ async function watch(number, kind) {
   for (const [stage, label] of Object.entries(STAGES)) {
     stopButton().focus();
     await open(`${stage}-${number}`);
+    if (stage === "reviewing") await ended(title, "focus-" + number);
     await wait(() => columnOf(title) === label, `${stage}-${number}`);
     await pause(1000);
-    const kept = focused(stopButton());
+    const target =
+      stage === "reviewing"
+        ? find('p[tabindex="-1"]', tile(title))[0]
+        : stopButton();
+    const kept = focused(target);
     const name = `${kept ? "kept" : "lost"}-${kind}-${stage}`;
     seen.push(name);
     await mark("focus-" + name, "焦点在 " + document.activeElement.tagName);
-    if (!kept) await snap("focus-" + name, false);
+    const sides = kept ? cutOff(target).join("") : "";
+    if (sides) cut.push(`${kind}-${stage}：${sides}`);
+    if (!kept || sides || innerWidth < 1000) await snap("focus-" + name, false);
   }
-  await open("reviewing-" + number);
-  await ended(title, "focus-" + number);
 }
 
 /** 看到换阶段时先读好看板。看板随后来读，就在它下一次渲染完成的那一刻给出。 */
@@ -71,7 +80,7 @@ function answerRightAfterRendering() {
     const response = await send(url, options);
     if (command !== "list_agent_jobs") return response;
     const { running } = await response.clone().json();
-    if (stage && running && running.stage !== stage)
+    if (stage && running?.stage !== stage)
       board = await invoke("list_ops_board");
     stage = running?.stage;
     return response;
@@ -85,7 +94,9 @@ run(async () => {
   await openUsage("setup");
   await savePrices();
   await saveCap("20", "setup-cap");
-  await watch("300", "5-cards");
+  await size(true);
+  await watch("300", "5-cards-small");
+  await large();
   await mark("seed-s70c-crowd-30");
   await watch("301", "35-cards");
   await mark("seed-s70c-crowd-60");
@@ -94,8 +105,16 @@ run(async () => {
   answerRightAfterRendering();
   await watch("303", "right-after-rendering");
   await mark("focus-results", seen.join("\n"));
-  await check(
-    seen.length === 12 && seen.every((name) => name.startsWith("kept")),
-    "focus-stays-on-stop-when-the-stage-changes",
+  await mark("focus-cut-off", cut.join("\n") || "没有");
+  await each(
+    async function stays() {
+      await check(
+        seen.length === 16 && seen.every((name) => name.startsWith("kept")),
+        "focus-follows-the-task-when-the-stage-changes",
+      );
+    },
+    async function visibly() {
+      await check(!cut.length, "focused-control-is-fully-visible-after-moving");
+    },
   );
 });

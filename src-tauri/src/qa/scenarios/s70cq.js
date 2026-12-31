@@ -1,5 +1,5 @@
 // 费率编辑页用模型识别报价：确认框和发出的全文、运行中的锁定、草稿和原件、负责人确认，
-// 四种原件、原文里没有的数字、途中停止和变化、与选品任务互斥、退出后中断。
+// 四种原件、原文里没有的数字、额度用完、途中停止和变化、与选品任务互斥、退出后中断。
 // 断言名以 c 加两位数开头的，数字是 docs/validation/issue70.md「第三次交付待协调者实测」的条目。
 // phases: 4
 // prepare 1: s70cq-base
@@ -19,10 +19,16 @@ const NOT_SAVED = "没有写入草稿。";
 const LOCKED = "内置 Agent 正在识别报价，结束前不能录入新的报价或费率。";
 
 /** 照抄原文整理出的一条草稿。没有写生效日，由平台填当天。 */
-const draft = (destination, bands, days, forwarder = "示例货代") => ({
+const draft = (
+  destination,
+  bands,
+  days,
+  forwarder = "示例货代",
+  channel = "空派",
+) => ({
   forwarder,
   contact: "",
-  channel: "空派",
+  channel,
   destination,
   effectiveTo: "2099-01-16",
   period: "both",
@@ -46,8 +52,6 @@ const east = draft("美东", { 21: "48" }, 15);
 const invented = draft("美西", { 21: "46" }, 12);
 const submit = (...drafts) => say(tool("quote_draft_submit", { drafts }));
 
-const isOpen = (page) =>
-  navButton(page)?.getAttribute("aria-current") === "page";
 const source = () => document.getElementById("rate-source");
 const recognizer = () =>
   find("button").find((el) => clean(el.textContent) === "用模型识别");
@@ -81,6 +85,31 @@ const quoteJob = async () => {
   const { running, latest } = await invoke("list_agent_jobs", { taskIds: [] });
   return [running, ...latest].find((job) => job?.kind === "quote");
 };
+
+/** 附着的原件和 bytes 逐字节相同，详情里写的 SHA-256 就是它的。 */
+async function sameOriginal(tag, bytes) {
+  const heading = find("summary").find(
+    (el) => clean(el.textContent) === "原件校验与版本记录",
+  );
+  await press(heading);
+  const written = (name) =>
+    find("p", heading.parentElement)
+      .map((el) => clean(el.textContent))
+      .find((text) => text.startsWith(name + " "))
+      ?.slice(name.length + 1);
+  await wait(() => written("SHA-256"), tag + "-record");
+  const { content, recorded, computed } = JSON.parse(
+    await mark("seed-s70cq-original-" + written("原件编号")),
+  );
+  await mark(tag + "-sha256", `${bytes.length} 字节，${written("SHA-256")}`);
+  const binary = Array.from(bytes, (byte) => String.fromCharCode(byte));
+  await check(
+    bytes.length > 0 &&
+      content === btoa(binary.join("")) &&
+      [recorded, computed].every((hash) => hash === written("SHA-256")),
+    tag + "-original-is-the-same-byte-for-byte",
+  );
+}
 
 async function openLibrary(tag) {
   if (!isOpen("ops-rates")) await nav("ops-rates");
@@ -324,6 +353,7 @@ async function drafted() {
       !button("确认生效"),
     "c16-draft-shows-its-original",
   );
+  await sameOriginal("c16", new TextEncoder().encode(QUOTE));
   await mark("draft-detail", document.querySelector("main").innerText);
   await pair("draft-detail");
   await click("返回费率库", "c16-back");
@@ -414,9 +444,11 @@ async function usageHasQuotes() {
 // —— 第 2 阶段：选择原件，原文里没有的数字 ——
 
 /** 代替系统的选文件窗口，把合成文件交给输入框。 */
+let file;
 async function choose(name, type, content) {
+  file = new File([content], name, { type });
   const files = new DataTransfer();
-  files.items.add(new File([content], name, { type }));
+  files.items.add(file);
   const input = await wait(
     () => document.getElementById("rate-file"),
     "choose-file",
@@ -510,6 +542,7 @@ async function fromFile(tag, name, item) {
     visible("原件 · " + name) && original().textContent === text,
     tag + "-draft-has-the-chosen-file",
   );
+  await sameOriginal(tag, new Uint8Array(await file.arrayBuffer()));
   await tight(tag + "-detail");
   await click("返回费率库", tag + "-back");
 }
@@ -544,11 +577,14 @@ async function pdfFile() {
   await fromFile(
     "c17-pdf",
     "sample-quote.pdf",
-    draft("美南", { 21: "51" }, 14, "SAMPLE Forwarder"),
+    draft("US South", { 21: "51" }, 14, "SAMPLE Forwarder", "Air"),
   );
 }
 
-/** 图片由系统自带的识别提取文字。系统没有可用的识别时不能用模型识别，写明原因。 */
+/**
+ * 图片由系统自带的识别提取文字。系统没有可用的识别时不能用模型识别，写明原因。
+ * 图片里没有写货代和目的地，按规则填「未注明」。
+ */
 async function imageFile() {
   await openEditor("c17-png");
   const used = await choose(
@@ -577,7 +613,7 @@ async function imageFile() {
   await fromFile(
     "c17-png",
     "sample-quote.png",
-    draft("美北", { 21: "52" }, 16),
+    draft("未注明", { 21: "52" }, 16, "未注明", "Air freight"),
   );
 }
 
@@ -665,6 +701,49 @@ async function inventedNumbers() {
   );
   await pair("c18-not-in-the-text");
   await leave("overview", "c18");
+}
+
+/** 额度在识别途中用完就停下，不写草稿；剩下的不够时不能再开始，写明金额。 */
+async function overBudget() {
+  const { used } = await invoke("model_usage");
+  await openUsage("cap-low");
+  await saveCap(usd(micros(used) + 200000), "cap-low");
+  const [count, before] = [await saved(), await posts()];
+  // 这一轮花掉 $0.1908，剩 $0.0092，不够再改正一次。
+  const costly = { ...submit(invented), end: "ok-95000-100" };
+  await paste(QUOTE, "quote-cap", costly, submit(west));
+  const text = await quoteEnded("quote-cap");
+  await check(
+    text.endsWith("：失败：每月费用上限不够下一次请求。" + NOT_SAVED) &&
+      source().value === QUOTE &&
+      Boolean(button("用模型识别")),
+    "quote-stops-when-the-cap-is-used-up",
+  );
+  await click("用模型识别", "quote-cap-again");
+  await wait(loaded, "quote-cap-dialog");
+  await check(
+    visible("本月剩余 $0.0092 · ", dialog()) && canStart(),
+    "quote-dialog-shows-what-is-left",
+  );
+  await click("开始", "quote-cap-start", dialog());
+  await wait(
+    () =>
+      /没有开始：这次请求最多可能花费 \$0\.\d+，每月上限只剩 \$0\.0092。请在设置页核对用量或调高上限。/.test(
+        clean(dialog().innerText),
+      ),
+    "quote-cap-refused",
+  );
+  await check(
+    Boolean(button("去设置", dialog())) &&
+      (await posts()) === before + 1 &&
+      (await saved()) === count,
+    "quote-cannot-start-without-enough-budget",
+  );
+  await tight("quote-cap-refused");
+  await closeDialog("quote-cap");
+  await leave("settings", "quote-cap");
+  await openUsage("cap-back");
+  await saveCap("20", "cap-back");
 }
 
 // —— 第 3 阶段：识别途中停止和变化，与选品任务互斥 ——
@@ -762,7 +841,10 @@ async function interruptions() {
     "c19-import",
     async () => {
       await leave("settings", "c19-import");
+      // 真正的选文件窗口和确认框，见 qa/dialogs.rs。
       await click("选择文件…", "c19-import-open");
+      await mark("system-choose");
+      await mark("system-load");
       await wait(() => visible("已加载所选数据库。"), "c19-imported", 60000);
     },
     changed,
@@ -852,7 +934,6 @@ async function interruptedQuote() {
 
 run(async () => {
   await large();
-  chooseFiles();
   await readIds();
   if (PHASE === 1)
     await each(
@@ -873,6 +954,7 @@ run(async () => {
       excelFile,
       saveFails,
       inventedNumbers,
+      overBudget,
     );
   else if (PHASE === 3) await each(interruptions, blockedByTask, quitMidway);
   else
