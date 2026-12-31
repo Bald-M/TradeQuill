@@ -1,11 +1,12 @@
 //! 后台任务的请求：必须有上限，费用按任务编号合计。
 
 use super::*;
+use crate::agents::JobKind;
 
 const JOB: &str = "019401ab-19ef-7249-8223-0000000000aa";
 
 fn job(device: &Device) -> Ledger {
-    Ledger::for_job(device.path(), JOB)
+    Ledger::for_job(device.path(), JobKind::Task, JOB)
 }
 
 fn body() -> Value {
@@ -56,6 +57,20 @@ fn a_job_needs_a_cap_a_price_and_enough_budget() {
     // 运行中取消上限，下一次请求就停。
     device.cap(None);
     assert_eq!(refused(&device), "MODEL_CAP_REQUIRED");
+}
+
+#[test]
+fn a_quote_job_also_needs_a_cap_and_is_recorded_as_a_quote() {
+    let device = Device::new();
+    device.price("1", "1", "2026-12-01");
+    let ledger = Ledger::for_job(device.path(), JobKind::Quote, JOB);
+    let checked = ledger.ready(Provider::Deepseek, MODEL, &body());
+    assert_eq!(checked.unwrap_err().code, "MODEL_CAP_REQUIRED");
+    device.cap("1");
+    let sent = block_on(ledger.reserve(Provider::Deepseek, MODEL, &body()));
+    block_on(sent.unwrap().settle(reported(100, 25)));
+    let rows = device.rows();
+    assert!(rows.len() == 1 && rows[0].starts_with("quote "), "{rows:?}");
 }
 
 #[test]

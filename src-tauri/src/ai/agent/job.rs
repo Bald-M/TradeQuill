@@ -225,11 +225,12 @@ pub(crate) struct TaskInput {
     pub notes: String,
 }
 
-/// 读取厂商、模型和密钥。之后每次请求都记在 `job` 名下。
+/// 读取厂商、模型和密钥。之后每次请求都记在 `job` 名下，用途按任务种类。
 pub(crate) fn plan(
     dir: &Path,
     store: &dyn SecretStore,
     choice: ModelChoice,
+    kind: JobKind,
     job: &str,
 ) -> Result<TestPlan> {
     let settings = load_settings(dir).map_err(unavailable)?;
@@ -259,7 +260,7 @@ pub(crate) fn plan(
         endpoint: provider.endpoint().into(),
         model,
         key,
-        ledger: Ledger::for_job(dir, job),
+        ledger: Ledger::for_job(dir, kind, job),
     })
 }
 

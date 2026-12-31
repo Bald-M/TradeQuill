@@ -2,10 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ai::{
-    self,
-    chat::ModelChoice,
-    job::{self, AgentJob, AgentJobs, JobRuntime, TaskInput},
+use crate::{
+    agents::JobKind,
+    ai::{
+        self,
+        chat::ModelChoice,
+        job::{self, AgentJob, AgentJobs, JobRuntime, TaskInput},
+    },
 };
 
 type Result<T> = std::result::Result<T, ai::ledger::Error>;
@@ -30,7 +33,7 @@ pub(crate) async fn start_agent_task(
         allow_source,
         notes,
     };
-    let plan = |dir: &Path, id: &str| job::plan(dir, &ai::KeyringStore, choice, id);
+    let plan = |dir: &Path, id: &str| job::plan(dir, &ai::KeyringStore, choice, JobKind::Task, id);
     let (job, run) = job::start(&jobs, data_dir(&app)?, input, plan).await?;
     tauri::async_runtime::spawn(run.execute());
     Ok(job)

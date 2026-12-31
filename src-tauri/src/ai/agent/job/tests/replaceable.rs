@@ -327,7 +327,7 @@ fn real_models_give_the_same_platform_numbers() {
             provider,
             model: model.into(),
         };
-        let prepare = |dir: &Path, id: &str| plan(dir, &KeyringStore, choice, id);
+        let prepare = |dir: &Path, id: &str| plan(dir, &KeyringStore, choice, JobKind::Task, id);
         let started = start(&desk.runtime, desk.path().into(), online(&desk), prepare);
         let (_, run) = block_on(started).unwrap();
         block_on(run.execute());

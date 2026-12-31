@@ -89,6 +89,8 @@ pub(super) enum Purpose {
     Chat,
     /// 内置 Agent 在后台做选品任务。
     Task,
+    /// 内置 Agent 在后台识别报价。
+    Quote,
     Generation,
     Test,
 }
@@ -98,6 +100,7 @@ impl Purpose {
         match self {
             Self::Chat => "chat",
             Self::Task => "task",
+            Self::Quote => "quote",
             Self::Generation => "generation",
             Self::Test => "test",
         }
@@ -220,7 +223,7 @@ fn admit(
                 ),
             ));
         }
-    } else if request.purpose == Purpose::Task {
+    } else if matches!(request.purpose, Purpose::Task | Purpose::Quote) {
         return Err(Error::new(
             "MODEL_CAP_REQUIRED",
             "后台任务需要先设每月上限。请在设置页的「模型用量与费用」中填写。",

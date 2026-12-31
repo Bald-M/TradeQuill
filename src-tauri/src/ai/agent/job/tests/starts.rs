@@ -84,7 +84,8 @@ fn an_unreadable_keychain_or_job_store_is_not_reported_as_a_missing_setting() {
         provider: Deepseek,
         model: MODEL.into(),
     };
-    let error = plan(desk.path(), &Locked, choice, "job").err().unwrap();
+    let error = plan(desk.path(), &Locked, choice, JobKind::Task, "job");
+    let error = error.err().unwrap();
     assert_eq!(error.code, "AGENT_UNAVAILABLE");
     assert!(error.message.contains("钥匙串"), "{}", error.message);
 

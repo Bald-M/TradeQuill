@@ -433,7 +433,7 @@ impl Desk {
             model: model.into(),
         };
         let prepare = move |dir: &Path, id: &str| {
-            let plan = plan(dir, &*keys, choice, id)?;
+            let plan = plan(dir, &*keys, choice, JobKind::Task, id)?;
             Ok(TestPlan { endpoint, ..plan })
         };
         block_on(start(runtime, self.path().into(), input, prepare))

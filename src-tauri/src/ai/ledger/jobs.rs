@@ -1,13 +1,18 @@
 //! 后台任务的账本：开始前的核对和费用合计。
 
 use super::*;
+use crate::agents::JobKind;
 
 impl Ledger {
     /// 每次请求都记在这个后台任务名下。
-    pub(in crate::ai) fn for_job(dir: &Path, job: &str) -> Self {
+    pub(in crate::ai) fn for_job(dir: &Path, kind: JobKind, job: &str) -> Self {
+        let purpose = match kind {
+            JobKind::Task => Purpose::Task,
+            JobKind::Quote => Purpose::Quote,
+        };
         Self {
             reference: Some(job.into()),
-            ..Self::new(dir, Purpose::Task)
+            ..Self::new(dir, purpose)
         }
     }
 
