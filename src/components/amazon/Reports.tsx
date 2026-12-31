@@ -387,18 +387,45 @@ export function Reports({
   );
 }
 
-/** 有报告之后才被排除的产品，接下来能做什么。 */
+const RULED_OUT = "P2 判为「排除」后不能改判，也不能放行。";
+const RELEASE = "在选品简化表写理由放行后可以继续评审";
+
+/** 有报告之后才被排除的产品：现在的限制，和接下来能做什么。 */
 function exclusionText(
   { task, candidates }: ReportOverview,
-  { decision, versions }: CandidateReports,
+  { decision, versions, ruledOut }: CandidateReports,
 ) {
   const all = candidates.every((item) => item.excluded && !item.finalized);
-  const text = `${all ? "所有产品都" : "这个产品"}已被风险规则排除，不能选「留」，也不再生成新版本，原因见选品简化表。`;
+  const text = `${all ? "所有产品都" : "这个产品"}已被风险规则排除，不能选「留」，也不再生成新版本。`;
   if (decision?.decision === "drop" && decision.reportId === versions[0]?.id)
-    return text;
-  const next = "能放行的，重新放行后继续评审；确定不做就选「砍」";
-  if (!all) return `${text}${next}，任务不用再等它。`;
-  return `${text}任务不会自动结束。${next}${task.stage === "reviewing" ? "，或在任务看板取消任务" : ""}。`;
+    return { text, next: "" };
+  if (all) {
+    const cancel = task.stage === "reviewing" ? "，或在任务看板取消任务" : "";
+    return {
+      text,
+      next: `${ruledOut ? RULED_OUT : `${RELEASE}。`}任务不会自动结束，确定都不做就选「砍」${cancel}。`,
+    };
+  }
+  return {
+    text,
+    next: ruledOut
+      ? `${RULED_OUT}任务不等这个产品，不用再处理。`
+      : `${RELEASE}；确定不做就选「砍」，任务不用再等它。`,
+  };
+}
+
+/** 平台给出的排除原因，逐条写明是哪条风险。 */
+function ExclusionReasons({ reasons }: { reasons: string[] }) {
+  return (
+    <>
+      <p>这个产品的排除原因（风险分级规则）：</p>
+      <ul className="list-disc pl-5 wrap-anywhere">
+        {reasons.map((reason) => (
+          <li key={reason}>{reason}</li>
+        ))}
+      </ul>
+    </>
+  );
 }
 
 function Failure({ text, onRetry }: { text: string; onRetry: () => void }) {
@@ -618,7 +645,7 @@ function Report({
   candidate: CandidateReports;
   canGenerate: boolean;
   /** 产品在评审中被排除时的说明，没有被排除时为 null。 */
-  excluded: string | null;
+  excluded: ReturnType<typeof exclusionText> | null;
   editor: Editor;
   heading: React.RefObject<HTMLHeadingElement | null>;
   onSelectLatest: () => void;
@@ -696,7 +723,21 @@ function Report({
             </Button>
           </Notice>
         )}
-        {excluded && <Notice>{excluded}</Notice>}
+        {excluded && (
+          <>
+            <Notice>
+              <div className="min-w-0">
+                <p>{excluded.text}</p>
+                <ExclusionReasons reasons={candidate.exclusionReasons} />
+                {excluded.next && <p>{excluded.next}</p>}
+              </div>
+            </Notice>
+            <Notice>
+              下面的门禁和数字仍是第 {version.reportNo}{" "}
+              版生成时的结果，没有算入排除和之后的变化。
+            </Notice>
+          </>
+        )}
         {!excluded && report.shipPassed && (
           <Notice>
             计划发货日 {version.shipOn}{" "}
@@ -784,8 +825,8 @@ function Report({
 
 function Notice({ children }: { children: React.ReactNode }) {
   return (
-    <p className="flex flex-wrap items-center gap-3 rounded-md bg-warning px-3 py-2 text-sm leading-6 text-warning-foreground">
+    <div className="flex flex-wrap items-center gap-3 rounded-md bg-warning px-3 py-2 text-sm leading-6 text-warning-foreground">
       {children}
-    </p>
+    </div>
   );
 }

@@ -106,6 +106,10 @@ export interface CandidateReports {
   title: string;
   /** 被风险规则排除，不再生成报告，也不能选「留」和定款。 */
   excluded: boolean;
+  /** 排除的原因，写明是哪条风险。没有被排除时为空。 */
+  exclusionReasons: string[];
+  /** P2 已判为「排除」，不能改判也不能放行。 */
+  ruledOut: boolean;
   /** 新的在前。 */
   versions: ReportVersion[];
   decision: ReportDecision | null;

@@ -961,6 +961,8 @@ it("names the version that a verdict was given for", async () => {
 });
 
 const excludedReason = "该产品已被风险规则排除，不能选「留」。";
+const unreleased = "P1 电子产品：没有放行，备注：带锂电池";
+const ruledOut = "P2 液体、膏体或粉末：判为「排除」，理由：不做液体";
 
 /** 已经有报告、之后才被排除的产品。 */
 function excludedReport(overrides: Partial<ReportView> = {}) {
@@ -981,7 +983,7 @@ it("explains a product that was excluded after its report was written", async ()
   vi.mocked(api.getReportOverview).mockResolvedValue(
     sample.overview({
       candidates: [
-        { ...candidate, excluded: true },
+        { ...candidate, excluded: true, exclusionReasons: [unreleased] },
         { ...candidate, candidateId: "c2", asin: "B0TEST0002" },
       ],
     }),
@@ -989,7 +991,18 @@ it("explains a product that was excluded after its report was written", async ()
   const user = await show(excludedReport({ stale: true }));
   const header = region("硅胶烘焙垫");
   expect(header).toHaveTextContent("这个产品已被风险规则排除，不能选「留」");
-  expect(header).toHaveTextContent("也不再生成新版本，原因见选品简化表");
+  expect(header).toHaveTextContent("也不再生成新版本");
+  // 平台给出的规则和原因逐条列出。
+  expect(header).toHaveTextContent("风险分级");
+  expect(
+    within(header)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual([unreleased]);
+  // 门禁仍是生成时的结果，与排除并不矛盾，两条都要写。
+  expect(header).toHaveTextContent(
+    "下面的门禁和数字仍是第 1 版生成时的结果，没有算入排除和之后的变化。",
+  );
   // 不能叫人去生成新版本，这里没有那个按钮。
   expect(header).not.toHaveTextContent("要生成新版本");
   expect(
@@ -1002,13 +1015,20 @@ it("explains a product that was excluded after its report was written", async ()
   expect(region("定款交接")).toHaveTextContent(
     "该产品已被风险规则排除，不能定款",
   );
-  expect(header).toHaveTextContent("确定不做就选「砍」");
+  expect(header).toHaveTextContent(
+    "在选品简化表写理由放行后可以继续评审；确定不做就选「砍」，任务不用再等它。",
+  );
   // 已经选了「砍」，不用再提示。
   const decision = { ...sample.kept().decision!, decision: "drop" as const };
   vi.mocked(api.getReportOverview).mockResolvedValue(
     sample.overview({
       candidates: [
-        { ...candidate, excluded: true, decision },
+        {
+          ...candidate,
+          excluded: true,
+          exclusionReasons: [unreleased],
+          decision,
+        },
         { ...candidate, candidateId: "c2", asin: "B0TEST0002" },
       ],
     }),
@@ -1017,19 +1037,61 @@ it("explains a product that was excluded after its report was written", async ()
   await user.click(press("刷新"));
   expect(await screen.findByText("结论：砍")).toBeVisible();
   expect(header).toHaveTextContent("这个产品已被风险规则排除");
+  expect(header).toHaveTextContent(unreleased);
   expect(header).not.toHaveTextContent("确定不做就选「砍」");
+});
+
+it("does not offer to release a product whose P2 risk was ruled out", async () => {
+  const [candidate] = sample.overview().candidates;
+  const excluded = {
+    ...candidate,
+    excluded: true,
+    exclusionReasons: [unreleased, ruledOut],
+    ruledOut: true,
+  };
+  const other = { ...candidate, candidateId: "c2", asin: "B0TEST0002" };
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({ candidates: [excluded, other] }),
+  );
+  const user = await show(excludedReport());
+  const header = region("硅胶烘焙垫");
+  expect(within(header).getAllByRole("listitem")).toHaveLength(2);
+  expect(header).toHaveTextContent(ruledOut);
+  // 任务不等这个产品，不用再选「砍」。
+  expect(header).toHaveTextContent(
+    "P2 判为「排除」后不能改判，也不能放行。任务不等这个产品，不用再处理。",
+  );
+  expect(header).not.toHaveTextContent(/放行后|选「砍」/);
+
+  // 所有产品都被排除时任务不会自己结束。
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({ candidates: [excluded] }),
+  );
+  await user.click(press("刷新"));
+  await waitFor(() =>
+    expect(header).toHaveTextContent(
+      "P2 判为「排除」后不能改判，也不能放行。任务不会自动结束，确定都不做就选「砍」，或在任务看板取消任务。",
+    ),
+  );
+  expect(header).not.toHaveTextContent(/放行后|不用再处理/);
 });
 
 it("says what to do once every product was excluded", async () => {
   const [candidate] = sample.overview().candidates;
   const all = (task: api.TaskRef) =>
-    sample.overview({ task, candidates: [{ ...candidate, excluded: true }] });
+    sample.overview({
+      task,
+      candidates: [
+        { ...candidate, excluded: true, exclusionReasons: [unreleased] },
+      ],
+    });
   vi.mocked(api.getReportOverview).mockResolvedValue(all(sample.task));
   const user = await show(excludedReport());
   const header = region("硅胶烘焙垫");
   expect(header).toHaveTextContent("所有产品都已被风险规则排除");
-  expect(header).toHaveTextContent("任务不会自动结束");
-  expect(header).toHaveTextContent("选「砍」，或在任务看板取消任务");
+  expect(header).toHaveTextContent(
+    "在选品简化表写理由放行后可以继续评审。任务不会自动结束，确定都不做就选「砍」，或在任务看板取消任务。",
+  );
   // 离开待评审之后任务不能再取消。
   const task = { ...sample.task, stage: "undecided" as const };
   vi.mocked(api.getReportOverview).mockResolvedValue(all(task));

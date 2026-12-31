@@ -1087,6 +1087,10 @@ pub struct CandidateReports {
     pub title: String,
     /// 被风险规则排除，不生成报告。
     pub excluded: bool,
+    /// 排除的原因，写明是哪条风险。没有被排除时为空。
+    pub exclusion_reasons: Vec<String>,
+    /// P2 已判为「排除」，不能改判也不能放行。
+    pub ruled_out: bool,
     /// 新的在前。
     pub versions: Vec<ReportVersion>,
     pub decision: Option<verdict::DecisionView>,
@@ -1139,6 +1143,8 @@ pub fn overview(
             marketplace: candidate.marketplace,
             title: title.unwrap_or(candidate.title),
             excluded: risks.excludes(&candidate.id),
+            exclusion_reasons: risks.reasons(&candidate.id),
+            ruled_out: risks.rules_out(&candidate.id),
             versions,
             decision: verdict::active(&tx, &candidate.id)?,
             finalized: finalized(&tx, &candidate.id)?,
