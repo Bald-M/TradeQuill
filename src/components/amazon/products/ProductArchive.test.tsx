@@ -725,7 +725,10 @@ it("corrects a mapping to a variant of another style", async () => {
   await user.click(button("改到其他款式"));
   // Enter searches; it must not submit the correction around it.
   await user.type(screen.getByLabelText("查找款式"), "刮刀{Enter}");
-  await user.click(await screen.findByRole("button", { name: /SAMPLE-02/ }));
+  const match = await screen.findByRole("button", { name: /SAMPLE-02/ });
+  // Windows draws the scrollbar from color-scheme; it must not stay white in dark mode.
+  expect(match.closest("ul")).toHaveClass("dark:scheme-dark");
+  await user.click(match);
   await waitFor(() =>
     expect(screen.getByRole("combobox", { name: "对应子款" })).toHaveFocus(),
   );
@@ -1303,7 +1306,9 @@ it("saves both cards, or neither, before leaving them", async () => {
   await type();
   await user.click(button("商品"));
   await user.click(button("保存后离开"));
-  expect(await screen.findByRole("region", { name: "款式列表" })).toBeVisible();
+  const styles = await screen.findByRole("region", { name: "款式列表" });
+  expect(styles).toBeVisible();
+  expect(styles).toHaveClass("dark:scheme-dark");
   expect(names()).toEqual(["示例店铺 C", "示例厂家 C"]);
 
   // Both cards stay on the page here, so giving up has to clear both.

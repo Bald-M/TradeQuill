@@ -2,7 +2,7 @@
 
 [Issue #69 物流费率库](validation/issue69.md)记录报价导入、负责人核对、参数生效和变动影响的本次验收范围。
 
-[Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的验收范围，原生桌面验收待完成。
+[Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的自动测试，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级和备份恢复。真实的 v0.2.0 旧库、中文输入法和读屏软件仍未验证。
 
 [Issue #70 模型用量与每月上限](validation/issue70.md)记录第一次交付的自动检查、浏览器预览和 macOS、Windows 桌面实测，真实模型请求未验证。
 
