@@ -1332,17 +1332,51 @@ fn a_closed_task_keeps_its_last_plan_without_calling_it_stale() {
 }
 
 #[test]
+fn lowering_the_cap_by_one_cent_uses_a_funded_route_or_refuses_finalization() {
+    let mut case = ready();
+    let cap = |case: &mut Case, amount| {
+        set(
+            &mut case.db,
+            "replenish_rule",
+            "funding_cap_cny",
+            number(amount),
+        );
+    };
+    cap(&mut case, "23288.80");
+    let exact = case.save(&human());
+    assert_eq!(exact.outcome.plan.peak.amount, "23288.8");
+    assert!(exact.outcome.finalizable);
+    assert_eq!(case.finalizable(), Ok(()));
+    let checked = case.check().unwrap();
+    assert_eq!(Some(case.confirm(&checked).unwrap()), exact.calculation_id);
+
+    // 低一分时，改走空派仍能满足资金上限。
+    cap(&mut case, "23288.79");
+    let air = case.save(&human());
+    assert!(air.outcome.plan.batches.iter().all(|b| b.channel == "air"));
+    assert_eq!(air.outcome.plan.peak.amount, "22908.8");
+    let checked = case.check().unwrap();
+    assert_eq!(Some(case.confirm(&checked).unwrap()), air.calculation_id);
+
+    // 没有空派报价后只能走海运。定款检查须说明这一分的差额，不能写库。
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    let sea = case.save(&human());
+    assert_eq!(sea.outcome.plan.peak, exact.outcome.plan.peak);
+    assert!(!sea.outcome.finalizable);
+    let before = case.db.total_changes();
+    let refused = case.refused();
+    assert_eq!(refused.code, "first_batch_blocked");
+    assert!(
+        refused.message.contains("超出 0.01 元"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(case.db.total_changes(), before);
+}
+
+#[test]
 fn a_plan_over_the_funding_cap_cannot_be_finalized_until_it_fits() {
     let mut case = ready();
-    // 恰好等于最高占用时可以定款，少一分就不行。
-    set(
-        &mut case.db,
-        "replenish_rule",
-        "funding_cap_cny",
-        number("23288.80"),
-    );
-    assert!(case.save(&human()).outcome.finalizable);
-    assert_eq!(case.finalizable(), Ok(()));
     set(
         &mut case.db,
         "replenish_rule",
