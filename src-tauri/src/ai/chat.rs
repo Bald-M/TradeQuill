@@ -25,7 +25,7 @@ const MAX_HISTORY: usize = 60_000;
 /// A reply longer than this stops reading and is kept as truncated.
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 /// Sent with every request, so its highest possible cost is known beforehand.
-const MAX_OUTPUT_TOKENS: u32 = 8192;
+pub(super) const MAX_OUTPUT_TOKENS: u32 = 8192;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reasoning models can stay silent for a while before the first visible text.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -978,21 +978,21 @@ pub(super) async fn send(
         &plan.key,
     )
     .header("content-type", "application/json")
-    .header("accept", "text/event-stream")
-    .body(body.to_string());
+    .header("accept", "text/event-stream");
 
     let reserved = plan.ledger.reserve(plan.provider, &plan.model, body).await;
     // A stop requested while preparing takes effect here, before anything is sent.
     if let Some(reason) = interrupt.check() {
         if let Ok(reservation) = reserved {
-            reservation.release().await;
+            reservation.settle(Reported::default()).await;
         }
         return (None, Some(reason.into()));
     }
-    let reservation = match reserved {
+    let mut reservation = match reserved {
         Ok(reservation) => reservation,
         Err(error) => return (None, Some(error.message)),
     };
+    let request = request.body(reservation.body(body));
     let sent = tokio::select! {
         biased;
         reason = interrupt.wait() => Err(reason),
@@ -1001,13 +1001,10 @@ pub(super) async fn send(
     let error = match sent {
         Err(reason) => Some(reason.into()),
         Ok(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
-        Ok(Ok(Err(error))) if error.is_connect() => {
-            // Never connected, so nothing was sent or billed.
-            reservation.release().await;
-            return (None, Some(classify_transport(&error)));
-        }
         Ok(Ok(Err(error))) => Some(classify_transport(&error)),
-        Ok(Ok(Ok(response))) => receive(plan, response, reader, interrupt, on_text).await,
+        Ok(Ok(Ok(response))) => {
+            receive(plan, response, &mut reservation, reader, interrupt, on_text).await
+        }
     };
     let request = reservation.id();
     let reported = reader.reported();
@@ -1020,27 +1017,35 @@ pub(super) async fn send(
     (request, error)
 }
 
-/// Reads the reply into `reader`. Returns the error that ended it, if one did.
+/// Reads the reply into `reader` and tells `reservation` how the vendor answered. Returns
+/// the error that ended it, if one did.
 async fn receive(
     plan: &TestPlan,
     mut response: reqwest::Response,
+    reservation: &mut Reservation,
     reader: &mut impl Reader,
     interrupt: &mut Interrupt<'_>,
     on_text: &mut impl FnMut(&str),
 ) -> Option<String> {
     let status = response.status();
+    reservation.answered(status, None);
     if status.is_redirection() {
         return Some("服务要求重定向，为避免凭据被转发已停止请求。".into());
     }
     if !status.is_success() {
         let mut body = Vec::new();
-        while let Ok(Ok(Some(chunk))) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                break;
+        let complete = loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
+                Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
+                    body.extend_from_slice(&chunk);
+                }
+                end => break matches!(end, Ok(Ok(None))),
             }
-            body.extend_from_slice(&chunk);
-        }
+        };
         let body = String::from_utf8_lossy(&body);
+        if complete {
+            reservation.answered(status, Some(&body));
+        }
         return Some(classify_status(status.as_u16(), &body, Some(&plan.key)));
     }
 

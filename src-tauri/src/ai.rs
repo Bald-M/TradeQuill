@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ledger::{Ledger, Purpose, Reported};
+use ledger::{Ledger, Purpose, Reported, Reservation};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -523,17 +523,22 @@ async fn fetch(
         .send()
         .await
         .map_err(|error| classify_transport(&error))?;
-    read(response, started, key, limit).await
+    read(response, started, key, limit, None).await
 }
 
 /// Reads at most `limit` bytes of a successful response to a request sent at `started`.
+/// `reservation` is told how the vendor answered.
 async fn read(
     mut response: reqwest::Response,
     started: Instant,
     key: &str,
     limit: usize,
+    mut reservation: Option<&mut Reservation>,
 ) -> Result<(String, u64), String> {
     let status = response.status();
+    if let Some(reservation) = &mut reservation {
+        reservation.answered(status, None);
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -551,6 +556,9 @@ async fn read(
         return Err("服务要求重定向，为避免凭据被转发已停止请求。".into());
     }
     if !status.is_success() {
+        if let Some(reservation) = reservation {
+            reservation.answered(status, Some(&body));
+        }
         return Err(classify_status(status.as_u16(), &body, Some(key)));
     }
     Ok((body, latency_ms))
@@ -573,25 +581,20 @@ async fn send_body(
         &plan.key,
     )
     .header("content-type", "application/json")
-    .timeout(timeout)
-    .body(body.to_string());
-    let reservation = plan
+    .timeout(timeout);
+    let mut reservation = plan
         .ledger
         .reserve(plan.provider, &plan.model, &body)
         .await
         .map_err(|error| error.message)?;
+    let request = request.body(reservation.body(&body));
     let started = Instant::now();
     let result = match request.send().await {
-        Ok(response) => read(response, started, &plan.key, MAX_RESPONSE_BYTES).await,
-        Err(error) => {
-            let message = classify_transport(&error);
-            if error.is_connect() {
-                // Never connected, so nothing was sent or billed.
-                reservation.release().await;
-                return Err(message);
-            }
-            Err(message)
+        Ok(response) => {
+            let limit = MAX_RESPONSE_BYTES;
+            read(response, started, &plan.key, limit, Some(&mut reservation)).await
         }
+        Err(error) => Err(classify_transport(&error)),
     };
     let reported = match &result {
         Ok((body, latency_ms)) => parse_success(plan, body, *latency_ms).ok(),

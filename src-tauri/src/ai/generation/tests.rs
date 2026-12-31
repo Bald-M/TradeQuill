@@ -101,7 +101,7 @@ fn sends_only_bounded_reviewed_excerpts_and_keeps_conflict_warning_and_model_rec
             recorded.input_tokens,
             recorded.output_tokens
         ),
-        (1, 80, 20)
+        (1, Some(80), Some(20))
     );
 }
 

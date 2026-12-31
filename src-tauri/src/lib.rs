@@ -1021,6 +1021,19 @@ async fn set_lead_candidate_status(
 }
 
 #[tauri::command]
+async fn rename_lead_candidate(
+    app: tauri::AppHandle,
+    candidate_id: i64,
+    name: String,
+) -> Result<leads::Candidate, leads::LeadError> {
+    catalog_task(app, move |dir| {
+        Ok(leads::rename_candidate(dir, candidate_id, &name))
+    })
+    .await
+    .map_err(leads::rename_failed)?
+}
+
+#[tauri::command]
 async fn list_lead_candidates(app: tauri::AppHandle) -> Result<Vec<leads::Candidate>, String> {
     catalog_task(app, leads::list_candidates).await
 }
@@ -1457,12 +1470,10 @@ async fn test_agent_connection(
     agents::probe::run(port, token).await
 }
 
-async fn model_ledger(
+async fn model_ledger<T: Send + 'static>(
     app: tauri::AppHandle,
-    operation: impl FnOnce(&std::path::Path) -> Result<ai::ledger::ModelUsage, ai::ledger::Error>
-        + Send
-        + 'static,
-) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    operation: impl FnOnce(&std::path::Path) -> Result<T, ai::ledger::Error> + Send + 'static,
+) -> Result<T, ai::ledger::Error> {
     let dir = app_data_dir(&app).map_err(|_| ai::ledger::Error::unavailable())?;
     tauri::async_runtime::spawn_blocking(move || operation(&dir))
         .await
@@ -1488,6 +1499,14 @@ async fn save_model_price(
     input: ai::ledger::PriceInput,
 ) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
     model_ledger(app, |dir| ai::ledger::save_price(dir, input)).await
+}
+
+#[tauri::command]
+async fn list_model_requests(
+    app: tauri::AppHandle,
+    page: i64,
+) -> Result<ai::ledger::RequestPage, ai::ledger::Error> {
+    model_ledger(app, move |dir| ai::ledger::requests(dir, page)).await
 }
 
 #[tauri::command]
@@ -1665,6 +1684,7 @@ pub fn run() {
             get_lead_search,
             mark_lead_candidate,
             set_lead_candidate_status,
+            rename_lead_candidate,
             list_lead_candidates,
             lead_rules,
             lead_default_profile,
@@ -1698,6 +1718,7 @@ pub fn run() {
             model_usage,
             save_model_policy,
             save_model_price,
+            list_model_requests,
             source_usage,
             save_source_policy,
             set_source_credential,
