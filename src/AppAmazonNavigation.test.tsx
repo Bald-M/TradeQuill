@@ -119,7 +119,7 @@ it("opens selection tasks first and asks before leaving a draft for flow tasks",
     attachmentsPath: "/tmp/attachments",
     safetyBackupsPath: "/tmp/safety-backups",
     hasRestorePrevious: false,
-    schemaVersion: 23,
+    schemaVersion: 22,
     interruptedRestore: false,
   });
   invoke.mockImplementation(async (command: string) => {

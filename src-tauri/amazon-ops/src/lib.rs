@@ -68,7 +68,7 @@ pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// schema 23 新增的关联。
+/// schema 22 新增的关联。
 pub const WORKFLOW_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_events", "cause_task_id", "ops_tasks", "uid"),
     ("ops_task_origins", "task_id", "ops_tasks", "uid"),
@@ -154,7 +154,7 @@ pub fn migrate_usage_runs(transaction: &Transaction<'_>) -> rusqlite::Result<()>
     transaction.execute_batch(include_str!("schema_21.sql"))
 }
 
-/// schema 23：事件与流程任务（#168）。在 [`migrate_usage_runs`] 之后执行。
+/// schema 22：事件与流程任务（#168）。在 [`migrate_usage_runs`] 之后执行。
 pub fn migrate_workflow(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("workflow/schema.sql"))
 }

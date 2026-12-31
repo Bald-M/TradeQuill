@@ -1,4 +1,4 @@
--- schema 23：事件与流程任务（#168）。
+-- schema 22：事件与流程任务（#168）。
 -- ops_tasks 只为 module 增加 workflow 而重建，其余列、约束和行内容不变。
 -- DROP TABLE 会同时移除自增序列，先记下已发出的最大编号。
 CREATE TEMP TABLE workflow_task_sequence AS
