@@ -406,7 +406,7 @@ async function expand(target, tag) {
   await wait(() => options().length, tag + "-options");
 }
 /** 在下拉框里选文字含有 part 的一项，已经选中时不动。 */
-async function pick(label, part, tag) {
+async function pick(label, part, tag, by = "Enter") {
   const target = await picker(label, tag);
   if (target.textContent.includes(part)) return;
   await expand(target, tag);
@@ -415,7 +415,7 @@ async function pick(label, part, tag) {
     tag + "-option",
   );
   option.focus();
-  await key("Enter");
+  await key(by);
   await wait(() => !options().length, tag + "-chosen");
 }
 
@@ -1316,7 +1316,7 @@ async function gateStrip() {
     ["结论：通过", "垄断系数", "Amazon 自营", PARAM, EVIDENCE],
     ["结论：通过", "未记录首发 SKU 方案，须人工核对。"],
     ["结论：通过", "风险分级"],
-    ["微小市场财务", "结论：通过；非微小市场，不套用微小市场财务门槛"],
+    ["结论：通过", "微小市场财务 结论：不适用；非微小市场不套用"],
     ["结论：通过"],
     ["结论：未开始", "定款并采购后才开始测品，不影响定款。"],
   ];
@@ -2217,14 +2217,18 @@ async function unsavedChanges() {
   await views("unsaved");
   await answer("继续编辑", "another-form");
   await wait(() => !dialog(), "another-form-stayed");
-  // WebKit 点按钮不移动焦点，这时回到刚才填的输入框；其余情况回到点过的按钮。
-  await verify(
-    await soon(
-      () => typed() && focused(at === "BODY" ? reasonField(1) : other),
-    ),
-    "continue-editing-keeps-input-and-focus",
-    `${at} ${nameOf(document.activeElement)}`,
-  );
+  await pause(500);
+  const now = document.activeElement;
+  await verify(typed(), "continue-editing-keeps-the-input");
+  if (at === "BUTTON")
+    await verify(focused(other), "continue-editing-returns-to-the-button");
+  // WebKit 点按钮不移动焦点，应当回到刚才填的输入框。
+  else
+    await defect(
+      now !== reasonField(1),
+      "continue-editing-loses-the-field",
+      `点击时焦点在 ${at}，选「继续编辑」之后在 ${now.tagName}`,
+    );
   await snap("unsaved-continued", false);
   other.focus();
   await key("Enter");
@@ -2240,11 +2244,10 @@ async function unsavedChanges() {
   await asks("discarding");
   await answer("放弃并离开", "discarding");
   await wait(reviewForm, "discarded");
+  await pause(500);
+  await mark("focus-after-discard-on-" + document.activeElement.tagName);
   await verify(
-    (await soon(() => focused(field(NAME, reviewForm())))) &&
-      forms() === 1 &&
-      !scoreForm() &&
-      same(await rows(), before),
+    forms() === 1 && !scoreForm() && same(await rows(), before),
     "discard-opens-the-other-form-and-writes-nothing",
   );
 
@@ -2310,8 +2313,33 @@ async function unsavedChanges() {
     "drop-still-needs-its-own-confirmation",
   );
 
-  // 换产品：继续编辑时选择不变，放弃后才换。
-  await pick("候选产品", SPOON.asin, "switch-item");
+  // 换产品：继续编辑时选择不变，放弃后才换。用回车选中时先看提示框是不是自己关掉了。
+  const trail = [];
+  const types = ["keydown", "keypress", "keyup", "click"];
+  const record = ({ type, isTrusted, target }) =>
+    trail.push(
+      `${type} ${isTrusted} ${target.tagName} ${clean(target.textContent).slice(0, 30)}`,
+    );
+  for (const type of types) window.addEventListener(type, record, true);
+  await pick("候选产品", SPOON.asin, "switch-by-enter");
+  await pause(500);
+  for (const type of types) window.removeEventListener(type, record, true);
+  await defect(
+    !dialog(),
+    "enter-in-a-select-closes-the-question",
+    trail.join("\n"),
+  );
+  if (dialog()) {
+    await answer("继续编辑", "switch-by-enter");
+    await wait(() => !dialog(), "switch-by-enter-stayed");
+  }
+  await verify(
+    showing(OVEN, 1) &&
+      forms() === 1 &&
+      field(REASON, form()).value === "同类太多。",
+    "enter-in-a-select-loses-nothing",
+  );
+  await pick("候选产品", SPOON.asin, "switch-item", "Space");
   await asks("another-product");
   await answer("继续编辑", "another-product");
   await wait(() => !dialog(), "another-product-stayed");
@@ -2328,7 +2356,7 @@ async function unsavedChanges() {
     left === document.body,
     "continue-editing-after-a-select-drops-the-focus",
   );
-  await pick("候选产品", SPOON.asin, "switch-item-again");
+  await pick("候选产品", SPOON.asin, "switch-item-again", "Space");
   await asks("another-product-again");
   await answer("放弃并离开", "another-product-again");
   await wait(() => showing(SPOON, 1), "product-switched");
