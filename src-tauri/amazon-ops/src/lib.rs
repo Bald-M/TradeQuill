@@ -16,6 +16,7 @@ pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;
 pub mod tools;
+pub mod workflow;
 
 use std::fmt;
 
@@ -66,6 +67,13 @@ pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
         "ops_candidates",
         "uid",
     ),
+];
+
+/// schema 22 新增的关联。
+pub const WORKFLOW_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    ("ops_events", "cause_task_id", "ops_tasks", "uid"),
+    ("ops_task_origins", "task_id", "ops_tasks", "uid"),
+    ("ops_task_origins", "event_id", "ops_events", "uid"),
 ];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
@@ -145,6 +153,11 @@ pub fn migrate_uids(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 21：按请求发起时的运行编号结算。旧记录保留原值，不推测所属运行。
 pub fn migrate_usage_runs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("schema_21.sql"))
+}
+
+/// schema 22：事件与流程任务（#168）。在 [`migrate_usage_runs`] 之后执行。
+pub fn migrate_workflow(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("workflow/schema.sql"))
 }
 
 fn new_id() -> String {
