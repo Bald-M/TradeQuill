@@ -108,7 +108,7 @@ Rust 测试覆盖：
 
 对话可以附带选定的任务或候选。模型用只读工具查询和试算，平台逐个核对回复里的数字并保存出处。选定的消息可以附到任务。口径见[附带任务或候选](../ai-settings.md#附带任务或候选)。
 
-首版受测代码 `98731f5`，之后只拆分了一个界面测试（`26de173`）并补充文档，界面测试在拆分后重新运行。独立审查后合并了第一次交付的最终代码并逐条修正，受测代码 `ac3202f`，见[审查修正](#第二次交付的审查修正)。环境与第一次相同。全部使用合成数据，模型换成本机回环假服务器。没有发送真实模型请求，没有启动桌面应用。
+首版受测代码 `98731f5`，之后只拆分了一个界面测试（`26de173`）并补充文档，界面测试在拆分后重新运行。独立审查后合并了第一次交付的代码并逐条修正，受测代码 `71bbd30`，之后只改了本记录，见[审查修正](#第二次交付的审查修正)。环境与第一次相同。全部使用合成数据，模型换成本机回环假服务器。没有发送真实模型请求，没有启动桌面应用。
 
 ### 第二次交付后的验收条件
 
@@ -179,11 +179,12 @@ Rust 测试覆盖：
 - 消息还没读到时，发送说明写明历史里可能有平台数据。
 - 「已附对话」每页 10 段。撤回后立即从列表移除，之后的刷新失败时写明「已撤回，但列表刷新失败」。
 
-本机检查：
+检查：
 
-- `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings`、`pnpm typecheck` 和 `pnpm format:check` 通过。
+- GitHub Actions 运行 `52941321216` 在 `71bbd30` 上跑了 `check.yml` 的全部步骤，macOS 和 Windows 都通过。Rust 分别有 742 项和 733 项通过，各有 3 项按默认设置跳过。界面测试 47 个文件、503 项通过。最后一步编译了桌面程序，没有生成安装包，也没有启动。
+- 本机只跑受影响的测试。`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings`、`pnpm typecheck` 和 `pnpm format:check` 通过。
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- ai:: conversations agents::`：235 项通过，3 项需要外部程序、真实模型或系统钥匙串，按默认设置跳过。`-p amazon-ops`：118 项通过。
-- 受影响的界面测试 24 个文件、227 项。并行运行时 `Shortlist.test.tsx` 有 1 项没有等到提示，当时本机负载在 20 以上。这个文件没有改动，单独重跑 3 次，24 项全部通过。
+- 受影响的界面测试 24 个文件、227 项。并行运行时 `Shortlist.test.tsx` 有 1 项没有等到提示，当时本机负载在 20 以上。这个文件没有改动，单独重跑 3 次，24 项全部通过。最后一处改动后重跑对话相关的 4 个文件、51 项，`AppChatPanel.test.tsx` 有 1 项在负载 40 以上时超过 5 秒时限，单独重跑 3 次都通过。时限没有改。
 
 用模拟的 IPC 数据在无头 Chrome 里量了消息区的高度，单位是像素。「可见正文」是滚动到合适位置时能同时看到的消息正文，受合成消息的长度限制。
 
