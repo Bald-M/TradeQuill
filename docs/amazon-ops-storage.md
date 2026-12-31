@@ -86,9 +86,9 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - `override_ops_rule(input, asOf, options)` 依据同一组试算参数核验后放行。`revoke_ops_override(input)` 按放行编号和版本撤销。以上写操作均以本机用户身份执行。简化表 IPC 失败时返回 `{ code, message }`，保留上次可读结果，恢复后再允许提交。
 - 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
 
-## 事件与流程任务（schema 23，#168）
+## 事件与流程任务（schema 22，#168）
 
-[schema 23](../src-tauri/amazon-ops/src/workflow/schema.sql) 在一个迁移事务里重建 `ops_tasks`，只为 `module` 增加 `workflow`，原有各列的值和已发出的最大编号不变，再新增两张表。写入时在事务内校验关联并记审计，备份与恢复从版本 23 开始检查三处新关联。界面操作见[事件与流程任务](workflow-events.md)。
+[schema 22](../src-tauri/amazon-ops/src/workflow/schema.sql) 在一个迁移事务里重建 `ops_tasks`，只为 `module` 增加 `workflow`，原有各列的值和已发出的最大编号不变，再新增两张表。写入时在事务内校验关联并记审计，备份与恢复从版本 22 开始检查三处新关联。界面操作见[事件与流程任务](workflow-events.md)。
 
 | 表                 | 保存内容                                                                                                                   |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
