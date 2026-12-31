@@ -1103,7 +1103,7 @@ async function writingElsewhere() {
   await snap("writing-elsewhere", false);
   await mark("release");
   await check(
-    alertText(task(top, COPY)) === "运营数据操作失败，请重试。" &&
+    alertText(task(top, COPY)) === "无法打开本地工作区：database is locked" &&
       status(top, COPY) === "待处理" &&
       !(await changed("writing")).length,
     "failed-completion-is-shown-on-its-own-task",
