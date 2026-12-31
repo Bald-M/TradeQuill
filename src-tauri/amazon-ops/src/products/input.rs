@@ -79,7 +79,7 @@ impl Code {
                 fnsku,
             } => Self::StoreSku {
                 store_id: id(store_id, "storeId", "店铺")?,
-                sku: text(&sku, "sku", "店铺 SKU 编码", 1..=40)?,
+                sku: code(&sku, "sku", "店铺 SKU 编码", 1..=40)?,
                 asin: listing_code(asin, "asin", "ASIN", "B0XXXXXXXX")?,
                 fnsku: listing_code(fnsku, "fnsku", "FNSKU", "X0XXXXXXXX")?,
             },
@@ -89,8 +89,8 @@ impl Code {
                 spec,
             } => Self::Factory {
                 factory_id: id(factory_id, "factoryId", "厂家")?,
-                article_no: text(&article_no, "articleNo", "厂家款号", 1..=80)?,
-                spec: text(&spec, "spec", "厂家规格", 0..=120)?,
+                article_no: code(&article_no, "articleNo", "厂家款号", 1..=80)?,
+                spec: code(&spec, "spec", "厂家规格", 0..=120)?,
             },
         })
     }
@@ -157,24 +157,69 @@ fn sized(
     Ok(value.into())
 }
 
-/// 单行文字。看不见的字符会让两个编码看起来相同，一律拒绝。
-pub(super) fn text(
+/// 编码。两个编码看起来相同就必须是同一个，特殊空格和看不见的字符都拒绝，不代为修改。
+pub(super) fn code(
     value: &str,
     field: &'static str,
     label: &str,
     length: RangeInclusive<usize>,
 ) -> Result<String> {
     let value = sized(value, field, label, length)?;
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}')
-    };
-    if value.chars().any(hidden) {
+    if value.chars().any(special_space) {
+        return Err(invalid(format!("{label}不能包含特殊空格，请改成普通空格。")).at(field));
+    }
+    if value.chars().any(invisible) {
         return Err(invalid(format!("{label}不能包含换行或不可见字符。")).at(field));
     }
     Ok(value)
+}
+
+/// 名称、来源、原因等单行文字。特殊空格换成普通空格，表情保留，其他看不见的字符拒绝。
+pub(super) fn text(
+    value: &str,
+    field: &'static str,
+    label: &str,
+    length: RangeInclusive<usize>,
+) -> Result<String> {
+    let plain = |c| if special_space(c) { ' ' } else { c };
+    let value: String = value.chars().map(plain).collect();
+    let value = sized(&value, field, label, length)?;
+    if value.chars().any(|c| invisible(c) && !emoji_part(c)) {
+        return Err(invalid(format!("{label}不能包含换行或不可见字符。")).at(field));
+    }
+    if !value.is_empty() && folded(&value).trim().is_empty() {
+        return Err(invalid(format!("请填写{label}。")).at(field));
+    }
+    Ok(value)
+}
+
+/// 全角空格、不间断空格等看起来像普通空格的字符。换行和制表符另按不可见字符处理。
+fn special_space(c: char) -> bool {
+    c.is_whitespace() && c != ' ' && !invisible(c)
+}
+
+/// 控制字符，Unicode 的 Default_Ignorable_Code_Point，以及行、段分隔符、行间注释符和空白盲文。
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// 几个字符组成一个表情时用到的连接符、变体选择符和旗帜标签，单独看不见。
+fn emoji_part(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// 按看到的内容比较时用：忽略大小写和表情里看不见的部分。
+fn folded(value: &str) -> String {
+    let lower = value.to_lowercase();
+    lower.chars().filter(|c| !emoji_part(*c)).collect()
 }
 
 /// 备注可以换行。
@@ -239,10 +284,7 @@ pub(super) fn checked_attributes(attributes: &[Attribute]) -> Result<Vec<Attribu
     for attribute in attributes {
         let name = text(&attribute.name, "attributes", "规格名称", 1..=40)?;
         let value = text(&attribute.value, "attributes", "规格内容", 1..=80)?;
-        if checked
-            .iter()
-            .any(|a| a.name.to_lowercase() == name.to_lowercase())
-        {
+        if checked.iter().any(|a| folded(&a.name) == folded(&name)) {
             return reject(format!("规格名称「{name}」重复。"));
         }
         checked.push(Attribute { name, value });
@@ -254,7 +296,7 @@ pub(super) fn checked_attributes(attributes: &[Attribute]) -> Result<Vec<Attribu
 pub(super) fn spec_key(attributes: &[Attribute]) -> Result<String> {
     let mut pairs: Vec<_> = attributes
         .iter()
-        .map(|a| (a.name.to_lowercase(), a.value.to_lowercase()))
+        .map(|a| (folded(&a.name), folded(&a.value)))
         .collect();
     pairs.sort();
     Ok(serde_json::to_string(&pairs)?)

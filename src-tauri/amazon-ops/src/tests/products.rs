@@ -429,10 +429,59 @@ fn same_store_asin_or_fnsku_cannot_point_to_two_variants() {
     for row in [&first, &second] {
         end(&mut conn, row, "2026-05-01").unwrap();
     }
+    // 只与已结束的历史重叠时改日期就行，直接给出最早可用的日期。
+    let past = bind(&mut conn, &a.blue, sku(&a.store, "SAMPLE-2"), "2026-03-01").unwrap();
+    end(&mut conn, &past, "2026-04-10").unwrap();
+    for (asin, fnsku, label) in [(asin, None, "ASIN"), (None, fnsku, "FNSKU")] {
+        let code = listed(&a.store, "SAMPLE-2", asin, fnsku);
+        let error = rejected(&mut conn, |c| bind(c, &a.blue, code, "2026-04-01"));
+        assert_eq!(
+            (error.code, error.field, error.style_id.as_ref()),
+            (
+                "product_code_conflict",
+                Some("effectiveFrom"),
+                Some(&a.style)
+            )
+        );
+        for part in [label, "2026-05-01", "SAMPLE-1"] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+    }
     let code = listed(&a.store, "SAMPLE-2", asin, fnsku);
-    let error = rejected(&mut conn, |c| bind(c, &a.blue, code.clone(), "2026-04-30"));
-    assert_eq!(error.field, Some("asin"));
     bind(&mut conn, &a.blue, code, "2026-05-01").unwrap();
+}
+
+/// 几个 SKU 共用 ASIN 和 FNSKU 时，按报错给的办法可以整体改到别的子款。
+#[test]
+fn skus_sharing_a_listing_move_one_by_one() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let shared = |text| listed(&a.store, text, Some("B0TEST0001"), Some("X0TEST0001"));
+    let first = bind(&mut conn, &a.red, shared("SAMPLE-1"), "2026-03-01").unwrap();
+    let second = bind(&mut conn, &a.red, shared("SAMPLE-1-FBM"), "2026-03-01").unwrap();
+    let day = "2026-05-01";
+    let error = rejected(&mut conn, |c| {
+        correct(c, &first, &a.blue, shared("SAMPLE-1"), day)
+    });
+    assert_eq!(
+        (error.code, error.field, error.style_id.as_ref()),
+        ("product_code_conflict", Some("asin"), Some(&a.style))
+    );
+    for part in ["SAMPLE-1-FBM", "SAMPLE-A / SAMPLE-A-RED", "清空 ASIN"] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+    // 先清空另一条，改完这条，再把另一条改过来并补上。
+    let cleared = sku(&a.store, "SAMPLE-1-FBM");
+    let cleared = correct(&mut conn, &second, &a.red, cleared, day).unwrap();
+    correct(&mut conn, &first, &a.blue, shared("SAMPLE-1"), day).unwrap();
+    correct(&mut conn, &cleared, &a.blue, shared("SAMPLE-1-FBM"), day).unwrap();
+    for text in ["SAMPLE-1", "SAMPLE-1-FBM"] {
+        for (day, variant) in [("2026-04-30", &a.red), (day, &a.blue)] {
+            let row = products::resolve_store_sku(&conn, &a.store, text, date(day)).unwrap();
+            let row = row.unwrap();
+            assert_eq!((&row.variant_id, row.code.code), (variant, shared(text)));
+        }
+    }
 }
 
 #[test]
@@ -548,6 +597,90 @@ fn article_lookup_ranks_reasons() {
     assert_eq!(found.candidates.len(), 20);
     assert_eq!(reasons(&found)[0], ("W-10", vec!["styleOrVariantCode"]));
     assert_eq!(reasons(&found)[19].0, "W-29");
+}
+
+/// 被更正掉的子款不写成停用，也不排在真正停用的前面。
+#[test]
+fn corrected_away_variants_rank_after_ended_ones() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let texts = |found: &Lookup| -> Vec<String> {
+        let reasons = found.candidates.iter().flat_map(|c| &c.reasons);
+        reasons.map(|reason| reason.text.clone()).collect()
+    };
+    let code = |asin| listed(&a.store, "SAMPLE-1", asin, None);
+    let asin = Some("B0TEST0001");
+    // 蓝先补录 ASIN，同一天发现关联错改成红，红用到 6 月停用。编号顺序是蓝在前。
+    let first = bind(&mut conn, &a.blue, code(None), "2026-03-01").unwrap();
+    let second = correct(&mut conn, &first, &a.blue, code(asin), "2026-04-01").unwrap();
+    let third = correct(&mut conn, &second, &a.red, code(asin), "2026-04-01").unwrap();
+    end(&mut conn, &third, "2026-06-01").unwrap();
+    let found = products::lookup(&conn, code(None), date("2026-07-01")).unwrap();
+    assert_eq!(
+        reasons(&found),
+        [
+            ("SAMPLE-A-RED", vec!["sameStoreSkuPast"]),
+            ("SAMPLE-A-BLUE", vec!["sameStoreSkuCorrected"]),
+        ]
+    );
+    let shown = texts(&found);
+    assert!(shown[0].contains("2026-06-01 起停用"), "{shown:?}");
+    assert!(
+        shown[1].contains("2026-04-01") && shown[1].contains("更正") && !shown[1].contains("停用"),
+        "{shown:?}"
+    );
+
+    // 只补录 ASIN 再停用，仍是停用，不算被更正掉。
+    let code = |asin| listed(&a.other_store, "SAMPLE-1", asin, None);
+    let first = bind(&mut conn, &a.blue, code(None), "2026-03-01").unwrap();
+    let second = correct(&mut conn, &first, &a.blue, code(asin), "2026-04-01").unwrap();
+    end(&mut conn, &second, "2026-05-01").unwrap();
+    let found = products::lookup(&conn, code(None), date("2026-07-01")).unwrap();
+    assert_eq!(
+        reasons(&found),
+        [("SAMPLE-A-BLUE", vec!["sameStoreSkuPast"])]
+    );
+    assert!(texts(&found)[0].contains("2026-05-01 起停用"));
+
+    // 厂家款号同理。
+    let code = article(&a.factory, "F-100", "");
+    let first = bind(&mut conn, &a.blue, code.clone(), "2026-03-01").unwrap();
+    let second = correct(&mut conn, &first, &a.red, code.clone(), "2026-04-01").unwrap();
+    let input = EndInput {
+        kind: OwnerKind::Factory,
+        ..ending(&second, "2026-06-01")
+    };
+    products::end_code(&mut conn, &human(), input, date(TODAY)).unwrap();
+    let found = products::lookup(&conn, code, date("2026-07-01")).unwrap();
+    assert_eq!(
+        reasons(&found),
+        [
+            ("SAMPLE-A-RED", vec!["sameFactoryArticlePast"]),
+            ("SAMPLE-A-BLUE", vec!["sameFactoryArticleCorrected"]),
+        ]
+    );
+    assert!(!texts(&found)[1].contains("停用"));
+}
+
+/// 依据相同时，刚结束的排在前面。
+#[test]
+fn recently_ended_mappings_rank_first() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let style = add_style(&mut conn, "SAMPLE-B");
+    let code = sku(&a.store, "SAMPLE-1");
+    for (variant, from, to) in [
+        ("V-1", "2026-01-01", "2026-02-01"),
+        ("V-3", "2026-02-01", "2026-03-01"),
+        ("V-2", "2026-03-01", "2026-04-01"),
+    ] {
+        let variant = add_variant(&mut conn, &style, variant, &[("款", variant)]);
+        let row = bind(&mut conn, &variant, code.clone(), from).unwrap();
+        end(&mut conn, &row, to).unwrap();
+    }
+    let found = products::lookup(&conn, code, date("2026-07-01")).unwrap();
+    let order: Vec<_> = reasons(&found).into_iter().map(|(code, _)| code).collect();
+    assert_eq!(order, ["V-2", "V-3", "V-1"]);
 }
 
 #[test]
@@ -677,6 +810,109 @@ fn corrections_can_start_on_or_before_the_old_start() {
         (error.code, error.field),
         ("product_invalid", Some("effectiveFrom"))
     );
+}
+
+/// 补录 ASIN 之后才发现一开始就关联错，仍能改到最早的日期。
+#[test]
+fn correction_reaches_back_over_earlier_corrections() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let other = add_style(&mut conn, "SAMPLE-B");
+    let green = add_variant(&mut conn, &other, "SAMPLE-B-GREEN", &[]);
+    let code = |asin| listed(&a.store, "SAMPLE-1", asin, None);
+    let asin = Some("B0TEST0001");
+    let first = bind(&mut conn, &a.red, code(None), "2026-03-01").unwrap();
+    let second = correct(&mut conn, &first, &a.red, code(asin), "2026-05-01").unwrap();
+    let third = correct(&mut conn, &second, &green, code(asin), "2026-07-01").unwrap();
+    let before = [&first, &second, &third].map(|row| stored(&conn, &row.id));
+    // 更正前的旧映射由近到远列在当前映射下，即使它们在别的款式里。
+    let earlier = products::detail(&conn, &other).unwrap().earlier;
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[&third.id], [before[1].clone(), before[0].clone()]);
+    assert!(products::detail(&conn, &a.style)
+        .unwrap()
+        .earlier
+        .is_empty());
+    let audits = |conn: &Connection| audit::list(conn).unwrap().len();
+    let written = audits(&conn);
+
+    // 新的生效日落在第一段中间：第一段用到这一天，后面两段作废。
+    let fourth = correct(&mut conn, &third, &a.blue, code(asin), "2026-04-01").unwrap();
+    for (day, expected) in [
+        ("2026-02-28", None),
+        ("2026-03-31", Some(&a.red)),
+        ("2026-04-01", Some(&a.blue)),
+        ("2026-05-01", Some(&a.blue)),
+        ("2026-07-01", Some(&a.blue)),
+        (TODAY, Some(&a.blue)),
+    ] {
+        assert_eq!(
+            on(&conn, &a.store, "SAMPLE-1", day).as_ref(),
+            expected,
+            "{day}"
+        );
+    }
+    // 按编号仍读到原来的编码、子款和来源，只有结束日和原因变了。
+    let ends = ["2026-04-01", "2026-05-01", "2026-07-01"];
+    for (old, to) in before.iter().zip(ends) {
+        let kept = stored(&conn, &old.id);
+        let expected = CodeRow {
+            version: old.version + 1,
+            effective_to: Some(to.into()),
+            ended_reason: Some("贴标时发现关联错误".into()),
+            updated_at: kept.updated_at.clone(),
+            ..old.clone()
+        };
+        assert_eq!(kept, expected);
+    }
+    assert_eq!(stored(&conn, &fourth.id).replaces_id, Some(third.id));
+    // 三段旧映射和一条新映射各留一行审计，记下缩短前后的结束日。
+    assert_eq!(audits(&conn), written + 4);
+    let entries = audit::list(&conn).unwrap();
+    let shortened = entries.iter().find(|e| e.entity_id == first.id).unwrap();
+    let detail = shortened.detail.as_ref().unwrap();
+    assert_eq!(
+        (&shortened.action[..], shortened.entity_version),
+        ("update", 3)
+    );
+    assert_eq!(detail["before"]["effectiveTo"], "2026-05-01");
+    assert_eq!(detail["after"]["effectiveTo"], "2026-04-01");
+
+    // 比最早一段还早：全部作废。
+    correct(&mut conn, &fourth, &green, code(asin), "2026-02-01").unwrap();
+    assert_eq!(on(&conn, &a.store, "SAMPLE-1", "2026-03-15"), Some(green));
+    assert_eq!(
+        stored(&conn, &first.id).effective_to.as_deref(),
+        Some("2026-03-01")
+    );
+}
+
+#[test]
+fn factory_correction_reaches_back_over_earlier_corrections() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let code = |spec| article(&a.factory, "F-100", spec);
+    let first = bind(&mut conn, &a.red, code("红"), "2026-03-01").unwrap();
+    let second = correct(&mut conn, &first, &a.blue, code("红"), "2026-05-01").unwrap();
+    // 换了规格的那一段不是同一编码，不动。
+    let third = correct(&mut conn, &second, &a.blue, code("蓝"), "2026-06-01").unwrap();
+    let fourth = correct(&mut conn, &third, &a.blue, code("蓝"), "2026-05-15").unwrap();
+    let made = |conn: &Connection, spec: &str, day: &str| {
+        let row = products::resolve_factory_code(conn, &a.factory, "F-100", spec, date(day));
+        row.unwrap().map(|row| row.variant_id)
+    };
+    assert_eq!(made(&conn, "红", "2026-05-31"), Some(a.blue.clone()));
+    assert_eq!(made(&conn, "蓝", "2026-05-15"), Some(a.blue.clone()));
+    // 改回原来的规格时，隔着一段的同一编码也一起缩短。
+    correct(&mut conn, &fourth, &a.red, code("红"), "2026-04-01").unwrap();
+    for (spec, day, expected) in [
+        ("红", "2026-03-31", Some(&a.red)),
+        ("红", "2026-05-01", Some(&a.red)),
+        ("红", TODAY, Some(&a.red)),
+        ("蓝", "2026-05-15", None),
+    ] {
+        assert_eq!(made(&conn, spec, day).as_ref(), expected, "{spec} {day}");
+    }
 }
 
 /// SKU 本身录错时，从更正日起改用新 SKU，旧 SKU 在旧日期仍可查。
@@ -844,8 +1080,9 @@ fn failed_correction_rolls_back_the_closed_row() {
     let mut conn = db();
     let a = archive(&mut conn);
     let code = sku(&a.store, "SAMPLE-1");
-    let old = bind(&mut conn, &a.red, code.clone(), "2026-03-01").unwrap();
-    // 旧行已关闭、新行写入失败。
+    let first = bind(&mut conn, &a.blue, code.clone(), "2026-03-01").unwrap();
+    let old = correct(&mut conn, &first, &a.red, code.clone(), "2026-05-01").unwrap();
+    // 两段旧行已关闭、新行写入失败。
     conn.execute_batch(
         "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON ops_store_skus
          BEGIN SELECT RAISE(ABORT, 'ops_store_skus broken'); END",
@@ -866,7 +1103,7 @@ fn two_mappings_on_one_day_are_reported_instead_of_picked() {
     let a = archive(&mut conn);
     let code = sku(&a.store, "SAMPLE-1");
     let old = bind(&mut conn, &a.red, code.clone(), "2026-03-01").unwrap();
-    correct(&mut conn, &old, &a.blue, code.clone(), "2026-04-01").unwrap();
+    let new = correct(&mut conn, &old, &a.blue, code.clone(), "2026-04-01").unwrap();
     conn.execute(
         "UPDATE ops_store_skus SET effective_to = '2026-05-01' WHERE uid = ?1",
         [&old.id],
@@ -878,6 +1115,15 @@ fn two_mappings_on_one_day_are_reported_instead_of_picked() {
     let found = products::lookup(&conn, code, day);
     assert_eq!(found.unwrap_err().code, "product_history_invalid");
     assert_eq!(on(&conn, &a.store, "SAMPLE-1", TODAY), Some(a.blue));
+    // 两条映射互相替换时，详情仍能读出来，每条只列一次。
+    conn.execute(
+        "UPDATE ops_store_skus SET replaces_id = ?1 WHERE uid = ?2",
+        [&new.id, &old.id],
+    )
+    .unwrap();
+    let earlier = products::detail(&conn, &a.style).unwrap().earlier;
+    let ids: Vec<_> = earlier[&new.id].iter().map(|row| &row.id).collect();
+    assert_eq!(ids, [&old.id, &new.id]);
 }
 
 #[test]
@@ -1125,6 +1371,147 @@ fn rejected_input_names_the_field() {
     invalid(error, "sku");
 }
 
+/// 看起来一样、实际不同的空格和看不见的字符，会让同一个编码存成两条。
+const LOOKALIKE_SPACES: [char; 8] = [
+    '\u{a0}', '\u{1680}', '\u{2002}', '\u{2009}', '\u{202f}', '\u{205f}', '\u{3000}', '\t',
+];
+const INVISIBLE: [char; 24] = [
+    '\u{ad}',
+    '\u{34f}',
+    '\u{61c}',
+    '\u{115f}',
+    '\u{1160}',
+    '\u{17b4}',
+    '\u{180b}',
+    '\u{180e}',
+    '\u{180f}',
+    '\u{200b}',
+    '\u{200c}',
+    '\u{200e}',
+    '\u{202e}',
+    '\u{2060}',
+    '\u{206f}',
+    '\u{2800}',
+    '\u{3164}',
+    '\u{feff}',
+    '\u{ffa0}',
+    '\u{fff9}',
+    '\u{1bca0}',
+    '\u{1d173}',
+    '\u{e0001}',
+    '\u{e0fff}',
+];
+/// 组成表情时才有意义，名称里允许。
+const EMOJI_PARTS: [char; 3] = ['\u{200d}', '\u{fe0e}', '\u{fe0f}'];
+
+#[test]
+fn codes_that_only_look_the_same_are_rejected() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    bind(&mut conn, &a.red, sku(&a.store, "SAMPLE 1"), "2026-03-01").unwrap();
+    let all = [&LOOKALIKE_SPACES[..], &INVISIBLE, &EMOJI_PARTS].concat();
+    for c in all {
+        let text = format!("SAMPLE{c}1");
+        let check = |error: Error, field: &str| {
+            assert_eq!(
+                (error.code, error.field),
+                ("product_invalid", Some(field)),
+                "{:04x} {error:?}",
+                c as u32
+            );
+            let space = c.is_whitespace() && c != '\t';
+            assert_eq!(error.message.contains("普通空格"), space, "{error:?}");
+        };
+        for (field, code) in [
+            ("sku", sku(&a.store, &text)),
+            ("articleNo", article(&a.factory, &text, "")),
+            ("spec", article(&a.factory, "F-1", &text)),
+        ] {
+            let error = rejected(&mut conn, |c| bind(c, &a.blue, code.clone(), "2026-03-01"));
+            check(error, field);
+            // 查询同样拒绝，不会查成“没有映射”。
+            check(
+                products::lookup(&conn, code, date(TODAY)).unwrap_err(),
+                field,
+            );
+        }
+        let error = rejected(&mut conn, |c| {
+            products::save_style(c, &human(), new_style(&text))
+        });
+        check(error, "code");
+        let error = rejected(&mut conn, |c| {
+            products::save_variant(c, &human(), new_variant(&a.style, &text, &[]))
+        });
+        check(error, "code");
+    }
+    // 首尾的特殊空格照常去掉。
+    let error = rejected(&mut conn, |c| {
+        let code = sku(&a.store, "\u{3000}SAMPLE 1\u{a0}");
+        bind(c, &a.blue, code, "2026-03-01")
+    });
+    assert_eq!(
+        (error.code, error.field),
+        ("product_code_conflict", Some("sku"))
+    );
+}
+
+#[test]
+fn names_keep_emoji_and_use_plain_spaces() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let family = "👩\u{200d}👧 ❤\u{fe0f} 三店";
+    add_owner(&mut conn, OwnerKind::Store, family);
+    for c in LOOKALIKE_SPACES.into_iter().filter(|c| *c != '\t') {
+        // 换成普通空格后就是同一个名称。
+        let error = rejected(&mut conn, |conn| {
+            let name = family.replace(' ', &c.to_string());
+            products::save_owner(conn, &human(), new_owner(OwnerKind::Store, &name))
+        });
+        assert_eq!(
+            (error.code, error.field),
+            ("product_duplicate", Some("name"))
+        );
+    }
+    let input = StyleInput {
+        name: "示例\u{3000}烘焙垫\u{a0}❤\u{fe0f}".into(),
+        ..new_style("SAMPLE-B")
+    };
+    let style = products::save_style(&mut conn, &human(), input).unwrap().id;
+    let detail = products::detail(&conn, &style).unwrap();
+    assert_eq!(detail.style.name, "示例 烘焙垫 ❤\u{fe0f}");
+    assert_eq!(detail.stores[2].name, family);
+    assert_eq!(page(&conn, 1, "示例\u{3000}烘焙垫").total, 1);
+
+    // 规格按看到的内容判重。
+    let red = new_variant(&a.style, "SAMPLE-A-2", &[("颜色", "红\u{fe0f}")]);
+    let error = rejected(&mut conn, |c| products::save_variant(c, &human(), red));
+    assert_eq!(
+        (error.code, error.field),
+        ("product_duplicate", Some("attributes"))
+    );
+    // 其他看不见的字符，或只有看不见的字符，仍然拒绝。
+    let mut names: Vec<_> = INVISIBLE.map(|c| format!("示例{c}店")).into();
+    names.push("\u{200d}\u{fe0f}".into());
+    for name in names {
+        for kind in [OwnerKind::Store, OwnerKind::Factory] {
+            let error = rejected(&mut conn, |c| {
+                products::save_owner(c, &human(), new_owner(kind, &name))
+            });
+            assert_eq!(
+                (error.code, error.field),
+                ("product_invalid", Some("name")),
+                "{name:?}"
+            );
+        }
+        let input = StyleInput {
+            name,
+            ..new_style("SAMPLE-C")
+        };
+        let error = rejected(&mut conn, |c| products::save_style(c, &human(), input));
+        assert_eq!((error.code, error.field), ("product_invalid", Some("name")));
+    }
+}
+
 #[test]
 fn longest_input_is_kept_intact() {
     let mut conn = db();
@@ -1233,10 +1620,16 @@ fn styles_are_paged_and_searched_by_any_code() {
     let old = bind(&mut conn, &a.red, code, "2026-03-01").unwrap();
     let code = sku(&a.store, "SAMPLE-NEW");
     correct(&mut conn, &old, &a.red, code, "2026-04-01").unwrap();
+    let mut mapped = vec![old.id.clone(), old.id.to_uppercase()];
     for spec in ["红", "蓝"] {
         let code = article(&a.factory, "F_100", spec);
-        bind(&mut conn, &a.red, code, "2026-03-01").unwrap();
+        let row = bind(&mut conn, &a.red, code, "2026-03-01").unwrap();
+        mapped.push(row.id);
     }
+    // 作废的映射也能按编号找到所在款式。
+    let wrong = bind(&mut conn, &a.blue, sku(&a.store, "SAMPLE-X"), TODAY).unwrap();
+    end(&mut conn, &wrong, TODAY).unwrap();
+    mapped.push(wrong.id);
     for index in 1..=30 {
         add_style(&mut conn, &format!("STYLE-{index}"));
     }
@@ -1289,6 +1682,12 @@ fn styles_are_paged_and_searched_by_any_code() {
         assert_eq!(found.total, total, "{filter}");
         assert_eq!(found.items.len() as u32, total, "{filter}");
     }
+    for id in &mapped {
+        let found = page(&conn, 1, &format!(" {id} "));
+        assert_eq!((found.total, &found.items[0].id), (1, &a.style), "{id}");
+        // 编号要完整，开头几位在同一时段的映射里都一样。
+        assert_eq!(page(&conn, 1, &id[..13]).total, 0);
+    }
     assert!(page(&conn, 3, "").items.is_empty());
 }
 
@@ -1297,20 +1696,33 @@ fn list_time_follows_every_change_under_a_style() {
     let mut conn = db();
     let a = archive(&mut conn);
     let shown = |conn: &Connection| page(conn, 1, "").items.remove(0).updated_at;
-    let mut last = shown(&conn);
-    let mut moved = |conn: &Connection, step: &str| {
-        let now = shown(conn);
-        assert!(now > last, "{step}");
-        last = now;
+    // 每次改动前都把时间退回这一刻，不依赖两次写入之间时钟有没有走动。
+    const OLD: &str = "2026-01-01T00:00:00.000Z";
+    let rewind = |conn: &Connection| {
+        for table in [
+            "ops_styles",
+            "ops_variants",
+            "ops_store_skus",
+            "ops_factory_codes",
+        ] {
+            let sql = format!("UPDATE {table} SET updated_at = ?1");
+            conn.execute(&sql, [OLD]).unwrap();
+        }
+        assert_eq!(shown(conn), OLD);
     };
+    let moved = |conn: &Connection, step: &str| assert!(shown(conn).as_str() > OLD, "{step}");
+    rewind(&conn);
     add_variant(&mut conn, &a.style, "SAMPLE-A-GREEN", &[("颜色", "绿")]);
     moved(&conn, "子款");
+    rewind(&conn);
     let code = sku(&a.store, "SAMPLE-1");
     bind(&mut conn, &a.red, code, "2026-03-01").unwrap();
     moved(&conn, "店铺 SKU");
+    rewind(&conn);
     let code = article(&a.factory, "F-100", "");
     bind(&mut conn, &a.red, code, "2026-03-01").unwrap();
     moved(&conn, "厂家款号");
+    rewind(&conn);
     let input = StyleInput {
         revision: Some(Revision {
             id: a.style,
@@ -1380,6 +1792,10 @@ fn json_matches_the_desktop_contract() {
     assert_eq!(
         detail_json["factories"],
         json!([{ "id": a.factory, "version": 1, "name": "示例厂甲" }])
+    );
+    assert_eq!(
+        detail_json["earlier"],
+        json!({ new.id: [stored(&conn, &old.id)] })
     );
 
     let query: PageQuery = serde_json::from_value(json!({ "page": 1 })).unwrap();

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::input::{id, past_date, text};
-use super::view::{get_code, history, rows, CodeRow};
+use super::view::{get_code, history, replaced, rows, CodeRow};
 use super::{
     changed, exists, invalid, lookup, not_found, storage, transact, Code, Error, OwnerKind, Result,
     Revision,
@@ -77,7 +77,8 @@ pub fn bind_code(
     })
 }
 
-/// 用新内容替换当前有效的映射。旧行从新的生效日起关闭，内容不改写。
+/// 用新内容替换当前有效的映射。旧行从新的生效日起关闭，编码和子款不改写。
+/// 新生效日更早时，同一编码在更正前的旧行也只用到这一天，因此按日期查到的是更正后的归属。
 /// 编码以外的子款、店铺或厂家也可以换，但店铺 SKU 与厂家款号不能互换。
 pub fn correct_code(
     conn: &mut Connection,
@@ -102,15 +103,12 @@ pub fn correct_code(
         {
             return Err(invalid("内容没有变化。"));
         }
-        check(tx, &entry, Some(&old.id))?;
-        // 唯一索引只允许一条有效映射，先关闭旧行。新生效日更早时，旧行不再匹配任何日期。
-        close(
-            tx,
-            actor,
-            &old,
-            entry.from.as_str().max(&old.effective_from),
-            &reason,
-        )?;
+        let earlier = check(tx, &entry, Some(&old))?;
+        // 唯一索引只允许一条有效映射，先关闭旧行。新生效日不晚于起始日的作废，不再匹配任何日期。
+        for row in std::iter::once(&old).chain(&earlier) {
+            let to = entry.from.as_str().max(&row.effective_from);
+            close(tx, actor, row, to, &reason)?;
+        }
         insert(tx, actor, &entry, Some(&old.id))
     })
 }
@@ -144,8 +142,9 @@ fn open_row(tx: &Transaction<'_>, kind: OwnerKind, revision: &Revision) -> Resul
     found.pop().ok_or_else(changed)
 }
 
-/// 检查关联是否存在、编码是否冲突。`replaced` 是本次要替换的旧行。
-fn check(tx: &Transaction<'_>, entry: &Entry, replaced: Option<&str>) -> Result<()> {
+/// 检查关联是否存在、编码是否冲突。`old` 是本次要替换的旧行。
+/// 返回要一起缩短的行：编码与新映射相同，是 `old` 更正前的旧行，并且生效日之后仍有效。
+fn check(tx: &Transaction<'_>, entry: &Entry, old: Option<&CodeRow>) -> Result<Vec<CodeRow>> {
     let variant = "SELECT 1 FROM ops_variants v JOIN ops_styles s ON s.uid = v.style_id
          WHERE v.uid = ?1 AND v.deleted = 0 AND s.deleted = 0";
     if !exists(tx, variant, [&entry.variant_id])? {
@@ -176,17 +175,21 @@ fn check(tx: &Transaction<'_>, entry: &Entry, replaced: Option<&str>) -> Result<
 
     // 新映射从生效日起一直有效，之后仍匹配任何日期的行都算重叠。
     let overlaps =
-        |row: &CodeRow| Some(row.id.as_str()) != replaced && row.matches_after(&entry.from);
+        |row: &CodeRow| old.is_none_or(|old| old.id != row.id) && row.matches_after(&entry.from);
     let mut same = history(tx, &entry.code)?;
     same.retain(overlaps);
     if let Some(row) = same.iter().find(|row| row.effective_to.is_none()) {
         return Err(conflict(row, message).at(key_field));
     }
-    if let Some(row) = same.iter().max_by_key(|row| &row.effective_to) {
-        let to = row.effective_to.as_deref().unwrap_or_default();
-        let message = format!("日期与历史映射重叠，请选择 {to} 或之后。");
-        return Err(conflict(row, message).at("effectiveFrom"));
-    }
+    let chain = old.map_or(Ok(Vec::new()), |old| replaced(tx, old))?;
+    let (earlier, others): (Vec<_>, Vec<_>) = same
+        .into_iter()
+        .partition(|row| chain.iter().any(|old| old.id == row.id));
+    // 挡住生效日的历史，连同原因。
+    let mut blocked: Vec<(CodeRow, String)> = others
+        .into_iter()
+        .map(|row| (row, "日期与历史映射重叠".into()))
+        .collect();
 
     // 同一店铺的 ASIN 或 FNSKU 只能属于一个子款，不检查其他店铺。
     if let Code::StoreSku {
@@ -199,20 +202,46 @@ fn check(tx: &Transaction<'_>, entry: &Entry, replaced: Option<&str>) -> Result<
         let filter = "c.store_id = ?1 AND c.variant_id <> ?2 AND (c.asin = ?3 OR c.fnsku = ?4)
              AND c.deleted = 0";
         let params = params![store_id, entry.variant_id, asin, fnsku];
-        let others = rows(tx, kind, filter, params)?;
-        if let Some(row) = others.iter().find(|row| overlaps(row)) {
-            let same_asin = asin.is_some()
-                && matches!(&row.code.code, Code::StoreSku { asin: other, .. } if other == asin);
-            let (field, label) = if same_asin {
-                ("asin", "ASIN")
-            } else {
-                ("fnsku", "FNSKU")
+        for row in rows(tx, kind, filter, params)? {
+            let Code::StoreSku {
+                sku: used,
+                asin: used_asin,
+                fnsku: used_fnsku,
+                ..
+            } = &row.code.code
+            else {
+                continue;
             };
-            let message = format!("该店铺的 {label} 已属于其他子款，请核对。");
-            return Err(conflict(row, message).at(field));
+            if !overlaps(&row) || earlier.iter().any(|old| old.id == row.id) {
+                continue;
+            }
+            let same_asin = asin.is_some() && asin == used_asin;
+            let (field, label) = match (same_asin, fnsku.is_some() && fnsku == used_fnsku) {
+                (true, true) => ("asin", "ASIN 和 FNSKU"),
+                (true, false) => ("asin", "ASIN"),
+                (false, _) => ("fnsku", "FNSKU"),
+            };
+            let place = format!(
+                "SKU「{used}」，对应 {} / {}",
+                row.style_code, row.variant_code
+            );
+            if row.effective_to.is_none() {
+                let message = format!(
+                    "该店铺的 {label} 已登记在 {place}，请核对。两条都要改到新的子款时，\
+                     用同一个生效日期先更正那条、清空 {label}，保存这条后再补上。"
+                );
+                return Err(conflict(&row, message).at(field));
+            }
+            let reason = format!("该店铺的 {label} 曾登记在 {place}");
+            blocked.push((row, reason));
         }
     }
-    Ok(())
+    if let Some((row, reason)) = blocked.iter().max_by_key(|(row, _)| &row.effective_to) {
+        let to = row.effective_to.as_deref().unwrap_or_default();
+        let message = format!("{reason}，请选择 {to} 或之后。");
+        return Err(conflict(row, message).at("effectiveFrom"));
+    }
+    Ok(earlier)
 }
 
 fn conflict(row: &CodeRow, message: impl Into<String>) -> Error {
