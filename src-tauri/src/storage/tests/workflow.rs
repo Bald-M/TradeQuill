@@ -3,7 +3,7 @@ use super::{schema_19::legacy_workspace, schema_20::populate, *};
 use amazon_ops::{tasks, workflow, Actor};
 
 /// 把 schema 19 的旧库按已发布的两级迁移升到 v0.2.0 的 schema 21。
-fn upgrade_to_released(root: &TempData) {
+pub(super) fn upgrade_to_released(root: &TempData) {
     let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
     let tx = db.transaction().unwrap();
     amazon_ops::migrate_uids(&tx).unwrap();
