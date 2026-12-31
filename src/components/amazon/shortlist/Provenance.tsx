@@ -145,6 +145,13 @@ export function Provenance({
               {focus.calculationId && (
                 <SourceDetail calculationId={focus.calculationId} />
               )}
+              {focus.costCalculationId !== undefined && (
+                <p>
+                  {focus.costCalculationId
+                    ? `单件成本取自成本试算 ${focus.costCalculationId}`
+                    : "这一版没有记录单件成本取自哪次成本试算和用到的参数版本，可以看同一版「各渠道淡旺季成本与利润」里的单件完整成本。"}
+                </p>
+              )}
               <Breakdown lines={focus.lines ?? []} />
             </>
           )}

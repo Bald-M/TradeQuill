@@ -108,6 +108,9 @@ export function figureFocus(
     kind: "calculation",
     label,
     calculationId: source.calculationId,
+    costCalculationId: /^scenario\.\w+\.(base|stressed)\./.test(figure.key)
+      ? (source.costCalculationId ?? null)
+      : undefined,
     value: unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`,
     lines: lines ?? source.lines,
   };

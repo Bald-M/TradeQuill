@@ -12,6 +12,33 @@ const CATEGORY: &str = "123:456";
 const SHIP: &str = "2026-05-01";
 /// 测试里的今天，正式入口由 IPC 传入本地日期。
 const TODAY: &str = SHIP;
+/// 空运淡季的单件利润用到的全部参数：选时段、装箱和日销方案、各项费率、汇率，以及财务假设。
+const UNIT_COST_PARAMS: [&str; 15] = [
+    "cost_rule/capital_monthly_rate",
+    "cost_rule/fuel_rate",
+    "cost_rule/high_price_above_usd",
+    "cost_rule/low_price_below_usd",
+    "cost_rule/season",
+    "exchange_rate/USD_CNY",
+    "fba_fulfillment_fee/general/standard/off_peak_usd",
+    "fba_size/us",
+    "freight_quote/air/off_peak",
+    "inbound_placement/standard/optimized_usd",
+    "low_inventory/standard_usd",
+    "referral_rate/sample",
+    "selection.costPlan/US/B0TEST0001",
+    "selection.microPlan/US/B0TEST0001",
+    "storage_monthly/standard",
+];
+/// 进入单件利润的六项冲击。销量冲击只进月利润。
+const UNIT_SHOCKS: [&str; 6] = [
+    "sensitivity_ad_change",
+    "sensitivity_first_leg_change",
+    "sensitivity_fx_change",
+    "sensitivity_price_change",
+    "sensitivity_purchase_change",
+    "sensitivity_return_rate_pp",
+];
 const SECTIONS: [&str; 6] = [
     "product",
     "cost",
@@ -239,6 +266,17 @@ fn figure<'a>(content: &'a Value, key: &str) -> &'a Value {
         .into_iter()
         .find(|figure| figure["key"] == key)
         .unwrap_or_else(|| panic!("missing figure {key}"))
+}
+
+/// 明细引用的全部参数版本，按「表/键」排列，相同的只列一次。
+fn cited(lines: &Value) -> std::collections::BTreeMap<String, Value> {
+    let params = array(lines).iter().flat_map(|line| array(&line["params"]));
+    params
+        .map(|param| {
+            let text = |name: &str| param[name].as_str().unwrap();
+            (format!("{}/{}", text("table"), text("key")), param.clone())
+        })
+        .collect()
 }
 
 fn gate(view: &Value, code: &str) -> Value {
@@ -521,7 +559,14 @@ fn every_number_opens_the_record_it_was_copied_from() {
     let record = scenarios["calculationId"].as_str().unwrap();
     let record = params::get_calculation(&case.db, record).unwrap();
     assert_eq!(record.kind, "selection.scenarios");
-    for (index, code) in ["conservative", "target", "upside"].into_iter().enumerate() {
+    for (index, (code, factor)) in [
+        ("conservative", "scenario_conservative_factor"),
+        ("target", "top5_target_factor"),
+        ("upside", "scenario_upside_factor"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let units = figure(&content, &format!("scenario.{code}.units"));
         assert_eq!(
             units["value"],
@@ -532,6 +577,29 @@ fn every_number_opens_the_record_it_was_copied_from() {
                 let shown = figure(&content, &format!("scenario.{code}.{side}.{field}"));
                 let expected = &record.output["rows"][index][side][field];
                 assert_eq!(&shown["value"], expected, "{code} {side} {field}");
+                // 单件成本取自哪次试算、用到哪些参数，每个数字和计算记录都能单独说明。
+                assert_eq!(
+                    shown["source"]["costCalculationId"],
+                    content["cost"]["calculationId"]
+                );
+                let monthly = field == "monthlyProfit";
+                let mut used: Vec<_> = UNIT_COST_PARAMS.map(String::from).into();
+                if side == "stressed" {
+                    used.extend(UNIT_SHOCKS.map(|key| format!("screen_rule/{key}")));
+                }
+                if monthly {
+                    used.push(format!("screen_rule/{factor}"));
+                }
+                if monthly && side == "stressed" {
+                    used.push("screen_rule/sensitivity_volume_change".into());
+                }
+                used.sort_unstable();
+                let cited = cited(&shown["source"]["lines"]);
+                let names: Vec<_> = cited.keys().cloned().collect();
+                assert_eq!(names, used, "{code} {side} {field}");
+                for (name, param) in cited {
+                    assert!(array(&record.param_refs).contains(&param), "{name}");
+                }
                 // 明细只列这一侧的算式和共用的财务假设。
                 let items: Vec<_> = array(&shown["source"]["lines"])
                     .iter()
@@ -1018,24 +1086,23 @@ fn confirmed_rate_changes_append_a_comparable_version() {
     assert_eq!(fee["group"], "成本结构 · air · 淡季");
     assert_eq!(fee["before"]["value"], "4.2");
     assert_eq!(fee["after"]["value"], "5.2");
-    let used = |side: &str| -> Vec<Value> {
-        array(&fee[side]["params"])
-            .iter()
-            .map(|p| p["id"].clone())
-            .collect()
-    };
-    let fee_param = |from: &str| -> String {
-        case.db
-            .query_row(
-                "SELECT uid FROM ops_params WHERE table_name='fba_fulfillment_fee'
-                   AND param_key='general/standard/off_peak_usd' AND effective_from=?1",
-                [from],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(used("after"), [json!(fee_param("2026-05-10"))]);
-    assert_eq!(used("before"), [json!(fee_param("2026-01-01"))]);
+    // 三档情景的利润也因为配送费变化，和成本表一样写明换了哪一段、从哪天起。
+    let profits = array(&diff["figures"])
+        .iter()
+        .filter(|f| f["key"].as_str().unwrap().starts_with("scenario."));
+    let changed: Vec<_> = profits.chain([fee]).collect();
+    assert_eq!(changed.len(), 3 * 2 * 3 + 1);
+    for figure in changed {
+        for (side, from) in [("before", "2026-01-01"), ("after", "2026-05-10")] {
+            let used: Vec<_> = array(&figure[side]["params"])
+                .iter()
+                .map(|p| json!([p["table"], p["key"], p["version"], p["effectiveFrom"]]))
+                .collect();
+            let segment = "general/standard/off_peak_usd";
+            let expected = json!(["fba_fulfillment_fee", segment, 1, from]);
+            assert_eq!(used, [expected], "{} {side}", figure["key"]);
+        }
+    }
     assert_eq!(
         find("options.shipOn").unwrap()["after"]["value"],
         "2026-05-10"

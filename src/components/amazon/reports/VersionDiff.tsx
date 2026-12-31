@@ -258,6 +258,10 @@ function Changes({
                       <ParamChanges
                         before={before.params}
                         after={after.params}
+                        unrecorded={[
+                          ...(before.paramsRecorded ? [] : [base.reportNo]),
+                          ...(after.paramsRecorded ? [] : [target.reportNo]),
+                        ]}
                       />
                     )}
                   </td>
@@ -366,14 +370,17 @@ function findFigure(content: ReportContent, key: string) {
 function ParamChanges({
   before: old,
   after: next,
+  unrecorded = [],
 }: {
   before: ParamRefView[];
   after: ParamRefView[];
+  /** 没有记录单件成本用到哪些参数的版本，不能说参数没有变化。 */
+  unrecorded?: number[];
 }) {
   const names = [...new Set([...old, ...next].map(paramName))];
-  if (!names.length)
+  if (!names.length && !unrecorded.length)
     return <span className="text-muted-foreground">参数版本没有变化</span>;
-  return names.map((name) => {
+  const changes = names.map((name) => {
     const versions = (list: ParamRefView[]) => {
       const used = list.filter((param) => paramName(param) === name);
       return used.length
@@ -392,6 +399,16 @@ function ParamChanges({
       </span>
     );
   });
+  return (
+    <>
+      {changes}
+      {unrecorded.length > 0 && (
+        <span className="block text-muted-foreground">
+          第 {unrecorded.join("、")} 版没有记录单件成本用到的参数版本，不能对比
+        </span>
+      )}
+    </>
+  );
 }
 
 function paramName({ table, key }: ParamRefView) {
