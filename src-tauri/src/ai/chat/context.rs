@@ -105,7 +105,7 @@ fn save(
     candidate_id: Option<&str>,
 ) -> Result<Session> {
     if task_id.is_some() {
-        identity(data_dir)?;
+        identity(data_dir, false)?;
     } else if candidate_id.is_some() {
         return Err(missing());
     }
@@ -130,7 +130,7 @@ pub fn ready(data_dir: &Path, connection: &Connection, session_id: i64) -> Resul
         return Err(missing());
     }
     if session.task_id.is_some() {
-        identity(data_dir)?;
+        identity(data_dir, false)?;
     }
     Ok(session)
 }

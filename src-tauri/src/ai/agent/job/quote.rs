@@ -17,12 +17,16 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::{
-    blocking, figures::Figures, host, AgentJob, Background, Error, JobRuntime, Ready, Result, Run,
+    blocking, figures::Figures, AgentJob, Background, Error, JobRuntime, Ready, Result, Run,
 };
 use crate::{
     agents::{dispatch, jobs, store, JobKind, JobStatus},
     ai::{
-        agent::{host::optional, protocol::ToolSpec, Limits, ToolHost, AGENT_DISABLED},
+        agent::{
+            host::{identity, optional},
+            protocol::ToolSpec,
+            Limits, ToolHost, AGENT_DISABLED,
+        },
         TestPlan,
     },
     rate_commands::{Original, Previews},
@@ -270,7 +274,7 @@ impl QuoteHost {
         blocking(move || {
             // 只用来显示进度，写不进去不影响识别。
             let _ = store::open(&dir).and_then(|local| jobs::set_tool(&local, &job, TOOL));
-            host::identity(&dir)
+            identity(&dir, true)
         })
         .await?;
         let drafts = self.check(arguments)?;
@@ -349,7 +353,7 @@ impl ToolHost for QuoteHost {
         let (previews, original) = (self.previews.clone(), self.original.clone());
         let ready = blocking(move || {
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
-            host::identity(&dir)?;
+            identity(&dir, true)?;
             match previews.text(&original) {
                 Err(error) if error.code == "preview_expired" => {
                     Err(ToolError::new(error.code, "原件预览已失效。"))

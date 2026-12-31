@@ -2,7 +2,7 @@
 //! 读取的资料范围与对话附带整个任务时相同。
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
@@ -19,7 +19,7 @@ use super::{blocking, notes::Notes, retry, Background, JobRuntime};
 use crate::{
     agents::{
         dispatch::{self, Identity},
-        jobs, registry, store, AgentStatus, JobKind, JobStatus,
+        jobs, store, JobKind, JobStatus,
     },
     ai::agent::{
         host::{self, ScopedHost},
@@ -76,29 +76,6 @@ pub(super) fn declarations(allow_source: bool) -> Vec<ToolSpec> {
         }
     }));
     declared
-}
-
-/// 内置 Agent 可以提交的身份，停用时返回错误。
-pub(super) fn identity(dir: &Path) -> Result<Identity, ToolError> {
-    let local = store::open(dir)?;
-    let agent = registry::builtin(&local)?;
-    let Some((AgentStatus::Active, token_hash)) = store::agent_auth(&local, &agent.id)? else {
-        return Err(ToolError::new(
-            AGENT_DISABLED,
-            "内置 Agent 已停用，不能运行后台任务。请在「Agent 与数据源」中启用。",
-        ));
-    };
-    // 看板可以按名称指派。有别的 Agent 同名时不认名称，只认编号。
-    let mut others = store::list_agents(&local)?.into_iter();
-    let shared = others.any(|other| other.id != agent.id && other.name == agent.name);
-    Ok(Identity {
-        ops: Caller {
-            id: agent.id,
-            unique_name: (!shared).then_some(agent.name),
-            can_submit: true,
-        },
-        token_hash,
-    })
 }
 
 /// 任务已经有了结果，不必再请求模型。
@@ -261,7 +238,7 @@ impl JobHost {
                 // 只用来显示进度，写不进去不影响任务。
                 let _ = store::open(&dir).and_then(|local| jobs::set_tool(&local, &job, &tool));
             }
-            let identity = identity(&dir)?;
+            let identity = host::identity(&dir, true)?;
             // 候选会在运行中增加，范围每次重新读取。
             let scope = reads.then(|| ScopedHost::open(&dir, &task, None));
             Ok::<_, ToolError>((identity, scope.transpose()?))
@@ -424,7 +401,7 @@ impl ToolHost for JobHost {
         let (task, lease) = (self.task.clone(), self.lease.clone());
         let held = blocking(move || {
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
-            let identity = identity(&dir)?;
+            let identity = host::identity(&dir, true)?;
             let _access = storage::shared_access()?;
             let runs = tasks::list_runs(&storage::open((*dir).clone())?, &task)?;
             let held = |run: &tasks::TaskRun| run.id == lease && run.outcome == "running";

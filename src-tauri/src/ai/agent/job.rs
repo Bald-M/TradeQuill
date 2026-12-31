@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tokio::{sync::oneshot, time};
 
-use super::{converse, protocol, End, ToolHost, AGENT_DISABLED};
+use super::{converse, protocol, End, ToolHost};
 use crate::{
     agents::{
         dispatch::{self, Identity},
@@ -289,10 +289,7 @@ impl Ready {
     ) -> Result<Self> {
         let (slot, stopped) = runtime.begin(dir)?;
         let plan = plan(dir, &slot.id)?;
-        let identity = host::identity(dir).map_err(|error| match error.code {
-            AGENT_DISABLED => error.into(),
-            _ => unavailable("接入记录库暂不可用，请稍后重试。"),
-        })?;
+        let identity = super::host::identity(dir, true)?;
         Ok(Self {
             slot,
             stopped,
