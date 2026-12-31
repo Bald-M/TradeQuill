@@ -101,25 +101,27 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 ### 写入与计算
 
 - 进入待评审时生成的报告与状态推进在同一事务，操作人记为 `platform`。费率重算后的新版与重算在同一事务。任何一份存不下就整体回滚。
-- `content_hash` 是内容去掉记录编号、证据编号、时间和操作人之后的 SHA-256，参数引用保留编号和版本。与最新版相同时不新增行。读取最新版时按当前数据重新排版一次，摘要不同就标为过期（`stale`）。
+- `content_hash` 是内容去掉记录编号、证据编号、时间和操作人之后的 SHA-256，参数引用保留编号和版本。与最新版相同时不新增行。读取最新版时按当前数据重新排版一次，摘要不同就标为过期（`stale`）。计划发货日早于当天另记为 `shipPassed`，「当天」由调用方传入。选「留」和定款都按这两项拒绝。
 - 成本表引用 `cost.estimate` 计算记录。人另填目标日销时记为 `selection.reportCost`，不当作该产品最新的试算。三档销售情景记为 `selection.scenarios`。输入、明细和结果都相同的记录直接引用，不重复保存。
-- 综合评分记为 `selection.score`，`input.reportId` 指向所属版本。重新评分另存一条，读取最新一条。G1–G7 的状态和原因随报告保存，G8 在读取时按最新评分得出。
-- 给出结论或定款后，任务状态在同一事务里推进。定款提交在写事务里重查全部条件，通过后才写入。
+- 综合评分记为 `selection.score`，`input.reportId` 指向所属版本。重新评分另存一条，读取最新一条。G1–G7 的状态和原因随报告保存，G8 在读取时按最新评分得出。按计划发货日取到的评分参数与评分时不是同一版时，G8 改为待处理，要求重新评分。
+- 进入待评审之后，任务状态由 [`settle`](../src-tauri/amazon-ops/src/reports/verdict.rs) 一处推进，与触发它的写入在同一事务。触发时机是给出结论、定款、放行或撤销放行风险、判定 P2、保存 `screen_rule/risk_levels`，以及任务从暂停或异常中恢复。风险规则因生效期自然切换时没有写入，到下次触发时才核对。
+- 已定款的产品先于排除判断，定款后被排除仍按已定款计。被排除、还能重新放行的产品没有被选「砍」时，任务不进入 `dropped` 和 `finalized`，因为这两个状态不能撤回。
+- 选「留」和定款的阻止条件由同一处计算：读取报告时列出原因，提交时在写事务里重新核对，通过后才写入。
 - **首批备货方案（#61）还没有接入**，[读取方案的函数](../src-tauri/amazon-ops/src/reports/handoff.rs)固定返回空，因此所有定款都会被拒绝。
 
 ### 报告接口
 
-| 命令                      | 用途                                                             | 专用错误码                                    |
-| ------------------------- | ---------------------------------------------------------------- | --------------------------------------------- |
-| `get_ops_report_overview` | 任务下各候选的报告版本、平均分、总分和当前结论                   |                                               |
-| `get_ops_report`          | 一版报告的内容、门禁、评分、评审、结论、清单和定款阻止项         |                                               |
-| `compare_ops_reports`     | 同一候选两版之间有变化的数字、门禁和文字，以及数字引用的参数版本 |                                               |
-| `generate_ops_report`     | 手动生成一版，返回编号和是否新增                                 | `OPS_REPORT_GENERATE_FAILED`                  |
-| `score_ops_report`        | 提交六个维度的得分                                               | `OPS_INVALID_SCORE`                           |
-| `review_ops_report`       | 新增或修改一个评审人的评分                                       | `OPS_INVALID_REVIEW_INPUT`                    |
-| `conclude_ops_report`     | 给出留、砍或待定                                                 | `OPS_DECISION_REJECTED`、`OPS_OWNER_REQUIRED` |
-| `update_ops_vetting_item` | 更新一条排雷清单                                                 | `OPS_VETTING_REJECTED`                        |
-| `finalize_ops_candidate`  | 定款                                                             | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
+| 命令                      | 用途                                                                           | 专用错误码                                    |
+| ------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------- |
+| `get_ops_report_overview` | 任务下各候选的报告版本、平均分、总分和当前结论                                 |                                               |
+| `get_ops_report`          | 一版报告的内容、门禁、评分、评审、结论和清单，以及不能选「留」和不能定款的原因 |                                               |
+| `compare_ops_reports`     | 同一候选两版之间有变化的数字、门禁及原因、文字和参数版本，以及内容是否相同     |                                               |
+| `generate_ops_report`     | 手动生成一版，返回编号和是否新增                                               | `OPS_REPORT_GENERATE_FAILED`                  |
+| `score_ops_report`        | 提交六个维度的得分                                                             | `OPS_INVALID_SCORE`                           |
+| `review_ops_report`       | 新增或修改一个评审人的评分                                                     | `OPS_INVALID_REVIEW_INPUT`                    |
+| `conclude_ops_report`     | 给出留、砍或待定                                                               | `OPS_DECISION_REJECTED`、`OPS_OWNER_REQUIRED` |
+| `update_ops_vetting_item` | 更新一条排雷清单                                                               | `OPS_VETTING_REJECTED`                        |
+| `finalize_ops_candidate`  | 定款                                                                           | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
 
 失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定或版本号不一致为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
 
