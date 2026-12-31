@@ -26,7 +26,7 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - Rust 在写事务中校验引用。备份、恢复和手动加载数据库文件时按[逻辑关联清单](../src-tauri/src/storage/relations.rs)检查孤儿数据。对 schema 20 之前的库，选品和简化表的关联仍按原文本 `id` 检查，费率库自 schema 17 起就用 `uid`。取舍见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
 - 每次写入都在同一事务里追加一条审计，记录操作人（`human:` / `agent:` / `platform`）；修改会保留前后内容。写入失败则审计一并回滚。
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
-- 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
+- 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。头程报价例外，首批方案按各批发出那天取报价，可以引用计算日期之后才生效的，已失效的仍不能引用。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
 - 运营表不引用客户、询盘、报价、样品、订单等个人业务表。
 - 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、完成流程任务或报告失败、继续未处理完的事件、回放合成样例、维护商品档案、保存首批备货方案，以及生成报告、评分、评审、给出结论、更新排雷清单和定款。事件、流程任务的生成、证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
@@ -88,7 +88,7 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 
 ## 首批备货方案（#61）
 
-没有新增表，schema 版本不变。方案以 `replenish.firstBatch` 存入 `ops_calculations` 并写审计。`input` 保存候选、下单日、人工填写的项、所用指标的出处、淡旺季分段和候选渠道的报价版本，`output` 保存完整结果，`param_refs` 和 `breakdown` 保存参数版本与逐行明细。计算口径、检查项、过期判定和 IPC 见[首批备货分批方案](first-batch-plan.md)。
+没有新增表，schema 版本不变。方案以 `replenish.firstBatch` 存入 `ops_calculations` 并写审计。`input` 保存候选、下单日、人工填写的项、所用指标的出处、淡旺季分段、候选渠道的报价版本，以及当时缺失或无效的参数，`output` 保存完整结果，`param_refs` 和 `breakdown` 保存参数版本与逐行明细。计算口径、检查项、过期判定和 IPC 见[首批备货分批方案](first-batch-plan.md)。
 
 ## 事件与流程任务（schema 22，#168）
 
@@ -187,23 +187,24 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - 进入待评审之后，任务状态由 [`settle`](../src-tauri/amazon-ops/src/reports/verdict.rs) 一处推进，与触发它的写入在同一事务。触发时机是给出结论、定款、放行或撤销放行风险、判定 P2、保存 `screen_rule/risk_levels`，以及任务从暂停或异常中恢复。风险规则因生效期自然切换时没有写入，到下次触发时才核对。
 - 已定款的产品先于排除判断，定款后被排除仍按已定款计。有报告的产品被排除、还能重新放行，又没有被选「砍」时，任务不进入 `dropped` 和 `finalized`，因为这两个状态不能撤回。评审前就被排除的产品没有报告，不等它。
 - 选「留」和定款的阻止条件由同一处计算：读取报告时列出原因，提交时在写事务里重新核对，通过后才写入。
-- **报告还没有接入首批备货方案（#61）**，[读取方案的函数](../src-tauri/amazon-ops/src/reports/handoff.rs)固定返回空，因此所有定款都会被拒绝。
+- 首批方案（#61）有没有过期、能不能定款，只由[补货模块](../src-tauri/amazon-ops/src/replenish.rs)的 `require_finalizable` 判断，[报告](../src-tauri/amazon-ops/src/reports/handoff.rs)把结果整理成阻止原因和交接内容。定款先在写事务外按当天重算方案（`Finalizable::check`），再在同一写事务里核对全部条件和方案的输入，然后写入。重算可能要几秒，期间不占写锁。
+- 定款时把方案摘要存进 `ops_finalizations.plan`，`plan_calculation_id` 指向完整的计算记录。之后读取已定款产品的报告，只显示这份摘要，不再判断过期。
 
 ### 报告接口
 
-| 命令                      | 用途                                                                           | 专用错误码                                    |
-| ------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------- |
-| `get_ops_report_overview` | 任务下各候选的报告版本、平均分、总分和当前结论                                 |                                               |
-| `get_ops_report`          | 一版报告的内容、门禁、评分、评审、结论和清单，以及不能选「留」和不能定款的原因 |                                               |
-| `compare_ops_reports`     | 同一候选两版之间有变化的数字、门禁及原因、文字和参数版本，以及内容是否相同     |                                               |
-| `generate_ops_report`     | 手动生成一版，返回编号和是否新增                                               | `OPS_REPORT_GENERATE_FAILED`                  |
-| `score_ops_report`        | 提交六个维度的得分                                                             | `OPS_INVALID_SCORE`                           |
-| `review_ops_report`       | 新增或修改一个评审人的评分                                                     | `OPS_INVALID_REVIEW_INPUT`                    |
-| `conclude_ops_report`     | 给出留、砍或待定                                                               | `OPS_DECISION_REJECTED`、`OPS_OWNER_REQUIRED` |
-| `update_ops_vetting_item` | 更新一条排雷清单                                                               | `OPS_VETTING_REJECTED`                        |
-| `finalize_ops_candidate`  | 定款                                                                           | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
+| 命令                      | 用途                                                                                               | 专用错误码                                    |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| `get_ops_report_overview` | 任务下各候选的报告版本、平均分、总分和当前结论                                                     |                                               |
+| `get_ops_report`          | 一版报告的内容、门禁、评分、评审、结论和清单，最近保存的首批方案，以及不能选「留」和不能定款的原因 |                                               |
+| `compare_ops_reports`     | 同一候选两版之间有变化的数字、门禁及原因、文字和参数版本，以及内容是否相同                         |                                               |
+| `generate_ops_report`     | 手动生成一版，返回编号和是否新增                                                                   | `OPS_REPORT_GENERATE_FAILED`                  |
+| `score_ops_report`        | 提交六个维度的得分                                                                                 | `OPS_INVALID_SCORE`                           |
+| `review_ops_report`       | 新增或修改一个评审人的评分                                                                         | `OPS_INVALID_REVIEW_INPUT`                    |
+| `conclude_ops_report`     | 给出留、砍或待定                                                                                   | `OPS_DECISION_REJECTED`、`OPS_OWNER_REQUIRED` |
+| `update_ops_vetting_item` | 更新一条排雷清单                                                                                   | `OPS_VETTING_REJECTED`                        |
+| `finalize_ops_candidate`  | 定款                                                                                               | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
 
-失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定或版本号不一致为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
+失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定、版本号不一致，或定款核对期间首批方案有更新，为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
 
 ## 备份与回退
 

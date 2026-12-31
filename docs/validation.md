@@ -4,7 +4,7 @@
 
 [Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的自动测试，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级和备份恢复。真实的 v0.2.0 旧库、中文输入法和读屏软件仍未验证。
 
-[Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审和定款交接的检查，桌面验收待完成。
+[Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审，以及用首批方案定款的检查，桌面验收待完成。
 
 [Issue #70 模型用量与每月上限](validation/issue70.md)记录第一次交付的自动检查、浏览器预览和 macOS、Windows 桌面实测，真实模型请求未验证。
 
