@@ -263,8 +263,7 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             .map_err(logged("QA_WINDOW", "无法显示窗口。"))?,
         "shot" => native::capture(&window, &unused(dir, step))?,
         "key" => native::press(&window, rest)?,
-        // 只在 macOS 上有：WebKit 里用鼠标点按钮，按钮不会获得焦点，脚本触发的点击测不出来。
-        #[cfg(target_os = "macos")]
+        // 真实的鼠标单击。焦点落在哪里、有没有焦点框，两种 WebView 不同，脚本触发的点击测不出来。
         "mouse" => {
             let point = rest
                 .split_once('-')
@@ -351,6 +350,16 @@ fn unused(dir: &Path, step: &str) -> PathBuf {
 /// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用 `gap` 补上。
 fn resize(window: &tauri::WebviewWindow, large: bool, gap: u32) -> Result<(), StepError> {
     let (width, height) = if large { (1280, 820) } else { (900, 600) };
+    // macOS 把可调整的窗口压到屏幕高度以内。固定大小后，屏幕矮也能得到完整的大窗口，下沿在屏幕外。
+    // 改窗口样式会把键盘焦点从页面上拿走，所以只改一次，并马上还给页面。
+    #[cfg(target_os = "macos")]
+    if window.is_resizable().unwrap_or(true) {
+        let page: &tauri::Webview = window.as_ref();
+        window
+            .set_resizable(false)
+            .and_then(|()| page.set_focus())
+            .map_err(logged("QA_WINDOW", "无法固定窗口尺寸。"))?;
+    }
     window
         .set_size(tauri::LogicalSize::new(width, height + gap))
         .map_err(logged("QA_WINDOW", "无法调整窗口尺寸。"))
@@ -663,6 +672,31 @@ mod native {
                 event["unmodifiedText"] = text.into();
             }
             devtools(window, "Input.dispatchKeyEvent", event)?;
+        }
+        Ok(())
+    }
+
+    /// 在页面坐标 (x, y) 处投递一次真实的左键单击，和按键一样只发给自己的页面。
+    pub(super) fn click(window: &tauri::WebviewWindow, x: f64, y: f64) -> Result<(), StepError> {
+        if !window.is_focused().unwrap_or(false) {
+            window
+                .set_focus()
+                .map_err(logged("QA_MOUSE", "无法激活窗口。"))?;
+        }
+        for (kind, button, buttons, count) in [
+            ("mouseMoved", "none", 0, 0),
+            ("mousePressed", "left", 1, 1),
+            ("mouseReleased", "left", 0, 1),
+        ] {
+            let event = json!({
+                "type": kind,
+                "x": x,
+                "y": y,
+                "button": button,
+                "buttons": buttons,
+                "clickCount": count,
+            });
+            devtools(window, "Input.dispatchMouseEvent", event)?;
         }
         Ok(())
     }
