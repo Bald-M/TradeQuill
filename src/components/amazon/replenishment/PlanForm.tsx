@@ -7,7 +7,11 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { FirstBatchDetail, FirstBatchOptions } from "@/lib/first-batch";
+import type {
+  FirstBatchDetail,
+  FirstBatchOptions,
+  PlanInput,
+} from "@/lib/first-batch";
 import { percent } from "../shortlist/common";
 import { money, units } from "./format";
 
@@ -29,6 +33,29 @@ export const emptyDraft: Draft = {
   adCostUsd: "",
   sales: null,
 };
+
+/** 平台给人工填写的项起的名称，与 amazon-ops 的 `replenish/input.rs` 一致。 */
+const manualFields: Record<string, Exclude<keyof Draft, "sales">> = {
+  下单件数: "orderUnits",
+  起订量: "minimumOrder",
+  生产天数: "productionDays",
+  定金比例: "depositPercent",
+  单件广告费: "adCostUsd",
+};
+
+/** 上次人工填写的一项在表单里是否已经重新填写。 */
+export function refilled({ label, value }: PlanInput, draft: Draft) {
+  const field = manualFields[label];
+  // 日销打开后先填默认值，逐段核对才知道有没有改回来。
+  if (!field)
+    return !!draft.sales?.some(
+      ({ fromDay, dailyUnits }) =>
+        label === `上架后第 ${fromDay} 天起日销` &&
+        Number(dailyUnits) === Number(value),
+    );
+  // 只填了开头几位时还不算，方便对照着填；填了别的数就是不沿用。
+  return draft[field] === value || !value.startsWith(draft[field]);
+}
 
 type Errors = Record<string, string>;
 
@@ -148,6 +175,7 @@ export function PlanForm({
   form,
   draft,
   defaults,
+  pending,
   errors,
   busy,
   notice,
@@ -159,6 +187,8 @@ export function PlanForm({
   form: RefObject<HTMLFormElement | null>;
   draft: Draft;
   defaults: FirstBatchDetail["defaults"];
+  /** 上次人工填写、还没有重新填写的项数。 */
+  pending: number;
   errors: Errors;
   busy: "" | "preview" | "save";
   notice: string;
@@ -175,6 +205,9 @@ export function PlanForm({
       onChange({ ...draft, [name]: event.target.value.trim() }),
   });
   const byRule = "留空由平台按参数计算";
+  // 默认件数是按默认日销和起订量算的，改了其中一项就不适用了。
+  const defaultUnits =
+    draft.sales || draft.minimumOrder ? null : defaults.orderUnits;
   return (
     <form
       ref={form}
@@ -191,7 +224,7 @@ export function PlanForm({
           label="下单件数（件）"
           inputMode="numeric"
           hint={byDefault(
-            defaults.orderUnits === null ? null : units(defaults.orderUnits),
+            defaultUnits === null ? null : units(defaultUnits),
             "留空由平台按预测销量计算",
           )}
           {...field("orderUnits")}
@@ -254,7 +287,7 @@ export function PlanForm({
         <Button
           type="button"
           variant="outline"
-          aria-disabled={busy !== ""}
+          aria-disabled={busy === "save"}
           onClick={onSave}
         >
           {busy === "save" ? "正在保存…" : "保存方案"}
@@ -263,7 +296,10 @@ export function PlanForm({
           role="status"
           className={`min-w-0 flex-1 basis-80 ${notice ? "leading-6" : "text-xs leading-5 text-muted-foreground"}`}
         >
-          {notice || "试算不写入记录。保存时平台会按最新的证据和参数重新计算。"}
+          {notice ||
+            (pending
+              ? `上次人工填写的值还有 ${pending} 项没有填回，留空的项会按默认值计算。`
+              : "试算不写入记录。保存时平台会按最新的证据和参数重新计算。")}
         </p>
       </div>
       {problem && (

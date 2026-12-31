@@ -87,7 +87,8 @@ impl Planner<'_> {
             Currency::Cny => money.amount,
             Currency::Usd => times(money.amount, self.fx.value)?,
         };
-        Ok(cny(cents(amount)))
+        // 先抹掉除以汇率留下的尾数，正好半分时才不会少一分。
+        Ok(cny(cents(amount.round_dp(10))))
     }
 
     pub fn plan(&self, split: &[Decimal], steps: &[Rc<Step>]) -> Result<Plan> {

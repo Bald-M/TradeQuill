@@ -468,6 +468,7 @@ fn manual_inputs_apply_to_this_plan_only_and_are_marked_as_manual() {
     assert_eq!(plan.outcome.plan.units, 310);
     assert_eq!(plan.outcome.ready_on, "2026-04-01");
     assert_eq!(plan.outcome.events[0].amount, "-1238.45");
+    // 界面按这些名称和写法核对哪些值还没有填回，改动时要和 `PlanForm.tsx` 一起改。
     let manual: Vec<_> = plan
         .inputs
         .iter()

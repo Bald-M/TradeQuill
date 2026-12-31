@@ -15,7 +15,13 @@ import {
   type FirstBatchEntry,
 } from "@/lib/first-batch";
 import { DefaultRulesButton } from "../Shortlist";
-import { PlanForm, emptyDraft, readDraft, type Draft } from "./PlanForm";
+import {
+  PlanForm,
+  emptyDraft,
+  readDraft,
+  refilled,
+  type Draft,
+} from "./PlanForm";
 import { PlanResult } from "./PlanResult";
 import { units } from "./format";
 
@@ -37,7 +43,7 @@ export function PlanDetail({
   const [savedDraft, setSavedDraft] = useState(emptyDraft);
   const [shown, setShown] = useState<{
     result: FirstBatch;
-    /** 得出这份结果的输入；重新打开的已存方案没有。 */
+    /** 得出这份结果的输入；读回来的已存方案没有，按已保存的表单比较。 */
     draft: Draft | null;
   } | null>(null);
   const [busy, setBusy] = useState<"" | "preview" | "save">("");
@@ -45,11 +51,13 @@ export function PlanDetail({
   const [problem, setProblem] = useState("");
   const [notice, setNotice] = useState("");
   const form = useRef<HTMLFormElement>(null);
+  // 读取、试算和保存共用一个序号，只有最后一次操作的结果才显示。
   const request = useRef(0);
   const guard = useGuardedNavigation();
 
   const load = useCallback(async () => {
     const current = ++request.current;
+    setBusy("");
     setLoading(true);
     setLoadError("");
     try {
@@ -57,6 +65,8 @@ export function PlanDetail({
       if (current !== request.current) return false;
       setDetail(next);
       setShown(next.latest && { result: next.latest, draft: null });
+      setNotice("");
+      setProblem("");
       return true;
     } catch (error) {
       if (current === request.current) setLoadError(errorText(error));
@@ -74,10 +84,12 @@ export function PlanDetail({
   }, [load]);
 
   const { options, errors } = readDraft(draft);
-  // 平台不返回上次保存的表单，空表单会让人工填写的项悄悄变回默认值，所以要提示。
-  const forgotten = sameDraft(draft, emptyDraft)
+  const { title, asin, taskTitle, stage } = detail?.entry ?? entry;
+  // 平台不返回上次保存的表单，留空的项会悄悄变回默认值，所以列出还没有填回的人工值，直到重新保存。
+  const manual = sameDraft(savedDraft, emptyDraft)
     ? (detail?.latest?.inputs.filter(({ origin }) => origin === "manual") ?? [])
     : [];
+  const pending = manual.filter((input) => !refilled(input, draft));
   useEffect(() => {
     if (attempts)
       form.current
@@ -86,34 +98,40 @@ export function PlanDetail({
   }, [attempts]);
 
   async function run(kind: "preview" | "save") {
-    if (busy) return false;
+    // 保存不用等试算，平台保存时会重新计算。
+    if (busy === "save" || busy === kind) return false;
     setAttempts((count) => count + 1);
     setNotice("");
     setProblem("");
     if (Object.keys(errors).length) return false;
+    const current = ++request.current;
+    setLoading(false);
     setBusy(kind);
     try {
       const result = await (
         kind === "save" ? saveFirstBatch : previewFirstBatch
       )(candidateId, options);
+      if (current !== request.current) return false;
+      setLoadError("");
       setShown({ result, draft });
       if (kind === "save") {
         setSavedDraft(draft);
-        setDetail((current) => current && { ...current, latest: result });
+        setDetail((previous) => previous && { ...previous, latest: result });
       }
       setNotice(
         `${kind === "save" ? "方案已保存" : "试算完成"}，${result.finalizable ? "可定款" : "不可定款"}。结果在下方${kind === "save" ? "" : "，尚未保存"}。`,
       );
       return true;
     } catch (error) {
-      setProblem(
-        kind === "save"
-          ? `保存失败：${errorText(error).replace(/。$/, "")}。输入已保留。`
-          : `试算失败：${errorText(error)}`,
-      );
+      if (current === request.current)
+        setProblem(
+          kind === "save"
+            ? `保存失败：${errorText(error).replace(/。$/, "")}。输入已保留。`
+            : `试算失败：${errorText(error)}`,
+        );
       return false;
     } finally {
-      setBusy("");
+      if (current === request.current) setBusy("");
     }
   }
 
@@ -121,7 +139,11 @@ export function PlanDetail({
     dirty: !sameDraft(draft, savedDraft),
     busy: busy === "save",
     save: () => run("save"),
-    discard: () => setDraft(savedDraft),
+    discard: () => {
+      setDraft(savedDraft);
+      setNotice("");
+      setProblem("");
+    },
   });
 
   return (
@@ -129,10 +151,10 @@ export function PlanDetail({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 leading-6">
           <h2 className="text-lg font-semibold wrap-anywhere">
-            {entry.title ?? entry.asin}
+            {title ?? asin}
           </h2>
           <p className="text-muted-foreground wrap-anywhere">
-            {entry.asin} · {entry.taskTitle} · {stageLabels[entry.stage]}
+            {asin} · {taskTitle} · {stageLabels[stage]}
           </p>
         </div>
         <div className="flex gap-2">
@@ -184,21 +206,39 @@ export function PlanDetail({
             <Missing detail={detail} onLoaded={load} />
           ) : (
             <>
-              {forgotten.length > 0 && (
-                <p className="rounded-lg bg-warning px-3 py-2 leading-6 text-warning-foreground">
-                  上次保存时人工填写了
-                  {forgotten
-                    .map(
-                      ({ label, value, unit }) => `${label} ${value} ${unit}`,
-                    )
-                    .join("、")}
-                  。表单不会带回这些值，要沿用请重新填写，否则按默认值计算。
-                </p>
+              {manual.length > 0 && (
+                <div
+                  role="group"
+                  aria-label="上次人工填写的值"
+                  className="rounded-lg bg-warning px-3 py-2 leading-6 text-warning-foreground"
+                >
+                  <p>
+                    {pending.length
+                      ? "上次保存时人工填写的这些值还没有填回。要沿用请重新填写，留空的项按默认值计算。"
+                      : "上次保存时人工填写的值都已重新填写。"}
+                  </p>
+                  {/* 填好的项只隐藏，仍占位置，正在填的输入框才不会跳。 */}
+                  <ul className="flex flex-wrap gap-x-6">
+                    {manual.map((input) => (
+                      <li
+                        key={input.label}
+                        style={{
+                          visibility: pending.includes(input)
+                            ? undefined
+                            : "hidden",
+                        }}
+                      >
+                        {input.label} {input.value} {input.unit}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
               <PlanForm
                 form={form}
                 draft={draft}
                 defaults={detail.defaults}
+                pending={pending.length}
                 errors={attempts ? errors : {}}
                 busy={busy}
                 notice={notice}
@@ -212,14 +252,23 @@ export function PlanDetail({
           {shown ? (
             <PlanResult
               result={shown.result}
-              outdated={shown.draft !== null && !sameDraft(shown.draft, draft)}
+              outdated={!sameDraft(shown.draft ?? savedDraft, draft)}
               onFill={
                 // 资料不全时没有表单可填。
                 detail.missing.length > 0
                   ? null
                   : (count) => {
-                      setDraft({ ...draft, orderUnits: String(count) });
-                      setNotice(`已填入 ${units(count)}，请重新试算。`);
+                      const next = { ...draft, orderUnits: String(count) };
+                      setDraft(next);
+                      // 已存方案的件数是按上次的人工值算的，要和那些值一起用。
+                      const incomplete =
+                        shown.result === detail.latest &&
+                        manual.some((input) => !refilled(input, next));
+                      setNotice(
+                        incomplete
+                          ? `已填入 ${units(count)}。这个件数是按上次人工填写的值算出的，请先填回表单上方列出的值，再试算。`
+                          : `已填入 ${units(count)}，请重新试算。`,
+                      );
                       form.current
                         ?.querySelector<HTMLElement>("[data-try]")
                         ?.focus();
