@@ -6,7 +6,7 @@ import { useDraftChanged } from "@/components/ui/unsaved-changes";
 import { localDateValue } from "@/lib/business";
 import { dateInputError } from "@/lib/date-input";
 import { generateReport, type ReportView } from "@/lib/amazon-reports";
-import { ReportForm, useReportForm, type Editor } from "./common";
+import { FieldProblem, ReportForm, useReportForm, type Editor } from "./common";
 
 export function GenerateForm({
   candidateId,
@@ -39,17 +39,27 @@ export function GenerateForm({
     ]),
   ];
   const form = useReportForm({
+    id,
     dirty: useDraftChanged([shipOn, channel, daily, peakStartOn]),
     check: () => {
       const problem = dateInputError(shipOn);
-      if (problem) return `计划发货日期：${problem}`;
+      if (problem)
+        return { field: `${id}-shipOn`, message: `计划发货日期：${problem}` };
       if (
         daily &&
         (!/^\d{1,9}(\.\d{1,3})?$/.test(daily) || !/[1-9]/.test(daily))
       )
-        return "目标日销应为正数，整数最多 9 位，小数最多 3 位。";
+        return {
+          field: `${id}-dailySales`,
+          message: "目标日销应为正数，整数最多 9 位，小数最多 3 位。",
+        };
       const peakProblem = peakStartOn && dateInputError(peakStartOn);
-      return peakProblem ? `旺季开始日期：${peakProblem}` : "";
+      return peakProblem
+        ? {
+            field: `${id}-peakStartOn`,
+            message: `旺季开始日期：${peakProblem}`,
+          }
+        : "";
     },
     submit: () =>
       generateReport(candidateId, {
@@ -71,27 +81,33 @@ export function GenerateForm({
       submitLabel="生成"
     >
       <p className="text-xs leading-5 text-muted-foreground">
-        按现有数据和计划发货日生效的参数重算，旧版保留不变。评分和结论要在新版重新填写。
+        {report
+          ? "按现有数据和计划发货日生效的参数重算，旧版保留不变。评分和结论要在新版重新填写。"
+          : "按现有数据和计划发货日生效的参数计算。生成后再评分、评审和给出结论。"}
       </p>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">
-          <label htmlFor={`${id}-ship`} className="text-sm font-medium">
+          <label htmlFor={`${id}-shipOn`} className="text-sm font-medium">
             计划发货日期
           </label>
           <DateTimeField
-            id={`${id}-ship`}
+            id={`${id}-shipOn`}
+            {...form.invalid(`${id}-shipOn`)}
             label="计划发货日期"
             value={shipOn}
             required
             onChange={setShipOn}
           />
+          <FieldProblem form={form} field={`${id}-shipOn`} />
         </div>
         <div className="space-y-1.5">
-          <label id={`${id}-channel`} className="text-sm font-medium">
+          <label id={`${id}-channel-label`} className="text-sm font-medium">
             头程渠道
           </label>
           <SelectField
-            aria-labelledby={`${id}-channel`}
+            id={`${id}-channel`}
+            {...form.invalid(`${id}-channel`)}
+            aria-labelledby={`${id}-channel-label`}
             value={channel}
             options={[
               { value: "", label: "按产品方案" },
@@ -99,29 +115,34 @@ export function GenerateForm({
             ]}
             onValueChange={setChannel}
           />
+          <FieldProblem form={form} field={`${id}-channel`} />
         </div>
         <div className="space-y-1.5">
-          <label htmlFor={`${id}-daily`} className="text-sm font-medium">
+          <label htmlFor={`${id}-dailySales`} className="text-sm font-medium">
             目标日销
           </label>
           <Input
-            id={`${id}-daily`}
+            id={`${id}-dailySales`}
+            {...form.invalid(`${id}-dailySales`)}
             inputMode="decimal"
             placeholder="按产品方案"
             value={daily}
             onChange={(event) => setDaily(event.target.value)}
           />
+          <FieldProblem form={form} field={`${id}-dailySales`} />
         </div>
         <div className="space-y-1.5">
-          <label htmlFor={`${id}-peak`} className="text-sm font-medium">
+          <label htmlFor={`${id}-peakStartOn`} className="text-sm font-medium">
             旺季开始日期（选填）
           </label>
           <DateTimeField
-            id={`${id}-peak`}
+            id={`${id}-peakStartOn`}
+            {...form.invalid(`${id}-peakStartOn`)}
             label="旺季开始日期"
             value={peakStartOn}
             onChange={setPeakStartOn}
           />
+          <FieldProblem form={form} field={`${id}-peakStartOn`} />
         </div>
       </div>
       <p className="text-xs leading-5 text-muted-foreground">

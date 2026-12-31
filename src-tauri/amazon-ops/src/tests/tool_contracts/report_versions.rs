@@ -735,17 +735,19 @@ fn scores_are_totalled_by_the_platform_and_never_offset_a_failed_gate() {
     let mut silent = scoring(&report, STRONG);
     silent.scores[0].reason = " ".into();
     let before = fingerprint(&case.db);
-    for bad in [
-        missing,
-        twice,
-        silent,
-        scoring(&report, ["20.5", "13", "13", "17", "17", "9"]),
-        scoring(&report, ["-1", "13", "13", "17", "17", "9"]),
-        scoring(&report, ["12.345", "13", "13", "17", "17", "9"]),
-        scoring(&report, ["", "13", "13", "17", "17", "9"]),
+    let out_of_range = |first| scoring(&report, [first, "13", "13", "17", "17", "9"]);
+    for (bad, field) in [
+        (missing, None),
+        (twice, None),
+        (silent, Some("market_top5-reason")),
+        (out_of_range("20.5"), Some("market_top5-score")),
+        (out_of_range("-1"), Some("market_top5-score")),
+        (out_of_range("12.345"), Some("market_top5-score")),
+        (out_of_range(""), Some("market_top5-score")),
     ] {
         let error = reports::score(&mut case.db, &human(), &bad).unwrap_err();
         assert_eq!(error.code, "OPS_INVALID_SCORE");
+        assert_eq!(error.field.as_deref(), field, "{}", error.message);
     }
     let by_agent = reports::score(&mut case.db, &agent(), &scoring(&report, STRONG));
     assert_eq!(by_agent.unwrap_err().code, "OPS_INVALID_SCORE");
@@ -953,7 +955,9 @@ fn identical_content_is_not_saved_twice_and_saved_reports_cannot_change() {
     let mut unknown = options(SHIP);
     unknown.channel = Some("rail".into());
     let refused = reports::generate(&mut case.db, &human(), &candidate, &unknown);
-    assert_eq!(refused.unwrap_err().code, "OPS_REPORT_GENERATE_FAILED");
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, "OPS_REPORT_GENERATE_FAILED");
+    assert_eq!(refused.field.as_deref(), Some("channel"));
     assert_eq!(fingerprint(&case.db), before);
     for sql in [
         "UPDATE ops_reports SET content='{}'",
@@ -1176,15 +1180,19 @@ fn reviewers_rate_separately_and_update_only_the_version_they_read() {
     };
     let before = fingerprint(&case.db);
     let long = "长".repeat(81);
-    for bad in [
-        rating("甲", 0, None),
-        rating("甲", 6, None),
-        rating("  ", 3, None),
-        rating("甲\n乙", 3, None),
-        rating(&long, 3, None),
+    let mut rambling = rating("甲", 3, None);
+    rambling.comment = "长".repeat(1001);
+    for (bad, field) in [
+        (rating("甲", 0, None), "rating"),
+        (rating("甲", 6, None), "rating"),
+        (rating("  ", 3, None), "reviewer"),
+        (rating("甲\n乙", 3, None), "reviewer"),
+        (rating(&long, 3, None), "reviewer"),
+        (rambling, "comment"),
     ] {
         let error = reports::review(&mut case.db, &human(), &bad).unwrap_err();
         assert_eq!(error.code, "OPS_INVALID_REVIEW_INPUT");
+        assert_eq!(error.field.as_deref(), Some(field), "{}", error.message);
     }
     let by_agent = reports::review(&mut case.db, &agent(), &rating("甲", 4, None));
     assert_eq!(by_agent.unwrap_err().code, "OPS_INVALID_REVIEW_INPUT");
@@ -1193,9 +1201,12 @@ fn reviewers_rate_separately_and_update_only_the_version_they_read() {
     reports::review(&mut case.db, &human(), &rating("甲", 4, None)).unwrap();
     reports::review(&mut case.db, &human(), &rating(" 乙 ", 3, None)).unwrap();
     // 同一个名字再次提交须带读到的版本，避免覆盖别人的评分。
-    for (version, value) in [(None, 5), (Some(2), 5)] {
-        let error = reports::review(&mut case.db, &human(), &rating("甲", value, version));
-        assert_eq!(error.unwrap_err().code, "OPS_REPORT_CHANGED");
+    // 重名可以换个名字，版本不对只能刷新。
+    for (version, field) in [(None, Some("reviewer")), (Some(2), None)] {
+        let error = reports::review(&mut case.db, &human(), &rating("甲", 5, version));
+        let error = error.unwrap_err();
+        assert_eq!(error.code, "OPS_REPORT_CHANGED");
+        assert_eq!(error.field.as_deref(), field, "{}", error.message);
     }
     reports::review(&mut case.db, &human(), &rating("甲", 5, Some(1))).unwrap();
     reports::review(&mut case.db, &human(), &rating("甲", 5, Some(2))).unwrap();
@@ -1240,7 +1251,13 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
     assert_eq!(by_agent.unwrap_err().code, "OPS_DECISION_REJECTED");
     input.owner_confirmed = false;
     let unconfirmed = reports::conclude(&mut case.db, &LocalKey, &human(), &input, date(TODAY));
-    assert_eq!(unconfirmed.unwrap_err().code, "OPS_OWNER_REQUIRED");
+    let unconfirmed = unconfirmed.unwrap_err();
+    assert_eq!(unconfirmed.code, "OPS_OWNER_REQUIRED");
+    assert_eq!(unconfirmed.field.as_deref(), Some("ownerConfirmed"));
+    let mut silent = verdict(&case.db, &case.task, &report, Verdict::Undecided);
+    silent.reason = " ".into();
+    let silent = reports::conclude(&mut case.db, &LocalKey, &human(), &silent, date(TODAY));
+    assert_eq!(silent.unwrap_err().field.as_deref(), Some("reason"));
     crate::rates::bind(&mut case.db, &human(), &LocalKey).unwrap();
     let before = fingerprint(&case.db);
     for (key, access) in [
@@ -1253,7 +1270,9 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
         assert_eq!(shown["access"], access);
         input.owner_confirmed = true;
         let refused = reports::conclude(&mut case.db, &store, &human(), &input, date(TODAY));
-        assert_eq!(refused.unwrap_err().code, "OPS_OWNER_REQUIRED");
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, "OPS_OWNER_REQUIRED");
+        assert_eq!(refused.field, None, "勾选也没有用");
         let finalize = FinalizeInput {
             report_id: report.clone(),
             task_version: input.task_version,
@@ -1305,6 +1324,7 @@ fn a_candidate_excluded_during_review_cannot_be_kept_and_does_not_hold_the_board
     exclude(&mut case, 1);
     let error = conclude(&mut case, 1, Verdict::Keep).unwrap_err();
     assert_eq!(error.code, "OPS_DECISION_REJECTED");
+    assert_eq!(error.field.as_deref(), Some("decision"));
     assert!(error.message.contains("排除"), "{}", error.message);
     conclude(&mut case, 0, Verdict::Keep).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
@@ -1358,8 +1378,13 @@ fn keeping_creates_the_checklist_once_and_a_changed_verdict_keeps_its_history() 
     };
     let by_agent = reports::update_vetting(&mut case.db, &agent(), &tick(&items[0], 1, ""));
     assert_eq!(by_agent.unwrap_err().code, "OPS_VETTING_REJECTED");
-    let silent = reports::update_vetting(&mut case.db, &human(), &tick(&items[3], 1, " "));
-    assert_eq!(silent.unwrap_err().code, "OPS_VETTING_REJECTED");
+    for (item, note) in [(3, " ".into()), (0, "长".repeat(1001))] {
+        let refused =
+            reports::update_vetting(&mut case.db, &human(), &tick(&items[item], 1, &note));
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, "OPS_VETTING_REJECTED");
+        assert_eq!(refused.field.as_deref(), Some("note"));
+    }
     let conflict = reports::update_vetting(&mut case.db, &human(), &tick(&items[0], 2, ""));
     assert_eq!(conflict.unwrap_err().code, "OPS_REPORT_CHANGED");
     reports::update_vetting(&mut case.db, &human(), &tick(&items[0], 1, "已观察三天")).unwrap();
@@ -1527,13 +1552,16 @@ fn each_unmet_condition_alone_blocks_finalization() {
         let input = finalizing(&case, &report, asins);
         let error = finalize(&mut case, &input).unwrap_err();
         assert!(error.message.contains(expected), "{}", error.message);
+        assert_eq!(error.field.as_deref(), Some("competitors"));
     }
     let mut silent = finalizing(&case, &report, &COMPETITORS);
     silent.competitors[1].reason = " ".into();
-    assert!(finalize(&mut case, &silent).is_err());
+    let silent = finalize(&mut case, &silent).unwrap_err();
+    assert_eq!(silent.field.as_deref(), Some("B0TEST0005-reason"));
     let mut silent = finalizing(&case, &report, &COMPETITORS);
     silent.reason = String::new();
-    assert!(finalize(&mut case, &silent).is_err());
+    let silent = finalize(&mut case, &silent).unwrap_err();
+    assert_eq!(silent.field.as_deref(), Some("reason"));
     let mut outdated = finalizing(&case, &report, &COMPETITORS);
     outdated.task_version -= 1;
     let error = finalize(&mut case, &outdated).unwrap_err();
@@ -1577,6 +1605,7 @@ fn each_unmet_condition_alone_blocks_finalization() {
         case.db.execute(broken, []).unwrap();
         let error = finalize(&mut case, &input).unwrap_err();
         assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
+        assert_eq!(error.field, None, "不是哪个输入框的问题");
         assert!(error.message.contains(expected), "{}", error.message);
         case.db.execute(restored, []).unwrap();
     }
