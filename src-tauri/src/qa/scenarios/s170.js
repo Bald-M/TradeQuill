@@ -67,8 +67,11 @@ const spilling = () =>
       return top < box.top - 1 || bottom > box.bottom + 1;
     });
   });
-/** 四种窗口和主题各一张，并核对没有横向溢出。target 是要滚到的位置。 */
-async function views(name, target) {
+/**
+ * 四种窗口和主题各一张，并核对没有横向溢出，按钮里的文字也没有高出边框。target 是要滚到的位置。
+ * known 为真时，高出边框只记进 notes.txt，不算失败，用于已经上报的缺陷。
+ */
+async function views(name, target, known = false) {
   const [wide, tall] = [new Set(), new Set()];
   await shots(name, async () => {
     window.scrollTo(0, 0);
@@ -80,7 +83,7 @@ async function views(name, target) {
   });
   if (tall.size) await mark("tall-" + name, [...tall].join("\n"));
   if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
-  await check(!wide.size, "fits-" + name);
+  await check(!wide.size && (known || !tall.size), "fits-" + name);
 }
 
 /** 按标签填写一个表单，下拉框按文字选，其余直接填。 */
@@ -1111,7 +1114,9 @@ async function longContent() {
   await views("long-history", () => find("ol", archive())[0]);
   await click(`更正 ${names.store} ${storeSku.sku}`, "long-correct-open");
   await wait(() => region("更正店铺 SKU"), "long-correct-form");
-  await views("long-correct", () => region("更正店铺 SKU"));
+  // 已上报的缺陷：macOS 上打开表单后把窗口变窄，选择框不会跟着变高。
+  const known = QA.os === "macos";
+  await views("long-correct", () => region("更正店铺 SKU"), known);
   await click("返回款式", "long-correct-back");
 
   // 同一份表单直接在小窗口里打开，和先打开再缩窗口分开核对。
@@ -1120,11 +1125,12 @@ async function longContent() {
   const form = await wait(() => region("更正店铺 SKU"), "long-small-form");
   form.scrollIntoView({ block: "start" });
   await mark(
-    `small-form-spilling-${spilling().length}`,
+    "small-form-selects",
     find('[data-slot="select-trigger"]', form)
       .map((el) => `${el.offsetHeight} ${clean(el.innerText)}`)
       .join("\n"),
   );
+  await check(!spilling().length, "selects-fit-when-opened-small");
   await snap("long-small-form", false);
   field("店铺", form).focus();
   await key("Enter");

@@ -593,10 +593,14 @@ mod native {
                 .set_focus()
                 .map_err(logged("QA_KEY", "无法激活窗口。"))?;
         }
-        for kind in ["rawKeyDown", "char", "keyUp"] {
-            if kind == "char" && text.is_empty() {
-                continue;
-            }
+        // 按下和字符一次发完。分两次发时，页面会在中间移动焦点，字符就落到别的控件上：
+        // 选完下拉项焦点回到触发按钮，迟到的回车又把它点开。
+        let down = if text.is_empty() {
+            "rawKeyDown"
+        } else {
+            "keyDown"
+        };
+        for kind in [down, "keyUp"] {
             let mut event = json!({
                 "type": kind,
                 "key": key,
@@ -605,7 +609,7 @@ mod native {
                 "nativeVirtualKeyCode": number,
                 "modifiers": shift,
             });
-            if kind == "char" {
+            if kind == "keyDown" {
                 event["text"] = text.into();
                 event["unmodifiedText"] = text.into();
             }
