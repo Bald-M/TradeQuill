@@ -70,11 +70,16 @@ const noticeId = "flow-notice";
 const countId = "flow-count";
 const taskRowId = (id: string) => `flow-task-${id}`;
 
+/** 焦点所在的元素。展开的选项挂在页面末尾，按打开它的选择框算。 */
+function focused() {
+  const active = document.activeElement;
+  const list = active?.closest("[role=listbox]");
+  return list ? document.querySelector(`[aria-controls="${list.id}"]`) : active;
+}
+
 /** 用户正在 area 以外填写：焦点在输入框、选择框或展开的选项里。这时不抢焦点，也不滚动页面。 */
 function fillingOutside(area?: Element | null) {
-  const field = document.activeElement?.closest(
-    "input, textarea, [role=combobox], [role=listbox]",
-  );
+  const field = focused()?.closest("input, textarea, [role=combobox]");
   return field != null && !area?.contains(field);
 }
 
@@ -168,7 +173,8 @@ export function WorkflowPanel() {
 
   const waiting = busy || loading;
   // 上次读取失败时内容可能过期，先刷新再操作。
-  const blocked = waiting || loadError !== "";
+  const stale = loadError !== "";
+  const blocked = waiting || stale;
   const page = data?.page ?? 1;
 
   const run: Run = async (operation, options = {}) => {
@@ -191,7 +197,7 @@ export function WorkflowPanel() {
       (onError ?? warn)(draft + errorText(error));
       // 「保存后离开」时焦点不在这份草稿上，移到它所在的任务。
       const row = document.getElementById(focusId);
-      if (draft && !row?.contains(document.activeElement))
+      if (draft && !row?.contains(focused()))
         setFocusNext({ id: focusId, leaving });
       return false;
     } finally {
@@ -269,7 +275,7 @@ export function WorkflowPanel() {
           role={notice.tone === "error" ? "alert" : "status"}
           tabIndex={-1}
           className={cn(
-            "rounded-md bg-muted p-3 text-sm leading-6 outline-none",
+            "rounded-md bg-muted p-3 text-sm leading-6 wrap-anywhere outline-none",
             notice.tone === "warning" && "bg-warning text-warning-foreground",
             notice.tone === "error" && "bg-destructive/10",
           )}
@@ -333,6 +339,7 @@ export function WorkflowPanel() {
                   flow={flow}
                   busy={busy}
                   blocked={blocked}
+                  stale={stale}
                   run={run}
                   toFirstPage={toFirstPage}
                 />
@@ -498,6 +505,7 @@ function SampleSelect({
 type FlowProps = {
   busy: boolean;
   blocked: boolean;
+  stale: boolean;
   run: Run;
   toFirstPage: (action: () => void) => void;
 };
@@ -669,6 +677,7 @@ function TaskRow({
   flowName,
   busy,
   blocked,
+  stale,
   run,
   toFirstPage,
 }: { task: FlowTask; flowName: string } & FlowProps) {
@@ -743,7 +752,7 @@ function TaskRow({
       ref={alertRef}
       id={`${taskRowId(task.id)}-error`}
       role="alert"
-      className="leading-6 text-destructive"
+      className="leading-6 wrap-anywhere text-destructive"
     >
       {error.text}
     </p>
@@ -770,6 +779,7 @@ function TaskRow({
           task={task}
           busy={busy}
           blocked={blocked}
+          stale={stale}
           onClose={() => show(null)}
           onDiscard={() => {
             show(null);
@@ -900,6 +910,7 @@ function FailForm({
   task,
   busy,
   blocked,
+  stale,
   onClose,
   onDiscard,
   onError,
@@ -909,6 +920,7 @@ function FailForm({
   task: FlowTask;
   busy: boolean;
   blocked: boolean;
+  stale: boolean;
   onClose: () => void;
   onDiscard: () => void;
   onError: (text: string) => void;
@@ -996,8 +1008,19 @@ function FailForm({
         />
       </div>
       {children}
+      {/* 刷新失败的提示在页面顶部，在这里填写时看不到。 */}
+      {stale && (
+        <p id={`${id}-stale`} className="leading-6">
+          内容可能已过期，请先刷新。
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
-        <ActionButton type="submit" size="sm" blocked={blocked}>
+        <ActionButton
+          type="submit"
+          size="sm"
+          blocked={blocked}
+          aria-describedby={stale ? `${id}-stale` : undefined}
+        >
           确认失败
         </ActionButton>
         <ActionButton
