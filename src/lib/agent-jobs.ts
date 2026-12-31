@@ -82,10 +82,8 @@ export const jobToolLabels: Record<string, string> = {
   quote_draft_submit: "提交报价草稿",
 };
 
-/** 没有成功的运行为什么结束。任务或草稿怎么处理由所在页面说明。 */
-export const jobReasons: Record<string, string> = {
+const reasons: Record<string, string> = {
   TASK_FAILED: "内置 Agent 报告了任务异常",
-  STOPPED: "你停止了运行",
   SETTINGS_CHANGED: "设置、密钥或数据库有变化",
   AGENT_DISABLED: "内置 Agent 已停用",
   MODEL_BUDGET_EXCEEDED: "每月费用上限不够下一次请求",
@@ -98,6 +96,23 @@ export const jobReasons: Record<string, string> = {
   NO_SUBMISSION: "模型停下来，但没有提交结果",
   VALUE_NOT_IN_TEXT: "模型两次给出原文没有的数字或日期",
 };
+
+/** 已结束的运行的结果和原因，不带句号。任务或草稿怎么处理由所在页面补充。 */
+export function jobResult({ kind, status, errorCode, records }: AgentJob) {
+  if (status === "succeeded")
+    return kind === "task"
+      ? "已提交报告草稿，待评审"
+      : `已生成 ${records.length} 条待确认草稿`;
+  if (status === "interrupted") return "应用退出，运行中断";
+  const label =
+    errorCode === "LEASE_LOST"
+      ? "已结束"
+      : status === "cancelled"
+        ? "已停止"
+        : "失败";
+  if (!errorCode || errorCode === "STOPPED") return label;
+  return `${label}：${reasons[errorCode] ?? `原因代码 ${errorCode}`}`;
+}
 
 /** 只显示平台给出的错误。其他错误可能带本机路径，换成统一说法。 */
 export function jobError(error: unknown): {

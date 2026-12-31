@@ -1,10 +1,12 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import {
   jobError,
+  jobResult,
   listAgentJobs,
   startAgentQuote,
   startAgentTask,
   stopAgentJob,
+  type AgentJob,
 } from "./agent-jobs";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -60,4 +62,65 @@ it("keeps the code and message of a rejected command, and hides anything else", 
     code: null,
     message: "操作失败，请重试。",
   });
+});
+
+const ended = (overrides: Partial<AgentJob>): AgentJob => ({
+  ...choice,
+  id: "j1",
+  kind: "task",
+  taskId: "t1",
+  status: "failed",
+  stage: null,
+  rounds: 2,
+  lastTool: null,
+  costUsd: "0.01",
+  errorCode: null,
+  startedAt: "2026-12-10T08:00:00Z",
+  finishedAt: "2026-12-10T08:05:00Z",
+  records: [],
+  ...overrides,
+});
+
+it.each<[Partial<AgentJob>, string]>([
+  [{ status: "succeeded" }, "已提交报告草稿，待评审"],
+  [
+    {
+      kind: "quote",
+      status: "succeeded",
+      records: [
+        { id: "r1", version: 1 },
+        { id: "r2", version: 1 },
+      ],
+    },
+    "已生成 2 条待确认草稿",
+  ],
+  [{ status: "cancelled", errorCode: "STOPPED" }, "已停止"],
+  [
+    { status: "cancelled", errorCode: "SETTINGS_CHANGED" },
+    "已停止：设置、密钥或数据库有变化",
+  ],
+  [
+    { status: "cancelled", errorCode: "AGENT_DISABLED" },
+    "已停止：内置 Agent 已停用",
+  ],
+  [{ status: "interrupted" }, "应用退出，运行中断"],
+  [{ errorCode: "TASK_FAILED" }, "失败：内置 Agent 报告了任务异常"],
+  [{ errorCode: "MODEL_BUDGET_EXCEEDED" }, "失败：每月费用上限不够下一次请求"],
+  [{ errorCode: "ROUND_LIMIT" }, "失败：达到一次运行的轮数上限"],
+  [{ errorCode: "TIME_LIMIT" }, "失败：达到一次运行的时长上限"],
+  [{ errorCode: "PROVIDER_ERROR" }, "失败：模型厂商返回错误"],
+  [{ errorCode: "REFUSED" }, "失败：模型拒绝回答"],
+  [{ errorCode: "OUTPUT_LIMIT" }, "失败：模型输出过长，被截断"],
+  [{ errorCode: "NO_SUBMISSION" }, "失败：模型停下来，但没有提交结果"],
+  [
+    { errorCode: "VALUE_NOT_IN_TEXT" },
+    "失败：模型两次给出原文没有的数字或日期",
+  ],
+  [
+    { status: "cancelled", errorCode: "LEASE_LOST" },
+    "已结束：任务被暂停、改派、重跑或取消",
+  ],
+  [{ errorCode: "SOMETHING_NEW" }, "失败：原因代码 SOMETHING_NEW"],
+])("says how a run ended: %o", (overrides, text) => {
+  expect(jobResult(ended(overrides))).toBe(text);
 });
