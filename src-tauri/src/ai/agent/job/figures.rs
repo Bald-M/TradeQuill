@@ -430,9 +430,11 @@ mod tests {
             ("三档 1200/12/20 元", &["1200", "12", "20"], &["1"]),
             // 日期、年份和月份里的数字也不能当作别的数。
             (
-                "2026-12-20 起，11月30日止，20261225，2027年1月特价，3月8元",
+                "2026-12-20 起，11月30日止，20261225，2027年1月特价，12月20-26日，3月8元",
                 &["8"],
-                &["2026", "12", "20", "11", "30", "20261225", "2027", "1", "3"],
+                &[
+                    "2026", "12", "20", "11", "30", "20261225", "2027", "1", "26", "3",
+                ],
             ),
         ];
         for (text, found, absent) in cases {
@@ -548,7 +550,7 @@ mod tests {
                 "transit_days": days, "tax_included": true })
         };
         let draft = |destination: &str, quote: Value| {
-            json!({ "forwarder": "示例货代", "contact": "", "channel": "空派21kg+",
+            json!({ "forwarder": "示例货代", "contact": "", "channel": "空派21kg+、100 kg+",
                 "destination": destination, "period": "both", "quote": quote })
         };
         let good = draft("ont8", quote("43", 12));
