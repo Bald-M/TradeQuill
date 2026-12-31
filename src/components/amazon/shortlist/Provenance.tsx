@@ -37,12 +37,12 @@ type Source =
 
 export function Provenance({
   focus,
-  closed,
+  closed = false,
   onClose,
 }: {
   focus: Focus;
-  /** 任务已定款或已砍，不能再测算首批方案。 */
-  closed: boolean;
+  /** 任务已定款或已砍，不能再测算首批方案。只有成本的出处用得到。 */
+  closed?: boolean;
   onClose: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
