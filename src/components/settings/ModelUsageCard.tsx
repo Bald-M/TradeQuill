@@ -228,7 +228,7 @@ function MonthSummary({
         {usage.unknownCount > 0 && (
           <p>
             {usage.unknownCount}{" "}
-            次请求待核实：没有收到用量，按预留金额计入，不会自动退回。
+            次请求待核实：没有收到完整用量，按预留金额计入，不会自动退回。
           </p>
         )}
         {usage.unpricedCount > 0 && (

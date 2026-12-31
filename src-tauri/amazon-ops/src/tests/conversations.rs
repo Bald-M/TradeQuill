@@ -179,7 +179,14 @@ fn a_missing_or_deleted_task_takes_no_conversation() {
     let task_id = task(&mut conn);
     conn.execute("UPDATE ops_tasks SET deleted = 1", [])
         .unwrap();
-    for id in ["missing", &task_id] {
+    // 流程任务（#168）不是选品任务，也不收对话。
+    let sample = crate::workflow::SampleInput {
+        sample: crate::workflow::SourceKind::Manual,
+        store_id: None,
+        object_version: "1".into(),
+    };
+    let flow = crate::workflow::replay_sample(&mut conn, &human(), sample).unwrap();
+    for id in ["missing", &task_id, &flow.created[0]] {
         refused(
             save(&mut conn, &human(), conversation(id, &["内容"])),
             "CONTEXT_NOT_FOUND",

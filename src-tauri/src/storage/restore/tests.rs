@@ -207,25 +207,33 @@ fn orphan_originals_remain_until_explicit_cleanup_and_active_recovery_is_protect
     );
 }
 
-const fn amazon_ops_tables() -> [&'static str; 17] {
+const fn amazon_ops_tables() -> [&'static str; 25] {
     [
         "ops_audit_log",
         "ops_calculations",
         "ops_candidate_checks",
         "ops_candidate_risks",
         "ops_candidates",
+        "ops_events",
         "ops_evidence",
+        "ops_factories",
+        "ops_factory_codes",
         "ops_metrics",
         "ops_params",
         "ops_rate_entries",
         "ops_rate_sources",
         "ops_rate_owner",
         "ops_rule_overrides",
+        "ops_store_skus",
+        "ops_stores",
+        "ops_styles",
         "ops_suggestions",
         "ops_task_conversations",
+        "ops_task_origins",
         "ops_task_runs",
         "ops_tasks",
         "ops_usage",
+        "ops_variants",
     ]
 }
 
@@ -335,6 +343,18 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
         [],
     )
     .unwrap();
+    db.execute_batch(
+        "INSERT INTO ops_events(uid,team_id,scope_kind,scope_id,source_kind,source_key,event_type,
+            object_type,object_id,object_version,rule_version,payload,occurred_at,received_at,
+            updated_by,updated_at)
+         VALUES('qa-event','local','store','qa','manual','qa','qa','qa','qa','1',1,'{}',
+            '2026-12-05T00:00:00Z','2026-12-05T00:00:00Z','human:local','2026-12-05T00:00:00Z');
+         INSERT INTO ops_task_origins(uid,task_id,event_id,team_id,scope_kind,scope_id,object_type,
+            object_id,object_version,rule_version,step,updated_by,updated_at)
+         VALUES('qa-origin','qa-task','qa-event','local','store','qa','qa','qa','1',1,'qa',
+            'platform','2026-12-05T00:00:00Z');",
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO competitor_pages(name,model,company,url,title,text,truncated,retrieved_at)
          VALUES('qa','','','https://example.com/','t','x',0,'2026-12-02T00:00:00Z')",
@@ -361,13 +381,15 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     let expected = business_tables(data.path());
     assert_eq!(
         expected.len(),
-        51,
+        59,
         "all tables except transient previews, including SQLite sequence and residue fixture"
     );
     assert_eq!(expected["competitor_reports"].len(), 1);
     assert_eq!(expected["knowledge_answers"].len(), 1);
     assert_eq!(expected["competitor_pages"].len(), 1);
     assert_eq!(expected["ops_tasks"].len(), 1);
+    assert_eq!(expected["ops_events"].len(), 1);
+    assert_eq!(expected["ops_task_origins"].len(), 1);
     assert_eq!(expected["ops_rate_sources"].len(), 1);
     assert_eq!(expected["ops_rate_entries"].len(), 1);
     assert_eq!(expected["ops_rate_owner"].len(), 1);

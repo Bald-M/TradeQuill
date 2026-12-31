@@ -27,6 +27,8 @@ fn test_database(rates: bool) -> Connection {
     migrate_shortlist(&tx).unwrap();
     migrate_uids(&tx).unwrap();
     migrate_usage_runs(&tx).unwrap();
+    migrate_workflow(&tx).unwrap();
+    migrate_products(&tx).unwrap();
     migrate_conversations(&tx).unwrap();
     tx.commit().unwrap();
     conn
@@ -252,6 +254,13 @@ fn write_everything(conn: &mut Connection) {
     let attached = conversations::conversation(&run.task_id, &["选定的一条消息"]);
     conversations::save(conn, &human(), attached).unwrap();
     tasks::finish_run(conn, &agent(), &run.id, 2, None).unwrap();
+    let sample = crate::workflow::SampleInput {
+        sample: crate::workflow::SourceKind::UpstreamCompleted,
+        store_id: None,
+        object_version: "1".into(),
+    };
+    crate::workflow::replay_sample(conn, &human(), sample).unwrap();
+    products::write_archive(conn);
 }
 
 fn date(text: &str) -> chrono::NaiveDate {
@@ -263,7 +272,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 14);
+    assert_eq!(tables.len(), 22);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -984,13 +993,13 @@ fn suggestions_need_basis_and_a_human_decision() {
 #[test]
 fn ops_tables_reference_only_ops_tables() {
     let tables = ops_tables(&db());
-    let relations = [
-        LOGICAL_RELATIONS,
-        SHORTLIST_RELATIONS,
-        CONVERSATION_RELATIONS,
-    ]
-    .concat();
-    for (child, _, parent, _) in relations {
+    for &(child, _, parent, _) in LOGICAL_RELATIONS
+        .iter()
+        .chain(SHORTLIST_RELATIONS)
+        .chain(WORKFLOW_RELATIONS)
+        .chain(PRODUCT_RELATIONS)
+        .chain(CONVERSATION_RELATIONS)
+    {
         for table in [child, parent] {
             assert!(
                 table.starts_with("ops_") && tables.iter().any(|name| name == table),
@@ -1580,5 +1589,9 @@ mod tool_contracts;
 mod model_prices;
 
 mod rates;
+
+mod workflow;
+
+mod products;
 
 mod conversations;

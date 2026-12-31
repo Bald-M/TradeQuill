@@ -37,7 +37,7 @@ import { taskContext, type ChatContext } from "@/lib/chat";
 import { TaskConversations } from "./TaskConversations";
 
 /** 在对话栏里提供这个任务；`opener` 是关闭对话栏后取回焦点的按钮。 */
-type OnAsk = (context: ChatContext, opener: HTMLElement) => void;
+export type OnAsk = (context: ChatContext, opener: HTMLElement) => void;
 
 const BEFORE_DECISION: readonly Stage[] = [
   "pending",

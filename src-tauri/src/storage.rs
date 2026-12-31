@@ -23,7 +23,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 25;
+pub(crate) const SCHEMA_VERSION: i64 = 24;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -559,12 +559,22 @@ fn initialize_database(
             relations::check(&transaction, 21)?;
             transaction.pragma_update(None, "user_version", 21)?;
         }
-        // 22–24 由同期的其他变更使用。这里不要求版本连续，低于 25 就执行。
-        if version < 25 {
+        // 从这里起各级依次追加，已执行过的版本跳过。
+        if version < 22 {
+            amazon_ops::migrate_workflow(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 22)?;
+            transaction.pragma_update(None, "user_version", 22)?;
+        }
+        if version < 23 {
+            amazon_ops::migrate_products(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 23)?;
+            transaction.pragma_update(None, "user_version", 23)?;
+        }
+        if version < 24 {
             crate::ai::chat::context::migrate(&transaction).map_err(rebuild_error)?;
             amazon_ops::migrate_conversations(&transaction).map_err(rebuild_error)?;
-            relations::check(&transaction, 25)?;
-            transaction.pragma_update(None, "user_version", 25)?;
+            relations::check(&transaction, 24)?;
+            transaction.pragma_update(None, "user_version", 24)?;
         }
         transaction.commit()?;
         connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
@@ -613,7 +623,7 @@ pub(crate) fn check_current_relations(
 }
 
 /// Pre-board fixtures need the original UUID columns, including the old composite key, and
-/// chats without the schema 25 additions.
+/// chats without the schema 24 additions.
 #[cfg(test)]
 pub(crate) fn undo_schema_16(connection: &Connection) {
     clear_ops_tables(connection);

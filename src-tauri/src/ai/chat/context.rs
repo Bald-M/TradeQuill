@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// schema 25：会话附带的任务和候选，回复里数字的核对结果，以及工具调用记录。
+/// schema 24：会话附带的任务和候选，回复里数字的核对结果，以及工具调用记录。
 pub fn migrate(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(
         "ALTER TABLE chat_sessions ADD COLUMN task_id TEXT;

@@ -1,4 +1,4 @@
--- schema 25：附到任务的对话（#70）。messages 是成员选定并确认的消息副本，形如
+-- schema 24：附到任务的对话（#70）。messages 是成员选定并确认的消息副本，形如
 -- [{"role","content","status","provider","model","createdAt","citations"}]。
 -- 只关联任务，不引用私有的 chat_* 表。撤回时标记删除，created_at 是附上的时间。
 CREATE TABLE ops_task_conversations (

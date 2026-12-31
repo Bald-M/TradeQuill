@@ -1,28 +1,17 @@
-//! schema 25：会话附带的资料、工具调用记录与附到任务的对话（#70）。
+//! schema 24：会话附带的资料、工具调用记录与附到任务的对话（#70）。
 use super::{
-    schema_19::{assert_preserved, legacy_workspace},
-    schema_20::populate,
+    schema_19::assert_preserved,
+    schema_23::{
+        archive_workspace, assert_ops_unchanged, released_workspace, restored, user_version,
+    },
     *,
 };
 use crate::ai::{
     chat::{self, context, ModelChoice, ToolCall, Trail},
     AiRuntime, Provider,
 };
-use amazon_ops::{candidates, conversations, tasks, Actor};
+use amazon_ops::{candidates, conversations, tasks, workflow, Actor};
 use serde_json::json;
-
-/// v0.2.0 发布的 schema 21：先按旧列名装入样例，再走已发布的两级迁移。
-fn released_workspace() -> TempData {
-    let root = legacy_workspace(19);
-    populate(&root, 19);
-    let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
-    let tx = db.transaction().unwrap();
-    amazon_ops::migrate_uids(&tx).unwrap();
-    amazon_ops::migrate_usage_runs(&tx).unwrap();
-    tx.pragma_update(None, "user_version", 21).unwrap();
-    tx.commit().unwrap();
-    root
-}
 
 /// 新建一个附带候选的会话：一问一答，回复有出处和两次工具调用，再把提问附到任务。
 fn converse(root: &TempData) -> (i64, String) {
@@ -89,51 +78,11 @@ fn converse(root: &TempData) -> (i64, String) {
     (id, task)
 }
 
-fn user_version(path: &Path) -> i64 {
-    Connection::open(path)
-        .unwrap()
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .unwrap()
-}
-
-fn restored(archive: &Path) -> (TempData, i64) {
-    let target = TempData::new();
-    initialize(target.0.clone()).unwrap();
-    let runtime = restore::RestoreRuntime::default();
-    let prepared = runtime.prepare_restore(&target.0, archive).unwrap();
-    assert_eq!(prepared.target_schema_version, SCHEMA_VERSION);
-    let version = prepared.backup.schema_version;
-    runtime.confirm_restore(&target.0, &prepared.token).unwrap();
-    (target, version)
-}
-
-/// before 里每张运营表的每一行，在 after 里按原来的列都还在。同期的其他升级可能新增行，不算在内。
-fn assert_ops_kept(before: &Path, after: &Path) {
-    let db = Connection::open(after).unwrap();
-    db.execute("ATTACH DATABASE ?1 AS old", [before.to_str().unwrap()])
-        .unwrap();
-    let mut tables = db
-        .prepare("SELECT name FROM old.sqlite_schema WHERE type='table' AND name GLOB 'ops_*'")
-        .unwrap();
-    for table in tables.query_map([], |r| r.get::<_, String>(0)).unwrap() {
-        let table = table.unwrap();
-        let fields = db
-            .prepare(&format!("SELECT * FROM old.{table}"))
-            .unwrap()
-            .column_names()
-            .join(",");
-        let lost = format!("SELECT * FROM old.{table} EXCEPT SELECT {fields} FROM main.{table}");
-        assert!(!db.prepare(&lost).unwrap().exists([]).unwrap(), "{table}");
-    }
-}
-
-#[test]
-fn upgrade_is_atomic_and_old_chats_read_as_carrying_nothing() {
-    let _serial = gate_serial();
-    let root = released_workspace();
+/// 从 `from` 升级：失败时退回原来的版本，重试成功后旧数据不变，升级前的备份可以恢复。
+fn upgrade(root: TempData, from: i64) -> TempData {
     let path = root.0.join(DATABASE);
     let safety = root.0.join(backup::SAFETY_BACKUPS);
-    // 最后建的表名已被占用：对话表的新列和新表都做完后才失败。
+    // 最后建的表名已被占用，对话表的新列和新表都做完后才失败。从 21 升级时，22 和 23 的改动也要撤销。
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TABLE ops_task_conversations(blocker TEXT);")
         .unwrap();
@@ -144,7 +93,7 @@ fn upgrade_is_atomic_and_old_chats_read_as_carrying_nothing() {
         "{message}"
     );
     assert!(fs::read(&path).unwrap() == before, "升级失败改动了原库");
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), from);
     assert!(!safety.exists() || folder_listing(&safety).is_empty());
 
     db.execute_batch("DROP TABLE ops_task_conversations;")
@@ -166,7 +115,7 @@ fn upgrade_is_atomic_and_old_chats_read_as_carrying_nothing() {
         assert_eq!(status.schema_version, SCHEMA_VERSION);
         assert_eq!(user_version(&path), SCHEMA_VERSION);
         assert_preserved(&original, &path);
-        assert_ops_kept(&original, &path);
+        assert_ops_unchanged(&original, &path);
         old_chat(&root);
     }
 
@@ -174,15 +123,31 @@ fn upgrade_is_atomic_and_old_chats_read_as_carrying_nothing() {
     let archives = folder_listing(&safety);
     assert_eq!(archives.len(), 1);
     let (target, version) = restored(&safety.join(&archives[0]));
-    assert_eq!(version, 21);
+    assert_eq!(version, from);
     Connection::open(&original)
         .unwrap()
         .execute_batch("DELETE FROM knowledge_import_previews;")
         .unwrap();
     assert_preserved(&original, &target.0.join(DATABASE));
-    assert_ops_kept(&original, &target.0.join(DATABASE));
+    assert_ops_unchanged(&original, &target.0.join(DATABASE));
     old_chat(&target);
     converse(&target);
+    target
+}
+
+#[test]
+fn the_released_database_upgrades_and_old_chats_read_as_carrying_nothing() {
+    let _serial = gate_serial();
+    upgrade(released_workspace(), 21);
+}
+
+#[test]
+fn flows_and_the_product_archive_are_kept_when_chats_gain_context() {
+    let _serial = gate_serial();
+    let target = upgrade(archive_workspace(), 23);
+    // 升级前没处理完的事件接着处理。
+    let recovery = workflow::recover(&mut open(target.0.clone()).unwrap()).unwrap();
+    assert_eq!((recovery.processed, recovery.remaining), (1, 0));
 }
 
 #[test]
@@ -201,7 +166,7 @@ fn context_records_and_attached_copies_survive_restart_backup_and_restore() {
     assert_eq!(version, SCHEMA_VERSION);
     for root in [&root, &target] {
         assert_preserved(&original, &root.0.join(DATABASE));
-        assert_ops_kept(&original, &root.0.join(DATABASE));
+        assert_ops_unchanged(&original, &root.0.join(DATABASE));
         // 每次 open 都会重新走一遍启动检查。
         let mut db = open(root.0.clone()).unwrap();
         let session = chat::list_sessions(&db).unwrap().remove(0);
@@ -246,8 +211,10 @@ fn orphans_are_rejected_only_from_the_schema_that_adds_them() {
             "数据库存在无效的关联记录。",
             "{table}.{column}"
         );
-        // v0.2.0 的备份没有这些列，按它自己的版本检查时不涉及。
-        relations::check(&tx, 21).unwrap();
+        // 更早版本的备份没有这些列，按它自己的版本检查时不涉及。
+        for version in [21, 23] {
+            relations::check(&tx, version).unwrap();
+        }
     }
 }
 

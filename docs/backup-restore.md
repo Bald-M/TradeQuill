@@ -4,7 +4,7 @@
 
 “加载数据库文件”（#75）与完整恢复共用读写门、恢复前安全备份、日志化替换和启动恢复管线。单独加载数据库仍把附件替换为空目录；完整备份恢复则保留归档中的附件。
 
-规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 25，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。schema 25 为 AI 对话增加附带的任务资料、数字核对结果和工具调用记录，并新增[附到任务的对话](amazon-ops-storage.md#附到任务的对话schema-2570)，旧会话和消息保留原值。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
+规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 24，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。[schema 22](../src-tauri/amazon-ops/src/workflow/schema.sql) 新增事件与流程任务的两张表，原有任务的内容和编号不变。[schema 23](amazon-ops-storage.md#商品档案schema-23170) 新增商品档案的六张表，不改动已有的表。schema 24 为 AI 对话增加附带的任务资料、数字核对结果和工具调用记录，并新增[附到任务的对话](amazon-ops-storage.md#附到任务的对话schema-2470)，旧会话和消息保留原值。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
 
 ## 1. 现状
 
@@ -41,7 +41,7 @@
 
 手动创建备份时，快照按以下步骤生成。
 
-1. 取独占锁，打开一条连接，确认没有遗留的热日志（打开并读取一次，让 SQLite 自行回滚；之后同目录不应存在 `tradequill.sqlite3-journal`）。
+1. 取独占锁，打开一条连接，确认没有遗留的热日志。先读取一次，让 SQLite 自行回滚。之后同目录的 `tradequill.sqlite3-journal` 如果首字节不为 0，说明还有未完成的写入，停止备份。首字节为 0 或空的日志是写到一半被强制结束时留下的，数据库没有改动，SQLite 读取时忽略它，下一次写入时清掉，不影响备份、升级和恢复（#168）。
 2. 执行 `VACUUM INTO '<数据目录>/.backup-staging/<id>/data/tradequill.sqlite3'`，得到一致、紧凑、不含空闲页的副本。
 3. 读取副本的 `user_version`。从 schema 3 起，在副本上执行 `DELETE FROM knowledge_import_previews` 和 `VACUUM`。随后由 [`check_clean`](../src-tauri/src/storage/backup.rs) 检查 `PRAGMA integrity_check` 是否返回 `ok`，并按该版本的[逻辑关联清单](../src-tauri/src/storage/relations.rs)查找孤儿数据。非空关联字段找不到对应父记录时中止备份。
 4. 把副本的版本、`app_metadata` 中的 `product` 值和记录计数写入清单。
