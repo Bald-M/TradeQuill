@@ -1870,7 +1870,19 @@ fn the_cost_section_can_cite_a_plan_and_shows_its_complete_cost() {
         .execute("UPDATE ops_evidence SET deleted=1 WHERE source='1688'", [])
         .unwrap();
     reject(&mut case.db, submit, both, "evidence_missing");
-    assert_eq!(row(&mut case.db)["plan"]["stale"], true);
+    let shown = row(&mut case.db);
+    assert_eq!(shown["plan"]["stale"], true);
+    assert_eq!(shown.get("closedReason"), Some(&Value::Null));
+
+    // 任务结束后不再判断过期，这一行也要写明已经结束，不能只剩「可定款」。
+    let close = "UPDATE ops_tasks SET status='dropped' WHERE uid=?1";
+    case.db.execute(close, [case.task.as_str()]).unwrap();
+    let shown = row(&mut case.db);
+    assert_eq!(shown["plan"]["stale"], false);
+    assert_eq!(
+        shown["closedReason"],
+        "任务已定款或已淘汰，不能再保存首批方案。"
+    );
 }
 
 /// 首批方案按下单日计算。成本段同时引用两种计算时，报告仍按成本试算的发货日生成。

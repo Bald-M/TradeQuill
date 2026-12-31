@@ -115,7 +115,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 - 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。成本段未附试算编号，或引用的试算没有可用结果时，提交和交审都会返回 `calculation_missing`。试算不存在、归属不符或输入证据失效时返回 `evidence_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
 
 - `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。返回内容不含逐行明细，`breakdownCount` 指示行数。
-- `replenish_plan_get` 的 `closedReason` 不为空时，写明产品已定款或任务已结束。这时不能再保存方案，也不再判断过期，`finalizable` 只是保存时的结论，不要转述成还可以定款。
+- `replenish_plan_get` 和下面 `firstBatch` 里的 `closedReason` 不为空时，写明产品已定款或任务已结束。这时不能再保存方案，也不再判断过期，`finalizable` 只是保存时的结论，不要转述成还可以定款。
 - 测算失败时返回 `evidence_missing`、`cost_plan_unavailable`、`rules_unavailable`、`rate_unavailable`、`first_batch_changed`、`task_closed` 或 `invalid_arguments`。前四种需要补齐资料，请负责人处理，不要改用自填数字。
 - `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，`message` 为「尚未测算首批方案」，不写零。选品报告页的「成本结构」和「定款交接」显示同一份方案。定款只能由人在报告页提交，没有对应的工具。
 
