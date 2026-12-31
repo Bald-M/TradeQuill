@@ -33,6 +33,7 @@ pub(super) fn run(step: &str, dir: &Path) -> Result<Option<String>, StepError> {
 
 fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
     let path = dir.join(DATABASES[0]);
+    let journal = path.with_extension("sqlite3-journal");
     let keep = |name: &str| fs::copy(&path, snapshot::kept(dir, name));
     match step {
         "old" => {
@@ -47,6 +48,16 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             execute(&path, &format!("CREATE TABLE {BLOCKER}(blocker TEXT);"))?;
             keep("blocked")?;
         }
+        // 旧版本写到一半被强制结束时的样子：库没有变，旁边留下开头是 0 的日志文件。
+        "left" => {
+            let db = Connection::open(&path)?;
+            db.execute_batch("BEGIN IMMEDIATE; UPDATE ops_tasks SET version = version + 1;")?;
+            fs::copy(&journal, dir.join("left"))?;
+            db.execute_batch("ROLLBACK;")?;
+            drop(db);
+            fs::rename(dir.join("left"), &journal)?;
+        }
+        "unleave" => fs::remove_file(&journal)?,
         "unblock" => execute(&path, &format!("DROP TABLE {BLOCKER};"))?,
         // 比当前应用高一级的库。
         "newer" => {

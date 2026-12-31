@@ -1445,6 +1445,10 @@ async function restore(tag) {
 }
 
 async function backupAndRestore() {
+  // 写到一半被强制结束时会留下 SQLite 的日志文件，产品因此拒绝备份，再写入一次才恢复。
+  // 这个缺陷由 s168left 单独复现，这里先完成一个任务绕开它。
+  await press(button("标记完成", document.querySelector("main")));
+  await settled("", "written-after-the-last-kill");
   chooseFiles();
   const content = async () =>
     JSON.stringify([await allFlows(), await invoke("list_ops_board")]);

@@ -2,7 +2,8 @@
 //!
 //! 流程由产品自己的函数生成。直接改库只用来制造中断和失败，语句抄自 docs/validation/issue168.md。
 
-use super::super::{connect, logged, snapshot, StepError, DATABASES};
+use super::super::{chosen, connect, logged, snapshot, StepError, DATABASES};
+use crate::storage::backup;
 use amazon_ops::{
     workflow::{submit, BusinessObject, NewEvent, Scope, ScopeKind, SourceKind},
     Actor,
@@ -82,6 +83,12 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             let (before, killed) = (fs::read_to_string(before)?, fs::read_to_string(killed)?);
             return Ok(Some(format!("[{before},{killed}]")));
         }
+        // 产品函数的原始结果。驱动的 backup 步骤只回统一的错误文字，看不出拒绝的原因。
+        "backup" => {
+            let target = chosen().map_err(|error| format!("{error:?}"))?;
+            let result = backup::create_backup(dir, &target);
+            return Ok(Some(serde_json::to_string(&result)?));
+        }
         "backups" => {
             let count = fs::read_dir(dir.join("safety-backups"))?.count();
             return Ok(Some(count.to_string()));
@@ -102,11 +109,16 @@ fn after(dir: &Path) -> Outcome<String> {
     let source = dir.join(DATABASES[0]);
     fs::copy(&source, &copy)?;
     let _ = fs::remove_file(journal(&copy));
-    let unfinished = journal(&source).is_file();
-    if unfinished {
+    // 开头是 0 的日志，SQLite 读取时忽略，也不删除，要等下一次写入才清掉。
+    let left = match fs::read(journal(&source)) {
+        Ok(bytes) if bytes.first().is_some_and(|byte| *byte != 0) => "hot",
+        Ok(_) => "ignored",
+        Err(_) => "none",
+    };
+    if left != "none" {
         fs::copy(journal(&source), journal(&copy))?;
     }
-    println!("QA s168 killed journal {unfinished}");
+    println!("QA s168 killed journal {left}");
     state(&Connection::open(&copy)?)
 }
 
