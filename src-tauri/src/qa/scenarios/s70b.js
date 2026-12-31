@@ -403,6 +403,8 @@ async function panelFits(tag) {
   // 停在回复开头，截图能看到消息。
   toReply(last)();
 }
+/** 小窗口的「AI 对话」页要滚动整页才看得到会话内容。 */
+const onPage = (el, block) => () => el().scrollIntoView({ block });
 /** 消息区滚到这条回复的开头。 */
 const toReply = (reply) => () => {
   area().scrollTop +=
@@ -851,7 +853,7 @@ async function replyIsKept() {
       attached(named(FIRST)),
     "reply-is-kept-after-restart",
   );
-  await pair("kept-on-the-page", toReply(last));
+  await pair("kept-on-the-page", onPage(last, "start"));
   await press(find("button[aria-label^='1.36']", last())[0]);
   await wait(() => visible(CALCULATED, dialog()), "kept-source");
   await check(true, "source-is-kept-after-restart");
@@ -1218,7 +1220,10 @@ async function readsThatFail() {
   await mark("break-chat_messages");
   await press(listed(ASKED.second));
   await wait(() => visible("读取消息失败：", chat()), "messages-failed");
-  await tight("messages-failed");
+  await tight(
+    "messages-failed",
+    onPage(() => button("重试", chat()), "center"),
+  );
   await mark("heal-chat_messages");
   await click("重试", "messages-retry", chat());
   await wait(() => visible(ASKED.second, log()), "messages-read");
@@ -1251,7 +1256,10 @@ async function stoppedRepliesAreKept() {
       has(reply, "已中断", ...texts),
       "stopped-reply-is-kept-" + name,
     );
-    await tight("kept-" + name);
+    await tight(
+      "kept-" + name,
+      onPage(() => replies()[0], "end"),
+    );
   }
 }
 
@@ -1773,7 +1781,7 @@ async function deletedTask() {
       (await posts()) === before,
     "deleted-task-cannot-be-sent",
   );
-  await tight("missing-on-the-page");
+  await tight("missing-on-the-page", onPage(box, "center"));
 
   await nav("ops-board");
   await wait(() => onCard(EMPTY), "missing-board");
