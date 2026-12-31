@@ -1,4 +1,5 @@
-//! 首批方案从 Agent 的证据和负责人维护的参数开始，一直走到保存、过期和定款关口。
+//! 首批方案从 Agent 的证据和负责人维护的参数开始，一直走到保存、过期、Agent 工具、
+//! 报告引用和定款关口。
 //!
 //! 合成样本：第 5 名月销 1000 × 1.05 ÷ 30 = 目标日销 35 件，按 0.3、0.6、1 爬坡；每箱 10 件。
 use super::*;
@@ -745,4 +746,216 @@ fn any_parameter_that_changes_the_plan_makes_the_saved_one_stale() {
     ] {
         assert!(changed.iter().any(|name| name == key), "{key} 没有改到方案");
     }
+}
+
+// ---------- Agent 工具与报告 ----------
+
+#[test]
+fn agents_can_simulate_and_read_a_plan_but_only_people_save_the_one_that_counts() {
+    let mut case = ready();
+    let id = json!({"candidateId": case.candidate});
+    reject(
+        &mut case.db,
+        "replenish_plan_get",
+        id.clone(),
+        "plan_unavailable",
+    );
+
+    // 只读身份也能试算，和成本试算一样留下记录。
+    let options = json!({"options": {"orderUnits": 305, "depositShare": "0.5"}});
+    let args = with(id.clone(), options);
+    let trial = call(&mut case.db, &reader(), "replenish_simulate", args).unwrap();
+    assert_eq!(trial["plan"]["units"], 310, "按整箱凑整");
+    assert_eq!(trial["calculatedBy"], "agent:a1");
+    assert_eq!(
+        trial["orderOn"],
+        chrono::Local::now().date_naive().to_string()
+    );
+    assert_eq!(trial["cap"], json!({"amount": "50000", "currency": "CNY"}));
+    let saved =
+        params::get_calculation(&case.db, trial["calculationId"].as_str().unwrap()).unwrap();
+    assert_eq!(saved.kind, "replenish.firstBatch");
+    assert_eq!(saved.output["plan"], trial["plan"]);
+    assert_eq!(saved.input["options"]["orderUnits"], 305);
+    // Agent 的试算不算最近方案，人保存后才读得到。
+    reject(
+        &mut case.db,
+        "replenish_plan_get",
+        id.clone(),
+        "plan_unavailable",
+    );
+    let candidate = case.candidate.clone();
+    let today = chrono::Local::now().date_naive();
+    let defaults = Options::default();
+    let plan = plans::record(&mut case.db, &human(), &candidate, &defaults, today).unwrap();
+    let read = call(&mut case.db, &reader(), "replenish_plan_get", id.clone()).unwrap();
+    assert_eq!(read["calculationId"], json!(plan.calculation_id));
+    assert_eq!(read["calculatedBy"], "human:local");
+    assert_eq!(read["plan"], json!(plan.outcome.plan));
+    assert_eq!(
+        (&read["stale"], &read["finalizable"]),
+        (&json!(false), &json!(true))
+    );
+
+    // 明细只给行数，逐行分页读；别的任务读不到，成本列表里也没有它。
+    assert_eq!(read["breakdownCount"], plan.lines.len());
+    assert!(read.get("lines").is_none());
+    let lines = json!({"kind": "costLines", "scope": id, "calculationId": read["calculationId"],
+        "pageSize": 2});
+    let first = invoke(&mut case.db, "data_query", lines.clone());
+    assert_eq!(first["items"], json!(plan.lines[..2]));
+    assert_eq!(first["hasMore"], true);
+    let foreign = with(lines, json!({"scope": {"taskId": task(&mut case.db)}}));
+    assert_eq!(
+        invoke(&mut case.db, "data_query", foreign)["items"],
+        json!([])
+    );
+    let costs = json!({"kind": "costs", "scope": id});
+    assert_eq!(
+        invoke(&mut case.db, "data_query", costs)["items"],
+        json!([])
+    );
+}
+
+#[test]
+fn a_refused_simulation_names_what_to_fix_and_leaves_no_record() {
+    let mut case = sourced();
+    let id = json!({"candidateId": case.candidate});
+    reject(
+        &mut case.db,
+        "replenish_simulate",
+        id.clone(),
+        "rules_unavailable",
+    );
+    shortlist::load_default_rules(&mut case.db, &human(), date("2026-01-01")).unwrap();
+    reject(
+        &mut case.db,
+        "replenish_simulate",
+        id.clone(),
+        "cost_plan_unavailable",
+    );
+    rates(&mut case.db);
+    for extra in [
+        json!({"units": 100}),
+        json!({"options": {"funding": "1"}}),
+        json!({"options": {"orderUnits": "305"}}),
+        json!({"options": {"orderUnits": 0}}),
+        json!({"options": {"sales": [{"fromDay": 0, "dailyUnits": 5}]}}),
+        json!({"options": {"orderUnits": 20, "minimumOrder": 500}}),
+        json!({"candidateId": ""}),
+    ] {
+        let args = with(id.clone(), extra);
+        reject(
+            &mut case.db,
+            "replenish_simulate",
+            args,
+            "invalid_arguments",
+        );
+    }
+    for name in ["replenish_simulate", "replenish_plan_get"] {
+        let unknown = json!({"candidateId": "missing"});
+        reject(&mut case.db, name, unknown, "evidence_missing");
+        reject(&mut case.db, name, json!({}), "invalid_arguments");
+    }
+    let quotes = "UPDATE ops_params SET status='voided' WHERE table_name='freight_quote'";
+    case.db.execute(quotes, []).unwrap();
+    reject(
+        &mut case.db,
+        "replenish_simulate",
+        id.clone(),
+        "rate_unavailable",
+    );
+    let restore = "UPDATE ops_params SET status='active' WHERE table_name='freight_quote'";
+    case.db.execute(restore, []).unwrap();
+    // 定款或淘汰后不再留下新的测算。
+    case.db
+        .execute("UPDATE ops_tasks SET status='dropped'", [])
+        .unwrap();
+    reject(
+        &mut case.db,
+        "replenish_simulate",
+        id.clone(),
+        "task_closed",
+    );
+    assert_eq!(case.calculations(), 0);
+    case.db
+        .execute("UPDATE ops_tasks SET status='screening'", [])
+        .unwrap();
+    invoke(&mut case.db, "replenish_simulate", id);
+    assert_eq!(case.calculations(), 1);
+}
+
+#[test]
+fn the_cost_section_can_cite_a_plan_and_shows_its_complete_cost() {
+    let mut case = ready();
+    let today = chrono::Local::now().date_naive();
+    let id = json!({"candidateId": case.candidate});
+    let ship = with(id.clone(), json!({"shipOn": today.to_string()}));
+    let estimate = invoke(&mut case.db, "cost_estimate", ship)["calculationId"].clone();
+    let trial = invoke(&mut case.db, "replenish_simulate", id.clone())["calculationId"].clone();
+    for to in ["shortlisted", "reporting"] {
+        let args = with(case.lease.clone(), json!({"to": to}));
+        invoke(&mut case.db, "task_progress", args);
+    }
+    let section = |name: &str, calculations: Value| {
+        let mut args = with(case.lease.clone(), id.clone());
+        args["section"] = json!(name);
+        args["analysis"] = json!("分批发货降低占用");
+        args["evidenceIds"] = json!([case.evidence]);
+        args["calculationIds"] = calculations;
+        args
+    };
+    // 方案不能代替成本试算，也不能用在其他段落。
+    let only_plan = section("cost", json!([trial]));
+    let elsewhere = section("reviews", json!([trial]));
+    let both = section("cost", json!([estimate, trial]));
+    let submit = "report_section_submit";
+    reject(&mut case.db, submit, only_plan, "calculation_missing");
+    reject(&mut case.db, submit, elsewhere, "evidence_missing");
+    invoke(&mut case.db, submit, both.clone());
+
+    let reports = json!({"kind": "reports", "scope": id});
+    let row = |db: &mut Connection| {
+        let found = invoke(db, "data_query", reports.clone());
+        assert_eq!(found["items"].as_array().unwrap().len(), 1);
+        found["items"][0]["firstBatch"].clone()
+    };
+    // 没有人保存过方案时写明尚未测算，不给 0。
+    assert_eq!(
+        row(&mut case.db),
+        json!({"label": "首批方案单件完整成本（含预计在库仓储费）", "status": "missing",
+            "message": "尚未测算首批方案"})
+    );
+    let defaults = Options::default();
+    let plan = plans::record(&mut case.db, &human(), &case.candidate, &defaults, today).unwrap();
+    let shown = row(&mut case.db);
+    assert_eq!(shown["status"], "ready");
+    let brief = &shown["plan"];
+    assert_eq!(brief["calculationId"], json!(plan.calculation_id));
+    let complete = json!(plan.outcome.plan.complete_per_unit);
+    assert_eq!(brief["completePerUnit"], complete);
+    assert_eq!(brief["stale"], false);
+
+    // 方案自己引用的证据也要复核，不能只看成本试算的。
+    let cite = |db: &Connection, evidence: &str| {
+        db.execute(
+            "UPDATE ops_calculations
+             SET input=json_set(input,'$.metrics[0].origin.evidenceId',?1) WHERE uid=?2",
+            [evidence, trial.as_str().unwrap()],
+        )
+        .unwrap();
+    };
+    let source = params::get_calculation(&case.db, trial.as_str().unwrap()).unwrap();
+    let source = source.input["metrics"][0]["origin"]["evidenceId"].clone();
+    cite(&case.db, "missing");
+    reject(&mut case.db, submit, both.clone(), "evidence_missing");
+    cite(&case.db, source.as_str().unwrap());
+    invoke(&mut case.db, submit, both.clone());
+
+    // 原始证据失效后，引用它的计算都不能再作依据，保存的方案也过期。
+    case.db
+        .execute("UPDATE ops_evidence SET deleted=1 WHERE source='1688'", [])
+        .unwrap();
+    reject(&mut case.db, submit, both, "evidence_missing");
+    assert_eq!(row(&mut case.db)["plan"]["stale"], true);
 }

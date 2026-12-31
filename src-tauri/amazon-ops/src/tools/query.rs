@@ -1,7 +1,8 @@
 //! 只读分析。查询与汇总共用范围和指标出处，同一次调用只读一个 SQLite 快照。
 
 use super::{
-    cache, evidence_missing, invalid, page, text_ok, untrusted, Caller, Input, Result, ToolError,
+    cache, evidence_missing, invalid, page, replenish, text_ok, untrusted, Caller, Input, Result,
+    ToolError,
 };
 use crate::params as records;
 use amazon_core::selection::summarize;
@@ -121,10 +122,11 @@ const HISTORY: &str = "e.task_id=c.task_id AND (
 )";
 
 // 成本列表与逐行明细只允许查询相同范围的试算，不能用一条计算编号跨任务读明细。
+// 首批方案只开放明细，不混进成本列表。
 const COSTS: &str = ", costs AS (
-    SELECT a.uid, a.updated_at, a.breakdown FROM ops_calculations a
+    SELECT a.uid, a.kind, a.updated_at, a.breakdown FROM ops_calculations a
     WHERE a.deleted=0 AND a.task_id IN (SELECT task_id FROM scoped)
-      AND (a.kind IN ('cost','cost_estimate') OR a.kind LIKE 'cost.%')
+      AND (a.kind IN ('cost','cost_estimate','replenish.firstBatch') OR a.kind LIKE 'cost.%')
       AND (?3 IS NULL OR json_extract(a.input,'$.candidateId')=?3 OR EXISTS
         (SELECT 1 FROM ops_metrics m WHERE m.calculation_id=a.uid
            AND m.candidate_id=?3 AND m.deleted=0))
@@ -147,7 +149,7 @@ enum Kind {
 pub(super) struct Query {
     scope: Scope,
     kind: Kind,
-    /// 仅 costLines 必填。用试算返回的 calculationId 分页读取计算明细。
+    /// 仅 costLines 必填。用成本试算或首批方案返回的 calculationId 分页读取计算明细。
     calculation_id: Option<String>,
     /// 从 1 开始。
     page: Option<u32>,
@@ -217,15 +219,26 @@ impl Input for Query {
                  ORDER BY d.uid DESC",
                 |row| {
                     let d = crate::suggestions::get(tx, &row.get::<_, String>(0)?)?;
-                    Ok(json!({
+                    let mut item = json!({
                         "taskId": d.task_id, "draftId": d.id, "status": d.status, "basis": d.basis,
-                        "draft": untrusted(d.params), "updatedBy": d.updated_by, "updatedAt": d.updated_at
-                    }))
+                        "draft": untrusted(&d.params), "updatedBy": d.updated_by, "updatedAt": d.updated_at
+                    });
+                    // 成本段附一行平台算出的首批方案，和 Agent 写的文字分开。
+                    let candidate = d.params["candidateId"].as_str();
+                    if let (Some(task), Some(candidate)) = (&d.task_id, candidate) {
+                        if d.params["section"] == "cost" {
+                            item["firstBatch"] = replenish::report_row(tx, task, candidate)?;
+                        }
+                    }
+                    Ok(item)
                 },
             )?,
             (Kind::Costs, None) => scope.fetch(
                 tx, size, offset,
-                &format!("{COSTS} SELECT uid FROM costs ORDER BY julianday(updated_at) DESC,uid DESC"),
+                &format!(
+                    "{COSTS} SELECT uid FROM costs WHERE kind<>'replenish.firstBatch'
+                     ORDER BY julianday(updated_at) DESC,uid DESC"
+                ),
                 |row| calculation(tx, &row.get::<_, String>(0)?),
             )?,
         };
