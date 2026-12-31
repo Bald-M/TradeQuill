@@ -16,6 +16,7 @@ import {
   bandLabels,
   Block,
   EditButton,
+  FieldProblem,
   gateLabels,
   gateNames,
   ReportForm,
@@ -292,6 +293,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
                   change(index, { score: event.target.value })
                 }
               />
+              <FieldProblem form={form} field={`${id}-${code}-score`} />
             </div>
             <div className="space-y-1.5">
               <label
@@ -310,6 +312,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
                   change(index, { reason: event.target.value })
                 }
               />
+              <FieldProblem form={form} field={`${id}-${code}-reason`} />
             </div>
           </Fragment>
         ))}

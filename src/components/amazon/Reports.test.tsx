@@ -569,22 +569,24 @@ it("validates six scores with reasons and leaves the total to the platform", asy
   expect(card).toHaveTextContent("得分最多两位小数，每项都要写理由");
   await user.click(press("保存评分", "综合评分"));
   const range = "「市场与 Top5」的得分须在 0–20 之间，最多两位小数。";
-  const alert = within(card).getByRole("alert");
-  expect(alert).toHaveTextContent(range);
   const field = screen.getByLabelText("市场与 Top5 得分（0–20）");
+  // 12 个输入框的表单比窗口高，原因写在出错的输入框下面才看得到。
+  expect(field.nextElementSibling).toBe(within(card).getByRole("alert"));
+  expect(field.nextElementSibling).toHaveTextContent(range);
   expect(field).toHaveFocus();
   expect(field).toHaveAttribute("aria-invalid", "true");
   expect(field).toHaveAccessibleDescription(range);
   // 三位小数也在范围里，说明要讲清是哪里不对。
   await user.type(field, "9.555");
   await user.click(press("保存评分", "综合评分"));
-  expect(alert).toHaveTextContent(range);
+  expect(within(card).getByRole("alert")).toHaveTextContent(range);
   expect(field).toHaveFocus();
   await user.clear(field);
   await user.type(field, "9");
   await user.click(press("保存评分", "综合评分"));
   const reason = screen.getByLabelText("市场与 Top5 理由");
-  expect(alert).toHaveTextContent("请填写「市场与 Top5」的理由。");
+  expect(reason.nextElementSibling).toBe(within(card).getByRole("alert"));
+  expect(reason).toHaveAccessibleDescription("请填写「市场与 Top5」的理由。");
   expect(reason).toHaveFocus();
   expect(reason).toHaveAttribute("aria-invalid", "true");
   expect(field).not.toHaveAttribute("aria-invalid");

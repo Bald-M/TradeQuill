@@ -276,7 +276,7 @@ export function EditButton({
 /** 不能保存的原因。每次都是新对象，同一句连续出现时也会重新聚焦。 */
 interface Problem {
   message: string;
-  /** 出错输入框的 id；没有指明时聚焦提示本身。 */
+  /** 出错输入框的 id，用 FieldProblem 把原因写在它下面；没有指明时写在表单底部。 */
   field?: string;
 }
 
@@ -336,6 +336,22 @@ export function useReportForm<T>({
   };
 }
 
+/** 出错输入框下面的原因。 */
+export function FieldProblem({
+  form,
+  field,
+}: {
+  form: Pick<ReturnType<typeof useReportForm>, "problem" | "errorId">;
+  field: string;
+}) {
+  if (form.problem?.field !== field) return null;
+  return (
+    <p id={form.errorId} role="alert" className="text-sm text-destructive">
+      {form.problem.message}
+    </p>
+  );
+}
+
 export function ReportForm({
   form,
   title,
@@ -383,10 +399,9 @@ export function ReportForm({
       <fieldset disabled={form.busy} className="min-w-0 space-y-3">
         {children}
       </fieldset>
-      {problem && (
+      {problem && !problem.field && (
         <p
           ref={alert}
-          id={form.errorId}
           tabIndex={-1}
           role="alert"
           className="rounded-sm text-sm text-destructive outline-none focus-visible:ring-2 focus-visible:ring-ring"
