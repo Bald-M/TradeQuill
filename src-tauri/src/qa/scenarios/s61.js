@@ -58,8 +58,8 @@ const FROM_FORM = {
   ad: "2.5",
   minimum: 100,
 };
-/** 第 3 阶段之后：安全天数改为 8，售价改为 12.99，广告费按售价的两成。 */
-const UPDATED = { ...DEFAULTS, price: "12.99", ad: "2.598", safety: 8 };
+/** 第 3 阶段之后：安全天数改为 8，售价改为 12.99，单件广告费录入为 3 美元。 */
+const UPDATED = { ...DEFAULTS, price: "12.99", ad: "3", safety: 8 };
 
 // —— 独立核算：按 docs/first-batch-plan.md 的公式从头算一遍 ——
 // 件数和金额全部用整数或分数（[分子, 分母]），没有浮点。日期用 1970 年起的天数。
@@ -929,7 +929,10 @@ async function closeSource(tag) {
 
 // —— 第 1 阶段：空库、缺项、载入默认参数、补齐参数和报价 ——
 
-const NO_RULES = ["缺少首批补货参数", "缺少选品规则参数"];
+const NO_RULES = [
+  "缺少首批补货参数",
+  "缺少选品规则参数：screen_rule/top5_target_factor、screen_rule/scenario_upside_factor、screen_rule/scenario_conservative_factor",
+];
 const NO_PLAN =
   "缺少已生效的成本方案（装箱、渠道和日销），或内容需要负责人核对";
 const noSeason = () => `${today()} 没有已生效的参数 cost_rule/season`;
@@ -1069,7 +1072,8 @@ async function defaultRules() {
           rule.version === 1 &&
           rule.status === "active" &&
           rule.effectiveFrom === today() &&
-          rule.effectiveTo === null,
+          rule.effectiveTo === null &&
+          rule.document,
       ),
     "default-rules-are-first-versions-from-today",
   );
@@ -1394,7 +1398,7 @@ async function capLowered() {
   const group = await costSource("cost-stale");
   await check(
     group.innerText.includes(
-      "方案已过期，所用参数或证据有更新，请到「补货计划」重新测算。",
+      "方案已过期，请到「补货计划」查看原因并重新测算。",
     ),
     "cost-source-says-stale",
   );
@@ -1497,7 +1501,23 @@ async function changedInputs() {
   await mark("seed-s61-price");
   await stale("所用证据已更新或失效：售价。", "evidence-changed");
   await views("evidence-changed", shownPlan);
-  await recovered(UPDATED, "evidence-changed-again");
+  // 广告费还按售价的两成。
+  await recovered({ ...UPDATED, ad: "2.598" }, "evidence-changed-again");
+  // 保存时还没有的来源也让方案过期，重新保存后用上它。
+  await setParam("selection.microPlan", "US/B0TEST0001", {
+    netSalesUsd: "11",
+    adCostUsd: UPDATED.ad,
+    returnRate: "0.01",
+    lossPerReturnUsd: "1",
+    paybackDays: "55",
+    investmentCny: "15000",
+  });
+  await stale(
+    "保存后有了新的来源：selection.microPlan/US/B0TEST0001。",
+    "new-source",
+  );
+  await snapPlan("new-source");
+  await recovered(UPDATED, "new-source-again");
 }
 
 // —— 第 4 阶段：失败与重试、填写错误、未保存的输入 ——
@@ -1643,6 +1663,7 @@ async function fieldErrors() {
   // 刷新后方案重新读取，不再和表单对应。改动表单还会不会提示重新试算，只记录。
   enter({ orderUnits: "900" });
   await mark("edited-after-refresh", `提示重新试算：${says(EDITED)}`);
+  form().scrollIntoView({ block: "start" });
   await snap("edited-after-refresh", false);
   enter({ orderUnits: "" });
   await calculate("试算", "可定款", "errors-base");
