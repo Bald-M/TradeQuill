@@ -99,6 +99,7 @@ const reasons: Record<string, string> = {
   LEASE_LOST: "任务被暂停、改派、重跑或取消",
   NO_SUBMISSION: "模型停下来，但没有提交结果",
   PRICE_MISSING: "缺少采购价",
+  HUMAN_REVIEW_REQUIRED: "有风险要先由人核对",
   TOOL_FAILED: "同一个平台工具连续三轮因同一原因失败",
   VALUE_NOT_IN_TEXT: "模型两次给出原文没有的数字或日期",
 };
@@ -136,6 +137,7 @@ export const settledCodes: readonly (string | null)[] = [
   "OUTPUT_LIMIT",
   "NO_SUBMISSION",
   "PRICE_MISSING",
+  "HUMAN_REVIEW_REQUIRED",
   "TOOL_FAILED",
   "VALUE_NOT_IN_TEXT",
 ];

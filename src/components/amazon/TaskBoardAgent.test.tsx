@@ -521,6 +521,12 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
     /失败：缺少采购价。任务已放回，可重新开始。$/,
   ],
   [
+    "a risk only a person can judge",
+    { errorCode: "HUMAN_REVIEW_REQUIRED" },
+    { status: "pricing", p2Pending: 1 },
+    /失败：有风险要先由人核对。任务已放回。请先在选品简化表处理待判定的 P2，或补充可用候选，再重新开始。$/,
+  ],
+  [
     "no submission",
     { errorCode: "NO_SUBMISSION" },
     { status: "pricing" },

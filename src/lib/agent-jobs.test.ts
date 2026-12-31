@@ -119,6 +119,7 @@ it.each<[Partial<AgentJob>, string]>([
   [{ errorCode: "OUTPUT_LIMIT" }, "失败：模型输出过长，被截断"],
   [{ errorCode: "NO_SUBMISSION" }, "失败：模型停下来，但没有提交结果"],
   [{ errorCode: "PRICE_MISSING" }, "失败：缺少采购价"],
+  [{ errorCode: "HUMAN_REVIEW_REQUIRED" }, "失败：有风险要先由人核对"],
   [{ errorCode: "TOOL_FAILED" }, "失败：同一个平台工具连续三轮因同一原因失败"],
   [
     { errorCode: "VALUE_NOT_IN_TEXT" },

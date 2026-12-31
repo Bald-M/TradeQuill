@@ -43,6 +43,8 @@ function nextStep({ status, errorCode }: AgentJob, card: BoardCard) {
   if (!settledCodes.includes(errorCode)) return "";
   if (errorCode === "PRICE_MISSING" && card.status === "pricing")
     return "任务已放回。请补充资料后再开始，或由外部 Agent 补录。";
+  if (errorCode === "HUMAN_REVIEW_REQUIRED")
+    return "任务已放回。请先在选品简化表处理待判定的 P2，或补充可用候选，再重新开始。";
   return claimable(card) ? "任务已放回，可重新开始。" : "任务已放回。";
 }
 
