@@ -87,23 +87,49 @@ const blames = (control, message) =>
     .split(" ")
     .some((id) => document.getElementById(id)?.innerText.includes(message));
 
+const inView = (el) => {
+  const { top, bottom } = el.getBoundingClientRect();
+  return top >= 0 && bottom <= innerHeight;
+};
 /**
- * 平台每次拒绝保存，焦点都要在一秒内移到出错的位置。只看一次会漏掉时有时无的情况，
- * 所以同一份表单连续提交多次，一次没有移到就算失败。
+ * 平台每次拒绝，焦点都要在一秒内移到出错的位置，并且看得见。只看一次会漏掉时有时无的
+ * 情况，所以同一份表单连续提交多次，点按钮和在 input 里按回车各一半，一次没有移到就算失败。
  */
-async function errorFocus(name, form, submit) {
+async function errorFocus(name, form, submit, input) {
   const rounds = 12;
   const wrong = () => find('[aria-invalid="true"], [role="alert"]', form)[0];
+  // 每次拒绝都会换上新的说明元素，用它确认这一次真的提交过。
+  const notice = () => {
+    const id = wrong()?.getAttribute("aria-describedby")?.split(" ")[0];
+    return id ? document.getElementById(id) : wrong();
+  };
+  const right = () => focused(wrong()) && inView(wrong());
   let moved = 0;
   for (let round = 0; round < rounds; round++) {
-    await click(submit, name + "-submit", form);
-    await wait(wrong, name + "-rejected");
-    for (let tries = 0; tries < 10 && !focused(wrong()); tries++)
-      await pause(100);
-    if (focused(wrong())) moved++;
+    const last = notice();
+    if (round % 2) {
+      field(input, form).focus();
+      await key("Enter");
+    } else await click(submit, name + "-submit", form);
+    await wait(() => notice() && notice() !== last, name + "-rejected");
+    for (let tries = 0; tries < 10 && !right(); tries++) await pause(100);
+    if (right()) moved++;
   }
   await mark(`focus-${name}-${moved}-of-${rounds}`);
   await check(moved === rounds, "error-focused-" + name);
+}
+/** 读取期间按钮不能丢掉焦点，否则键盘用户要从页面开头重新找过来。 */
+async function staysFocused(name, tag, scope) {
+  const target = () =>
+    find("button", scope()).find((el) => clean(el.textContent) === name);
+  target().focus();
+  await held(async () => {
+    await key("Enter");
+    await wait(() => !button(name, scope()), tag + "-reading", 2000);
+    await pause(300);
+  });
+  await wait(() => button(name, scope()), tag + "-read");
+  await check(focused(target()), tag);
 }
 
 const dayButton = (date) =>
@@ -209,7 +235,7 @@ async function owners() {
     name.value === STORE && (await count("ops_stores")) === 2,
     "duplicate-store-name-blamed",
   );
-  await errorFocus("store", form, "添加店铺");
+  await errorFocus("store", form, "添加店铺", "店铺名称");
   await views("owners");
   await section("商品", "owners-leave");
   await leave("放弃并离开", "owners-discard");
@@ -267,6 +293,16 @@ async function list() {
   fill(filter, ASIN);
   await wait(() => visible("共 1 款") && button(STYLE), "filter-by-asin");
   await check(filter.value === ASIN, "filter-finds-style-by-asin");
+  const { variants } = await saved();
+  const ended = variants
+    .flatMap(({ codes }) => codes)
+    .find((row) => row.effectiveTo);
+  fill(filter, ended.id);
+  await wait(() => visible("共 1 款") && button(STYLE), "filter-by-mapping-id");
+  await check(
+    filter.placeholder.includes("映射编号"),
+    "filter-finds-style-by-mapping-id",
+  );
   fill(filter, "");
   await wait(() => button(STYLE), "filter-reset");
 }
@@ -299,9 +335,26 @@ async function duplicates() {
     "duplicate-spec-blamed",
   );
   await snap("duplicate-spec");
-  await errorFocus("spec", form, "保存子款");
+  await errorFocus("spec", form, "保存子款", "子款编号");
   await click("返回款式", "variant-back", form);
   await leave("放弃并离开", "variant-discard");
+
+  // 规格多时出错的编号在窗口上方，焦点移过去才看得见。
+  await size(true);
+  const tall = await newVariant(RED.toLowerCase(), "黄");
+  const last = (title) =>
+    find("label", tall)
+      .filter((label) => clean(label.textContent) === title)
+      .at(-1).control;
+  for (const name of ["尺寸", "材质", "数量"]) {
+    await click("添加规格", "spec-more", tall);
+    fill(last("名称"), name);
+    fill(last("内容"), "示例");
+  }
+  await errorFocus("tall-form", tall, "保存子款", "内容");
+  await click("返回款式", "tall-back", tall);
+  await leave("放弃并离开", "tall-discard");
+  await size(false);
 
   await section("商品", "list-open");
   await click("新建款式", "style-again");
@@ -324,6 +377,114 @@ async function duplicates() {
   await snap("duplicate-style-code");
   await click("返回商品列表", "style-back", styleForm);
   await leave("放弃并离开", "style-discard");
+}
+
+/** 店铺和厂家各有一张表单：保存一张并刷新名单时，另一张没保存的输入要留着。 */
+async function ownerDrafts() {
+  const typed = "示例厂乙";
+  const kept = () => field("厂家名称")?.value === typed;
+  await section("店铺与厂家", "owners-again");
+  await enter("添加厂家", { 厂家名称: typed });
+  await addOwner("店铺", "示例甲店");
+  await check(
+    kept() && (await count("ops_factories")) === 1,
+    "other-card-keeps-input",
+  );
+  const form = await enter("添加店铺", { 店铺名称: "示例乙店" });
+  await mark("break-ops_styles");
+  await click("添加店铺", "owner-not-refreshed", form);
+  await wait(
+    () => visible("已添加店铺。 刷新失败，请重试读取。" + BROKEN),
+    "owner-refresh-failed",
+  );
+  await mark("heal-ops_styles");
+  await click("重试", "owner-retry");
+  await wait(() => button("改名 示例乙店"), "owner-refreshed");
+  await check(
+    kept() && (await count("ops_stores")) === 4,
+    "other-card-keeps-input-after-failed-refresh",
+  );
+
+  // 两张都没保存时选“保存后离开”，两张都要保存。
+  await enter("添加店铺", { 店铺名称: "示例丙店" });
+  await section("商品", "owners-both");
+  await leave("保存后离开", "owners-save-both");
+  await wait(() => region("款式列表"), "owners-left");
+  await check(
+    (await count("ops_stores")) === 5 && (await count("ops_factories")) === 2,
+    "save-and-leave-saves-both-cards",
+  );
+
+  // 新店铺没保存时点改名：保存后接着打开改名。
+  await size(true);
+  await section("店铺与厂家", "owners-rename");
+  await enter("添加店铺", { 店铺名称: "示例丁店" });
+  await click("改名 " + STORE, "rename-dirty");
+  await leave("保存后离开", "rename-save-first");
+  const renaming = () => region("修改店铺 " + STORE);
+  await wait(renaming, "rename-after-saving");
+  await check(
+    (await count("ops_stores")) === 6,
+    "rename-opens-after-saving-other-draft",
+  );
+  await click("取消", "rename-first-cancel", renaming());
+
+  // 名单较长时改名表单在窗口下方，打开后焦点进入输入框，取消后回到原按钮。
+  const trigger = await wait(() => button("改名 " + STORE), "rename-ready");
+  trigger.focus();
+  await key("Enter");
+  const input = () => renaming() && field("店铺名称", renaming());
+  await wait(() => focused(input()) && inView(input()), "rename-focus", 2000);
+  await check(input().value === STORE, "rename-focuses-visible-input");
+  await snap("rename", false);
+  await click("取消", "rename-cancel", renaming());
+  const back = () => button("改名 " + STORE);
+  await wait(() => focused(back()) && inView(back()), "rename-return", 2000);
+  await check(!renaming(), "rename-cancel-returns-focus");
+  await size(false);
+}
+
+/** 编码查询被平台拒绝时，焦点同样要到出错的字段。 */
+async function lookupErrors() {
+  await section("编码查询", "lookup-errors");
+  const form = await enter("编码查询", {
+    店铺: STORE,
+    SKU,
+    "ASIN（选填）": "B0",
+  });
+  await errorFocus("lookup", form, "查询", "SKU");
+}
+
+async function refreshKeepsFocus() {
+  await section("商品", "refresh-list");
+  await wait(() => button(STYLE) && button("刷新"), "refresh-list-ready");
+  const list = () => region("商品档案");
+  await staysFocused("刷新", "list-refresh-keeps-focus", list);
+  await openStyle();
+  const detail = () => region("款式 " + STYLE);
+  await staysFocused("刷新", "detail-refresh-keeps-focus", detail);
+}
+
+/** 表单里别处还留着错误时，焦点要去这次出错的字段，不是第一个有错误的字段。 */
+async function blamedField() {
+  await click(`更正 ${STORE} ${SKU}`, "blame-open");
+  const form = await wait(() => region("更正店铺 SKU"), "blame-form");
+  await click("改到其他款式", "blame-find", form);
+  const search = await wait(() => field("查找款式", form), "blame-search");
+  fill(search, STYLE);
+  await mark("break-ops_styles");
+  await click("查找", "blame-find-fails", form);
+  await wait(
+    () => search.getAttribute("aria-invalid") === "true",
+    "blame-find-failed",
+  );
+  await mark("heal-ops_styles");
+  await click("保存更正", "blame-save", form);
+  const source = field("来源", form);
+  await wait(() => blames(source, "请填写来源。"), "blame-source", 2000);
+  await check(inView(source), "focus-goes-to-the-blamed-field");
+  await click("返回款式", "blame-back", form);
+  await wait(() => variant(RED), "blame-left");
 }
 
 async function bindings() {
@@ -563,7 +724,7 @@ async function conflict() {
     "same-store-duplicate-rejected",
   );
   await views("conflict", () => region("关联店铺 SKU"));
-  await errorFocus("conflict", form, "保存关联");
+  await errorFocus("conflict", form, "保存关联", "来源");
   await click("查看现有映射", "conflict-open");
   await leave("继续编辑", "conflict-stay");
   await check(form.isConnected && kept(), "conflict-stay-keeps-input");
@@ -652,6 +813,24 @@ async function readFailures() {
   await wait(() => button(STYLE) && !visible(stale), "list-healed");
   await check(!visible(BROKEN), "list-refresh-retry-works");
 
+  await section("店铺与厂家", "owners-stale-open");
+  await mark("break-ops_styles");
+  await click("刷新", "owners-refresh");
+  await wait(() => visible(BROKEN), "owners-stale");
+  await check(
+    visible(stale) && visible(STORE) && !button("改名 " + STORE),
+    "failed-refresh-keeps-owners",
+  );
+  await snap("owners-refresh-failed");
+  await mark("heal-ops_styles");
+  await click("重试", "owners-refresh-retry");
+  await wait(
+    () => button("改名 " + STORE) && !visible(BROKEN),
+    "owners-refreshed",
+  );
+  await section("商品", "owners-stale-leave");
+  await wait(() => button(STYLE), "list-again");
+
   await mark("break-ops_factory_codes");
   await click(STYLE, "detail-open");
   // 款式列表也要读厂家款号，这里只看详情自己的首次读取。
@@ -664,7 +843,8 @@ async function readFailures() {
   await click("刷新", "detail-refresh", region("款式 " + STYLE));
   await wait(() => visible(BROKEN), "detail-stale");
   await check(
-    visible(`${STORE} · ${SKU}`, variant(RED)) &&
+    visible(stale) &&
+      visible(`${STORE} · ${SKU}`, variant(RED)) &&
       !button("新建子款") &&
       !button(`更正 ${STORE} ${SKU}`),
     "failed-refresh-keeps-detail",
@@ -728,7 +908,7 @@ async function saveFailures() {
     "failed-save-keeps-input",
   );
   await snap("save-failed", false);
-  await errorFocus("storage", form, "保存关联");
+  await errorFocus("storage", form, "保存关联", "来源");
   await mark("savesok-ops_store_skus");
 
   // 保存进行中再点一次、再按一次回车，都不会重复写入。
@@ -783,7 +963,13 @@ async function longContent() {
   const code = long("SAMPLE-LONG-", 40);
   const revision = null;
   const style = await invoke("save_ops_style", {
-    input: { revision, code, name: long("很长的款式名称", 200), notes: "" },
+    input: {
+      revision,
+      code,
+      // 前一半没有可以断行的位置。
+      name: long("LONG_NAME_", 100) + long("很长的款式名称", 100),
+      notes: "",
+    },
   });
   const { id: variantId } = await invoke("save_ops_variant", {
     input: {
@@ -823,6 +1009,10 @@ async function longContent() {
   await history(long("SAMPLE-WIDE-", 40));
   await views("long-content");
   await views("long-history", () => find("ol", archive())[0]);
+  await click(`更正 ${stores[0].name} ${storeSku.sku}`, "long-correct-open");
+  await wait(() => region("更正店铺 SKU"), "long-correct-form");
+  await views("long-correct", () => region("更正店铺 SKU"));
+  await click("返回款式", "long-correct-back");
 }
 
 async function personalUntouched(name) {
@@ -1085,6 +1275,26 @@ async function backupAndRestore() {
   await snap("restored-history");
 }
 
+/** 连续翻页：读取后焦点仍在“下一页”，再按回车就能继续。 */
+async function paging() {
+  for (let n = 1; n <= 60; n++)
+    await invoke("save_ops_style", {
+      input: {
+        revision: null,
+        code: "SAMPLE-P" + n,
+        name: "翻页示例",
+        notes: "",
+      },
+    });
+  await nav("ops-products");
+  await wait(() => visible("第 1 页") && button("下一页"), "paging");
+  await staysFocused("下一页", "next-page-keeps-focus", archive);
+  await wait(() => visible("第 2 页"), "page-two");
+  await key("Enter");
+  await wait(() => visible("第 3 页"), "page-three", 5000);
+  await check(Boolean(button(STYLE)), "pages-turn-without-refocusing");
+}
+
 run(async () => {
   if (PHASE === 1) {
     await mark("seed-s170");
@@ -1102,7 +1312,11 @@ run(async () => {
     await afterRestart();
     await list();
     await duplicates();
+    await ownerDrafts();
+    await lookupErrors();
+    await refreshKeepsFocus();
     await conflict();
+    await blamedField();
     await unsaved();
     await readFailures();
     await saveFailures();
@@ -1112,5 +1326,6 @@ run(async () => {
     await keyboardOnly();
     await backupAndRestore();
     await personalUntouched("after-restore");
+    await paging();
   }
 });
