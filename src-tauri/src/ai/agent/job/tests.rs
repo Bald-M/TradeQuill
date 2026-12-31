@@ -32,6 +32,7 @@ use std::{
 use tauri::async_runtime::block_on;
 use Provider::{Anthropic, Deepseek};
 
+mod contract;
 mod ends;
 mod quotes;
 mod replaceable;

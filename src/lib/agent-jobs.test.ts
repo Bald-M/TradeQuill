@@ -125,6 +125,7 @@ it.each<[Partial<AgentJob>, string]>([
     { errorCode: "VALUE_NOT_IN_TEXT" },
     "失败：模型两次给出原文没有的数字或日期",
   ],
+  [{ errorCode: "PREVIEW_EXPIRED" }, "失败：原件预览已更换或失效"],
   [
     { errorCode: "LEASE_LOST" },
     "已结束：任务被暂停、改派、重跑或取消，或锁定到期",

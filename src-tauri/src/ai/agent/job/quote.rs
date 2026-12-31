@@ -50,7 +50,7 @@ const PROMPT: &str = "\
 - 缺单价、时效或体积重除数的报价不要提交，没写生效日而且截止日已经过去的也不要提交。一条都没有时直接结束。
 - 你提交的都是待确认内容，由负责人对照原件确认。不需要写总结。";
 
-const TOOL: &str = "quote_draft_submit";
+pub(super) const TOOL: &str = "quote_draft_submit";
 const MAX_DRAFTS: usize = 20;
 /// 找不到的数字最多列出这么多个，模型靠这些已经看得出问题。
 const MAX_MISSING: usize = 40;

@@ -102,6 +102,7 @@ const reasons: Record<string, string> = {
   HUMAN_REVIEW_REQUIRED: "有风险要先由人核对",
   TOOL_FAILED: "同一个平台工具连续三轮因同一原因失败",
   VALUE_NOT_IN_TEXT: "模型两次给出原文没有的数字或日期",
+  PREVIEW_EXPIRED: "原件预览已更换或失效",
 };
 
 /** 已结束的运行的结果和原因，不带句号。任务或草稿怎么处理由所在页面补充。 */
@@ -140,6 +141,7 @@ export const settledCodes: readonly (string | null)[] = [
   "HUMAN_REVIEW_REQUIRED",
   "TOOL_FAILED",
   "VALUE_NOT_IN_TEXT",
+  "PREVIEW_EXPIRED",
 ];
 
 /** 只显示平台给出的错误。其他错误可能带本机路径，换成统一说法。 */
