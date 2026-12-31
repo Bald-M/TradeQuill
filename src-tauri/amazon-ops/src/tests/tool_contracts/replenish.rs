@@ -550,13 +550,13 @@ fn quotes_that_no_batch_can_use_do_not_count_and_the_reason_names_the_season() {
         reason,
         "渠道 air：旺季头程报价已于 2026-09-01 结束，2026-09-28 没有可用版本"
     );
-    let future = "UPDATE ops_params SET effective_from='2026-10-01', effective_to=NULL
+    let future = "UPDATE ops_params SET effective_from='2027-10-01', effective_to=NULL
                   WHERE param_key='air/peak'";
     assert_eq!(case.db.execute(future, []).unwrap(), 1);
     let reason = refused(&mut case, &Options::default());
     assert_eq!(
         reason,
-        "渠道 air：旺季头程报价自 2026-10-01 起生效，2026-09-28 尚未生效"
+        "渠道 air：旺季头程报价自 2027-10-01 起生效，2026-09-28 尚未生效"
     );
 }
 

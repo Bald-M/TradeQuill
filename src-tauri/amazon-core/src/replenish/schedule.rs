@@ -326,9 +326,7 @@ impl<'a> Planner<'a> {
                     return Ok(Some(day));
                 }
                 Ok(_) => unquoted = None,
-                Err(error) if error.param().is_none_or(|key| key.table != "freight_quote") => {
-                    return Err(error);
-                }
+                Err(error) if !super::only_quote_gaps(&error) => return Err(error),
                 // 下单前不再换季。倒推缺报价时不编造期限，仍要按实际最早发出日核价。
                 Err(error) if day <= self.input.cost.ship_on => {
                     search.skip(self.channel(channel), &error);

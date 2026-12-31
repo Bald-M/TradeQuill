@@ -80,7 +80,7 @@ pub struct FirstBatch {
     pub plan: Plan,
     /// 每种拆法的最佳方案，包含推荐方案本身。
     pub alternatives: Vec<Plan>,
-    /// 一次全部发出、单件完整成本最低的方案。无法计价时保留原因，不影响有效的分批方案。
+    /// 一次全部发出、单件完整成本最低的方案。仅缺头程报价时保留原因，不影响有效的分批方案。
     pub baseline: Result<Plan, CoreError>,
     /// 推荐方案的资金占用曲线，只在变化日给点。
     pub cash: Vec<CashPoint>,
@@ -349,6 +349,19 @@ fn rank(a: &Plan, b: &Plan) -> Ordering {
         .then_with(|| a.channels().cmp(b.channels()))
 }
 
+/// 只有对比或倒推时段没有可用的头程报价，才可保留有报价的实际批次。其他费率错误仍须报告。
+fn only_quote_gaps(error: &CoreError) -> bool {
+    match error {
+        CoreError::MissingParam { key, .. }
+        | CoreError::ExpiredParam { key, .. }
+        | CoreError::NotYetEffective { key, .. } => key.table == "freight_quote",
+        CoreError::NoChannel(reasons) => {
+            !reasons.is_empty() && reasons.iter().all(|(_, reason)| only_quote_gaps(reason))
+        }
+        _ => false,
+    }
+}
+
 /// 只在资金足够的方案中选。按全部方案排序时，阻止项较少的超上限方案可能排在前面。
 fn within_cap(found: &[Candidate]) -> Option<&Plan> {
     found
@@ -511,8 +524,11 @@ pub fn first_batch(
     params: &ParamSnapshot,
 ) -> Result<Calculation<FirstBatch>, CoreError> {
     let planner = Planner::new(input, params)?;
-    let baseline = planner.baseline();
     let Search { found, skipped, .. } = planner.search(planner.cartons, None)?.ranked()?;
+    let baseline = match planner.baseline() {
+        Err(error) if !only_quote_gaps(&error) => return Err(error),
+        comparison => comparison,
+    };
     let best = &found[0];
     let over = best.plan.over_cap();
     let affordable = if !over {
