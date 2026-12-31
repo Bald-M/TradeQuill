@@ -683,6 +683,70 @@ fn finalizing_a_task_needs_one_candidate_with_a_current_plan() {
     ));
 }
 
+#[test]
+fn a_task_moves_to_finalized_only_with_a_plan_that_fits_and_is_current() {
+    let mut case = ready();
+    let task = case.task.clone();
+    let go = |db: &mut Connection, stage| advance(db, &human(), &task, stage);
+    for stage in [
+        Stage::Shortlisted,
+        Stage::Reporting,
+        Stage::Reviewing,
+        Stage::Kept,
+        Stage::Vetting,
+    ] {
+        go(&mut case.db, stage).unwrap();
+    }
+    let vetting = tasks::get(&case.db, &case.task).unwrap();
+    let audits = count(&case.db, "SELECT count(*) FROM ops_audit_log");
+    // Agent 不能定款；没有人保存过方案时，人也不能。
+    let refused = advance(&mut case.db, &agent(), &case.task, Stage::Finalized).unwrap_err();
+    assert!(refused.contains("人确认"));
+    let refused = go(&mut case.db, Stage::Finalized).unwrap_err();
+    assert_eq!(refused, "还不能定款。B0TEST0001：还没有人保存过首批方案。");
+    assert_eq!(tasks::get(&case.db, &case.task).unwrap(), vetting);
+    assert_eq!(
+        count(&case.db, "SELECT count(*) FROM ops_audit_log"),
+        audits
+    );
+
+    // 超过资金上限的方案可以保存，但不能定款，原因里有金额。
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "funding_cap_cny",
+        number("20000"),
+    );
+    assert!(!case.save(&human()).outcome.finalizable);
+    let refused = go(&mut case.db, Stage::Finalized).unwrap_err();
+    assert!(refused.contains("超过上限 20,000 元"), "{refused}");
+    // 上限改回去以后，原来的方案算过期，要重新测算。
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "funding_cap_cny",
+        number("50000"),
+    );
+    let refused = go(&mut case.db, Stage::Finalized).unwrap_err();
+    assert!(refused.contains("首批方案已过期"), "{refused}");
+    case.save(&human());
+    let done = go(&mut case.db, Stage::Finalized).unwrap();
+    assert_eq!(done.status, Stage::Finalized);
+    assert_eq!(done.updated_by, "human:local");
+
+    // 定款后任务结束：不能再挂起、重跑，也不能换方案。
+    assert!(act(&mut case.db, &task, Action::Pause)
+        .unwrap_err()
+        .contains("已结束"));
+    assert!(act(&mut case.db, &task, Action::Cancel).is_err());
+    assert!(act(&mut case.db, &task, Action::Rerun)
+        .unwrap_err()
+        .contains("评审结论"));
+    let options = Options::default();
+    let refused = plans::record(&mut case.db, &human(), &case.candidate, &options, today());
+    assert_eq!(refused.unwrap_err().code, "task_closed");
+}
+
 /// 逐个换掉参数：只要方案会因此不同，已保存的就必须算过期，否则定款关口会放过旧数字。
 #[test]
 fn any_parameter_that_changes_the_plan_makes_the_saved_one_stale() {

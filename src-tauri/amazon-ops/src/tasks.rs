@@ -1,7 +1,7 @@
 //! 任务、看板状态流转（#66）与运行记录。
 
 use amazon_core::{ParamKey, ParamSnapshot};
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -688,6 +688,11 @@ pub(crate) fn advance_in(
         require_running(task, "推进")?;
         if !task.status.next().contains(&to) {
             return Err("任务不能从当前状态直接进入该状态。".into());
+        }
+        // 资金或销期超限、数据已变的方案不能定款（需求-04 第 4.5 节）。
+        if to == Stage::Finalized && task.module == Module::Selection {
+            let today = Local::now().date_naive();
+            crate::replenish::require_any_finalizable(tx, id, today)?;
         }
         Ok(Task {
             status: to,
