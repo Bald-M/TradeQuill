@@ -36,7 +36,7 @@ async fn old_registration_authenticates_over_mcp_and_can_be_reset_and_disabled()
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     let audit = store::recent_audit(&db, 1).unwrap();
     assert_eq!(audit[0].agent_name.as_deref(), Some("Legacy"));
@@ -284,7 +284,7 @@ fn v3_upgrade_keeps_agents_audit_and_source_ledger_and_can_be_rolled_back() {
     let backups = dir.path().join("agent-access-backups");
     let before = snapshot(&v3(dir.path()));
     let db = store::open(dir.path()).unwrap();
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     assert_eq!(snapshot(&db), before);
     // 升级只建表，不替用户设上限，也不登记任何请求。
     let policy: (Option<i64>, i64) = db
@@ -327,7 +327,7 @@ fn v3_upgrade_keeps_agents_audit_and_source_ledger_and_can_be_rolled_back() {
     drop(copy);
     fs::copy(copies[0].path(), &path).unwrap();
     let db = store::open(dir.path()).unwrap();
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     assert_eq!(snapshot(&db), before);
 }
 
@@ -360,6 +360,139 @@ fn failed_v4_upgrade_keeps_the_original_v3_file() {
     db.execute("DROP TABLE model_requests", []).unwrap();
     drop(db);
     let db = store::open(dir.path()).unwrap();
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     assert_eq!(snapshot(&db), before);
+}
+
+/// schema 4 的本机记录：在 [`v3`] 的基础上登记了内置 Agent、每月上限和两次模型请求。
+fn v4(dir: &Path) -> Connection {
+    let db = v3(dir);
+    db.execute_batch(include_str!("../schema_v4.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO ops_agents(uid,name,client,platform,permission,status,token_ref,token_hash,
+             updated_by,updated_at,created_at)
+           VALUES ('builtin-uid','内置 Agent','builtin','windows','read-submit','active','builtin','none',
+                   'local-user','2026-12-03T00:00:00Z','2026-12-03T00:00:00Z');
+         INSERT INTO model_policy VALUES (1,2500000,3,'2026-12-03T00:00:00Z');
+         INSERT INTO model_requests(uid,purpose,reference,provider,model,started_at,local_date,
+             estimated_micros,charged_micros,input_tokens,output_tokens,input_price,output_price,status)
+           VALUES ('request-1','chat','reply','deepseek','sample-chat','2026-12-03T00:00:00Z',
+                   '2026-12-03',900,120,10,20,'0.5','2','settled'),
+                  ('request-2','test',NULL,'deepseek','sample-chat','2026-12-03T00:00:00Z',
+                   '2026-12-03',900,NULL,NULL,NULL,'0.5','2','unknown');
+         PRAGMA user_version = 4;",
+    )
+    .unwrap();
+    db
+}
+
+fn v4_snapshot(db: &Connection) -> Vec<Vec<String>> {
+    let mut tables = snapshot(db);
+    tables.extend(["model_policy", "model_requests"].map(|table| rows(db, table)));
+    tables
+}
+
+#[test]
+fn v4_upgrade_adds_the_job_table_and_can_be_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-access.sqlite3");
+    let before = v4_snapshot(&v4(dir.path()));
+    let db = store::open(dir.path()).unwrap();
+    assert_eq!(user_version(&db), 5);
+    assert_eq!(v4_snapshot(&db), before);
+    assert!(rows(&db, "agent_jobs").is_empty());
+    let add = "INSERT INTO agent_jobs(uid,agent_id,kind,task_id,lease_id,provider,model,status,started_at)
+         VALUES ('job','builtin-uid','task','task','lease','deepseek','sample-chat',?1,'2026-12-04T00:00:00Z')";
+    assert!(db.execute(add, ["done"]).is_err());
+    db.execute(add, ["running"]).unwrap();
+    let saved = rows(&db, "agent_jobs");
+    drop(db);
+    // 再次打开不重建，也不改动已有的运行记录。
+    for _ in 0..2 {
+        let db = store::open(dir.path()).unwrap();
+        assert_eq!(user_version(&db), 5);
+        assert_eq!(rows(&db, "agent_jobs"), saved);
+        assert_eq!(v4_snapshot(&db), before);
+    }
+
+    // 换回升级前的快照即可用旧版本打开，再升级一次结果相同。
+    let copies = fs::read_dir(dir.path().join("agent-access-backups"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(copies.len(), 1);
+    let name = copies[0].file_name().into_string().unwrap();
+    assert!(name.starts_with("agent-access-v4-"), "{name}");
+    let copy = Connection::open(copies[0].path()).unwrap();
+    assert_eq!(user_version(&copy), 4);
+    assert_eq!(v4_snapshot(&copy), before);
+    assert!(copy.prepare("SELECT 1 FROM agent_jobs").is_err());
+    drop(copy);
+    fs::copy(copies[0].path(), &path).unwrap();
+    let db = store::open(dir.path()).unwrap();
+    assert_eq!(user_version(&db), 5);
+    assert_eq!(v4_snapshot(&db), before);
+    assert!(rows(&db, "agent_jobs").is_empty());
+}
+
+#[test]
+fn failed_v5_upgrade_keeps_the_original_v4_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-access.sqlite3");
+    let db = v4(dir.path());
+    let before = v4_snapshot(&db);
+    // 表已建好、建索引时才失败，确认新表一并回滚。
+    db.execute("CREATE TABLE agent_jobs_task(blocker TEXT)", [])
+        .unwrap();
+    drop(db);
+    let bytes = fs::read(&path).unwrap();
+    for _ in 0..2 {
+        let error = store::open(dir.path()).unwrap_err();
+        assert!(!error.contains("agent_jobs") && !error.contains("CREATE"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    let backups = dir.path().join("agent-access-backups");
+    assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(user_version(&db), 4);
+    assert_eq!(v4_snapshot(&db), before);
+    assert!(db.prepare("SELECT 1 FROM agent_jobs").is_err());
+    db.execute("DROP TABLE agent_jobs_task", []).unwrap();
+    drop(db);
+    let db = store::open(dir.path()).unwrap();
+    assert_eq!(user_version(&db), 5);
+    assert_eq!(v4_snapshot(&db), before);
+}
+
+/// 运行记录按本项目的建表规则：自增主键、唯一业务编号、无物理外键，关联字段和任务编号有索引。
+#[test]
+fn the_job_table_follows_the_key_and_relation_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store::open(dir.path()).unwrap();
+    let valid: bool = db
+        .query_row(
+            r#"SELECT instr(sql,'AUTOINCREMENT')>0
+                AND EXISTS (SELECT 1 FROM pragma_table_info('agent_jobs') WHERE name='id' AND pk=1)
+                AND EXISTS (SELECT 1 FROM pragma_index_list('agent_jobs') i WHERE i."unique"
+                    AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='uid')
+                AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list('agent_jobs'))
+               FROM sqlite_schema WHERE type='table' AND name='agent_jobs'"#,
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(valid);
+    for column in ["agent_id", "task_id"] {
+        let indexed = db
+            .prepare(
+                "SELECT 1 FROM pragma_index_list('agent_jobs') i JOIN pragma_index_info(i.name) c
+                 WHERE NOT i.partial AND c.seqno=0 AND c.name=?1",
+            )
+            .unwrap()
+            .exists([column])
+            .unwrap();
+        assert!(indexed, "{column}");
+    }
+    let relation = ("agent_jobs", "agent_id", "ops_agents", "uid");
+    assert!(crate::storage::AGENT_RELATIONS.contains(&(5, relation)));
 }
