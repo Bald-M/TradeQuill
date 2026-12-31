@@ -165,7 +165,7 @@ impl ScopedHost {
         lease: String,
         workspace: storage::Workspace,
     ) -> Result<Self, ToolError> {
-        let _guard = dispatch::workspace_guard(dir, Some(workspace))?;
+        let _guard = dispatch::workspace_guard(dir, workspace)?;
         let mut host = Self::open(dir, task, None)?;
         host.lease = Some(lease);
         Ok(host)
@@ -245,7 +245,7 @@ impl ScopedHost {
                 .peekable();
             if originals.peek().is_some() {
                 let _access = storage::shared_access()?;
-                let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
+                let _guard = dispatch::workspace_guard(&dir, workspace)?;
                 let db = storage::open((*dir).clone())?;
                 for item in originals {
                     let id = item["evidenceId"].as_str().unwrap_or_default();
@@ -305,7 +305,7 @@ impl ToolHost for ScopedHost {
                     &identity,
                     name,
                     arguments,
-                    Some(self.workspace),
+                    self.workspace,
                     self.lease
                         .as_ref()
                         .map(|id| (self.task.clone(), id.clone())),

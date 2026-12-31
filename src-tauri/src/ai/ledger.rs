@@ -83,6 +83,7 @@ fn stamp(at: DateTime<Utc>) -> String {
 /// 恢复或导入业务库期间不读写单价。
 fn business<T>(dir: &Path, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
     let _access = storage::shared_access().map_err(Error::busy)?;
+    let (_, _guard) = storage::Workspace::read(dir).map_err(Error::busy)?;
     operation(&mut storage::open(dir.to_owned()).map_err(|_| Error::unavailable())?)
 }
 
@@ -119,6 +120,7 @@ impl Purpose {
 pub(super) struct Ledger {
     /// 数据目录。只有测试可以留空，表示不记账。
     dir: Option<PathBuf>,
+    workspace: Option<storage::Workspace>,
     purpose: Purpose,
     /// 后台任务的编号。对话的回复保存后才有编号，由 [`link`] 补记。
     reference: Option<String>,
@@ -147,6 +149,7 @@ impl Ledger {
     pub(super) fn new(dir: &Path, purpose: Purpose) -> Self {
         Self {
             dir: Some(dir.to_owned()),
+            workspace: None,
             purpose,
             reference: None,
             refused: OnceLock::new(),
@@ -157,6 +160,7 @@ impl Ledger {
     pub(super) fn untracked() -> Self {
         Self {
             dir: None,
+            workspace: None,
             purpose: Purpose::Test,
             reference: None,
             refused: OnceLock::new(),
@@ -178,6 +182,11 @@ impl Ledger {
         })
     }
 
+    /// 多轮请求每次预留前都要核对资料和单价仍属于最初打开的库。
+    pub(super) fn bind(&mut self, workspace: storage::Workspace) {
+        self.workspace = Some(workspace);
+    }
+
     /// 发送前调用。返回错误时不得发送请求，说明以 `NOTHING_SENT` 结尾。
     pub(super) async fn reserve(
         &self,
@@ -189,16 +198,26 @@ impl Ledger {
             return Ok(Reservation(None));
         };
         let request = self.request(provider, model, body)?;
-        spawn_blocking(move || Ok(Reservation(Some(reserve(&dir, &request, Utc::now())?))))
-            .await
-            .unwrap_or_else(|_| Err(Error::unavailable()))
-            .map_err(|error| {
-                let _ = self.refused.set(error.code);
-                Error {
-                    message: format!("{}{NOTHING_SENT}", error.message),
-                    ..error
-                }
-            })
+        let expected = self.workspace;
+        spawn_blocking(move || {
+            let (current, _guard) = storage::Workspace::read(&dir).map_err(Error::busy)?;
+            if expected.is_some_and(|workspace| workspace != current) {
+                return Err(Error::new(
+                    "SETTINGS_CHANGED",
+                    "本地数据已被替换，请重新选择资料。",
+                ));
+            }
+            Ok(Reservation(Some(reserve(&dir, &request, Utc::now())?)))
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::unavailable()))
+        .map_err(|error| {
+            let _ = self.refused.set(error.code);
+            Error {
+                message: format!("{}{NOTHING_SENT}", error.message),
+                ..error
+            }
+        })
     }
 }
 

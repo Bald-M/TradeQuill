@@ -19,7 +19,7 @@ async fn task<T: Send + 'static>(
     operation: impl FnOnce(&Path, &mut rusqlite::Connection) -> Response<T> + Send + 'static,
 ) -> Response<T> {
     let dir = app_data_dir(app).map_err(|_| context::unavailable())?;
-    context::access(dir, operation).await
+    context::access(dir, move |dir, db, _| operation(dir, db)).await
 }
 
 fn check_id(id: &str) -> Response<()> {

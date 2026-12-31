@@ -308,8 +308,9 @@ impl Ready {
         plan: impl FnOnce(&Path, &str) -> Result<TestPlan>,
     ) -> Result<Self> {
         let (slot, stopped) = runtime.begin(dir)?;
-        let plan = plan(dir, &slot.id)?;
-        let _guard = dispatch::workspace_guard(dir, Some(slot.workspace))?;
+        let mut plan = plan(dir, &slot.id)?;
+        plan.ledger.bind(slot.workspace);
+        let _guard = dispatch::workspace_guard(dir, slot.workspace)?;
         if let Some(reason) = runtime.reason() {
             return Err(Error::new(reason, "后台任务已停止，请核对设置后重试。"));
         }

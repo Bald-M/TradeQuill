@@ -25,7 +25,16 @@ pub(crate) async fn call(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<Value, ToolError> {
-    call_in(dir, id, name, args, None, None).await
+    // 进入数据源队列之前记下本次工作区。排队时让出读锁，执行时再次核对。
+    let expected = match crate::storage::Workspace::read(&dir) {
+        Ok((workspace, _)) => workspace,
+        Err(_) => {
+            let error = ToolError::unavailable();
+            audit(dir, id.ops.id.clone(), name, Instant::now(), Some(&error)).await;
+            return Err(error);
+        }
+    };
+    call_in(dir, id, name, args, expected, None).await
 }
 
 /// 多轮对话在最初选定的业务库中执行，防止等待模型期间换库后读写新数据。
@@ -34,7 +43,7 @@ pub(crate) async fn call_in(
     id: &Identity,
     name: &str,
     args: Map<String, Value>,
-    workspace: Option<crate::storage::Workspace>,
+    workspace: crate::storage::Workspace,
     read_lease: Option<(String, String)>,
 ) -> Result<Value, ToolError> {
     let started = Instant::now();
@@ -55,7 +64,7 @@ async fn execute(
     id: Identity,
     name: &str,
     args: Map<String, Value>,
-    workspace: Option<crate::storage::Workspace>,
+    workspace: crate::storage::Workspace,
     read_lease: Option<(String, String)>,
 ) -> Result<Value, ToolError> {
     let tool = tools::TOOLS
@@ -135,7 +144,7 @@ pub(crate) fn claim<T, E: From<ToolError>>(
         .find(|tool| tool.name == "task_claim")
         .ok_or_else(ToolError::unavailable)?;
     let _access = crate::storage::shared_access().map_err(ToolError::from)?;
-    let _guard = workspace_guard(dir, Some(workspace))?;
+    let _guard = workspace_guard(dir, workspace)?;
     let mut db = crate::storage::open(dir.to_owned()).map_err(ToolError::from)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -146,13 +155,13 @@ pub(crate) fn claim<T, E: From<ToolError>>(
     Ok((claim, checked))
 }
 
-/// 在同一次业务库加载中完成工具调用。MCP 的独立请求不依赖前一轮。
+/// 打开业务库前取得共享锁，并保持到本次调用完成。
 pub(crate) fn workspace_guard(
     dir: &std::path::Path,
-    expected: Option<crate::storage::Workspace>,
+    expected: crate::storage::Workspace,
 ) -> Result<std::fs::File, ToolError> {
     let (current, guard) = crate::storage::Workspace::read(dir)?;
-    if expected.is_some_and(|workspace| workspace != current) {
+    if expected != current {
         return Err(ToolError::new(
             "workspace_changed",
             "本地数据已被替换，请重新选择资料。",

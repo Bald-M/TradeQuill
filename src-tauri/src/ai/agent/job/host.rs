@@ -296,7 +296,7 @@ impl JobHost {
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
         let _access = storage::shared_access()?;
-        let _guard = dispatch::workspace_guard(&self.dir, Some(self.workspace))?;
+        let _guard = dispatch::workspace_guard(&self.dir, self.workspace)?;
         work(&mut storage::open((*self.dir).clone())?)
     }
 
@@ -413,7 +413,7 @@ impl ToolHost for JobHost {
                     &identity,
                     name,
                     arguments,
-                    Some(self.workspace),
+                    self.workspace,
                     None,
                 )
                 .await
@@ -449,7 +449,7 @@ impl ToolHost for JobHost {
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
             let identity = host::identity(&dir, true)?;
             let _access = storage::shared_access()?;
-            let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
+            let _guard = dispatch::workspace_guard(&dir, workspace)?;
             let mut db = storage::open((*dir).clone())?;
             let tx = db.transaction()?;
             tools::check_lease(&tx, &identity.ops, &task, &lease)?;
@@ -466,7 +466,7 @@ impl ToolHost for JobHost {
                     &identity,
                     "task_progress",
                     renewal,
-                    Some(workspace),
+                    workspace,
                     None,
                 )
                 .await

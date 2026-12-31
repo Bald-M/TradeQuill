@@ -47,14 +47,15 @@ pub(crate) fn unavailable() -> Error {
 /// 在阻塞线程里打开业务库并执行 `operation`。
 pub(crate) async fn access<T: Send + 'static>(
     dir: PathBuf,
-    operation: impl FnOnce(&Path, &mut Connection) -> Result<T> + Send + 'static,
+    operation: impl FnOnce(&Path, &mut Connection, storage::Workspace) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tauri::async_runtime::spawn_blocking(move || {
         // 正在备份、恢复或需要重启时，原因可以直接告诉用户。
         let _access =
             storage::shared_access().map_err(|reason| Error::new("CHAT_UNAVAILABLE", reason))?;
+        let (workspace, _guard) = storage::Workspace::read(&dir).map_err(|_| unavailable())?;
         let mut db = storage::open(dir.clone()).map_err(|_| unavailable())?;
-        operation(&dir, &mut db)
+        operation(&dir, &mut db, workspace)
     })
     .await
     .map_err(|_| unavailable())?

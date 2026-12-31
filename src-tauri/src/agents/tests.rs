@@ -1106,6 +1106,41 @@ async fn builtin_identity_cannot_be_used_over_http() {
 }
 
 #[tokio::test]
+async fn a_queued_source_request_cannot_follow_a_workspace_replacement() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store::open(dir.path()).unwrap();
+    let agent = registry::builtin(&conn).unwrap();
+    let (_, token_hash) = store::agent_auth(&conn, &agent.id).unwrap().unwrap();
+    let identity = dispatch::Identity {
+        ops: amazon_ops::tools::Caller {
+            id: agent.id,
+            unique_name: Some(agent.name),
+            can_submit: true,
+        },
+        token_hash,
+    };
+    let data = std::sync::Arc::new(dir.path().to_path_buf());
+    let pending = crate::sources::access::query_lock(dir.path()).unwrap();
+    let request = dispatch::call(data, &identity, "source_query", serde_json::Map::new());
+    tokio::pin!(request);
+    // 先让请求进入排队，再由占用查询锁的一方换库。
+    tokio::select! {
+        biased;
+        _ = &mut request => panic!("尚未放开查询锁"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(crate::storage::Workspace::replacing(dir.path()).unwrap());
+    drop(pending);
+    let error = request.await.unwrap_err();
+    assert_eq!(error.code, "workspace_changed");
+    assert_eq!(
+        latest_audit(dir.path(), 1)[0].reason.as_deref(),
+        Some(error.code)
+    );
+}
+
+#[tokio::test]
 async fn builtin_identity_is_checked_and_audited_by_the_shared_dispatch() {
     let _serial = crate::storage::TEST_DATA_GATE.lock().await;
     let dir = tempfile::tempdir().unwrap();

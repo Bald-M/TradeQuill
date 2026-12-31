@@ -290,7 +290,7 @@ impl QuoteHost {
         let workspace = self.workspace;
         blocking(move || {
             let _access = storage::shared_access().map_err(ToolError::from)?;
-            let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
+            let _guard = dispatch::workspace_guard(&dir, workspace)?;
             // 停止、导入和恢复都是先提出要求，再动数据。
             if runtime.reason().is_some() {
                 return Err(Error::new("stopped", "已要求停止。"));
@@ -393,7 +393,7 @@ impl ToolHost for QuoteHost {
         let (previews, original) = (self.previews.clone(), self.original.clone());
         let workspace = self.workspace;
         let ready = blocking(move || {
-            let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
+            let _guard = dispatch::workspace_guard(&dir, workspace)?;
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
             identity(&dir, true)?;
             match previews.text(&original) {

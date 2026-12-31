@@ -894,6 +894,24 @@ fn replacing_the_workspace_while_streaming_keeps_the_original_reply() {
 }
 
 #[test]
+fn replacing_the_workspace_after_a_tool_prevents_the_next_paid_request() {
+    let mut desk = Desk::new(Provider::Deepseek);
+    desk.platform.db = rusqlite::Connection::open_in_memory().unwrap();
+    let sent = desk.exchange(
+        Some(QUESTION),
+        vec![round("", &[ESTIMATE]), round("不应该发送", &[])],
+        |_| {},
+        |event| {
+            if event["state"] == "done" {
+                load_copy(desk.dir());
+            }
+        },
+    );
+    assert_eq!(sent.result.unwrap_err().code, "CHAT_WORKSPACE_CHANGED");
+    assert_eq!(sent.requests.len(), 1);
+}
+
+#[test]
 fn a_tool_waiting_to_run_must_not_read_the_replacement_workspace() {
     let mut desk = Desk::new(Provider::Deepseek);
     desk.platform.db = rusqlite::Connection::open_in_memory().unwrap();
