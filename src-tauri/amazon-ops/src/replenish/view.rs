@@ -3,7 +3,7 @@
 
 use amazon_core::cost::{Billed, Season};
 use amazon_core::replenish as core;
-use amazon_core::replenish::SeasonFrom;
+use amazon_core::replenish::{grouped, SeasonFrom};
 use amazon_core::{Money, ParamRef};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -128,6 +128,26 @@ impl Plan {
     pub(super) fn blocking(&self) -> Vec<String> {
         let blocking = self.issues.iter().filter(|issue| issue.blocking);
         blocking.map(|issue| issue.message.clone()).collect()
+    }
+
+    /// 走法：各批的渠道和件数。日期和金额随下单日变，不算在内。
+    pub(super) fn route(&self) -> Vec<(&str, u32)> {
+        let legs = self.batches.iter();
+        legs.map(|b| (b.channel.as_str(), b.units)).collect()
+    }
+
+    pub(super) fn route_text(&self) -> String {
+        let count = |units: u32| grouped(&units.to_string());
+        let legs = self.route().into_iter();
+        let legs: Vec<_> = legs
+            .map(|(channel, units)| format!("{channel} {} 件", count(units)))
+            .collect();
+        format!(
+            "{} 件分 {} 批（{}）",
+            count(self.units),
+            legs.len(),
+            legs.join("、")
+        )
     }
 }
 
@@ -315,7 +335,7 @@ pub struct FirstBatch {
     pub calculation_id: Option<String>,
     pub calculated_at: Option<String>,
     pub calculated_by: Option<String>,
-    /// 所用参数或证据已经不是现在这一版。
+    /// 所用参数或证据已经不是现在这一版。产品已定款或任务已结束时不再判断，一律为 `false`。
     pub stale: bool,
     pub stale_reason: Option<String>,
     #[serde(flatten)]

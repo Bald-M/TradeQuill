@@ -1605,6 +1605,10 @@ fn a_channel_without_a_quote_is_skipped_unless_none_is_left() {
         out.skipped,
         ["渠道 rail：2026-03-02 没有已生效的参数 freight_quote/rail/off_peak"]
     );
+    assert_eq!(
+        out.lacking,
+        [ParamKey::new("freight_quote", "rail/off_peak")]
+    );
     channels(&mut i, &["rail"]);
     assert!(matches!(
         first_batch(&i, &snapshot(&p, i.cost.ship_on)),
@@ -1621,6 +1625,34 @@ fn a_channel_without_a_quote_is_skipped_unless_none_is_left() {
                 .into()
         })
     );
+}
+
+/// 对比方案单独排期。只有它用到的参数缺了，跳过原因里看不到，补齐以后结果却会变，也要列出来。
+#[test]
+fn a_parameter_only_the_baseline_needs_is_listed_as_lacking() {
+    // 分两批时空派在 04-10、05-11 上架；一次全发要多贴 2 天标，04-12 上架，正好在旺季里。
+    let mut i = input();
+    channels(&mut i, &["sea", "air"]);
+    for (from, season) in [
+        ("2026-04-11", Season::Peak),
+        ("2026-04-20", Season::OffPeak),
+    ] {
+        let from = date(from);
+        i.seasons.push(SeasonFrom { from, season });
+    }
+    let mut p = split_records(json!([["0.5", "0.5"]]));
+    // 海运贵到 28 元，比旺季走空派还贵。
+    change(&mut p, "freight_quote", "sea/off_peak").value = ParamValue::Json(quote("28", 30));
+    let complete = run(&i, &p);
+    assert_eq!(route(&complete.baseline), ["air"]);
+    assert!(complete.lacking.is_empty());
+
+    let peak = ParamKey::new("fba_fulfillment_fee", "general/box/peak_usd");
+    p.retain(|r| r.key != peak);
+    let out = run(&i, &p);
+    assert_eq!((&out.plan, out.skipped.len()), (&complete.plan, 0));
+    assert_eq!(route(&out.baseline), ["sea"]);
+    assert_eq!(out.lacking, [peak]);
 }
 
 #[test]

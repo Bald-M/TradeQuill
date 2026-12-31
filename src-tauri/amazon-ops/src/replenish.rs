@@ -28,7 +28,9 @@ use serde_json::Value;
 use crate::shortlist::{self, ParamRefView};
 use crate::tasks::Stage;
 use crate::{params as param_store, Actor};
-use input::{gather, metric_label, missing_rules, param_name, seasons, Gap, Inputs, Record};
+use input::{
+    gather, metric_label, missing_rules, param_name, seasons, Gap, Inputs, Record, FREIGHT_QUOTE,
+};
 use view::{season_text, SeasonView};
 
 /// 计算记录的类型。
@@ -116,12 +118,23 @@ fn candidate(conn: &Connection, id: &str) -> Result<Candidate> {
         .ok_or_else(|| Error::new("candidate_missing", "没有找到这个候选。"))
 }
 
+/// 不能再给这个候选保存方案的原因。任务可能还在等另一个产品，已定款的产品同样不能换方案。
+fn closed(conn: &Connection, candidate: &Candidate) -> Result<Option<&'static str>> {
+    if candidate.stage.closed() {
+        return Ok(Some("任务已定款或已淘汰，不能再保存首批方案。"));
+    }
+    let finalized = crate::reports::finalized(conn, &candidate.id).map_err(|_| storage())?;
+    Ok(finalized.then_some("该产品已定款，不能再保存首批方案。"))
+}
+
 // ---------- 测算与保存 ----------
 
 /// 算好但还没保存的方案。
 pub(crate) struct Draft {
     inputs: Inputs,
     calculation: Calculation<Outcome>,
+    /// 缺失或取值无效、让某些渠道或拆法没能比较的参数。
+    lacking: Vec<ParamKey>,
 }
 
 fn gap_text(gaps: Vec<Gap>) -> String {
@@ -174,6 +187,7 @@ impl Draft {
                 result: Outcome::new(&result, (inputs.season_until, last)),
                 breakdown,
             },
+            lacking: result.lacking,
             inputs,
         })
     }
@@ -204,18 +218,8 @@ impl Draft {
     ) -> Result<String> {
         let record = &self.inputs.record;
         let candidate = candidate(tx, &record.candidate_id)?;
-        if candidate.stage.closed() {
-            return Err(Error::new(
-                "task_closed",
-                "任务已定款或已淘汰，不能再保存首批方案。",
-            ));
-        }
-        // 任务可能还在等另一个产品，已定款的产品同样不能换方案。
-        if crate::reports::finalized(tx, &candidate.id).map_err(|_| storage())? {
-            return Err(Error::new(
-                "task_closed",
-                "该产品已定款，不能再保存首批方案。",
-            ));
+        if let Some(reason) = closed(tx, &candidate)? {
+            return Err(Error::new("task_closed", reason));
         }
         if !self.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
@@ -223,12 +227,19 @@ impl Draft {
                 "测算期间证据或参数有更新，这次没有保存，请再试一次。",
             ));
         }
+        let mut record = record.clone();
+        for key in &self.lacking {
+            match self.inputs.snapshot.get(key) {
+                Ok(invalid) => record.rejected.push((&invalid.reference()).into()),
+                Err(_) => record.missing.push((key.table.clone(), key.key.clone())),
+            }
+        }
         Ok(param_store::record_calculation_in(
             tx,
             actor,
             Some(self.inputs.task_id.clone()),
             KIND,
-            record,
+            &record,
             &self.calculation,
         )?)
     }
@@ -338,9 +349,9 @@ fn shorten<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
 }
 
 impl Saved {
-    /// 所用参数、淡旺季分段和证据只要有一项不是现在这一版，或者现在取数会用到别的来源，
-    /// 就要重新测算。这里只取数，不重排方案；过了几天占用有没有变，由定款关口重算。
-    /// 逐条返回过期的原因，没有过期时为空。
+    /// 所用参数、淡旺季分段和证据只要有一项不是现在这一版，现在取数会用到别的来源，
+    /// 或者当时缺的参数补齐了，就要重新测算。这里只取数，不重排方案；
+    /// 过了几天占用和推荐有没有变，由定款关口重算。逐条返回过期的原因，没有过期时为空。
     fn stale_reasons(
         &self,
         conn: &Connection,
@@ -361,7 +372,8 @@ impl Saved {
             found.is_ok_and(|now| now.id == r.id && now.version == r.version)
         };
         let name = |r: &ParamRefView| param_name(r, &self.record.order_on);
-        let used = self.refs.iter().chain(&self.record.quotes);
+        let read = self.record.quotes.iter().chain(&self.record.rejected);
+        let used = self.refs.iter().chain(read);
         let changed: BTreeSet<_> = used.filter(|r| !valid(r)).map(name).collect();
         if !changed.is_empty() {
             reasons.push(format!("所用参数已更新或失效：{}", shorten(changed)));
@@ -406,8 +418,19 @@ impl Saved {
                 known.extend(self.refs.iter().map(name));
                 let now = now.record.sources(ordered);
                 let added: Vec<_> = now.difference(&known).cloned().collect();
+                // 头程报价连同以后才生效的都另外记着，增减和改动上面已经查过。
+                let missing = self.record.missing.iter();
+                let filled: Vec<_> = missing
+                    .filter(|(table, _)| table != FREIGHT_QUOTE)
+                    .map(|(table, key)| ParamKey::new(table, key))
+                    .filter(|key| current.get(key).is_ok())
+                    .map(|key| key.to_string())
+                    .collect();
                 if !added.is_empty() {
                     reasons.push(format!("保存后有了新的来源：{}", shorten(added)));
+                }
+                if !filled.is_empty() {
+                    reasons.push(format!("保存后补齐了参数：{}", shorten(filled)));
                 }
             }
             Err(gaps) if reasons.is_empty() => {
@@ -416,6 +439,21 @@ impl Saved {
             Err(_) => {}
         }
         Ok(reasons)
+    }
+
+    /// 给人和 Agent 看的过期原因。不能再保存新方案时，留下的就是最后一份，不再判断。
+    /// 定款关口用 [`Self::stale_reasons`]，不因此放宽。
+    fn shown_reasons(
+        &self,
+        conn: &Connection,
+        records: &[ParamRecord],
+        today: NaiveDate,
+    ) -> Result<Vec<String>> {
+        let candidate = candidate(conn, &self.record.candidate_id)?;
+        if closed(conn, &candidate)?.is_some() {
+            return Ok(Vec::new());
+        }
+        self.stale_reasons(conn, records, today)
     }
 
     fn brief(&self, conn: &Connection, records: &[ParamRecord], today: NaiveDate) -> Result<Brief> {
@@ -428,7 +466,7 @@ impl Saved {
             peak: plan.peak.clone(),
             complete_per_unit: plan.complete_per_unit.clone(),
             finalizable: self.outcome.finalizable,
-            stale: !self.stale_reasons(conn, records, today)?.is_empty(),
+            stale: !self.shown_reasons(conn, records, today)?.is_empty(),
         })
     }
 
@@ -438,7 +476,7 @@ impl Saved {
         records: &[ParamRecord],
         today: NaiveDate,
     ) -> Result<FirstBatch> {
-        let reasons = self.stale_reasons(conn, records, today)?;
+        let reasons = self.shown_reasons(conn, records, today)?;
         let breakdown: String = conn.query_row(
             "SELECT breakdown FROM ops_calculations WHERE uid = ?1",
             [&self.id],
@@ -614,8 +652,8 @@ pub(crate) fn require_finalizable(
     }))
 }
 
-/// 已按当天重算、可以定款的候选。推迟下单会改变批次日期，占用可能越过上限，
-/// 所以定款以当天的结果为准，不只看保存的方案。
+/// 已按当天重算、可以定款的候选。推迟下单会改变批次日期，占用可能越过上限，推荐也可能换走法，
+/// 所以定款以当天的结果为准，并且推荐仍要是保存的走法。
 pub struct Finalizable {
     /// 保存的那份方案的计算编号。
     calculation_id: String,
@@ -623,7 +661,7 @@ pub struct Finalizable {
 }
 
 impl Finalizable {
-    /// 用保存的选项按当天重算一次，超上限、有其他阻止项或算不出来都拒绝。
+    /// 用保存的选项按当天重算一次，超上限、有其他阻止项、换了走法或算不出来都拒绝。
     /// 渠道多时要几秒，不要在写事务里调用。
     pub fn check(
         conn: &mut Connection,
@@ -648,6 +686,13 @@ impl Finalizable {
         let outcome = &draft.calculation.result;
         if !outcome.finalizable {
             return Err(refused(outcome.plan.blocking().join("；")));
+        }
+        // 重算只证明当天推荐的走法可以定款，要定下来的是保存的那份。
+        if outcome.plan.route() != saved.outcome.plan.route() {
+            return Err(refused(format!(
+                "推荐方案已变为 {}，请重新测算并保存",
+                outcome.plan.route_text()
+            )));
         }
         Ok(Self {
             calculation_id: saved.id,

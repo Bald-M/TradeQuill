@@ -169,6 +169,20 @@ fn next_quote(db: &mut Connection, key: &str, from: &str, rate: &str) {
     params::save(db, &human(), input).unwrap();
 }
 
+/// 海运报价改为不含税，成本方案写上税号和申报货值。税率还没有录入，海运暂时算不出来。
+fn taxed_sea(db: &mut Connection) {
+    let sample = cost::sample_parameters();
+    let mut plan = sample["selection.costPlan"]["US/B0TEST0001"].clone();
+    plan["customs"] = json!({"hts": "3926.90", "valueUsd": "2"});
+    let content = Content::Json(plan);
+    set(db, "selection.costPlan", "US/B0TEST0001", content);
+    for key in ["sea/off_peak", "sea/peak"] {
+        let mut quote = sample["freight_quote"][key].clone();
+        quote["tax_included"] = json!(false);
+        set(db, "freight_quote", key, Content::Json(quote));
+    }
+}
+
 /// 微小市场的财务假设，首批优先用里面的单件广告费。
 fn micro_plan(ad_cost: &str) -> Content {
     Content::Json(
@@ -1076,6 +1090,95 @@ fn only_freight_quotes_may_start_after_the_calculation() {
     assert!(cited("USD_CNY", "2026-06-01", None));
 }
 
+/// 缺税率或配送费的渠道保存时没有参与比较。补齐以后推荐可能不同，旧方案要重新测算。
+#[test]
+fn a_plan_goes_stale_once_a_rate_missing_when_it_was_saved_is_filled_in() {
+    let sea = |plan: &plans::Plan| plan.batches.iter().filter(|b| b.channel == "sea").count();
+    let mut case = ready();
+    taxed_sea(&mut case.db);
+    let saved = case.save(&human()).outcome;
+    let missing = "渠道 sea：2026-03-02 没有已生效的参数 duty_rate/3926.90";
+    assert_eq!(saved.skipped, [missing]);
+    assert_eq!((sea(&saved.plan), saved.plan.batches.len()), (0, 4));
+    // 录入别的税号不影响。
+    set(&mut case.db, "duty_rate", "0000.00", number("0.05"));
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    assert!(case.check().is_ok());
+
+    set(&mut case.db, "duty_rate", "3926.90", number("0.05"));
+    let now = case.preview(&Options::default()).unwrap().outcome;
+    assert_eq!((sea(&now.plan), now.skipped.len()), (4, 0));
+    assert_eq!(now.plan.peak.amount, "23841.8");
+    let reason = "保存后补齐了参数：duty_rate/3926.90";
+    assert_eq!(case.stale_reason(), Some(format!("{reason}。")));
+    assert!(case.detail().entry.latest.unwrap().stale);
+    let refused = format!("首批方案已过期（{reason}）");
+    assert_eq!(case.finalizable(), Err(refused.clone()));
+    assert_eq!(case.refused().message, refused);
+    case.save(&human());
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+
+    // 取值录错时也会跳过，没有改动时不算过期，改正以后要重新测算。
+    let mut case = ready();
+    taxed_sea(&mut case.db);
+    let text = Content::Json(json!("0.05"));
+    set(&mut case.db, "duty_rate", "3926.90", text);
+    let saved = case.save(&human()).outcome;
+    assert!(saved.skipped[0].contains("参数 duty_rate/3926.90 的值无效"));
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    set(&mut case.db, "duty_rate", "3926.90", number("0.05"));
+    assert_eq!(
+        case.stale_reason().as_deref(),
+        Some("所用参数已更新或失效：duty_rate/3926.90。")
+    );
+}
+
+/// 反过来逐个拿掉参数再保存：补回来以后结果不同的，已保存的也必须算过期。
+#[test]
+fn any_parameter_filled_in_later_that_changes_the_result_makes_the_saved_plan_stale() {
+    let mut case = ready();
+    taxed_sea(&mut case.db);
+    set(&mut case.db, "duty_rate", "3926.90", number("0.05"));
+    peak_from(&mut case.db, "2026-04-15");
+    let options = Options::default();
+    let complete = case.preview(&options).unwrap().outcome;
+    let rules = params::list(&case.db).unwrap();
+    let mut changed = Vec::new();
+    for rule in &rules {
+        let newer = |other: &params::ParamView| other.id == rule.id && other.version > rule.version;
+        if rules.iter().any(newer) {
+            continue;
+        }
+        let name = format!("{}/{}", rule.table, rule.key);
+        let put = |case: &Case, status: &str| {
+            let sql = "UPDATE ops_params SET status=?1 WHERE uid=?2 AND version=?3";
+            let values = rusqlite::params![status, rule.id, rule.version];
+            assert_eq!(case.db.execute(sql, values).unwrap(), 1);
+        };
+        put(&case, "voided");
+        let (candidate, today) = (case.candidate.clone(), case.today);
+        // 少了就算不出来的参数，保存不了方案，也就没有旧方案。
+        let saved = plans::record(&mut case.db, &human(), &candidate, &options, today);
+        if saved.is_ok() {
+            assert_eq!(case.stale_reason(), None, "{name}");
+        }
+        put(&case, "active");
+        if saved.is_ok_and(|saved| saved.outcome != complete) {
+            let reason = case.stale_reason();
+            assert!(reason.is_some(), "{name} 补齐了，方案却没有过期");
+            changed.push(name);
+        }
+    }
+    for key in [
+        "duty_rate/3926.90",
+        "fba_fulfillment_fee/general/standard/peak_usd",
+        "freight_quote/air/peak",
+        "freight_quote/sea/off_peak",
+    ] {
+        assert!(changed.iter().any(|name| name == key), "{key} 没有改到结果");
+    }
+}
+
 /// 参数和证据一个字都没改，只是日子过去了。
 #[test]
 fn a_plan_goes_stale_once_the_season_turns_or_its_first_ship_date_passes() {
@@ -1106,6 +1209,44 @@ fn a_plan_goes_stale_once_the_season_turns_or_its_first_ship_date_passes() {
         )
         .unwrap();
     assert!(case.stale_reason().unwrap().contains("现在是旺季"));
+}
+
+/// 任务结束后不能再测算，也就没有「重新测算」可做：读到的是最后保存的那份，不再判断过期。
+#[test]
+fn a_closed_task_keeps_its_last_plan_without_calling_it_stale() {
+    let mut case = ready();
+    let saved = case.save(&human());
+    // 工具和简化表按真实日期判断，那时早过了首批发出日。
+    case.today = real_today();
+    let read = |case: &mut Case| {
+        let id = json!({"candidateId": case.candidate});
+        let view = shortlist::view(&case.db, &case.task, today()).unwrap();
+        let detail = case.detail();
+        assert_eq!(
+            json!(detail.entry.latest),
+            json!(view)["rows"][0]["firstBatch"]
+        );
+        let tool = invoke(&mut case.db, "replenish_plan_get", id);
+        assert_eq!(tool["calculationId"], json!(saved.calculation_id));
+        let latest = detail.latest.unwrap();
+        assert_eq!(tool["staleReason"], json!(latest.stale_reason));
+        [
+            latest.stale,
+            detail.entry.latest.unwrap().stale,
+            tool["stale"] == true,
+        ]
+    };
+    assert_eq!(read(&mut case), [true; 3]);
+    for stage in ["finalized", "dropped"] {
+        let close = "UPDATE ops_tasks SET status=?1 WHERE uid=?2";
+        let closed = case.db.execute(close, [stage, case.task.as_str()]);
+        assert_eq!(closed.unwrap(), 1);
+        assert_eq!(read(&mut case), [false; 3], "{stage}");
+        assert_eq!(case.stale_reason(), None);
+        // 只是不再提示，过期的方案照样不能拿去定款。
+        assert!(case.finalizable().unwrap_err().contains("首批发出日"));
+        assert!(case.refused().message.contains("首批发出日"));
+    }
 }
 
 #[test]
@@ -1194,6 +1335,50 @@ fn finalizing_uses_the_numbers_recomputed_for_the_current_day() {
         assert!(refused.message.contains(reason), "{}", refused.message);
     }
     assert_eq!(case.calculations(), calculations, "重算不留记录");
+}
+
+/// 推迟下单后换了走法：当天能定款的是新走法，定下来的却是保存的那份，不能凭前者放行。
+#[test]
+fn finalizing_is_refused_when_the_current_day_recommends_another_route() {
+    let mut case = ready();
+    peak_from(&mut case.db, "2026-04-20");
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "funding_cap_cny",
+        number("23500"),
+    );
+    let route = |plan: &plans::Plan| {
+        let legs = plan.batches.iter().map(|b| (b.channel.clone(), b.units));
+        (legs.collect::<Vec<_>>(), plan.peak.amount.clone())
+    };
+    let by = |channel: &str| [260, 530, 780, 1050].map(|units| (channel.to_string(), units));
+    let saved = case.save(&human());
+    let expected = (by("sea").to_vec(), "23288.8".to_string());
+    assert_eq!(route(&saved.outcome.plan), expected);
+    assert!(case.check().is_ok());
+
+    for day in ["2026-03-03", "2026-03-04", "2026-03-05", "2026-03-09"] {
+        case.today = date(day);
+        assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+        let now = case.preview(&Options::default()).unwrap().outcome;
+        assert!(now.finalizable);
+        let expected = (by("air").to_vec(), "22908.8".to_string());
+        assert_eq!(route(&now.plan), expected);
+        let refused = case.refused();
+        assert_eq!(refused.code, "first_batch_blocked");
+        assert_eq!(
+            refused.message,
+            format!(
+                "按今天（{day}）重新测算：推荐方案已变为 2,620 件分 4 批\
+                 （air 260 件、air 530 件、air 780 件、air 1,050 件），请重新测算并保存"
+            )
+        );
+    }
+    // 按当天重新保存以后，定下来的就是新走法。
+    let again = case.save(&human());
+    let checked = case.check().unwrap();
+    assert_eq!(Some(case.confirm(&checked).unwrap()), again.calculation_id);
 }
 
 #[test]

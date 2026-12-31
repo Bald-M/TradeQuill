@@ -166,6 +166,12 @@ pub(super) struct Record {
     /// 各候选渠道当时有效和之后才生效的报价，淡旺季都算。没有被选中的也记下，之后有增减或
     /// 改动才看得出来。
     pub quotes: Vec<ParamRefView>,
+    /// 当时没有可用版本、让某些渠道或拆法算不出来的参数，表名和键。算完才知道，保存时补上。
+    #[serde(default)]
+    pub missing: Vec<(String, String)>,
+    /// 同上，但当时有版本，只是取值无效。
+    #[serde(default)]
+    pub rejected: Vec<ParamRefView>,
 }
 
 impl Record {
@@ -666,7 +672,7 @@ impl Gatherer<'_> {
     }
 }
 
-const FREIGHT_QUOTE: &str = "freight_quote";
+pub(super) const FREIGHT_QUOTE: &str = "freight_quote";
 const TARGET_FACTOR: &str = "top5_target_factor";
 const UPSIDE_FACTOR: &str = "scenario_upside_factor";
 const CONSERVATIVE_FACTOR: &str = "scenario_conservative_factor";
@@ -808,6 +814,8 @@ pub(super) fn gather(
             inputs: g.inputs,
             seasons: segments.iter().map(SeasonView::from).collect(),
             quotes,
+            missing: Vec::new(),
+            rejected: Vec::new(),
         },
         lines: g.lines,
         season_until,

@@ -1,6 +1,7 @@
 //! 排期和逐日模拟。批次按编号先进先出，后一批只接前面各批没满足的需求，
 //! 所以逐批往后排即可，不用重算前面的批次。
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use chrono::{Days, NaiveDate};
@@ -12,7 +13,7 @@ use super::{FirstBatchInput, Issue, SalesPhase, Search, Split};
 use crate::cost::detail::{ascending, invalid, Detail, Figure, Result};
 use crate::cost::freight::{check_cartons, terms, Terms};
 use crate::cost::{price_batch, validate, Carton, Cost, Inventory, Season};
-use crate::{Currency, ParamSnapshot};
+use crate::{Currency, ParamKey, ParamSnapshot};
 
 /// 三条销量线：正常、乐观、保守。
 pub(super) const EXPECTED: usize = 0;
@@ -37,6 +38,7 @@ pub(super) struct Planner<'a> {
     pub rounded: Option<Decimal>,
     /// 与方案无关、每个方案都要带的提醒。
     pub notices: Vec<Issue>,
+    pub lacking: RefCell<BTreeSet<ParamKey>>,
     /// 各渠道的发货日历，与渠道同序。
     pub calendars: Vec<ShipCalendar>,
     demand: [Vec<Decimal>; 3],
@@ -229,6 +231,7 @@ impl<'a> Planner<'a> {
             cartons,
             rounded,
             notices,
+            lacking: RefCell::default(),
             calendars: calendars.collect::<Result<_>>()?,
             demand,
             rules,
