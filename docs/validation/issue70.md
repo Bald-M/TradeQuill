@@ -337,14 +337,15 @@ Rust 测试覆盖：
 
 ### 第三次交付合并后的检查
 
-两部分后端、界面和第二次交付合在一起的代码为提交 `7fb4f2b`，之后只改了文档。
+两部分后端、界面和第二次交付合在一起的代码为提交 `92b4b54`，之后只改了文档。Rust 检查在 `7fb4f2b` 上运行，两次提交之间没有改动 Rust 代码。
 
 - 接入库这次升到 schema 5，业务库仍是 24。从 v0.2.0 的 schema 3、第一次交付的 schema 4 升级，与全新安装得到的结构完全相同。最后一步失败时，两种旧库都逐字节不变，从 3 升级也不会停在 4。
 - 界面和后端第一次对上。新增测试把界面源码编译进来，逐个核对四个命令的参数、运行记录的字段、工具名和结束原因。界面原来缺 `PREVIEW_EXPIRED` 的说明，已补上。在界面里各改坏一处，对应的四项测试都失败。
 - 对话和后台任务共用一处内置 Agent 的身份和停用检查，都在开始前和每次调用工具前执行。
+- 看板和对话面板第一次同时出现。任务换阶段和结束时，对话里正在输入的文字不会被打断。临时让看板重读后总是移回焦点，新增的测试失败。
 - 已被风险排除的候选没有采购价时，结束原因不再写缺少采购价。待判定的 P2 还没有排除，仍然算缺。去掉这个条件后，新增的测试失败。
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- ai:: agents:: rate_commands conversations storage:: amazon_ops_commands`：472 项通过，5 项需要外部程序、真实模型或系统钥匙串，按默认设置跳过。`-p amazon-ops`：182 项通过。
-- 受影响的界面测试 32 个文件、455 项通过。
+- 受影响的界面测试 32 个文件、456 项通过。
 - `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings`、`pnpm typecheck` 和 `pnpm format:check` 通过。
 
 本机只跑受影响的测试。没有运行 `pnpm build`、`src-tauri` 和 `amazon-core` 的集成测试、浏览器预览和 Windows 测试。两个平台的完整检查以 PR 的检查为准。
