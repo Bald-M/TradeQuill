@@ -47,8 +47,8 @@ import {
   type FlowTask,
   type Receipt,
 } from "@/lib/workflow";
+import { fillingOutside, focused } from "@/lib/focus";
 import { cn } from "@/lib/utils";
-import { fillingOutside, focused } from "./focus";
 import { shortTime } from "./shortlist/common";
 
 type Notice = { text: string; tone?: "warning" | "error" };
