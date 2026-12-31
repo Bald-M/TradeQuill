@@ -196,6 +196,13 @@ function unitCost(batch, { start, stock }, launch, price) {
   return { complete: total(complete), storage, fees };
 }
 
+/** 整数部分加千分位。 */
+const grouped = (value) => {
+  const [head, tail] = String(value).split(".");
+  const whole = head.replace(/\B(?=(\d{3})+$)/g, ",");
+  return tail ? `${whole}.${tail}` : whole;
+};
+
 /** 两位小数的文本，末尾的 0 不写。up 为真时向上进位，否则舍去。 */
 const twoPlaces = ([n, d], up = false) =>
   fromCents((n * 100n + (up ? d - 1n : 0n)) / d).replace(/\.?0+$/, "");
@@ -206,11 +213,17 @@ const twoPlaces = ([n, d], up = false) =>
  */
 function recompute({ orderOn, split, channels }, input) {
   const { price, sales, production, deposit, ad, minimum, safety } = input;
-  const demand = (share) =>
-    Array.from({ length: 730 }, (_, day) => {
+  const demand = (share) => {
+    let [sold, counted] = [0n, 0n];
+    return Array.from({ length: 730 }, (_, day) => {
       const [, daily] = sales.filter(([from]) => from <= day).at(-1);
-      return round(times(dec(daily), share), 6);
+      sold += round(dec(daily), 6);
+      const upto = round(times([sold, MICRO], share), 6);
+      const units = upto - counted;
+      counted = upto;
+      return units;
     });
+  };
   const factor = (text) => over(dec(text), dec("1.05"));
   const need = {
     expected: demand(whole(1)),
@@ -401,7 +414,7 @@ function recompute({ orderOn, split, channels }, input) {
         enough === units &&
         needed < BigInt(units) * MICRO;
       const why = rounded
-        ? `（首单按 ${RULES.coverDays} 天销量 ${twoPlaces([needed, MICRO])} 件向上凑满整箱到 ${units} 件，多卖 ${days - RULES.coverDays} 天）`
+        ? `（首单按 ${RULES.coverDays} 天销量 ${grouped(twoPlaces([needed, MICRO]))} 件向上凑满整箱到 ${grouped(units)} 件，多卖 ${days - RULES.coverDays} 天）`
         : "";
       block(
         "sell_out",
@@ -446,7 +459,7 @@ function recompute({ orderOn, split, channels }, input) {
     remind(
       "minimum_order",
       null,
-      `按销量只需 ${enough} 件，不足起订量 ${minimum} 件，已提高到 ${units} 件`,
+      `按销量只需 ${grouped(enough)} 件，不足起订量 ${grouped(minimum)} 件，已提高到 ${grouped(units)} 件`,
     );
 
   return {
@@ -929,7 +942,6 @@ async function rates() {
 /** 界面上的数字写法：千分位，补足两位小数；超过四位小数写成约数。 */
 function shown(text) {
   const [head, tail = ""] = text.split(".");
-  const grouped = (digits) => digits.replace(/\B(?=(\d{3})+$)/g, ",");
   if (tail.length <= 4) return `${grouped(head)}.${tail.padEnd(2, "0")}`;
   const digits = String(round(dec(text), 4)).padStart(5, "0");
   const rest = digits.slice(-4).replace(/0+$/, "");
@@ -2123,7 +2135,7 @@ async function minimumOrder() {
   await recomputed(trial, { ...UPDATED, minimum: 3000 }, "minimum-order");
   await onScreen(trial, "minimum-order");
   await check(
-    says("按销量只需 2620 件，不足起订量 3000 件，已提高到 3000 件"),
+    says("按销量只需 2,620 件，不足起订量 3,000 件，已提高到 3,000 件"),
     "too-few-units-are-raised-to-the-minimum-order-with-a-reminder",
   );
   await snapPlan("minimum-order");
@@ -2133,7 +2145,7 @@ async function minimumOrder() {
   await wait(() => problem().startsWith("试算失败："), "minimum-refused-done");
   await equal(
     [problem(), values()],
-    ["试算失败：下单 500 件，低于起订量 1000 件", typed],
+    ["试算失败：下单 500 件，低于起订量 1,000 件", typed],
     "typed-units-below-the-minimum-order-are-refused",
   );
   await snapProblem("minimum-refused");
