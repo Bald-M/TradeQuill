@@ -1297,10 +1297,43 @@ async function paging() {
   await check(Boolean(button(STYLE)), "pages-turn-without-refocusing");
 }
 
+// 临时探测，不是验收：在还没修复的产品代码上确认新断言会失败，同时检查脚本能走通。
+// 失败只记成 red-*，恢复后继续；最后一定判失败，不会被当成通过。
+const strict = check;
+check = async (ok, tag) =>
+  (await ok) ? strict(true, tag) : mark("red-" + tag);
+const patient = wait;
+wait = (read, tag, limit = 8000) => patient(read, tag, limit);
+const four = views;
+views = async (name, target) => {
+  if (name === "long-correct") await four(name, target);
+};
+async function attempt(name, step) {
+  try {
+    await step();
+    await mark("walked-" + name);
+  } catch (error) {
+    const at = `red-${name}-at-${stage}`.slice(0, 90);
+    await mark("shot-red-" + name);
+    await mark(
+      at,
+      [error?.message ?? error, document.body.innerText].join("\n"),
+    );
+    for (const table of ["ops_styles", "ops_factory_codes"])
+      await mark("heal-" + table).catch(() => {});
+    for (const table of ["ops_store_skus", "ops_audit_log"])
+      await mark("savesok-" + table).catch(() => {});
+    if (dialog()) await escapeKey();
+    await press(navButton("overview"));
+    if (dialog()) await click("放弃并离开", "recover", dialog());
+    await size(false);
+    await nav("ops-products");
+  }
+}
+
 run(async () => {
   if (PHASE === 1) {
     await mark("seed-s170");
-    await mark("keep-personal");
     await emptyArchive();
     await owners();
     await styleAndVariants();
@@ -1312,22 +1345,25 @@ run(async () => {
     await mark("keep-archive");
   } else if (PHASE === 2) {
     await afterRestart();
-    await list();
-    await duplicates();
-    await ownerDrafts();
-    await lookupErrors();
-    await refreshKeepsFocus();
-    await conflict();
-    await blamedField();
-    await unsaved();
-    await readFailures();
-    await saveFailures();
-    await longContent();
-    await personalUntouched("after-edits");
+    for (const step of [
+      list,
+      duplicates,
+      ownerDrafts,
+      lookupErrors,
+      refreshKeepsFocus,
+      conflict,
+      blamedField,
+      readFailures,
+    ])
+      await attempt(step.name, step);
+    await attempt("saveFailures", async () => {
+      await openStyle();
+      await saveFailures();
+    });
+    await attempt("longContent", longContent);
   } else {
-    await keyboardOnly();
-    await backupAndRestore();
-    await personalUntouched("after-restore");
-    await paging();
+    await nav("ops-products");
+    await attempt("paging", paging);
+    throw Error("probe");
   }
 });
