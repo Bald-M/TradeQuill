@@ -770,3 +770,195 @@ fn a_corrupt_target_is_unknown_instead_of_guessed() {
             .is_none()
     );
 }
+
+/// 以给定名称保存到线索池的一条线索。
+fn saved(dir: &std::path::Path, domain: &str, name: &str) -> Candidate {
+    let view = record_search(
+        dir.to_path_buf(),
+        criteria(),
+        "q".into(),
+        report(vec![result("Result title", &format!("https://{domain}/"))]),
+    )
+    .unwrap();
+    mark_candidate(
+        dir.to_path_buf(),
+        view.id,
+        domain.into(),
+        CandidateStatus::Saved,
+        Some(name.into()),
+    )
+    .unwrap()
+}
+
+fn stored_name(dir: &std::path::Path, id: i64) -> String {
+    open(dir.to_path_buf())
+        .unwrap()
+        .query_row("SELECT name FROM lead_candidates WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn renaming_changes_only_one_name_and_refreshes_duplicate_hints() {
+    let dir = setup();
+    let path = || dir.path().to_path_buf();
+    // 公共邮箱不参与域名查重，只有企业名称能指向这位客户。
+    customer(dir.path(), "Eva", "Beta Import House", "eva@gmail.com");
+    let other = saved(dir.path(), "other.example", "Other");
+    let before = saved(dir.path(), "beta-germany.example", "Flasks | Best prices");
+    assert!(before.customer_matches.is_empty());
+    let source = evaluation::ManualSourceInput {
+        title: "Directory".into(),
+        url: String::new(),
+        excerpt: "Importer of vacuum flasks".into(),
+        observed_on: "2026-11-30".into(),
+    };
+    evaluation::add_source(path(), before.id, source).unwrap();
+    let old = "2026-01-01T00:00:00.000Z";
+    open(path())
+        .unwrap()
+        .execute("UPDATE lead_candidates SET updated_at=?1", [old])
+        .unwrap();
+    // 名称和更新时间以外的全部列。
+    let rest = || -> Vec<String> {
+        let conn = open(path()).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT json_array(id,domain,status,evidence,search_profile,created_at)
+                 FROM lead_candidates ORDER BY id",
+            )
+            .unwrap();
+        let rows = statement.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let unchanged = rest();
+
+    let renamed = rename_candidate(path(), before.id, "  Beta Import House ").unwrap();
+    assert_eq!(renamed.name, "Beta Import House");
+    assert_eq!(renamed.customer_matches.len(), 1);
+    assert!(renamed.customer_matches[0].reasons[0].contains("线索名称"));
+    assert!(renamed.updated_at.as_str() > old);
+    assert_eq!(rest(), unchanged);
+    let listed = list_candidates(path()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&listed[0]).unwrap(),
+        serde_json::to_value(&renamed).unwrap()
+    );
+    assert_eq!(
+        (listed[1].id, &*listed[1].name, &*listed[1].updated_at),
+        (other.id, "Other", old)
+    );
+
+    // 再次搜到并保存同一网站时，保留改过的名称。
+    let again = saved(dir.path(), "beta-germany.example", "Result title");
+    assert_eq!(
+        (again.id, again.name.as_str()),
+        (before.id, "Beta Import House")
+    );
+
+    // 已忽略的线索也能改名，状态不变。
+    set_candidate_status(path(), before.id, CandidateStatus::Ignored, None).unwrap();
+    let ignored = rename_candidate(path(), before.id, "Beta GmbH").unwrap();
+    assert_eq!(ignored.status, CandidateStatus::Ignored);
+    assert_eq!(ignored.name, "Beta GmbH");
+}
+
+#[test]
+fn renaming_validates_like_saving_and_reports_unknown_leads() {
+    let dir = setup();
+    let lead = saved(dir.path(), "alpha.example", "Alpha");
+    let rename = |id, name: &str| rename_candidate(dir.path().to_path_buf(), id, name);
+    for bad in ["", "  ", &"x".repeat(121), "two\nlines"] {
+        let error = rename(lead.id, bad).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            serde_json::json!({
+                "code": "LEAD_NAME_INVALID",
+                "message": "企业名称不能为空，不能超过 120 字符或换行。"
+            }),
+            "{bad:?}"
+        );
+        assert_eq!(stored_name(dir.path(), lead.id), "Alpha");
+    }
+    // 上限按字符计，不按字节。
+    let longest = "企".repeat(120);
+    assert_eq!(rename(lead.id, &longest).unwrap().name, longest);
+
+    assert_eq!(
+        serde_json::to_value(rename(999, "Beta").unwrap_err()).unwrap(),
+        serde_json::json!({ "code": "LEAD_NOT_FOUND", "message": "线索不存在，请刷新。" })
+    );
+}
+
+#[test]
+fn a_failed_rename_keeps_the_old_name_and_hides_storage_details() {
+    let dir = setup();
+    let lead = saved(dir.path(), "alpha.example", "Alpha");
+    // 更新能执行，但读回这一行会失败，整个事务应回滚。
+    open(dir.path().to_path_buf())
+        .unwrap()
+        .execute("UPDATE lead_candidates SET evidence=x'00'", [])
+        .unwrap();
+    let error = rename_candidate(dir.path().to_path_buf(), lead.id, "Beta").unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        serde_json::json!({
+            "code": "LEAD_RENAME_FAILED",
+            "message": "企业名称未保存，请重试。"
+        })
+    );
+    assert_eq!(stored_name(dir.path(), lead.id), "Alpha");
+}
+
+#[test]
+fn renaming_reaches_the_conversion_preview_but_never_a_linked_customer() {
+    let dir = setup();
+    let path = || dir.path().to_path_buf();
+    let lead = saved(dir.path(), "alpha.example", "Alpha | Shop now");
+    evaluation::evaluate(path(), lead.id, criteria()).unwrap();
+    let before = evaluation::save_review(
+        path(),
+        lead.id,
+        evaluation::ReviewInput {
+            priority: evaluation::Priority::High,
+            reason: "展会认识".into(),
+            note: "人工备注".into(),
+        },
+    )
+    .unwrap();
+
+    rename_candidate(path(), lead.id, "Alpha Trading GmbH").unwrap();
+    // 评估不过期，人工判断不变。
+    let after = evaluation::list_reviews(path()).unwrap().remove(0);
+    assert!(!after.evaluation.as_ref().unwrap().stale);
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    let draft = evaluation::preview_conversion(path(), lead.id)
+        .unwrap()
+        .draft;
+    assert_eq!(draft.company, "Alpha Trading GmbH");
+
+    let input = evaluation::ConvertInput::Create { customer: draft };
+    let link = evaluation::convert(path(), lead.id, input).unwrap().link;
+    let row = || -> (String, String, String) {
+        open(path())
+            .unwrap()
+            .query_row("SELECT name,company,updated_at FROM customers", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+    };
+    let customer = row();
+    assert_eq!(customer.1, "Alpha Trading GmbH");
+    let renamed = rename_candidate(path(), lead.id, "Alpha Handels GmbH").unwrap();
+    assert_eq!(renamed.name, "Alpha Handels GmbH");
+    assert_eq!(row(), customer);
+    let review = evaluation::list_reviews(path()).unwrap().remove(0);
+    assert_eq!(
+        serde_json::to_value(review.link).unwrap(),
+        serde_json::to_value(link).unwrap()
+    );
+}
