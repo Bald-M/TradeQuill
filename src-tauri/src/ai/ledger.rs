@@ -256,7 +256,7 @@ struct Entry {
     price: Option<Price>,
     /// 请求体开始发送时置位。
     sent: Arc<AtomicBool>,
-    /// 厂商拒绝了请求。
+    /// 厂商在处理前就拒绝了请求。
     refused: bool,
 }
 
@@ -293,6 +293,22 @@ impl Entry {
     }
 }
 
+/// 400 也会在生成开始后返回：输出额度用完，或生成的内容被过滤。
+const GENERATED: [&str; 2] = [
+    "Could not finish the message because max_tokens or model output limit was reached",
+    "Output blocked by content filtering policy",
+];
+
+/// 厂商是否在处理前就拒绝了请求。按未计费处理是推断，仍以厂商账单为准。
+/// 400 要看完整的错误说明；其余 4xx（如 408、409）可能在处理途中发生，不算。
+fn refused(status: u16, detail: Option<&str>) -> bool {
+    match status {
+        400 => detail.is_some_and(|detail| !GENERATED.iter().any(|text| detail.contains(text))),
+        401..=405 | 413 | 415 | 422 | 429 => true,
+        _ => false,
+    }
+}
+
 /// 已预留、待结算的请求。写不进结果时预留仍然计入，不会少算。
 #[must_use]
 pub(super) struct Reservation(Option<Entry>);
@@ -311,11 +327,10 @@ impl Reservation {
         reqwest::Body::wrap(body.inspect_frame(move |_| sent.store(true, Ordering::Relaxed)))
     }
 
-    /// 收到响应状态后调用。4xx 表示厂商拒绝了请求，没有生成内容，结算时退回预留。
-    /// 按未计费处理是推断，仍以厂商账单为准。
-    pub(super) fn answered(&mut self, status: reqwest::StatusCode) {
+    /// 收到响应状态时调用，读完错误说明后再调用一次。处理前就被拒绝的，结算时退回预留。
+    pub(super) fn answered(&mut self, status: reqwest::StatusCode, detail: Option<&str>) {
         if let Some(entry) = &mut self.0 {
-            entry.refused = status.is_client_error();
+            entry.refused = refused(status.as_u16(), detail);
         }
     }
 

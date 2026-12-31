@@ -837,19 +837,29 @@ fn only_requests_that_were_not_sent_or_were_rejected_are_released() {
         let expected = ["test", "generation", "chat"].map(|purpose| format!("{purpose} {status}"));
         assert_eq!(rows, expected, "{reason}");
     };
-    let answer = |status: u16| {
-        let body = r#"{"error":{"message":"synthetic"}}"#;
-        Some(http(&format!("{status} Synthetic"), body))
+    let answer = |status: u16, message: &str| {
+        let body = json!({"error":{"message":message}}).to_string();
+        Some(http(&format!("{status} Synthetic"), &body))
+    };
+    let cut = |status: u16| {
+        Some(format!(
+            "HTTP/1.1 {status} Synthetic\r\ncontent-length: 99\r\n\r\n{{"
+        ))
     };
 
     check(None, "无法连接", "released");
-    // 4xx 表示厂商拒绝了请求，没有生成内容。
-    for status in [400, 401, 402, 403, 404, 408, 413, 422, 429] {
-        check(answer(status), &format!("HTTP {status}"), "released");
+    // 厂商在处理前就拒绝了请求，没有生成内容。
+    for status in [400, 401, 402, 403, 404, 405, 413, 415, 422, 429] {
+        let reason = format!("HTTP {status}");
+        check(answer(status, "synthetic"), &reason, "released");
     }
-    // 收到状态码就能确定，错误说明没有收全也一样。
-    let cut = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 99\r\n\r\n{";
-    check(Some(cut.into()), "", "released");
+    check(
+        Some(http("400 Synthetic", "<html>")),
+        "HTTP 400",
+        "released",
+    );
+    // 除 400 外收到状态码就能确定，错误说明没有收全也一样。
+    check(cut(401), "", "released");
     let released = usage(device.path()).unwrap();
     assert_eq!(
         (released.used.as_str(), released.pending.as_str()),
@@ -858,15 +868,38 @@ fn only_requests_that_were_not_sent_or_were_rejected_are_released() {
     assert_eq!((released.unknown_count, released.by_model.len()), (0, 0));
 
     // 其余情况厂商可能已经处理。没有收到用量的都保留预留金额，不自动退回。
-    for status in [500, 502, 503, 529] {
-        check(answer(status), &format!("HTTP {status}"), "unknown");
+    // 400 也可能是输出额度在途中用完，或生成的内容被过滤；说明没有收全就无法确定。
+    for message in [
+        "Could not finish the message because max_tokens or model output limit was reached. \
+         Please try again with higher max_tokens.",
+        "Output blocked by content filtering policy",
+    ] {
+        check(answer(400, message), "HTTP 400", "unknown");
     }
-    check(answer(302), "重定向", "unknown");
+    check(cut(400), "", "unknown");
+    for status in [408, 409, 499, 500, 502, 503, 529] {
+        let reason = format!("HTTP {status}");
+        check(answer(status, "synthetic"), &reason, "unknown");
+    }
+    check(answer(302, "synthetic"), "重定向", "unknown");
     check(Some(http("200 OK", "{}")), "", "unknown");
     // 对方收下请求后断开，没有给出任何响应。
     check(Some(String::new()), "网络请求失败", "unknown");
     let kept = usage(device.path()).unwrap();
-    assert_eq!((kept.used.as_str(), kept.unknown_count), ("0", 21));
+    assert_eq!((kept.used.as_str(), kept.unknown_count), ("0", 39));
+}
+
+#[test]
+fn only_these_statuses_mean_the_request_was_refused_before_processing() {
+    let refusals = |detail| -> Vec<u16> {
+        let statuses = 100..1000;
+        statuses.filter(|status| refused(*status, detail)).collect()
+    };
+    let mut expected = vec![400, 401, 402, 403, 404, 405, 413, 415, 422, 429];
+    assert_eq!(refusals(Some("")), expected);
+    // 没有读完说明的 400 不算。
+    expected.remove(0);
+    assert_eq!(refusals(None), expected);
 }
 
 #[test]
@@ -886,10 +919,10 @@ fn rejected_requests_do_not_use_up_the_cap() {
         usage(device.path()).unwrap().remaining.as_deref(),
         Some("0.012")
     );
-    // 每一次仍列出来，没有用量和费用，状态说明未计费。
-    let listed = requests(device.path(), 1).unwrap().entries;
-    assert_eq!(listed.len(), 9);
-    for row in listed {
+    // 每一次仍列出来并计入总数，没有用量和费用，状态说明未计费。
+    let listed = requests(device.path(), 1).unwrap();
+    assert_eq!((listed.entries.len(), listed.total), (9, 9));
+    for row in listed.entries {
         assert_eq!(row.status, "released");
         assert_eq!((row.input_tokens, row.output_tokens), (None, None));
         assert_eq!(row.cost_usd, None);
@@ -1152,10 +1185,13 @@ fn a_listed_request_leaves_unknown_tokens_and_amounts_empty() {
 fn a_request_without_a_result_after_fifteen_minutes_is_listed_as_unverified() {
     let device = Device::new();
     device.price("1", "2", "2026-12-01");
-    let [_, left] = [14, 16].map(|minutes| {
+    let [_, left, rejected] = [14, 16, 17].map(|minutes| {
         let started = Utc::now() - TimeDelta::minutes(minutes);
         reserve(device.path(), &request(100, 10), started).unwrap()
     });
+    rejected
+        .close("released", None, &Reported::default())
+        .unwrap();
     let listed = || -> Vec<_> {
         let rows = requests(device.path(), 1).unwrap().entries;
         rows.into_iter()
@@ -1163,11 +1199,13 @@ fn a_request_without_a_result_after_fifteen_minutes_is_listed_as_unverified() {
             .collect()
     };
     let row = |status: &str| (status.to_string(), Some("0.00012".to_string()));
-    assert_eq!(listed(), [row("pending"), row("unknown")]);
+    // 已经退回的有结果，过了多久都是未计费。
+    let released = row("released");
+    assert_eq!(listed(), [row("pending"), row("unknown"), released.clone()]);
     // 只影响列出的状态。账本不变，晚到的用量照常结算。
     assert_eq!(device.rows()[1], "chat pending 120 - -/-");
     left.settle(&reported(20, 5)).unwrap();
-    assert_eq!(listed(), [row("pending"), row("settled")]);
+    assert_eq!(listed(), [row("pending"), row("settled"), released]);
 }
 
 #[test]

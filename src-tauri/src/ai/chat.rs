@@ -818,8 +818,7 @@ async fn stream(
         Some(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
         Some(Ok(Err(error))) => Some(classify_transport(&error)),
         Some(Ok(Ok(response))) => {
-            reservation.answered(response.status());
-            receive(&mut state, response, cancelled, on_text).await
+            receive(&mut state, response, &mut reservation, cancelled, on_text).await
         }
     };
     let request = reservation.id();
@@ -840,26 +839,34 @@ async fn stream(
     }
 }
 
-/// Reads the reply into `state`. Returns the error that ended it, if one did.
+/// Reads the reply into `state` and tells `reservation` how the vendor answered. Returns
+/// the error that ended it, if one did.
 async fn receive(
     state: &mut Stream,
     mut response: reqwest::Response,
+    reservation: &mut Reservation,
     cancelled: &mut oneshot::Receiver<()>,
     on_text: &mut impl FnMut(&str),
 ) -> Option<String> {
     let status = response.status();
+    reservation.answered(status, None);
     if status.is_redirection() {
         return Some("服务要求重定向，为避免凭据被转发已停止请求。".into());
     }
     if !status.is_success() {
         let mut body = Vec::new();
-        while let Ok(Ok(Some(chunk))) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                break;
+        let complete = loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
+                Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
+                    body.extend_from_slice(&chunk);
+                }
+                end => break matches!(end, Ok(Ok(None))),
             }
-            body.extend_from_slice(&chunk);
-        }
+        };
         let body = String::from_utf8_lossy(&body);
+        if complete {
+            reservation.answered(status, Some(&body));
+        }
         return Some(classify_status(status.as_u16(), &body, Some(&state.key)));
     }
 
