@@ -6,6 +6,7 @@
 //! 三家厂商共用，请求里有 `"stream": true` 就用流式回复：
 //!
 //! - `ok`（默认）、`nousage`：正常回复；后者不带用量。
+//! - `length`：正文照常发完，结束原因是达到输出上限，按三家各自的写法给出。
 //! - `cut`、`hang`：流式回复到一半，断开或者不再继续。
 //! - `silent`、`drop`：收下请求，一直不回应，或者直接断开。
 //! - 状态码，如 `401`、`500`：返回错误。`400-limit`、`400-filter` 是已经开始生成才返回的 400。
@@ -13,7 +14,7 @@
 //! - `script`：带工具的请求按 `model-script.json` 逐轮回答，见 `Round`；其余请求照 `ok` 回答。
 //!   有 `model-script-job.json` 时，后台任务的请求按它回答，对话仍用前一份。
 //!
-//! 前两行的行为后面可以写用量，如 `ok-1234-56` 是输入 1234、输出 56；不写是 12 和 1。
+//! 前三行的行为后面可以写用量，如 `ok-1234-56` 是输入 1234、输出 56；不写是 12 和 1。
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -74,6 +75,8 @@ struct Reply {
     calls: Vec<Call>,
     /// 输入和输出的 token 数。
     usage: Option<[u64; 2]>,
+    /// 停在输出上限，不是正常结束。
+    limited: bool,
 }
 
 pub fn start(dir: &Path) -> Result<u16> {
@@ -198,14 +201,15 @@ fn answer(mut stream: TcpStream, dir: &Path) -> Result<()> {
         text: round.text,
         calls: round.calls,
         usage: (name != "nousage").then(|| <[u64; 2]>::try_from(tokens).unwrap_or([12, 1])),
+        limited: name == "length",
     };
     match name {
         "silent" => return wait_for_close(stream),
         "drop" => return Ok(()),
-        "ok" | "nousage" if body["stream"] != true => {
+        "ok" | "nousage" | "length" if body["stream"] != true => {
             return send(&mut stream, 200, &whole(format, &reply));
         }
-        "ok" | "nousage" | "cut" | "hang" => {}
+        "ok" | "nousage" | "length" | "cut" | "hang" => {}
         _ => return refuse(&mut stream, 404, "unknown qa behavior"),
     }
 
@@ -227,7 +231,9 @@ fn answer(mut stream: TcpStream, dir: &Path) -> Result<()> {
     }
     match (name, format) {
         ("hang", _) => wait_for_close(stream),
-        ("ok" | "nousage", Format::Completions) => writeln!(stream, "data: [DONE]\n"),
+        ("ok" | "nousage" | "length", Format::Completions) => {
+            writeln!(stream, "data: [DONE]\n")
+        }
         _ => Ok(()),
     }
 }
@@ -433,13 +439,14 @@ fn whole(format: Format, reply: &Reply) -> Value {
         Format::Messages => json!({
             "model": reply.model,
             "role": "assistant",
-            "stop_reason": "end_turn",
+            "stop_reason": if reply.limited { "max_tokens" } else { "end_turn" },
             "content": [{ "type": "text", "text": text }],
             "usage": usage(reply, ["input_tokens", "output_tokens"]),
         }),
         Format::Completions | Format::Responses => json!({
             "model": reply.model,
-            "choices": [{ "index": 0, "finish_reason": "stop",
+            "choices": [{ "index": 0,
+                "finish_reason": if reply.limited { "length" } else { "stop" },
                 "message": { "role": "assistant", "content": text } }],
             "usage": usage(reply, ["prompt_tokens", "completion_tokens"]),
         }),
@@ -475,7 +482,9 @@ fn events(format: Format, reply: &Reply) -> (usize, Vec<Value>) {
                     "function": { "name": call.name, "arguments": arguments(call) } });
                 events.push(choice(json!({ "tool_calls": [part] }), None));
             }
-            let finish = if reply.calls.is_empty() {
+            let finish = if reply.limited {
+                "length"
+            } else if reply.calls.is_empty() {
                 "stop"
             } else {
                 "tool_calls"
@@ -507,8 +516,13 @@ fn events(format: Format, reply: &Reply) -> (usize, Vec<Value>) {
                 events.push(done(index, item));
             }
             let usage = usage(reply, ["input_tokens", "output_tokens"]);
-            let response = json!({ "model": model, "usage": usage });
-            events.push(json!({ "type": "response.completed", "response": response }));
+            let mut response = json!({ "model": model, "usage": usage });
+            let mut kind = "response.completed";
+            if reply.limited {
+                kind = "response.incomplete";
+                response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+            }
+            events.push(json!({ "type": kind, "response": response }));
             (2, events)
         }
         Format::Messages => {
@@ -537,7 +551,9 @@ fn events(format: Format, reply: &Reply) -> (usize, Vec<Value>) {
                 events.push(block("content_block_delta", index, "delta", delta));
                 events.push(json!({ "type": "content_block_stop", "index": index }));
             }
-            let stop = if reply.calls.is_empty() {
+            let stop = if reply.limited {
+                "max_tokens"
+            } else if reply.calls.is_empty() {
                 "end_turn"
             } else {
                 "tool_use"

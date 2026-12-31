@@ -345,7 +345,7 @@ fn the_model_service_follows_a_script_in_every_format() {
     write(
         "model-script.json",
         r#"[{ "calls": [{ "name": "cost", "arguments": { "day": "2026-05-01" } }] },
-            { "text": ["合计 ", "{{cost /data/rows/0 2}} 美元"] }]"#,
+            { "text": ["合计 ", "{{cost /data/rows/0 2}} 美元"], "end": "length-20-30" }]"#,
     );
     let port = model::start(dir.path()).unwrap();
     let ask = |path: &str, history: &str, items: Value| {
@@ -363,10 +363,11 @@ fn the_model_service_follows_a_script_in_every_format() {
         reply
     };
     let result = r#"{"ok":true,"data":{"rows":["1.3571"]}}"#;
-    for (path, field, history) in [
+    for (path, field, limit, history) in [
         (
             "/chat/completions",
             "messages",
+            r#""finish_reason":"length""#,
             json!([
                 { "role": "assistant", "tool_calls": [{ "id": "a", "function": { "name": "cost" } }] },
                 { "role": "tool", "tool_call_id": "a", "content": result },
@@ -375,6 +376,7 @@ fn the_model_service_follows_a_script_in_every_format() {
         (
             "/responses",
             "input",
+            r#""reason":"max_output_tokens""#,
             json!([
                 { "type": "function_call", "call_id": "a", "name": "cost" },
                 { "type": "function_call_output", "call_id": "a", "output": result },
@@ -383,6 +385,7 @@ fn the_model_service_follows_a_script_in_every_format() {
         (
             "/v1/messages",
             "messages",
+            r#""stop_reason":"max_tokens""#,
             json!([
                 { "role": "assistant", "content": [{ "type": "tool_use", "id": "a", "name": "cost" }] },
                 { "role": "user", "content": [
@@ -394,9 +397,12 @@ fn the_model_service_follows_a_script_in_every_format() {
         let first = ask(path, field, json!([{ "role": "user", "content": "问题" }]));
         assert!(first.contains(r#""name":"cost""#), "{path}\n{first}");
         assert!(first.contains("2026-05-01"), "{path}\n{first}");
+        assert!(!first.contains(limit), "{path}\n{first}");
         let second = ask(path, field, history);
         assert!(second.contains("1.36 美元"), "{path}\n{second}");
         assert!(!second.contains(r#""name":"cost""#), "{path}\n{second}");
+        assert!(second.contains(limit), "{path}\n{second}");
+        assert!(second.contains("tokens\":30"), "{path}\n{second}");
     }
 }
 

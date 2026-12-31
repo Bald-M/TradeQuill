@@ -20,6 +20,7 @@ use std::{
 use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{webview::PageLoadEvent, Manager};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::storage::{self, backup, restore::RestoreRuntime};
 
@@ -154,6 +155,7 @@ fn script() -> Result<String, String> {
         "phase": phase(),
         "os": std::env::consts::OS,
         "port": port("TRADEQUILL_QA_PORT"),
+        "ci": std::env::var_os("CI").is_some(),
     });
     Ok(format!(
         "(() => {{\nif (window.__qa) return;\nwindow.__qa = true;\nconst QA = {info};\n{}\n{shared}\n{work}\n}})();",
@@ -237,6 +239,11 @@ pub(crate) async fn checkpoint(
         save(&dir.join(file), note.unwrap_or_default())?;
         return Ok(None);
     }
+    // 较长的证据单独存一个文件，和截图放在一起，不进 notes.txt。
+    if let Some(name) = step.strip_prefix("file-") {
+        save(&dir.join(format!("{name}.txt")), note.unwrap_or_default())?;
+        return Ok(None);
+    }
     if let Some(note) = note {
         fs::OpenOptions::new()
             .create(true)
@@ -279,6 +286,23 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             return Ok(Some(format!("[{}]", recent.join(","))));
         }
         "model" => save(&dir.join("model-behavior"), rest)?,
+        // 只读 CI 机器的剪贴板。QA.ci 为假时场景不要点「复制」，否则会覆盖用户的内容。
+        "clipboard" if std::env::var_os("CI").is_some() => {
+            let text = app.clipboard().read_text();
+            return Ok(Some(
+                text.map_err(logged("QA_CLIPBOARD", "读不到剪贴板。"))?,
+            ));
+        }
+        // 系统的「键盘导航」，没有设置时是空字符串。只读。
+        #[cfg(target_os = "macos")]
+        "keyboard" => {
+            let output = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleKeyboardUIMode"])
+                .output()
+                .map_err(logged("QA_KEYBOARD", "读不到键盘导航设置。"))?;
+            let mode = String::from_utf8_lossy(&output.stdout);
+            return Ok(Some(mode.trim().to_owned()));
+        }
         "small" => resize(&window, 900, 600)?,
         "large" => resize(&window, 1280, 820)?,
         // 滚动条占宽度时，WebKit 按剩下的宽度比较断点，1280 的窗口不算 1280 宽。
