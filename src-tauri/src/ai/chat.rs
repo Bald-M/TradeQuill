@@ -217,12 +217,13 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     })
 }
 
+/// Only selection tasks carry data for a chat; a flow task (#168) counts as missing.
 const SESSIONS: &str = "SELECT s.id, s.title, s.provider, s.model, s.created_at, s.updated_at,
         s.task_id, t.title, s.candidate_id, c.asin, c.title,
         (s.task_id IS NOT NULL AND t.deleted IS NOT 0) OR (s.candidate_id IS NOT NULL
             AND (c.deleted IS NOT 0 OR c.task_id IS NOT s.task_id))
      FROM chat_sessions s
-     LEFT JOIN ops_tasks t ON t.uid = s.task_id
+     LEFT JOIN ops_tasks t ON t.uid = s.task_id AND t.module = 'selection'
      LEFT JOIN ops_candidates c ON c.uid = s.candidate_id";
 const MESSAGE_COLUMNS: &str = "id, session_id, role, content, status, provider, model, \
      reported_model, input_tokens, output_tokens, created_at, citations";

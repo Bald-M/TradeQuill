@@ -120,7 +120,8 @@ fn conversation_row(row: &Row<'_>) -> rusqlite::Result<TaskConversation> {
     })
 }
 
-/// 把选定的消息附到任务。正文由调用方在同一事务里从会话读出，不接收界面传来的内容。
+/// 把选定的消息附到选品任务，流程任务（#168）不收对话。正文由调用方在同一事务里从会话读出，
+/// 不接收界面传来的内容。
 pub fn attach(
     tx: &Transaction<'_>,
     actor: &Actor,
@@ -128,7 +129,8 @@ pub fn attach(
 ) -> Result<TaskConversation> {
     require_human(actor, "把对话附到任务")?;
     let found: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM ops_tasks WHERE uid = ?1 AND deleted = 0)",
+        "SELECT EXISTS (SELECT 1 FROM ops_tasks
+            WHERE uid = ?1 AND module = 'selection' AND deleted = 0)",
         [&input.task_id],
         |row| row.get(0),
     )?;

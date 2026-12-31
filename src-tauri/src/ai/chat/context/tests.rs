@@ -3,7 +3,7 @@ use crate::agents::{
     registry::{self, TokenIndex},
     store, AgentStatus,
 };
-use amazon_ops::{audit, candidates, tasks};
+use amazon_ops::{audit, candidates, tasks, workflow};
 use serde_json::{json, Value};
 
 /// 真实迁移出来的业务库，里面有一个会话、两个任务，第一个任务下有一个候选。
@@ -214,6 +214,11 @@ fn material_that_is_absent_or_belongs_elsewhere_is_refused_without_a_change() {
         .execute("UPDATE ops_tasks SET deleted = 1 WHERE uid = ?1", [&other])
         .unwrap();
     refused(desk.set(Some(&other), None), "CONTEXT_NOT_FOUND");
+    // 流程任务（#168）没有选品资料，不能附带。
+    let sample = serde_json::from_value(json!({ "sample": "manual", "objectVersion": "1" }));
+    let human = Actor::local_human();
+    let flow = workflow::replay_sample(&mut desk.db, &human, sample.unwrap()).unwrap();
+    refused(desk.set(Some(&flow.created[0]), None), "CONTEXT_NOT_FOUND");
     let kept = desk.session();
     assert_eq!(
         (kept.task_id, kept.candidate_id),
