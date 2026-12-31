@@ -8,6 +8,7 @@ import {
   productError,
   type Candidate,
   type CodeInput,
+  type CodeRow,
   type Lookup,
   type OwnerKind,
   type Owners,
@@ -27,9 +28,32 @@ import {
   ownersOf,
   toCode,
 } from "./CodeFields";
-import { codeText, focusError, reveal, specText } from "./common";
+import {
+  codeText,
+  listingText,
+  reveal,
+  specText,
+  useErrorFocus,
+} from "./common";
 
 type Answer = Lookup & { code: CodeInput; on: string };
+
+/** 映射按 SKU 查到，不看 ASIN 和 FNSKU。填写的与登记的对不上时逐条写出来。 */
+function mismatches(asked: CodeInput, { code }: CodeRow) {
+  if (asked.kind !== "storeSku" || code.kind !== "storeSku") return [];
+  return [
+    { label: "ASIN", typed: asked.asin, saved: code.asin },
+    { label: "FNSKU", typed: asked.fnsku, saved: code.fnsku },
+  ]
+    .filter(({ typed, saved }) => typed && typed.toUpperCase() !== saved)
+    .map(
+      ({ label, typed, saved }) =>
+        `填写的 ${label} ${typed} ` +
+        (saved
+          ? `与登记的 ${saved} 不同，请核对。`
+          : "没有登记在这条映射上，请核对。"),
+    );
+}
 
 function Candidates({
   answer,
@@ -100,6 +124,7 @@ export function CodeLookup({
   const container = useRef<HTMLElement>(null);
   const result = useRef<HTMLDivElement>(null);
   const guard = useGuardedNavigation();
+  useErrorFocus(form, error, busy);
 
   // 窗口较矮时结果在表单下方看不到，查到后和从关联表单返回时都滚到它。
   useEffect(() => {
@@ -113,15 +138,11 @@ export function CodeLookup({
     setAnswer(undefined);
     setError(undefined);
   }
-  function fail(problem: ProductError) {
-    setError(problem);
-    focusError(form.current);
-  }
   async function ask() {
     if (busy) return;
     reset();
     const problem = missingCode(kind, text) ?? invalidDay("on", on);
-    if (problem) return fail(problem);
+    if (problem) return setError(problem);
     const request = seq.current;
     const code = toCode(kind, text);
     setBusy(true);
@@ -129,7 +150,8 @@ export function CodeLookup({
       const found = await lookupCode(code, on);
       if (request === seq.current) setAnswer({ ...found, code, on });
     } catch (e) {
-      if (request === seq.current) fail(productError(e, "查询失败，请重试。"));
+      if (request === seq.current)
+        setError(productError(e, "查询失败，请重试。"));
     } finally {
       if (request === seq.current) setBusy(false);
     }
@@ -189,6 +211,7 @@ export function CodeLookup({
           >
             <p className="leading-6 text-muted-foreground">
               查一个编码在某一天对应哪个子款。只按同一店铺或同一厂家的完整编码匹配。
+              {kind === "store" && "填写的 ASIN 和 FNSKU 只用来核对和找候选。"}
               {!ownersOf(owners, kind).length &&
                 `还没有${ownerNames[kind]}，请先在「店铺与厂家」中添加。`}
             </p>
@@ -206,6 +229,7 @@ export function CodeLookup({
                 }))}
               />
               <DayField
+                name="on"
                 label="日期"
                 value={on}
                 change={(value) => {
@@ -249,11 +273,23 @@ export function CodeLookup({
                 <h2 className="text-base font-medium">查询结果</h2>
                 {row ? (
                   <>
-                    <p role="status">
-                      {`${answer.on} 对应 ${row.styleCode} / ${row.variantCode}。`}
-                    </p>
+                    <div role="status" className="grid gap-3 wrap-anywhere">
+                      <p>
+                        {`${answer.on} 对应 ${row.styleCode} / ${row.variantCode}。`}
+                      </p>
+                      {mismatches(answer.code, row).map((text) => (
+                        <p
+                          key={text}
+                          className="rounded-md bg-warning p-3 text-warning-foreground"
+                        >
+                          {text}
+                        </p>
+                      ))}
+                    </div>
                     <p className="leading-6 text-muted-foreground wrap-anywhere">
-                      {row.code.ownerName} · {codeText(row.code)}，
+                      {row.code.ownerName} · {codeText(row.code)}
+                      {row.code.kind === "storeSku" && " · " + listingText(row)}
+                      ，
                       {row.effectiveTo
                         ? `${row.effectiveFrom} 至 ${row.effectiveTo}（不含结束日）`
                         : row.effectiveFrom + " 起"}

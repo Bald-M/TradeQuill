@@ -33,6 +33,12 @@ export const codeText = (code: CodeInput) =>
   code.kind === "storeSku"
     ? code.sku
     : [code.articleNo, code.spec].filter(Boolean).join(" / ");
+/** 店铺 SKU 登记的 ASIN 和 FNSKU。厂家款号没有这两项。 */
+export const listingText = ({ code }: CodeRow) =>
+  code.kind === "storeSku"
+    ? (code.asin ? "ASIN " + code.asin : "未填 ASIN") +
+      (code.fnsku ? " · FNSKU " + code.fnsku : "")
+    : "";
 /** 起止同一天的映射不对应任何日期，只能按编号找回。 */
 export const voided = (row: CodeRow) => row.effectiveFrom === row.effectiveTo;
 
@@ -131,12 +137,46 @@ export function ReadingStatus({
   ) : null;
 }
 
+/** 刷新失败时，放在仍显示的旧内容前面。 */
+export const StaleNote = () => (
+  <p className="text-muted-foreground">
+    以下是上次读取的记录，刷新成功后可继续操作。
+  </p>
+);
+
+/** 刷新和翻页按钮。读取期间不设 disabled，否则 WebKit 会让它失去焦点。 */
+export function ReadButton({
+  locked,
+  onClick,
+  children,
+}: {
+  locked: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+      aria-disabled={locked}
+      onClick={() => {
+        if (!locked) onClick();
+      }}
+    >
+      {children}
+    </Button>
+  );
+}
+
+let revealing = 0;
 /** 切换视图后，把焦点移到新内容。它的开头被滚出窗口时滚回来。 */
 export function reveal(
   container: RefObject<HTMLElement | null>,
   variantId?: string,
 ) {
-  requestAnimationFrame(() => {
+  cancelAnimationFrame(revealing);
+  revealing = requestAnimationFrame(() => {
     const variant =
       variantId &&
       container.current?.querySelector<HTMLElement>(
@@ -150,13 +190,31 @@ export function reveal(
   });
 }
 
-/** 等错误显示后，把焦点移到出错字段；没有对应字段时移到错误说明。 */
-export function focusError(form: HTMLElement | null) {
-  requestAnimationFrame(() =>
-    form
-      ?.querySelector<HTMLElement>('[aria-invalid="true"], [role="alert"]')
-      ?.focus(),
-  );
+/** 聚焦已经显示的控件。取消还没执行的 reveal，免得它随后把焦点抢走。 */
+export function focusOn(target: HTMLElement | null | undefined) {
+  cancelAnimationFrame(revealing);
+  target?.focus();
+}
+
+/**
+ * 错误显示出来、表单恢复可用之后，把焦点移到出错的字段；没有对应字段时移到错误说明。
+ * 由错误本身触发，不能只等一帧：平台返回得快时，那一帧常早于错误的渲染。
+ */
+export function useErrorFocus(
+  form: RefObject<HTMLElement | null>,
+  error: ProductError | undefined,
+  busy: boolean,
+) {
+  useEffect(() => {
+    if (!error || busy) return;
+    const find = (selector: string) =>
+      form.current?.querySelector<HTMLElement>(selector);
+    focusOn(
+      find(`[data-field="${error.field}"] [aria-invalid="true"]`) ??
+        find('[role="alert"]') ??
+        find('[aria-invalid="true"]'),
+    );
+  }, [error, busy]);
 }
 
 /** 按表单顺序找出第一个没填的字段。 */
@@ -189,9 +247,13 @@ export function useDraftForm<T extends object, R>({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ProductError>();
   const dirty = useDraftChanged(draft);
+  useErrorFocus(ref, error, busy);
+  function set(fields: Partial<T>) {
+    setDraft((current) => ({ ...current, ...fields }));
+    setError(undefined);
+  }
   function fail(problem: ProductError) {
     setError(problem);
-    focusError(ref.current);
     return false;
   }
   async function save() {
@@ -208,14 +270,12 @@ export function useDraftForm<T extends object, R>({
       setBusy(false);
     }
   }
-  useUnsavedChanges({ dirty, busy, save });
+  // 选“放弃并离开”后，另一张卡片里的表单还在页面上，它的输入也要清掉。
+  useUnsavedChanges({ dirty, busy, save, discard: () => set(initial) });
   return {
     ref,
     draft,
-    set: (fields: Partial<T>) => {
-      setDraft((current) => ({ ...current, ...fields }));
-      setError(undefined);
-    },
+    set,
     busy,
     error,
     save,
@@ -299,13 +359,15 @@ type ControlProps = {
   "aria-invalid": boolean;
   "aria-describedby"?: string;
 };
-/** 字段外壳。说明和错误都在字段下方，并关联给读屏。 */
+/** 字段外壳。说明和错误都在字段下方，并关联给读屏。name 与平台返回的出错字段一致。 */
 export function Field({
+  name,
   label,
   hint,
   error,
   children,
 }: {
+  name?: string;
   label: string;
   hint?: string;
   error?: ReactNode;
@@ -313,7 +375,7 @@ export function Field({
 }) {
   const id = useId();
   return (
-    <div className="grid min-w-0 content-start gap-1.5">
+    <div data-field={name} className="grid min-w-0 content-start gap-1.5">
       <label htmlFor={id}>{label}</label>
       {children({
         id,
@@ -326,7 +388,7 @@ export function Field({
       {error && (
         <div
           id={id + "-error"}
-          className="flex flex-wrap items-center gap-2 text-destructive"
+          className="flex flex-wrap items-center gap-2 text-destructive wrap-anywhere"
         >
           {error}
         </div>
@@ -334,7 +396,7 @@ export function Field({
       {hint && (
         <p
           id={id + "-hint"}
-          className="text-xs leading-5 text-muted-foreground"
+          className="text-xs leading-5 text-muted-foreground wrap-anywhere"
         >
           {hint}
         </p>

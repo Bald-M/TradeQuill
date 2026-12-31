@@ -10,7 +10,13 @@ import {
 import { listProducts, type ProductPage } from "@/lib/product-archive";
 import { shortTime } from "../shortlist/common";
 import { CodeLookup } from "./CodeLookup";
-import { ReadingStatus, reveal, useReading } from "./common";
+import {
+  ReadButton,
+  ReadingStatus,
+  reveal,
+  StaleNote,
+  useReading,
+} from "./common";
 import { OwnerList } from "./OwnerList";
 import { StyleDetail } from "./StyleDetail";
 import { StyleForm } from "./StyleForm";
@@ -113,8 +119,10 @@ export function ProductArchive() {
       delay: filter ? 200 : 0,
     },
   );
-  const { data, loading, notice, blocked } = reading;
+  const { data, loading, blocked } = reading;
   const locked = blocked || saving;
+  // 点了翻页、还没开始读取时也不能再翻，否则会跳过一页。
+  const turning = locked || page !== data?.page;
 
   function show(next: View) {
     setView(next);
@@ -171,15 +179,10 @@ export function ProductArchive() {
               ))}
             </div>
             {view.page === current && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={locked}
-                onClick={() => void reading.load()}
-              >
+              <ReadButton locked={locked} onClick={() => void reading.load()}>
                 <RefreshCw aria-hidden="true" />
                 刷新
-              </Button>
+              </ReadButton>
             )}
           </div>
           {view.page === "detail" ? (
@@ -202,9 +205,9 @@ export function ProductArchive() {
           ) : view.page === "lookup" ? (
             <CodeLookup owners={data} open={open} openOwners={openOwners} />
           ) : view.page === "owners" ? (
-            blocked && notice ? (
-              <p className="text-muted-foreground">请在刷新完成后继续操作。</p>
-            ) : (
+            <>
+              {reading.error && <StaleNote />}
+              {/* 刷新期间也不卸载：另一张卡片里可能有没保存的输入。 */}
               <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
                 <OwnerList
                   kind="store"
@@ -221,7 +224,7 @@ export function ProductArchive() {
                   reload={reloadOwners}
                 />
               </div>
-            )
+            </>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -246,7 +249,7 @@ export function ProductArchive() {
                     className="max-w-sm flex-1"
                     value={filter}
                     maxLength={200}
-                    placeholder="款式、子款、SKU、ASIN 或厂家款号"
+                    placeholder="款式、子款、SKU、ASIN、厂家款号或映射编号"
                     onChange={(event) => changeFilter(event.target.value)}
                   />
                   <span role="status" className="text-muted-foreground">
@@ -254,11 +257,7 @@ export function ProductArchive() {
                   </span>
                 </div>
               )}
-              {reading.error && (
-                <p className="text-muted-foreground">
-                  以下是上次读取的记录，刷新成功后可继续操作。
-                </p>
-              )}
+              {reading.error && <StaleNote />}
               {data.items.length ? (
                 <StyleTable data={data} disabled={locked} open={open} />
               ) : data.filter ? (
@@ -292,23 +291,19 @@ export function ProductArchive() {
               )}
               {(page > 1 || data.total > data.pageSize) && (
                 <div className="flex flex-wrap items-center justify-end gap-3">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={locked || page === 1}
+                  <ReadButton
+                    locked={turning || page === 1}
                     onClick={() => setPage(page - 1)}
                   >
                     上一页
-                  </Button>
+                  </ReadButton>
                   <span>第 {data.page} 页</span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={locked || data.page * data.pageSize >= data.total}
+                  <ReadButton
+                    locked={turning || page * data.pageSize >= data.total}
                     onClick={() => setPage(page + 1)}
                   >
                     下一页
-                  </Button>
+                  </ReadButton>
                 </div>
               )}
             </>

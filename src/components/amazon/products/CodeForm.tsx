@@ -28,6 +28,7 @@ import {
   missingCode,
   ownerNames,
   ownersOf,
+  sameCode,
   toCode,
   toText,
 } from "./CodeFields";
@@ -39,16 +40,58 @@ import {
   TextField,
   useDraftForm,
   variantText,
+  voided,
 } from "./common";
 
 type Family = Pick<StyleDetail, "style" | "variants">;
 type Back = { label: string; go: () => void };
 
-// 日期早于今天时，这段时间里可能已有订单按原映射处理过。
+// 日期早于今天时，按日期查到的归属会和当时处理时用的不同。
 const backdated = (day: string) =>
   isDateValue(day) && day < localDateValue()
-    ? "已处理订单请以当时保存的映射编号为准。"
+    ? "今天之前已经处理过的，可用映射编号查回当时的归属。"
     : "";
+
+/** 保存前写明更正会改动哪些已有映射。范围与平台一致：同一编码更正前的旧映射。 */
+function Impact({
+  row,
+  earlier,
+  day,
+}: {
+  row: CodeRow;
+  earlier: CodeRow[];
+  day: string;
+}) {
+  const changed = earlier.filter(
+    (old) => !voided(old) && old.effectiveTo! > day,
+  );
+  return (
+    <div className="grid gap-1 rounded-md bg-muted p-3 leading-6 wrap-anywhere">
+      <p>
+        {day <= row.effectiveFrom
+          ? "原映射会作废，以后按日期查不到它。"
+          : `原映射用到 ${day}（不含当天），此日期之前的记录仍使用原映射。一开始就录错时，请选更早的生效日期。`}
+        {backdated(day)}
+      </p>
+      {changed.length > 0 && (
+        <>
+          <p>同一编码更早的历史也会改动：</p>
+          <ul className="list-disc pl-5">
+            {changed.map((old) => (
+              <li key={old.id}>
+                {old.effectiveFrom} 至 {old.effectiveTo} 对应 {old.styleCode} /{" "}
+                {old.variantCode}，
+                {day <= old.effectiveFrom
+                  ? "会作废。"
+                  : `改为只用到 ${day}（不含当天）。`}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
 
 /** 更正时重新选择子款。原映射可能关联错了款式，所以也能查找其他款式。 */
 function VariantField({
@@ -93,6 +136,7 @@ function VariantField({
   return (
     <div className="grid min-w-0 gap-3">
       <Field
+        name="variantId"
         label="对应子款"
         hint={
           "正在列出 " +
@@ -213,7 +257,7 @@ export function CodeForm({
   target?: string;
   code: CodeInput;
   from?: string;
-  correcting?: { row: CodeRow; family: Family };
+  correcting?: { row: CodeRow; family: Family; earlier: CodeRow[] };
   owners: Owners;
   back: Back;
   open: (styleId: string) => void;
@@ -329,12 +373,14 @@ export function CodeForm({
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
         <DayField
+          name="effectiveFrom"
           label="生效日期"
           value={draft.effectiveFrom}
           change={(effectiveFrom) => set({ effectiveFrom })}
           error={errorOf("effectiveFrom")}
         />
         <TextField
+          name="source"
           label="来源"
           hint="从哪里得知，例如店铺后台、厂家报价单、实物核对。"
           value={draft.source}
@@ -343,16 +389,19 @@ export function CodeForm({
           error={errorOf("source")}
         />
       </div>
-      {row && (
+      {correcting && (
         <>
-          <p className="rounded-md bg-muted p-3 leading-6">
-            {isDateValue(draft.effectiveFrom) &&
-            draft.effectiveFrom <= row.effectiveFrom
-              ? "原映射会作废，以后按日期查不到它。"
-              : "此日期之前的记录仍使用原映射。"}
-            {backdated(draft.effectiveFrom)}
-          </p>
+          {isDateValue(draft.effectiveFrom) && (
+            <Impact
+              row={correcting.row}
+              earlier={correcting.earlier.filter((old) =>
+                sameCode(old.code, draft),
+              )}
+              day={draft.effectiveFrom}
+            />
+          )}
           <TextField
+            name="reason"
             label="更正原因"
             value={draft.reason}
             change={(reason) => set({ reason })}
@@ -405,12 +454,14 @@ export function EndForm({
       </p>
       <div className="grid gap-4 sm:grid-cols-2">
         <DayField
+          name="effectiveTo"
           label="停用日期"
           value={draft.effectiveTo}
           change={(effectiveTo) => set({ effectiveTo })}
           error={errorOf("effectiveTo")}
         />
         <TextField
+          name="reason"
           label="停用原因"
           value={draft.reason}
           change={(reason) => set({ reason })}

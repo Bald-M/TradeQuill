@@ -44,6 +44,7 @@ export function StyleForm({
     >
       <div className="grid gap-4 sm:grid-cols-2">
         <TextField
+          name="code"
           label="款式编号"
           hint="内部编号，自己定，不能重复。"
           value={draft.code}
@@ -51,6 +52,7 @@ export function StyleForm({
           error={errorOf("code")}
         />
         <TextField
+          name="name"
           label="款式名称"
           value={draft.name}
           change={(name) => set({ name })}
@@ -59,6 +61,7 @@ export function StyleForm({
         />
       </div>
       <TextField
+        name="notes"
         label="备注（选填）"
         value={draft.notes}
         change={(notes) => set({ notes })}
@@ -102,6 +105,7 @@ export function VariantForm({
     >
       {variant && <p>仅用于改正文字。若是另一种货，请新建子款并更正编码。</p>}
       <TextField
+        name="code"
         label="子款编号"
         hint="内部编号，自己定，不能重复。"
         value={draft.code}

@@ -94,63 +94,95 @@ fn resolve(conn: &Connection, code: &Code, on: &str) -> Result<Option<CodeRow>> 
     Ok(rows.pop())
 }
 
-/// 店铺 SKU 的候选依据，由强到弱：排序、代码、说明、子款。
+/// 店铺 SKU 的候选依据，由强到弱：排序、代码、说明、子款、结束日期。
+///
+/// `own` 是同一编码的全部映射，`past` 是其中每个子款最近结束的一条，`chain` 从它沿更正往后，
+/// 只走编码和子款都没变的（例如补录 ASIN）。再往后还有更正，说明已改成别的编码或子款，不算停用。
 const STORE_REASONS: &str = "
-    WITH live AS (
+    WITH RECURSIVE live AS (
         SELECT * FROM ops_store_skus WHERE deleted = 0 AND effective_from <= :on
             AND (effective_to IS NULL OR effective_to > :on)
-    ), other_days AS (
+    ), own AS (
         SELECT * FROM ops_store_skus WHERE deleted = 0 AND store_id = :owner AND sku = :code
-            AND (effective_to IS NULL OR effective_to > effective_from)
+    ), past AS (
+        SELECT uid, variant_id, max(effective_to) AS ended FROM own
+            WHERE effective_to > effective_from AND effective_to <= :on GROUP BY variant_id
+    ), chain AS (
+        SELECT uid, variant_id FROM past
+        UNION SELECT own.uid, own.variant_id FROM chain
+            JOIN own ON own.replaces_id = chain.uid AND own.variant_id = chain.variant_id
+    ), corrected AS (
+        SELECT chain.variant_id FROM chain JOIN ops_store_skus c ON c.replaces_id = chain.uid
+            WHERE c.deleted = 0
+                AND (c.uid, chain.variant_id) NOT IN (SELECT uid, variant_id FROM chain)
     )
-    SELECT 1 AS strength, 'sameStoreFnsku' AS reason, '同店铺的 FNSKU 相同' AS text, variant_id
-        FROM live WHERE store_id = :owner AND fnsku = :fnsku
-    UNION SELECT 2, 'sameStoreAsin', '同店铺的 ASIN 相同', variant_id
+    SELECT 1 AS strength, 'sameStoreFnsku' AS reason, '同店铺的 FNSKU 相同' AS text, variant_id,
+        NULL AS ended FROM live WHERE store_id = :owner AND fnsku = :fnsku
+    UNION SELECT 2, 'sameStoreAsin', '同店铺的 ASIN 相同', variant_id, NULL
         FROM live WHERE store_id = :owner AND asin = :asin
-    UNION SELECT 3, 'sameStoreSkuCase', '同店铺的 SKU 只有大小写不同：' || min(sku), variant_id
-        FROM live WHERE store_id = :owner AND sku <> :code AND lower(sku) = lower(:code)
+    UNION SELECT 3, 'sameStoreSkuCase', '同店铺的 SKU 只有大小写不同：' || min(sku), variant_id,
+        NULL FROM live WHERE store_id = :owner AND sku <> :code AND lower(sku) = lower(:code)
         GROUP BY variant_id
     UNION SELECT 4, 'sameStoreSkuPast',
-        '同店铺的 SKU 曾关联此子款，' || max(effective_to) || ' 起停用', variant_id
-        FROM other_days WHERE effective_to <= :on GROUP BY variant_id
-    UNION SELECT 5, 'sameStoreSkuLater',
-        '同店铺的 SKU 从 ' || min(effective_from) || ' 起才关联此子款', variant_id
-        FROM other_days WHERE effective_from > :on GROUP BY variant_id
-    UNION SELECT 6, 'otherStoreAsin', '其他店铺的 ASIN 相同', variant_id
+        '同店铺的 SKU 曾关联此子款，' || ended || ' 起停用', variant_id, ended
+        FROM past WHERE variant_id NOT IN corrected
+    UNION SELECT 5, 'sameStoreSkuCorrected',
+        '同店铺的 SKU 曾关联此子款，' || ended || ' 起已更正', variant_id, ended
+        FROM past WHERE variant_id IN corrected
+    UNION SELECT 6, 'sameStoreSkuLater',
+        '同店铺的 SKU 从 ' || min(effective_from) || ' 起才关联此子款', variant_id, NULL
+        FROM own WHERE effective_from > :on
+            AND (effective_to IS NULL OR effective_to > effective_from) GROUP BY variant_id
+    UNION SELECT 7, 'otherStoreAsin', '其他店铺的 ASIN 相同', variant_id, NULL
         FROM live WHERE store_id <> :owner AND asin = :asin
-    UNION SELECT 7, 'otherStoreSku', '其他店铺有同名 SKU，不代表同一商品', variant_id
+    UNION SELECT 8, 'otherStoreSku', '其他店铺有同名 SKU，不代表同一商品', variant_id, NULL
         FROM live WHERE store_id <> :owner AND sku = :code
-    UNION SELECT 8, 'variantCode', 'SKU 与子款编号相同', uid
+    UNION SELECT 9, 'variantCode', 'SKU 与子款编号相同', uid, NULL
         FROM ops_variants WHERE code = :code";
 
-/// 厂家款号的候选依据，列同上。
+/// 厂家款号的候选依据，写法同上。`own` 只看款号，不分厂家规格。
 const FACTORY_REASONS: &str = "
-    WITH live AS (
+    WITH RECURSIVE live AS (
         SELECT * FROM ops_factory_codes WHERE deleted = 0 AND effective_from <= :on
             AND (effective_to IS NULL OR effective_to > :on)
-    ), other_days AS (
+    ), own AS (
         SELECT * FROM ops_factory_codes
             WHERE deleted = 0 AND factory_id = :owner AND article_no = :code
-            AND (effective_to IS NULL OR effective_to > effective_from)
+    ), past AS (
+        SELECT uid, variant_id, max(effective_to) AS ended FROM own
+            WHERE effective_to > effective_from AND effective_to <= :on GROUP BY variant_id
+    ), chain AS (
+        SELECT uid, variant_id FROM past
+        UNION SELECT own.uid, own.variant_id FROM chain
+            JOIN own ON own.replaces_id = chain.uid AND own.variant_id = chain.variant_id
+    ), corrected AS (
+        SELECT chain.variant_id FROM chain JOIN ops_factory_codes c ON c.replaces_id = chain.uid
+            WHERE c.deleted = 0
+                AND (c.uid, chain.variant_id) NOT IN (SELECT uid, variant_id FROM chain)
     )
     SELECT 1 AS strength, 'sameFactoryArticle' AS reason,
         '同厂家同款号，厂家规格是' || iif(min(spec) = '', '空', '「' || min(spec) || '」') AS text,
-        variant_id
+        variant_id, NULL AS ended
         FROM live WHERE factory_id = :owner AND article_no = :code AND spec <> :spec
         GROUP BY variant_id
     UNION SELECT 2, 'sameFactoryArticlePast',
-        '同厂家的款号曾关联此子款，' || max(effective_to) || ' 起停用', variant_id
-        FROM other_days WHERE effective_to <= :on GROUP BY variant_id
-    UNION SELECT 3, 'sameFactoryArticleLater',
-        '同厂家的款号从 ' || min(effective_from) || ' 起才关联此子款', variant_id
-        FROM other_days WHERE effective_from > :on GROUP BY variant_id
-    UNION SELECT 4, 'otherFactoryArticle', '其他厂家有相同款号，不代表同一商品', variant_id
+        '同厂家的款号曾关联此子款，' || ended || ' 起停用', variant_id, ended
+        FROM past WHERE variant_id NOT IN corrected
+    UNION SELECT 3, 'sameFactoryArticleCorrected',
+        '同厂家的款号曾关联此子款，' || ended || ' 起已更正', variant_id, ended
+        FROM past WHERE variant_id IN corrected
+    UNION SELECT 4, 'sameFactoryArticleLater',
+        '同厂家的款号从 ' || min(effective_from) || ' 起才关联此子款', variant_id, NULL
+        FROM own WHERE effective_from > :on
+            AND (effective_to IS NULL OR effective_to > effective_from) GROUP BY variant_id
+    UNION SELECT 5, 'otherFactoryArticle', '其他厂家有相同款号，不代表同一商品', variant_id, NULL
         FROM live WHERE factory_id <> :owner AND article_no = :code
-    UNION SELECT 5, 'styleOrVariantCode', '款号与款式或子款编号相同', v.uid
+    UNION SELECT 6, 'styleOrVariantCode', '款号与款式或子款编号相同', v.uid, NULL
         FROM ops_variants v JOIN ops_styles s ON s.uid = v.style_id
         WHERE v.code = :code OR s.code = :code";
 
-/// 按固定规则找出可能的子款，每个子款列出全部依据，先按最强的依据排序，再按编号排序。
+/// 按固定规则找出可能的子款，每个子款列出全部依据。先按最强的依据排序，
+/// 依据相同时刚结束的在前，再按编号排序。
 pub(super) fn candidates(conn: &Connection, code: &Code, on: &str) -> Result<Vec<Candidate>> {
     let (reasons, params): (_, Vec<(&str, &dyn ToSql)>) = match code {
         Code::StoreSku {
@@ -187,7 +219,7 @@ pub(super) fn candidates(conn: &Connection, code: &Code, on: &str) -> Result<Vec
          FROM ({reasons}) r
          JOIN ops_variants v ON v.uid = r.variant_id AND v.deleted = 0
          JOIN ops_styles s ON s.uid = v.style_id AND s.deleted = 0
-         ORDER BY r.strength, s.code, v.code"
+         ORDER BY r.strength, r.ended DESC, s.code, v.code"
     ))?;
     let mut rows = stmt.query(&params[..])?;
     let mut found: Vec<Candidate> = Vec::new();

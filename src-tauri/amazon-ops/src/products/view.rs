@@ -1,4 +1,6 @@
 //! 商品档案的读取：款式分页、款式详情和编码映射。
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Params};
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,7 @@ const PAGE_SIZE: u32 = 30;
 pub struct PageQuery {
     /// 从 1 开始。
     pub page: u32,
-    /// 匹配款式编号、名称、子款编号，以及现在和过去的任一编码。
+    /// 匹配款式编号、名称、子款编号，现在和过去的任一编码，或一个完整的映射编号。
     #[serde(default)]
     pub filter: String,
 }
@@ -80,6 +82,8 @@ pub struct VariantDetail {
 pub struct StyleDetail {
     pub style: Style,
     pub variants: Vec<VariantDetail>,
+    /// 更正过的当前映射，按编号列出它更正前的旧映射，由近到远，含其他款式的。
+    pub earlier: BTreeMap<String, Vec<CodeRow>>,
     pub stores: Vec<Owner>,
     pub factories: Vec<Owner>,
 }
@@ -138,9 +142,9 @@ const MATCHES: &str = "s.deleted = 0 AND (?1 = ''
         instr(lower(v.code), lower(?1)) > 0
         OR EXISTS (SELECT 1 FROM ops_store_skus c WHERE c.variant_id = v.uid AND c.deleted = 0
             AND (instr(lower(c.sku), lower(?1)) > 0 OR instr(lower(c.asin), lower(?1)) > 0
-                OR instr(lower(c.fnsku), lower(?1)) > 0))
+                OR instr(lower(c.fnsku), lower(?1)) > 0 OR c.uid = lower(?1)))
         OR EXISTS (SELECT 1 FROM ops_factory_codes c WHERE c.variant_id = v.uid AND c.deleted = 0
-            AND instr(lower(c.article_no), lower(?1)) > 0))))";
+            AND (instr(lower(c.article_no), lower(?1)) > 0 OR c.uid = lower(?1))))))";
 
 pub fn page(conn: &Connection, query: PageQuery, today: NaiveDate) -> Result<ProductPage> {
     if !(1..=1_000_000).contains(&query.page) {
@@ -222,6 +226,12 @@ pub fn detail(conn: &Connection, style_id: &str) -> Result<StyleDetail> {
         let order = (a.effective_to.is_some(), &b.effective_from, &b.id);
         order.cmp(&(b.effective_to.is_some(), &a.effective_from, &a.id))
     });
+    let mut earlier = BTreeMap::new();
+    for row in codes.iter().filter(|row| row.effective_to.is_none()) {
+        if row.replaces_id.is_some() {
+            earlier.insert(row.id.clone(), replaced(conn, row)?);
+        }
+    }
     let mut variants = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT uid, version, code, attributes FROM ops_variants
@@ -245,6 +255,7 @@ pub fn detail(conn: &Connection, style_id: &str) -> Result<StyleDetail> {
     Ok(StyleDetail {
         style,
         variants,
+        earlier,
         stores: owners(conn, OwnerKind::Store)?,
         factories: owners(conn, OwnerKind::Factory)?,
     })
@@ -254,6 +265,20 @@ pub fn detail(conn: &Connection, style_id: &str) -> Result<StyleDetail> {
 pub fn get_code(conn: &Connection, kind: OwnerKind, id: &str) -> Result<CodeRow> {
     let mut found = rows(conn, kind, "c.uid = ?1", [id])?;
     found.pop().ok_or_else(|| not_found("映射"))
+}
+
+/// 更正前的旧映射，沿 `replaces_id` 往回，由近到远。
+pub(super) fn replaced(conn: &Connection, row: &CodeRow) -> Result<Vec<CodeRow>> {
+    let kind = row.code.code.kind();
+    let mut found: Vec<CodeRow> = Vec::new();
+    let mut next = row.replaces_id.clone();
+    // 导入的库里可能首尾相接，走到已列出的一条就停。
+    while let Some(id) = next.filter(|id| found.iter().all(|old| old.id != *id)) {
+        let old = get_code(conn, kind, &id)?;
+        next = old.replaces_id.clone();
+        found.push(old);
+    }
+    Ok(found)
 }
 
 fn owners(conn: &Connection, kind: OwnerKind) -> Result<Vec<Owner>> {

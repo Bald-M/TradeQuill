@@ -24,9 +24,12 @@ import { CodeForm, EndForm } from "./CodeForm";
 import { blankCode, codeNames, kindOf, toCode } from "./CodeFields";
 import {
   codeText,
+  listingText,
+  ReadButton,
   ReadingStatus,
   reveal,
   specText,
+  StaleNote,
   useReading,
   variantText,
   voided,
@@ -38,12 +41,6 @@ type View =
   | { page: "variant"; variant?: Variant }
   | { page: "bind"; variant: Variant; kind: OwnerKind }
   | { page: "correct" | "end"; row: CodeRow };
-
-const asinText = ({ code }: CodeRow) =>
-  code.kind === "storeSku"
-    ? (code.asin ? "ASIN " + code.asin : "未填 ASIN") +
-      (code.fnsku ? " · FNSKU " + code.fnsku : "")
-    : "";
 
 function CurrentCodes({
   variant,
@@ -91,7 +88,7 @@ function CurrentCodes({
                       {codeText(row.code)}
                     </strong>
                   </span>
-                  {kind === "store" && <span>{asinText(row)}</span>}
+                  {kind === "store" && <span>{listingText(row)}</span>}
                   <span className="text-muted-foreground">
                     {row.effectiveFrom} 起 · 来源：{row.source}
                   </span>
@@ -171,10 +168,10 @@ function CodeHistory({ variant }: { variant: Variant }) {
               <span>
                 {row.code.ownerName} · {codeNames[kindOf(row.code)]}{" "}
                 {codeText(row.code)}
-                {row.code.kind === "storeSku" && " · " + asinText(row)}
+                {row.code.kind === "storeSku" && " · " + listingText(row)}
               </span>
               {voided(row) && (
-                <span>按日期查不到这条映射，已处理订单按映射编号还原。</span>
+                <span>按日期查不到这条映射，只能用映射编号找回。</span>
               )}
               {row.endedReason && <span>结束原因：{row.endedReason}</span>}
               <span className="text-muted-foreground">来源：{row.source}</span>
@@ -255,15 +252,13 @@ export function StyleDetail({
           <Button type="button" variant="outline" onClick={back}>
             返回商品列表
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={blocked || saving}
+          <ReadButton
+            locked={blocked || saving}
             onClick={() => void reading.load()}
           >
             <RefreshCw aria-hidden="true" />
             刷新
-          </Button>
+          </ReadButton>
         </div>
       )}
       <ReadingStatus {...reading} />
@@ -299,7 +294,11 @@ export function StyleDetail({
         <CodeForm
           variantId={view.row.variantId}
           code={view.row.code}
-          correcting={{ row: view.row, family: data }}
+          correcting={{
+            row: view.row,
+            family: data,
+            earlier: data.earlier[view.row.id] ?? [],
+          }}
           owners={data}
           back={toDetail}
           open={open}
@@ -314,6 +313,7 @@ export function StyleDetail({
         />
       ) : (
         <>
+          {reading.error && <StaleNote />}
           <Card className="min-w-0">
             <CardContent className="grid min-w-0 gap-2 leading-6">
               <div className="flex flex-wrap items-start justify-between gap-3">

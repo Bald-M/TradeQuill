@@ -1,6 +1,7 @@
 //! 商品档案（#170）。款式下分子款，子款关联厂家款号和店铺 SKU。
 //!
 //! - 编码映射按生效区间保存，含起始日、不含结束日。更正时关闭旧行并新增一行，旧行一直可按编号读取。
+//!   更正到更早的日期时，同一编码更正前的旧行一起缩短，按日期查到的是更正后的归属。
 //! - 同一编码重复关联时拒绝写入，不自动归并。候选只给出依据，由人选定后再保存。
 //! - 店铺与厂家是团队资料，不读写个人业务表的产品和供应商。
 
@@ -18,7 +19,7 @@ pub use view::{
     StyleDetail, VariantDetail,
 };
 
-use input::{checked_attributes, id, notes, spec_key, text};
+use input::{checked_attributes, code, id, notes, spec_key, text};
 use rusqlite::{params, Connection, Params, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 
@@ -154,7 +155,7 @@ pub fn save_owner(conn: &mut Connection, actor: &Actor, input: OwnerInput) -> Re
 
 pub fn save_style(conn: &mut Connection, actor: &Actor, input: StyleInput) -> Result<Revision> {
     let after = StyleContent {
-        code: text(&input.code, "code", "款式编号", 1..=40)?,
+        code: code(&input.code, "code", "款式编号", 1..=40)?,
         name: text(&input.name, "name", "款式名称", 1..=200)?,
         notes: notes(&input.notes)?,
     };
@@ -199,7 +200,7 @@ pub fn save_style(conn: &mut Connection, actor: &Actor, input: StyleInput) -> Re
 pub fn save_variant(conn: &mut Connection, actor: &Actor, input: VariantInput) -> Result<Revision> {
     let style_id = id(input.style_id, "styleId", "款式")?;
     let after = VariantContent {
-        code: text(&input.code, "code", "子款编号", 1..=40)?,
+        code: code(&input.code, "code", "子款编号", 1..=40)?,
         attributes: checked_attributes(&input.attributes)?,
     };
     let spec_key = spec_key(&after.attributes)?;

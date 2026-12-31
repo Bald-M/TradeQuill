@@ -41,6 +41,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   invoke.mockReset();
   vi.useRealTimers();
 });
@@ -145,9 +146,40 @@ function detail(
       ...style,
     },
     variants,
+    earlier: {},
     ...owners,
   };
 }
+
+/** Delays a reply, so the page really renders its saving and reading states. */
+const later =
+  (reply: Handler): Handler =>
+  (args) =>
+    new Promise((resolve, reject) =>
+      setTimeout(() => {
+        try {
+          resolve(reply(args));
+        } catch (error) {
+          reject(error);
+        }
+      }, 2),
+    );
+/** Holds a command back until the returned function is called. */
+function hold(command: string) {
+  const reply = backend[command];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  backend[command] = (args) => gate.then(() => reply(args));
+  return () => {
+    backend[command] = reply;
+    return act(async () => release());
+  };
+}
+const reject = (error: object) => () => {
+  throw error;
+};
 
 function mount() {
   render(
@@ -209,7 +241,11 @@ it("pages and filters on the server and clears a filter that matches nothing", a
   const user = mount();
   await user.click(await screen.findByRole("button", { name: "下一页" }));
   expect(await screen.findByText("第 2 页")).toBeVisible();
-  expect(button("下一页")).toBeDisabled();
+  expect(button("下一页")).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByLabelText("筛选款式")).toHaveAttribute(
+    "placeholder",
+    expect.stringContaining("映射编号"),
+  );
   await user.type(screen.getByLabelText("筛选款式"), "50%");
   expect(await screen.findByText("没有匹配的款式。")).toBeVisible();
   expect(invoke).toHaveBeenLastCalledWith("list_ops_products", {
@@ -246,6 +282,70 @@ it("keeps the last list readable but locked when a refresh fails", async () => {
   expect(button("SAMPLE-01")).toBeDisabled();
   expect(button("新建款式")).toBeDisabled();
   expect(screen.getByText(/以下是上次读取的记录/)).toBeVisible();
+});
+
+it("says that a detail or owner list left over from a failed refresh is old", async () => {
+  const user = mount();
+  await openStyle(user);
+  const red = await inVariant("RED");
+  backend.get_ops_product = reject(new Error("/private/workspace"));
+  await user.click(button("刷新"));
+  expect(await screen.findByRole("alert")).not.toHaveTextContent("private");
+  expect(screen.getByText(/以下是上次读取的记录/)).toBeVisible();
+  expect(red.getByText("SAMPLE-RED")).toBeVisible();
+  expect(red.getByRole("button", { name: /^更正/ })).toBeDisabled();
+
+  await press(user, "店铺与厂家");
+  expect(screen.queryByText(/以下是上次读取的记录/)).toBeNull();
+  backend.list_ops_products = reject(new Error("/private/workspace"));
+  await user.click(button("刷新"));
+  expect(await screen.findByText(/以下是上次读取的记录/)).toBeVisible();
+  expect(screen.getByText("示例店铺 A")).toBeVisible();
+  expect(button("改名 示例店铺 A")).toBeDisabled();
+});
+
+// WebKit drops focus from a button that becomes disabled, and the next Tab
+// starts from the top of the page.
+it("keeps focus on refresh and paging buttons while reading and ignores repeats", async () => {
+  backend.list_ops_products = ({ query }) =>
+    listing({ page: query.page, total: 61 });
+  const user = mount();
+  await screen.findByText("第 1 页");
+  async function reads(name: string, command: string, then: () => unknown) {
+    await settled();
+    const release = hold(command);
+    const before = calls(command).length;
+    button(name).focus();
+    // The second press comes before the read has even started.
+    await user.keyboard("{Enter}{Enter}");
+    await waitFor(() => expect(calls(command)).toHaveLength(before + 1));
+    await user.keyboard("{Enter}");
+    expect(button(name)).toHaveAttribute("aria-disabled", "true");
+    expect(button(name)).toBeEnabled();
+    expect(button(name)).toHaveFocus();
+    await release();
+    await then();
+    expect(button(name)).toHaveFocus();
+    expect(calls(command)).toHaveLength(before + 1);
+  }
+  const unlocked = (name: string) => () =>
+    waitFor(() =>
+      expect(button(name)).toHaveAttribute("aria-disabled", "false"),
+    );
+  await reads("刷新", "list_ops_products", unlocked("刷新"));
+  await reads("下一页", "list_ops_products", unlocked("下一页"));
+  await reads("下一页", "list_ops_products", () =>
+    screen.findByText("第 3 页"),
+  );
+  // The last page has no next one, but the button still keeps its focus.
+  expect(button("下一页")).toHaveAttribute("aria-disabled", "true");
+  await user.keyboard("{Enter}");
+  expect(screen.getByText("第 3 页")).toBeVisible();
+  await reads("上一页", "list_ops_products", unlocked("上一页"));
+
+  await openStyle(user);
+  await inVariant("RED");
+  await reads("刷新", "get_ops_product", unlocked("刷新"));
 });
 
 it("archives a first product without an ASIN and binds each variant separately", async () => {
@@ -473,8 +573,11 @@ it("corrects from today, requires a reason and keeps the old mapping in the hist
     (await inVariant("RED")).getByRole("button", { name: /^更正/ }),
   );
   expect(screen.getByLabelText("生效日期")).toHaveValue("2026-12-12");
-  expect(screen.getByText(/此日期之前的记录仍使用原映射/)).toBeVisible();
-  expect(screen.queryByText(/请以当时保存的映射编号为准/)).toBeNull();
+  expect(
+    screen.getByText(/原映射用到 2026-12-12（不含当天）/),
+  ).toHaveTextContent("此日期之前的记录仍使用原映射");
+  expect(screen.queryByText(/用映射编号查回/)).toBeNull();
+  expect(screen.queryByText(/更早的历史/)).toBeNull();
   await chooseSelectOption("对应子款", "SAMPLE-01-BLUE（颜色：蓝）");
   await fill(user, "来源", "实物核对");
   await user.click(button("保存更正"));
@@ -521,16 +624,55 @@ it("explains a backdated correction and what happens to the old mapping", async 
     (await inVariant("RED")).getByRole("button", { name: /^更正/ }),
   );
   await fill(user, "生效日期", "2026-12-01");
-  expect(screen.getByText(/此日期之前的记录仍使用原映射/)).toBeVisible();
-  expect(
-    screen.getByText(/已处理订单请以当时保存的映射编号为准/),
-  ).toBeVisible();
+  expect(screen.getByText(/此日期之前的记录仍使用原映射/)).toHaveTextContent(
+    "今天之前已经处理过的，可用映射编号查回当时的归属。",
+  );
   // From the old start day on, no date is left for the old mapping.
   for (const day of ["2026-11-01", "2026-10-01"]) {
     await fill(user, "生效日期", day);
     expect(screen.queryByText(/此日期之前的记录仍使用原映射/)).toBeNull();
     expect(screen.getByText(/原映射会作废/)).toBeVisible();
   }
+});
+
+it("lists the earlier history of the same code that a correction changes", async () => {
+  const from = (id: string, start: string, end: string, text = "SAMPLE-RED") =>
+    sku({ id, effectiveFrom: start, effectiveTo: end }, { sku: text });
+  backend.get_ops_product = () => ({
+    ...detail([
+      variant("RED", [
+        sku({ id: "map-5", effectiveFrom: "2026-12-05", replacesId: "map-4" }),
+      ]),
+    ]),
+    earlier: {
+      "map-5": [
+        from("map-4", "2026-11-20", "2026-12-05"),
+        // Voided before, so nothing changes for it.
+        from("map-3", "2026-11-20", "2026-11-20"),
+        from("map-2", "2026-11-10", "2026-11-20", "SAMPLE-TYPO"),
+        from("map-1", "2026-11-01", "2026-11-10"),
+        from("map-0", "2026-10-01", "2026-11-01"),
+      ],
+    },
+  });
+  const user = mount();
+  await openStyle(user);
+  await user.click(
+    (await inVariant("RED")).getByRole("button", { name: /^更正/ }),
+  );
+  const affected = () =>
+    screen.queryAllByRole("listitem").map((item) => item.textContent);
+  expect(affected()).toEqual([]);
+  await fill(user, "生效日期", "2026-11-05");
+  expect(affected()).toEqual([
+    "2026-11-20 至 2026-12-05 对应 SAMPLE-01 / SAMPLE-01-RED，会作废。",
+    "2026-11-01 至 2026-11-10 对应 SAMPLE-01 / SAMPLE-01-RED，改为只用到 2026-11-05（不含当天）。",
+  ]);
+  // Only the code being saved is shortened, not the one it replaces.
+  await fill(user, "SKU", " SAMPLE-TYPO ");
+  expect(affected()).toEqual([
+    "2026-11-10 至 2026-11-20 对应 SAMPLE-01 / SAMPLE-01-RED，会作废。",
+  ]);
 });
 
 it("corrects a mapping to a variant of another style", async () => {
@@ -598,7 +740,9 @@ it("marks rows that no date can resolve in the history", async () => {
     .getAllByRole("listitem")
     .find((item) => item.textContent!.includes("录错 SKU"))!;
   expect(voided).toHaveTextContent("已作废");
-  expect(voided).toHaveTextContent("按日期查不到这条映射");
+  expect(voided).toHaveTextContent(
+    "按日期查不到这条映射，只能用映射编号找回。",
+  );
 });
 
 it.each([
@@ -672,6 +816,88 @@ it("shows an error that belongs to no field and keeps the input", async () => {
   expect(alert).toHaveTextContent("档案已变更，请刷新后重试。");
   await waitFor(() => expect(alert).toHaveFocus());
   expect(screen.getByLabelText("停用原因")).toHaveValue("不再销售");
+});
+
+// A fast reply is rendered after the next frame, not before it. Running frame
+// callbacks at once gives the same order on every machine.
+it("focuses the rejected field when the frame comes before the error", async () => {
+  vi.spyOn(window, "requestAnimationFrame").mockImplementation((run) => {
+    run(0);
+    return 0;
+  });
+  backend.save_ops_variant = later(
+    reject({
+      code: "product_duplicate",
+      message: "子款编号已被使用，请换一个。",
+      field: "code",
+    }),
+  );
+  const user = mount();
+  await openStyle(user);
+  await user.click(await screen.findByRole("button", { name: "新建子款" }));
+  await fill(user, "子款编号", "SAMPLE-01-RED");
+  await user.click(button("添加规格"));
+  for (let round = 1; round <= 3; round++) {
+    await user.click(screen.getByLabelText("内容"));
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(calls("save_ops_variant")).toHaveLength(round));
+    await waitFor(() =>
+      expect(screen.getByLabelText("子款编号")).toHaveFocus(),
+    );
+    expect(screen.getByLabelText("子款编号")).toHaveAccessibleDescription(
+      /已被使用/,
+    );
+  }
+  // An error about the whole spec has no single input; its text gets the focus.
+  backend.save_ops_variant = later(
+    reject({
+      code: "product_duplicate",
+      message: "该款式已有相同规格的子款。",
+      field: "attributes",
+    }),
+  );
+  await user.click(button("保存子款"));
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveFocus());
+
+  await user.click(button("返回款式"));
+  await user.click(button("放弃并离开"));
+  backend.lookup_ops_product_code = later(
+    reject({
+      code: "product_invalid",
+      message: "ASIN 应为 10 位字母或数字。",
+      field: "asin",
+    }),
+  );
+  await press(user, "编码查询");
+  await chooseSelectOption("店铺", "示例店铺 A");
+  await fill(user, "ASIN（选填）", "B0");
+  await fill(user, "SKU", "SAMPLE-RED");
+  await user.keyboard("{Enter}");
+  await waitFor(() =>
+    expect(screen.getByLabelText("ASIN（选填）")).toHaveFocus(),
+  );
+});
+
+it("focuses the field that is wrong now, not an older error above it", async () => {
+  const user = mount();
+  await openStyle(user);
+  await user.click(
+    (await inVariant("RED")).getByRole("button", { name: /^更正/ }),
+  );
+  await user.click(button("改到其他款式"));
+  backend.list_ops_products = reject(new Error("/private/workspace"));
+  await user.type(screen.getByLabelText("查找款式"), "刮刀{Enter}");
+  await waitFor(() =>
+    expect(screen.getByLabelText("查找款式")).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    ),
+  );
+  await user.click(button("保存更正"));
+  await waitFor(() => expect(screen.getByLabelText("来源")).toHaveFocus());
+  expect(screen.getByLabelText("来源")).toHaveAccessibleDescription(
+    /请填写来源/,
+  );
 });
 
 it("retries only the read when the refresh after a saved write fails", async () => {
@@ -813,6 +1039,37 @@ it("looks up the mapping of a past date and opens its style", async () => {
   ).toBeVisible();
 });
 
+it("shows the listing codes of a found mapping and points out different ones", async () => {
+  let saved = sku({}, { asin: "B0TEST0001", fnsku: "X0TEST0001" });
+  backend.lookup_ops_product_code = () => ({ resolved: saved, candidates: [] });
+  const user = mount();
+  await ask(user);
+  await waitFor(() =>
+    expect(card()).toHaveTextContent("ASIN B0TEST0001 · FNSKU X0TEST0001"),
+  );
+  async function again(asin: string, fnsku: string) {
+    await fill(user, "ASIN（选填）", asin);
+    await fill(user, "FNSKU（选填）", fnsku);
+    await user.click(button("查询"));
+    await waitFor(() => expect(card()).toBeVisible());
+  }
+  // Codes are saved in upper case; typing them differently is no difference.
+  await again(" b0test0001 ", "X0TEST0001");
+  expect(card()).not.toHaveTextContent("请核对");
+  await again("B0TEST0009", "X0TEST0001");
+  const answer = screen.getByText(/对应 SAMPLE-01/).closest("[role=status]");
+  expect(answer).toHaveTextContent(
+    "填写的 ASIN B0TEST0009 与登记的 B0TEST0001 不同，请核对。",
+  );
+  expect(card()).not.toHaveTextContent("填写的 FNSKU");
+  saved = sku();
+  await again("", "X0TEST0009");
+  expect(card()).toHaveTextContent("未填 ASIN");
+  expect(card()).toHaveTextContent(
+    "填写的 FNSKU X0TEST0009 没有登记在这条映射上，请核对。",
+  );
+});
+
 it("lists candidates with reasons, selects none and only prefills the form", async () => {
   backend.lookup_ops_product_code = (): Lookup => ({
     resolved: null,
@@ -924,6 +1181,121 @@ it("adds and renames stores and factories without resubmitting", async () => {
       },
     },
   ]);
+});
+
+it("keeps the other card's input while a saved store is being reread", async () => {
+  backend.save_ops_product_owner = later(() => ({ id: "x", version: 1 }));
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: "店铺与厂家" }));
+  await fill(user, "厂家名称", "示例厂家 C");
+  const kept = () =>
+    expect(screen.getByLabelText("厂家名称")).toHaveValue("示例厂家 C");
+  await fill(user, "店铺名称", "示例店铺 C");
+  const release = hold("list_ops_products");
+  await user.click(button("添加店铺"));
+  await waitFor(() => expect(calls("list_ops_products")).toHaveLength(2));
+  kept();
+  expect(screen.getByLabelText("店铺名称")).toHaveValue("");
+  expect(button("添加厂家")).toBeDisabled();
+  await release();
+  expect(await screen.findByText("已添加店铺。")).toBeVisible();
+  kept();
+
+  const list = backend.list_ops_products;
+  backend.list_ops_products = later(reject(new Error("/private/workspace")));
+  await fill(user, "店铺名称", "示例店铺 D");
+  await press(user, "添加店铺");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "已添加店铺。 刷新失败，请重试读取。",
+  );
+  kept();
+  backend.list_ops_products = later(list);
+  await user.click(button("重试"));
+  expect(await screen.findByText("已添加店铺。")).toBeVisible();
+  kept();
+  expect(calls("save_ops_product_owner")).toHaveLength(2);
+});
+
+it("saves both cards, or neither, before leaving them", async () => {
+  backend.save_ops_product_owner = later(() => ({ id: "x", version: 1 }));
+  backend.list_ops_products = later(backend.list_ops_products);
+  const names = () =>
+    calls("save_ops_product_owner").map(({ input }) => input.name);
+  const user = mount();
+  async function type() {
+    await press(user, "店铺与厂家");
+    await fill(user, "店铺名称", "示例店铺 C");
+    await fill(user, "厂家名称", "示例厂家 C");
+  }
+  await screen.findByRole("button", { name: "SAMPLE-01" });
+  await type();
+  await user.click(button("商品"));
+  await user.click(button("保存后离开"));
+  expect(await screen.findByRole("region", { name: "款式列表" })).toBeVisible();
+  expect(names()).toEqual(["示例店铺 C", "示例厂家 C"]);
+
+  // Both cards stay on the page here, so giving up has to clear both.
+  await type();
+  await user.click(button("改名 示例店铺 B"));
+  await user.click(button("放弃并离开"));
+  expect(screen.getByLabelText("店铺名称")).toHaveValue("示例店铺 B");
+  expect(screen.getByLabelText("厂家名称")).toHaveValue("");
+  expect(names()).toHaveLength(2);
+});
+
+it("opens a rename after saving the name typed before it", async () => {
+  backend.save_ops_product_owner = later(() => ({ id: "x", version: 1 }));
+  backend.list_ops_products = later(backend.list_ops_products);
+  const user = mount();
+  await press(user, "店铺与厂家");
+  await fill(user, "店铺名称", "示例店铺 C");
+  await user.click(button("改名 示例店铺 B"));
+  await user.click(button("保存后离开"));
+  await screen.findByRole("form", { name: "修改店铺 示例店铺 B" });
+  // The page also moves focus to the notice after saving; that must not win.
+  await settled();
+  expect(screen.getByLabelText("店铺名称")).toHaveFocus();
+  expect(screen.getByLabelText("店铺名称")).toHaveValue("示例店铺 B");
+  expect(calls("save_ops_product_owner")).toEqual([
+    { input: { kind: "store", revision: null, name: "示例店铺 C" } },
+  ]);
+});
+
+it("moves focus into a rename and back to its button", async () => {
+  backend.save_ops_product_owner = later(() => ({ id: "store-b", version: 4 }));
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: "店铺与厂家" }));
+  await settled();
+  const rename = () => button("改名 示例店铺 B");
+  const input = () => screen.getByLabelText("店铺名称");
+  rename().focus();
+  await user.keyboard("{Enter}");
+  expect(input()).toHaveFocus();
+  expect(input()).toHaveValue("示例店铺 B");
+  await user.click(button("取消"));
+  expect(rename()).toHaveFocus();
+
+  await user.keyboard("{Enter}");
+  await user.keyboard(" 新名");
+  // The name being edited is not asked about; its button leads back to it.
+  await user.click(rename());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(input()).toHaveFocus();
+  expect(input()).toHaveValue("示例店铺 B 新名");
+  const release = hold("list_ops_products");
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(calls("list_ops_products")).toHaveLength(2));
+  expect(rename()).toBeDisabled();
+  await release();
+  await waitFor(() => expect(rename()).toHaveFocus());
+  expect(screen.getByText("已保存店铺名称。")).toBeVisible();
+
+  // Also when the list is back within the same frame.
+  await user.keyboard("{Enter}");
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(calls("list_ops_products")).toHaveLength(3));
+  await settled();
+  expect(rename()).toHaveFocus();
 });
 
 it("points to the owner list when no store exists yet", async () => {
