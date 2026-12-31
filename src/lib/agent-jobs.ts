@@ -1,0 +1,117 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { Stage } from "@/lib/amazon-ops";
+import { toolLabels, type ModelChoice } from "@/lib/chat";
+import type { Original, Revision } from "@/lib/logistics-rates";
+
+export type AgentJobStatus =
+  "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+
+/** 内置 Agent 的一次后台运行：选品任务或报价识别。 */
+export interface AgentJob extends ModelChoice {
+  id: string;
+  kind: "task" | "quote";
+  /** 报价识别没有任务。 */
+  taskId: string | null;
+  status: AgentJobStatus;
+  /** 只在选品任务运行中有值，结束后以看板为准。 */
+  stage: Stage | null;
+  /** 已完成的模型请求轮数。 */
+  rounds: number;
+  /** 最近一次调用的平台工具。 */
+  lastTool: string | null;
+  /** 已结算的估算费用，美元十进制文本。null 表示有请求没有单价或用量待核实。 */
+  costUsd: string | null;
+  errorCode: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  /** 报价识别写入的待确认记录，选品任务为空。 */
+  records: Revision[];
+}
+
+export interface AgentJobs {
+  running: AgentJob | null;
+  /** 每个任务最近一次运行，加上最近一次报价识别。 */
+  latest: AgentJob[];
+}
+
+/** `notes` 是补充资料，只随这次运行发送，不保存。 */
+export function startAgentTask(
+  taskId: string,
+  choice: ModelChoice,
+  allowSource: boolean,
+  notes: string,
+): Promise<AgentJob> {
+  return invoke<AgentJob>("start_agent_task", {
+    taskId,
+    choice,
+    allowSource,
+    notes,
+  });
+}
+
+/** 文件只传预览编号，发送的是平台提取并保存的文字。 */
+export function startAgentQuote(
+  original: Original,
+  choice: ModelChoice,
+): Promise<AgentJob> {
+  return invoke<AgentJob>("start_agent_quote", { original, choice });
+}
+
+/** 已经结束时也返回成功。 */
+export function stopAgentJob(id: string): Promise<void> {
+  return invoke("stop_agent_job", { id });
+}
+
+export function listAgentJobs(taskIds: string[]): Promise<AgentJobs> {
+  return invoke<AgentJobs>("list_agent_jobs", { taskIds });
+}
+
+/** 与平台登记的名称一致。任务指定给它时，后台任务才能领取。 */
+export const BUILTIN_AGENT = "内置 Agent";
+
+/** 只读工具沿用对话里的说法。 */
+export const jobToolLabels: Record<string, string> = {
+  ...toolLabels,
+  task_claim: "领取任务",
+  source_query: "联网查询卖家精灵",
+  candidates_submit: "提交候选",
+  price_1688_submit: "提交采购价",
+  report_section_submit: "提交报告段落",
+  task_progress: "更新任务进度",
+  task_fail: "报告任务异常",
+  quote_draft_submit: "提交报价草稿",
+};
+
+/** 没有成功的运行为什么结束。任务或草稿怎么处理由所在页面说明。 */
+export const jobReasons: Record<string, string> = {
+  TASK_FAILED: "内置 Agent 报告了任务异常",
+  STOPPED: "你停止了运行",
+  SETTINGS_CHANGED: "设置、密钥或数据库有变化",
+  AGENT_DISABLED: "内置 Agent 已停用",
+  MODEL_BUDGET_EXCEEDED: "每月费用上限不够下一次请求",
+  ROUND_LIMIT: "达到一次运行的轮数上限",
+  TIME_LIMIT: "达到一次运行的时长上限",
+  PROVIDER_ERROR: "模型厂商返回错误",
+  REFUSED: "模型拒绝回答",
+  OUTPUT_LIMIT: "模型输出过长，被截断",
+  LEASE_LOST: "任务被暂停、改派、重跑或取消",
+  NO_SUBMISSION: "模型停下来，但没有提交结果",
+  VALUE_NOT_IN_TEXT: "模型两次给出原文没有的数字或日期",
+};
+
+/** 只显示平台给出的错误。其他错误可能带本机路径，换成统一说法。 */
+export function jobError(error: unknown): {
+  code: string | null;
+  message: string;
+} {
+  if (
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    "message" in error &&
+    typeof error.code === "string" &&
+    typeof error.message === "string"
+  )
+    return { code: error.code, message: error.message };
+  return { code: null, message: "操作失败，请重试。" };
+}
