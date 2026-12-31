@@ -1,6 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   actorLabel,
   errorText,
@@ -12,10 +17,12 @@ import {
   type Metric,
   type P2Decision,
   type RuleCell,
+  type ShortlistRow,
 } from "@/lib/amazon-ops";
 import {
   statusLabels,
   p2Labels,
+  count,
   shortTime,
   type Focus,
   seasonText,
@@ -145,6 +152,7 @@ export function Provenance({
                   ))}
                 </div>
               )}
+              <FirstBatchCost plan={focus.row.firstBatch} />
               <InputSources
                 inputs={[
                   "weight",
@@ -163,6 +171,52 @@ export function Provenance({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+/** 按推荐的分批方案算出，和上面这次试算的渠道、发货日无关，所以单列并附自己的出处。 */
+function FirstBatchCost({ plan }: { plan: ShortlistRow["firstBatch"] }) {
+  const id = useId();
+  return (
+    <div
+      role="group"
+      aria-labelledby={id}
+      className="space-y-1 rounded-lg border p-3"
+    >
+      <p id={id} className="font-medium">
+        首批方案单件完整成本（含预计在库仓储费）
+      </p>
+      {plan ? (
+        <>
+          <p className="tabular-nums">
+            {plan.completePerUnit.amount} {plan.completePerUnit.currency}
+          </p>
+          <p className="text-muted-foreground">
+            {count(String(plan.units))} 件，分 {plan.batches} 批 ·{" "}
+            {shortTime(plan.calculatedAt)} 保存
+          </p>
+          {plan.stale ? (
+            <p className="rounded bg-warning p-2 text-warning-foreground">
+              方案已过期，请到「补货计划」查看原因并重新测算。
+            </p>
+          ) : (
+            !plan.finalizable && <p>这个方案不可定款，原因见「补货计划」。</p>
+          )}
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button variant="outline" size="sm">
+                查看方案出处
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-2">
+              <SourceDetail calculationId={plan.calculationId} />
+            </CollapsibleContent>
+          </Collapsible>
+        </>
+      ) : (
+        <p className="text-muted-foreground">尚未测算首批方案</p>
+      )}
+    </div>
   );
 }
 
@@ -229,7 +283,7 @@ function MetricSource({ metric }: { metric: Metric }) {
   );
 }
 
-function SourceDetail({
+export function SourceDetail({
   evidenceId = null,
   calculationId = null,
 }: {
@@ -309,7 +363,7 @@ function SourceDetail({
   ) : null;
 }
 
-function paramText(param: LineView["params"][number]) {
+export function paramText(param: LineView["params"][number]) {
   return `${param.table}/${param.key} 第 ${param.version} 版（${param.effectiveFrom} 起${param.effectiveTo ? `，至 ${param.effectiveTo} 前` : ""}）`;
 }
 
@@ -330,7 +384,7 @@ function RuleDetail({ cell }: { cell: RuleCell }) {
   );
 }
 
-function Breakdown({ lines }: { lines: LineView[] }) {
+export function Breakdown({ lines }: { lines: LineView[] }) {
   const versions = [
     ...new Map(
       lines

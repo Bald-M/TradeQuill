@@ -448,9 +448,11 @@ function RulesUnavailable({
   );
 }
 
-function DefaultRulesButton({
+export function DefaultRulesButton({
+  label = "载入 V1.1 默认规则",
   onLoaded,
 }: {
+  label?: string;
   onLoaded?: () => Promise<boolean>;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -486,16 +488,14 @@ function DefaultRulesButton({
     return message ? (
       <p role="status">{message}</p>
     ) : (
-      <Button onClick={() => guard(() => setConfirming(true))}>
-        载入 V1.1 默认规则
-      </Button>
+      <Button onClick={() => guard(() => setConfirming(true))}>{label}</Button>
     );
   }
   return (
     <div className="space-y-2">
       <p>
         将把选品约束 V1.1
-        的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
+        和首批补货参数的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
       </p>
       <div className="flex flex-wrap gap-2">
         <Button

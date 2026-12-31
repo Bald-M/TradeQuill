@@ -325,11 +325,16 @@ pub(super) fn low_inventory(
     };
     let units = Decimal::from(units);
     // 整批出库按到仓日加在库天数。逐日售罄从到仓日销售，豁免期内最多售出全部库存。
-    let exempt = match input.inventory {
-        Inventory::HoldDays(days) if i64::from(days) < remaining => units,
+    let exempt = match &input.inventory {
+        Inventory::HoldDays(days) if i64::from(*days) < remaining => units,
         Inventory::HoldDays(_) => Decimal::ZERO,
         Inventory::SellThrough => {
             (input.daily_sales.min(units) * Decimal::from(remaining)).min(units)
+        }
+        // 豁免期结束那天开始时还在库的才收费，已卖完则为 0。
+        Inventory::Daily(levels) => {
+            let left = usize::try_from(remaining).ok().and_then(|n| levels.get(n));
+            units - left.copied().unwrap_or(Decimal::ZERO)
         }
     };
     let rate = policy

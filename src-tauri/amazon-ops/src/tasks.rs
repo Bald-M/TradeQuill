@@ -1,7 +1,7 @@
 //! 任务、看板状态流转（#66）与运行记录。
 
 use amazon_core::{ParamKey, ParamSnapshot};
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,7 +106,7 @@ impl Stage {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|stage| stage.as_str() == value)
     }
 
@@ -139,7 +139,7 @@ impl Stage {
         !self.decided_by_human() && !self.closed()
     }
 
-    fn closed(self) -> bool {
+    pub(crate) fn closed(self) -> bool {
         matches!(self, Self::Dropped | Self::Finalized | Self::Done)
     }
 }
@@ -688,7 +688,29 @@ pub fn act(conn: &mut Connection, actor: &Actor, input: TaskAction) -> Result<Ta
     })
 }
 
-/// Agent 或平台推进状态；留/砍/待定、排雷和定款只能由人决定。
+/// 留/砍/待定、排雷和定款只能由人决定。
+fn require_decider(actor: &Actor, to: Stage) -> Result<(), String> {
+    if to.decided_by_human() {
+        actor.require_human("评审结论、排雷和定款")?;
+    }
+    Ok(())
+}
+
+fn step(task: &Task, to: Stage) -> Result<Task, String> {
+    if task.module == Module::Workflow {
+        return Err("流程任务请通过完成或报告异常推进。".into());
+    }
+    require_running(task, "推进")?;
+    if !task.status.next().contains(&to) {
+        return Err("任务不能从当前状态直接进入该状态。".into());
+    }
+    Ok(Task {
+        status: to,
+        ..task.clone()
+    })
+}
+
+/// Agent 或平台推进状态。
 pub fn advance(
     conn: &mut Connection,
     actor: &Actor,
@@ -696,7 +718,25 @@ pub fn advance(
     version: i64,
     to: Stage,
 ) -> Result<Task, String> {
-    write(conn, |tx| advance_in(tx, actor, id, version, to))
+    if to != Stage::Finalized {
+        return write(conn, |tx| advance_in(tx, actor, id, version, to));
+    }
+    require_decider(actor, to)?;
+    let task = get(conn, id)?;
+    step(&task, to)?;
+    // 资金或销期超限、数据已变的方案不能定款（需求-01 F8）。按当天重算可能要几秒，
+    // 放在写事务之前，事务里只核对输入没有变。
+    let today = Local::now().date_naive();
+    let plan = match task.module {
+        Module::Selection => Some(crate::replenish::any_finalizable(conn, id, today)?),
+        _ => None,
+    };
+    write(conn, |tx| {
+        if let Some(plan) = &plan {
+            plan.confirm(tx, today).map_err(|error| error.message)?;
+        }
+        change(tx, actor, id, version, |task| step(task, to))
+    })
 }
 
 pub(crate) fn advance_in(
@@ -706,22 +746,11 @@ pub(crate) fn advance_in(
     version: i64,
     to: Stage,
 ) -> Result<Task, String> {
-    if to.decided_by_human() {
-        actor.require_human("评审结论、排雷和定款")?;
+    require_decider(actor, to)?;
+    if to == Stage::Finalized {
+        return Err("定款前要按当天重新测算首批方案，不能直接写入。".into());
     }
-    change(tx, actor, id, version, |task| {
-        if task.module == Module::Workflow {
-            return Err("流程任务请通过完成或报告异常推进。".into());
-        }
-        require_running(task, "推进")?;
-        if !task.status.next().contains(&to) {
-            return Err("任务不能从当前状态直接进入该状态。".into());
-        }
-        Ok(Task {
-            status: to,
-            ..task.clone()
-        })
-    })
+    change(tx, actor, id, version, |task| step(task, to))
 }
 
 /// 完成一个流程任务，由 [`crate::workflow::complete`] 与完成事件一起提交。

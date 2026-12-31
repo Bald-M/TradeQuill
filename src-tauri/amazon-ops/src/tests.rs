@@ -719,14 +719,14 @@ fn stages_follow_the_board_and_humans_decide() {
             .unwrap_err()
             .contains("人确认"));
     }
-    for stage in [
-        Stage::Undecided,
-        Stage::Kept,
-        Stage::Vetting,
-        Stage::Finalized,
-    ] {
+    for stage in [Stage::Undecided, Stage::Kept, Stage::Vetting] {
         advance(&mut conn, &human(), &id, stage).unwrap();
     }
+    // 定款还要有可用的首批方案，走完定款的用例在 tool_contracts/replenish.rs。
+    assert!(advance(&mut conn, &human(), &id, Stage::Finalized)
+        .unwrap_err()
+        .contains("没有候选"));
+    advance(&mut conn, &human(), &id, Stage::Dropped).unwrap();
     assert!(act(&mut conn, &id, Action::Pause)
         .unwrap_err()
         .contains("已结束"));
