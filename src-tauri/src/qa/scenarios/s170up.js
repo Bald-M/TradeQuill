@@ -5,6 +5,10 @@
 // 第一阶段：升级中途失败时还原，重试后先备份再升级。第二阶段：重启不再升级，
 // 升级前备份可以恢复。第三阶段：更高版本的库被拒绝打开。
 
+/** 旧库的结构版本，v0.2.0 发布时的。 */
+const OLD = 21;
+/** 当前应用的结构版本，由应用给出：#168 先合并时会再高一级。 */
+let CURRENT;
 const REFUSED = "无法打开本地工作区：";
 const FAILED =
   "业务数据升级失败。请保留原数据库和备份，若重试仍失败，请联系维护者。";
@@ -26,6 +30,21 @@ const backups = async () => JSON.parse(await mark("seed-s170up-backups"));
 const upgradeBackups = async () =>
   (await backups()).filter(({ name }) => name.startsWith("升级前-"));
 const archive = () => region("商品档案");
+/**
+ * 旧库的每一行、每一列都还在，商品档案的六张表已建好。dropped 是备份按设计不收的表。
+ * 与旧库结构不同的表记在 notes.txt，其他升级重建的表也会列在里面。
+ */
+async function keepsOldRows(tag, dropped = []) {
+  const { version, lost, added } = await compare("old");
+  await mark("compared-" + tag, JSON.stringify({ version, lost, added }));
+  const missing = JSON.parse(await mark("seed-s170up-missing"));
+  await check(
+    version === CURRENT &&
+      missing.join() === dropped.join() &&
+      ADDED.every((table) => added.includes(table)),
+    tag,
+  );
+}
 
 async function enter(title, values) {
   const form = await wait(() => region(title), "form-open");
@@ -45,7 +64,7 @@ async function failedUpgrade() {
   await wait(() => visible(REFUSED + FAILED), "upgrade-failed");
   const untouched = async () => {
     const { identical, version } = await compare("blocked");
-    return identical && version === 21 && !(await backups()).length;
+    return identical && version === OLD && !(await backups()).length;
   };
   await check(await untouched(), "failed-upgrade-rolls-back");
   await shots("upgrade-failed");
@@ -63,11 +82,9 @@ async function upgrade() {
   await mark("seed-s170up-unblock");
   await click("重试", "upgrade-retry");
   await wait(() => visible("还没有款式"), "upgraded");
-  const { version, lost, added } = await compare("old");
-  await check(
-    version === 22 && !lost.length && added.join() === ADDED.join(),
-    "upgrade-keeps-every-old-row",
-  );
+  await keepsOldRows("upgrade-keeps-every-old-row");
+  const status = await invoke("workspace_status");
+  await check(status.schemaVersion === CURRENT, "app-reports-new-version");
   await snap("upgraded");
   const found = await backups();
   const [{ name, schemaVersion, content }] = found;
@@ -77,8 +94,8 @@ async function upgrade() {
   );
   // 待确认的导入预览按设计不进备份，其余内容与旧库逐列相同，也没有新表。
   await check(
-    schemaVersion === 21 &&
-      content.version === 21 &&
+    schemaVersion === OLD &&
+      content.version === OLD &&
       content.lost.join() === "knowledge_import_previews" &&
       !content.added.length,
     "backup-holds-the-old-library",
@@ -140,7 +157,7 @@ async function restart() {
   await wait(() => region("子款 " + VARIANT), "variant-kept");
   const { version, lost, added } = await compare("upgraded");
   await check(
-    version === 22 &&
+    version === CURRENT &&
       !lost.length &&
       !added.length &&
       visible("示例一店 · SAMPLE-UP-1"),
@@ -165,23 +182,19 @@ async function restoreUpgradeBackup() {
   await nav("data");
   await click("从备份恢复", "restore-open");
   await wait(
-    () => dialog()?.innerText.includes("将升级到 schema 22"),
+    () => dialog()?.innerText.includes("将升级到 schema " + CURRENT),
     "restore-confirm",
   );
-  await check(visible("schema 21", dialog()), "restore-shows-old-version");
+  await check(visible("schema " + OLD, dialog()), "restore-shows-old-version");
   await snap("restore-confirm");
   await click("替换为此备份", "restore-apply", dialog());
   await wait(
     () => visible("备份恢复成功") && visible("工作空间已重新连接"),
     "restored",
   );
-  const { version, lost, added } = await compare("old");
-  await check(
-    version === 22 &&
-      lost.join() === "knowledge_import_previews" &&
-      added.join() === ADDED.join(),
-    "upgrade-backup-restores-old-data",
-  );
+  await keepsOldRows("upgrade-backup-restores-old-data", [
+    "knowledge_import_previews",
+  ]);
   await nav("ops-products");
   await wait(() => visible("还没有款式"), "restored-archive-empty");
   await oldDataShown("after-restore");
@@ -199,11 +212,13 @@ async function newerLibrary() {
     await check(refused() && !archive(), "newer-blocks-" + id);
   }
   const { identical, version } = await compare("newer");
-  await check(identical && version === 23, "newer-library-unchanged");
+  await check(identical && version === CURRENT + 1, "newer-library-unchanged");
   await check((await backups()).length === kept, "newer-makes-no-backup");
 }
 
 run(async () => {
+  CURRENT = Number(await mark("seed-s170up-schema"));
+  await mark(`schema-${OLD}-to-${CURRENT}`);
   if (PHASE === 1) {
     await failedUpgrade();
     await upgrade();

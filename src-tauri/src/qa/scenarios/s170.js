@@ -273,6 +273,15 @@ async function newVariant(code, color) {
   return enter("新建子款", { 名称: "颜色", 内容: color });
 }
 
+/** 筛选出示例款式。先换成没有匹配的条件，避免把上一次的结果当成这一次的。 */
+async function search(text, tag) {
+  const filter = field("筛选款式");
+  fill(filter, "SAMPLE-NOTHING");
+  await wait(() => visible("没有匹配的款式。"), tag + "-cleared");
+  fill(filter, text);
+  await wait(() => visible("共 1 款") && button(STYLE), tag, 5000);
+}
+
 /** 列表的数量只算当前有效的编码；筛选能按编码找到款式，没有匹配时可以清除。 */
 async function list() {
   await section("商品", "list-open");
@@ -286,13 +295,6 @@ async function list() {
     "list-counts-current-codes",
   );
   const filter = field("筛选款式");
-  // 每次先换成没有匹配的条件，避免把上一次的结果当成这一次的。
-  const search = async (text, tag) => {
-    fill(filter, "SAMPLE-NOTHING");
-    await wait(() => visible("没有匹配的款式。"), tag + "-cleared");
-    fill(filter, text);
-    await wait(() => visible("共 1 款") && button(STYLE), tag, 5000);
-  };
   await search(ASIN, "filter-by-asin");
   await check(filter.value === ASIN, "filter-finds-style-by-asin");
   const { variants } = await saved();
@@ -622,13 +624,16 @@ async function lookups(ids) {
   const answer = (date) => `${date} 对应 ${STYLE} / ${RED}。`;
   const past = await ask({ ...question, 日期: YESTERDAY });
   await check(
-    past.includes(answer(YESTERDAY)) && past.includes("映射编号 " + ids.old),
+    past.includes(answer(YESTERDAY)) &&
+      past.includes(`${STORE} · ${SKU} · 未填 ASIN，${START} 至 ${TODAY}`) &&
+      past.includes("映射编号 " + ids.old),
     "day-before-gives-old-mapping",
   );
   await views("lookup", () => region("编码查询").querySelector("h2"));
   const present = await ask({ ...question, 日期: TODAY });
   await check(
     present.includes(answer(TODAY)) &&
+      present.includes(`${STORE} · ${SKU} · ASIN ${ASIN}，${TODAY} 起`) &&
       present.includes("映射编号 " + ids.current),
     "same-day-gives-new-mapping",
   );
@@ -1078,7 +1083,11 @@ async function correctEarlier() {
   const form = await correctForm(sku, TO_BLUE);
   await pickDay("生效日期", day(-4));
   await check(
-    visible(`${START} 至 ${day(-2)}`, form) && visible(day(-4), form),
+    visible("原映射会作废，以后按日期查不到它。", form) &&
+      visible(
+        `${START} 至 ${day(-2)} 对应 ${STYLE} / ${RED}，改为只用到 ${day(-4)}（不含当天）。`,
+        form,
+      ),
     "correction-names-affected-history",
   );
   await views("correct-earlier", () => region("更正店铺 SKU"));
@@ -1101,10 +1110,19 @@ async function correctEarlier() {
   const text = (id) => shown.find((row) => row.id === id).text;
   await check(
     text(first.id).includes(`${START} 至 ${day(-4)}（不含结束日）`) &&
-      text(second.id).includes("已作废"),
+      text(second.id).includes("已作废") &&
+      text(second.id).includes("按日期查不到这条映射，只能用映射编号找回。"),
     "shortened-and-voided-rows-stay-in-history",
   );
   await views("voided", () => variant(RED).querySelector("ol"));
+  await section("商品", "voided-list");
+  await wait(() => button(STYLE), "voided-list-ready");
+  await search(second.id, "filter-by-voided-id");
+  await check(
+    field("筛选款式").value === second.id,
+    "voided-mapping-found-by-its-id",
+  );
+  fill(field("筛选款式"), "");
 
   await section("编码查询", "earlier-lookup");
   const ask1 = (date) => ask({ 店铺: STORE, SKU: sku, 日期: date });
@@ -1151,9 +1169,11 @@ async function sharedAsin() {
   const form = await correctForm(one, TO_BLUE);
   await click("保存更正", "shared-save", form);
   const blamed = field("ASIN（选填）", form);
-  await wait(() => blames(blamed, two) && blames(blamed, RED), "shared-blamed");
+  const used = `该店铺的 ASIN 已登记在 SKU「${two}」，对应 ${STYLE} / ${RED}，请核对。`;
+  await wait(() => blames(blamed, used), "shared-blamed");
   await check(
-    blames(blamed, "清空") && (await mappings(one)).length === 1,
+    blames(blamed, "先更正那条、清空 ASIN，保存这条后再补上。") &&
+      (await mappings(one)).length === 1,
     "shared-asin-names-the-other-sku",
   );
   await views("shared-asin", () => region("更正店铺 SKU"));
@@ -1188,10 +1208,8 @@ async function endedAsin() {
   const form = await bindForm(BLUE, "店铺 SKU", { ...listed, SKU: next });
   await pickDay("生效日期", START);
   await click("保存关联", "asin-overlap", form);
-  await wait(
-    () => blames(field("生效日期", form), `请选择 ${day(-2)} 或之后`),
-    "asin-overlaps",
-  );
+  const until = `该店铺的 ASIN 曾登记在 SKU「${old}」，对应 ${STYLE} / ${RED}，请选择 ${day(-2)} 或之后。`;
+  await wait(() => blames(field("生效日期", form), until), "asin-overlaps");
   await check(
     field("ASIN（选填）", form).value === asin &&
       !(await mappings(next)).length,
@@ -1207,17 +1225,31 @@ async function endedAsin() {
   );
 }
 
-/** 编码里的特殊空格拒绝，查询也一样；名称里的换成普通空格。 */
+/** 编码里的特殊空格和不可见字符拒绝，查询也一样；名称里的特殊空格换成普通空格，表情保留。 */
 async function specialSpaces() {
-  const NBSP = "\u00a0";
-  const WIDE = "\u3000";
+  const [NBSP, WIDE, HIDDEN] = ["\u00a0", "\u3000", "\u200b"];
+  const spaced = "店铺 SKU 编码不能包含特殊空格，请改成普通空格。";
   await openStyle();
-  const sku = `SAMPLE${NBSP}SKU`;
-  const form = await bindForm(BLUE, "店铺 SKU", { 店铺: STORE, SKU: sku });
+  const before = await count("ops_store_skus");
+  const form = await bindForm(BLUE, "店铺 SKU", {
+    店铺: STORE,
+    SKU: `SAMPLE${NBSP}SKU`,
+  });
+  const sku = field("SKU", form);
   await click("保存关联", "space-save", form);
-  await wait(() => blames(field("SKU", form), "SKU 不能包含"), "space-blamed");
-  await check(!(await mappings(sku)).length, "special-space-in-sku-rejected");
+  await wait(() => blames(sku, spaced), "space-blamed");
   await snap("special-space", false);
+  fill(sku, `SAMPLE${HIDDEN}SKU`);
+  await click("保存关联", "hidden-save", form);
+  await wait(
+    () => blames(sku, "店铺 SKU 编码不能包含换行或不可见字符。"),
+    "hidden-blamed",
+  );
+  await check(
+    sku.value === `SAMPLE${HIDDEN}SKU` &&
+      (await count("ops_store_skus")) === before,
+    "look-alike-skus-rejected",
+  );
   await click("返回款式", "space-back", form);
   await leave("放弃并离开", "space-discard");
 
@@ -1228,35 +1260,53 @@ async function specialSpaces() {
   });
   await click("查询", "space-ask", question);
   await wait(
-    () => blames(field("SKU", question), "SKU 不能包含"),
+    () => blames(field("SKU", question), spaced),
     "space-lookup-blamed",
   );
   await check(!visible("查询结果"), "special-space-in-lookup-rejected");
 
   await section("店铺与厂家", "space-owners");
-  const name = await enter("添加店铺", { 店铺名称: `示例${NBSP}戊店` });
-  await click("添加店铺", "space-owner", name);
-  await wait(() => visible("已添加店铺。"), "space-owner-saved");
-  const { stores } = await saved();
+  const family = "示例\u{1F469}\u200D\u{1F467}厂";
+  for (const [kind, typed] of [
+    ["店铺", `示例${NBSP}戊店`],
+    ["厂家", family],
+  ]) {
+    const name = await enter("添加" + kind, { [kind + "名称"]: typed });
+    await click("添加" + kind, "space-owner", name);
+    await wait(() => visible(`已添加${kind}。`), "space-owner-saved");
+  }
+  const { stores, factories } = await saved();
   await check(
     stores.some((store) => store.name === "示例 戊店") &&
-      Boolean(button("改名 示例 戊店")),
-    "special-space-in-name-becomes-plain",
+      factories.some((factory) => factory.name === family) &&
+      Boolean(button("改名 示例 戊店")) &&
+      Boolean(button("改名 " + family)),
+    "names-get-plain-spaces-and-keep-emoji",
   );
 }
 
-/** 填写的 ASIN 与登记的不同时，结果要写出登记值并提示核对。 */
+/** 填写的 ASIN、FNSKU 与登记的不同时，结果要写出登记值并提示核对。 */
 async function lookupMismatch() {
   await section("编码查询", "mismatch-open");
   const question = { 店铺: STORE, SKU, 日期: TODAY };
   const same = await ask({ ...question, "ASIN（选填）": ASIN });
-  const other = await ask({ ...question, "ASIN（选填）": "B0TEST0008" });
+  const other = await ask({
+    ...question,
+    "ASIN（选填）": "B0TEST0008",
+    "FNSKU（选填）": "X0TEST0008",
+  });
   await check(
-    [same, other].every((text) => text.includes(`ASIN ${ASIN}`)) &&
-      !same.includes("不同") &&
-      other.includes("不同") &&
-      other.includes(`对应 ${STYLE} / ${RED}。`),
-    "lookup-points-out-different-asin",
+    [same, other].every(
+      (text) =>
+        text.includes(`${TODAY} 对应 ${STYLE} / ${RED}。`) &&
+        text.includes(`${STORE} · ${SKU} · ASIN ${ASIN}，`),
+    ) &&
+      !same.includes("请核对") &&
+      other.includes(
+        `填写的 ASIN B0TEST0008 与登记的 ${ASIN} 不同，请核对。`,
+      ) &&
+      other.includes("填写的 FNSKU X0TEST0008 没有登记在这条映射上，请核对。"),
+    "lookup-points-out-different-codes",
   );
   await views("mismatch", () => region("编码查询").querySelector("h2"));
 }
@@ -1274,14 +1324,17 @@ async function candidateOrder() {
   await click("确认停用", "order-end", end);
   await wait(() => visible("已停用映射。") && variant(RED), "order-ended");
   await section("编码查询", "order-lookup");
-  const answer = await ask({ 店铺: STORE, SKU: code });
-  const picks = find("button", region("编码查询"))
-    .map((el) => el.getAttribute("aria-label") ?? "")
-    .filter((label) => label.startsWith("选择此子款 "));
+  await ask({ 店铺: STORE, SKU: code });
+  const listed = find("button", region("编码查询"))
+    .filter((el) => el.getAttribute("aria-label")?.startsWith("选择此子款 "))
+    .map((el) => clean(el.closest("li").innerText));
+  const past = "同店铺的 SKU 曾关联此子款，";
   await check(
-    picks.join() === `选择此子款 ${RED},选择此子款 ${BLUE}` &&
-      answer.includes("停用") &&
-      answer.includes("更正"),
+    listed.length === 2 &&
+      listed[0].startsWith(`${STYLE} / ${RED}`) &&
+      listed[0].includes(`${past}${TODAY} 起停用`) &&
+      listed[1].startsWith(`${STYLE} / ${BLUE}`) &&
+      listed[1].includes(`${past}${day(-3)} 起已更正`),
     "ended-before-corrected",
   );
   await views("candidate-order", () => region("编码查询").querySelector("h2"));

@@ -8,13 +8,14 @@ use crate::{
     storage::{backup, SCHEMA_VERSION},
 };
 use amazon_ops::{rates, Actor};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use std::{
     error::Error,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
@@ -51,6 +52,8 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             fs::copy(archives.first().ok_or("没有升级前备份。")?, target)?;
         }
         "backups" => return backups(dir).map(Some),
+        "missing" => return missing(dir).map(Some),
+        "schema" => return Ok(Some(SCHEMA_VERSION.to_string())),
         _ => return Err("没有这个步骤。".into()),
     }
     Ok(None)
@@ -93,6 +96,38 @@ fn backups(dir: &Path) -> Outcome<String> {
         }));
     }
     Ok(json!(found).to_string())
+}
+
+/// 旧库里哪些表少了行、少了列，或有哪一格变了。新增的列不算，其他升级重建过的表也能逐列比较。
+fn missing(dir: &Path) -> Outcome<String> {
+    let db = Connection::open_with_flags(dir.join(DATABASES[0]), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let old = snapshot::kept(dir, "old");
+    db.execute("ATTACH DATABASE ?1 AS kept", [old.to_string_lossy()])?;
+    let tables: Vec<String> = db
+        .prepare(
+            "SELECT name FROM kept.sqlite_schema
+             WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut missing = Vec::new();
+    for table in tables {
+        let (columns, whole): (String, bool) = db.query_row(
+            "SELECT group_concat('quote(\"' || name || '\")'),
+                 min(name IN (SELECT name FROM pragma_table_info(?1, 'main')))
+             FROM pragma_table_info(?1, 'kept')",
+            [&table],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let gone = format!(
+            "SELECT {columns} FROM kept.\"{table}\" EXCEPT SELECT {columns} FROM main.\"{table}\""
+        );
+        if !whole || db.prepare(&gone)?.exists([])? {
+            missing.push(table);
+        }
+    }
+    Ok(json!(missing).to_string())
 }
 
 fn write(path: &Path) -> Outcome<()> {
