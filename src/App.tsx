@@ -145,6 +145,8 @@ function Workspace() {
     guard(() => {
       setOpsLink(link);
       setPageNow(next);
+      // 运营页各自提供正在看的任务，留着上一页的会把别的任务当成当前任务。
+      if (amazonPages.some((item) => item.id === next)) setChatSuggestion(null);
     });
   const setPage = (next: Page) => {
     if (next !== page) openOps(next, {});
@@ -955,6 +957,7 @@ function Workspace() {
             <Reports
               key={attempt}
               initialTaskId={opsLink.reportTaskId}
+              onSelect={setChatSuggestion}
               onOpenShortlist={(shortlist) =>
                 openOps("ops-shortlist", { shortlist })
               }
@@ -970,7 +973,11 @@ function Workspace() {
             <RateLibrary key={attempt} />
           )}
           {page === "ops-replenishment" && storage.kind === "ready" && (
-            <Replenishment key={attempt} initialTarget={opsLink.firstBatch} />
+            <Replenishment
+              key={attempt}
+              initialTarget={opsLink.firstBatch}
+              onSelect={setChatSuggestion}
+            />
           )}
 
           {page === "ops-agents" && <AgentAccessCard />}

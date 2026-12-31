@@ -1789,6 +1789,7 @@ it("retries a candidate that could not be opened and can go back", async () => {
 /** 选品报告带过来的候选。 */
 const target: FirstBatchTarget = {
   candidateId: "c1",
+  taskId: "t1",
   asin: "B0TEST0001",
   title: "硅胶烘焙垫",
   taskTitle: "类目节点：Kitchen",

@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
 import { errorText, stageLabels } from "@/lib/amazon-ops";
+import type { ChatContext } from "@/lib/chat";
 import {
   listFirstBatches,
   type FirstBatchEntry,
@@ -17,9 +18,12 @@ import { money, units } from "./format";
 /** 补货计划目前只有首批备货方案，动态补货由 #73 实现。 */
 export function Replenishment({
   initialTarget,
+  onSelect,
 }: {
   /** 从选品报告打开时直接进入的候选。 */
   initialTarget?: FirstBatchTarget;
+  /** 正在看的候选，供对话栏提示附带；清单里没有选定候选，为 null。 */
+  onSelect?: (context: ChatContext | null) => void;
 }) {
   const [list, setList] = useState<FirstBatchPage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -61,6 +65,17 @@ export function Replenishment({
     if (switched.current && !fillingOutside(container.current))
       container.current?.focus();
   }, [open]);
+  useEffect(() => {
+    onSelect?.(
+      open && {
+        taskId: open.taskId,
+        taskTitle: open.taskTitle,
+        candidateId: open.candidateId,
+        candidateAsin: open.asin,
+        candidateTitle: open.title,
+      },
+    );
+  }, [open, onSelect]);
   function show(entry: FirstBatchTarget | null) {
     switched.current = true;
     setOpen(entry);

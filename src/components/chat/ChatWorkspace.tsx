@@ -155,7 +155,7 @@ function withEvent(pending: Pending, event: ChatEvent): Pending {
 
 const contextName = (context: ChatContext | ChatSession) =>
   context.candidateId
-    ? `候选 ${context.candidateAsin}「${context.candidateTitle}」`
+    ? `候选 ${context.candidateAsin}${context.candidateTitle ? `「${context.candidateTitle}」` : ""}`
     : `任务「${context.taskTitle}」`;
 /** What can be attached besides what already is: the candidate in view, then its whole task. */
 function contextOffers(suggestion: ChatContext | null, session: ChatSession) {
