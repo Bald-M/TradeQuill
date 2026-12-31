@@ -414,6 +414,12 @@ impl Planner<'_> {
                 (leg.earliest - latest).num_days()
             );
             issues.push(Issue::note("ship_late", number, message));
+        } else if index > 0 && leg.latest.is_none() {
+            let message = format!(
+                "{name}缺少倒推最晚发出日所需的报价，按最早发出日 {} 发出，无法满足安全天数",
+                leg.earliest
+            );
+            issues.push(Issue::note("ship_late", number, message));
         }
         if let Some(ended) = quote.source.effective_to.filter(|to| batch.ship_on >= *to) {
             let message = format!(

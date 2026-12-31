@@ -903,6 +903,26 @@ it("blocks sizing when the peak exceeds the limit, says why and offers the affor
   expect(screen.queryByText(/表单已改动/)).toBeNull();
 });
 
+it("does not offer to fill in the units the plan already has", async () => {
+  // 件数已经是最大的，换别的拆法才不超上限，填入同样的件数没有用。
+  const user = await openPlan({
+    preview_ops_first_batch: [
+      overLimit({
+        affordableUnits: 1800,
+        suggestions: [
+          "增加批次：1,800 件分 3 批，资金占用最高 49,800 元，但仍不能定款：第 2 批超期",
+        ],
+      }),
+    ],
+  });
+  await user.click(button("试算"));
+  expect(await screen.findByText(/不超上限最多可下/)).toHaveTextContent(
+    "1,800 件，需调整拆法或渠道",
+  );
+  expect(screen.getByText(/仍不能定款/)).toHaveTextContent("第 2 批超期");
+  expect(screen.queryByRole("button", { name: /填入/ })).toBeNull();
+});
+
 it("does not offer to fill in units while missing data hides the form", async () => {
   await openPlan({
     get_ops_first_batch: [

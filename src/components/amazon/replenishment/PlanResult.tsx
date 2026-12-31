@@ -189,8 +189,11 @@ function Conclusion({
         )}
         {affordableUnits !== null && (
           <div className="flex flex-wrap items-center gap-3">
-            <span>不超上限最多可下 {units(affordableUnits)}。</span>
-            {onFill && (
+            <span>
+              不超上限最多可下 {units(affordableUnits)}
+              {affordableUnits === result.plan.units && "，需调整拆法或渠道"}。
+            </span>
+            {onFill && affordableUnits !== result.plan.units && (
               <Button
                 type="button"
                 variant="outline"

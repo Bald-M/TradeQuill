@@ -11,6 +11,7 @@ mod schedule;
 
 pub use plan::grouped;
 pub use rules::{default_replenish_rules, ramp_sales, REPLENISH_RULE_TABLE};
+pub use schedule::earliest_dispatch;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -71,7 +72,8 @@ pub struct FirstBatch {
     pub cap: Money,
     /// 推荐方案没有阻止项。
     pub finalizable: bool,
-    /// 推荐方案超上限时，不超上限的最大下单件数；起订量内没有则为空。
+    /// 推荐方案超上限时，不超上限的最大下单件数；起订量内没有则为空。只要有一个方案不超就算，
+    /// 所以可能就是当前件数。
     pub affordable_units: Option<u32>,
     pub plan: Plan,
     /// 每种拆法的最佳方案，包含推荐方案本身。
@@ -115,7 +117,7 @@ pub struct Batch {
     pub billable: Billed,
     /// 最晚贴完标的日子，工厂代贴标时为空。
     pub label_by: Option<NaiveDate>,
-    /// 第 1 批没有最晚发出日。
+    /// 第 1 批没有最晚发出日；后续批次缺少倒推时段的报价时留空并提醒。
     pub latest_ship_on: Option<NaiveDate>,
     pub ship_on: NaiveDate,
     pub arrive_on: NaiveDate,
@@ -246,7 +248,7 @@ struct Candidate {
 struct Search<'a> {
     found: Vec<Candidate>,
     skipped: BTreeSet<String>,
-    errors: Vec<CoreError>,
+    errors: Vec<(String, CoreError)>,
     /// 各次搜索共用，见 [`FirstBatch::lacking`]。
     lacking: &'a RefCell<BTreeSet<ParamKey>>,
     /// 粗算只看有没有方案可能不超上限，这里记着已经算过的费用。
@@ -286,20 +288,33 @@ impl<'a> Search<'a> {
 
     fn fail(&mut self, channel: &str, error: CoreError) {
         self.skip(channel, &error);
-        if !self.errors.contains(&error) {
-            self.errors.push(error);
+        let failed = (channel.to_owned(), error);
+        if !self.errors.contains(&failed) {
+            self.errors.push(failed);
         }
     }
 
     /// 按优先顺序排好。一个方案都没有时报错，原因不止一个就全部列出。
     fn ranked(mut self) -> Result<Self, CoreError> {
         if self.found.is_empty() {
-            let reasons: Vec<_> = self.skipped.into_iter().collect();
-            return Err(match self.errors.len() {
-                0 => invalid("order_units", &reasons.join("；")),
-                1 => self.errors.remove(0),
-                _ => invalid("channels", &reasons.join("；")),
-            });
+            let Some((_, first)) = self.errors.first().cloned() else {
+                let reasons: Vec<_> = self.skipped.into_iter().collect();
+                return Err(invalid("order_units", &reasons.join("；")));
+            };
+            if self.errors.iter().all(|(_, error)| *error == first) {
+                return Err(first);
+            }
+            if self
+                .errors
+                .iter()
+                .all(|(_, error)| matches!(error, CoreError::InvalidInput { .. }))
+            {
+                let reasons: Vec<_> = self.skipped.into_iter().collect();
+                return Err(invalid("channels", &reasons.join("；")));
+            }
+            self.errors
+                .sort_by_cached_key(|(channel, error)| (channel.clone(), error.to_string()));
+            return Err(CoreError::NoChannel(self.errors));
         }
         self.found.sort_by(|a, b| rank(&a.plan, &b.plan));
         Ok(self)
@@ -327,6 +342,14 @@ fn rank(a: &Plan, b: &Plan) -> Ordering {
     key(a)
         .cmp(&key(b))
         .then_with(|| a.channels().cmp(b.channels()))
+}
+
+/// 排好序的方案里第一个不超上限的。先比阻止项个数，它前面可能还有超上限的方案。
+fn within_cap(found: &[Candidate]) -> Option<&Plan> {
+    found
+        .iter()
+        .map(|candidate| &candidate.plan)
+        .find(|plan| !plan.over_cap())
 }
 
 /// 按累计份额四舍五入到整箱，每批至少一箱；箱数少于批数时分不出来。
@@ -392,8 +415,8 @@ impl Planner<'_> {
         Ok(found.swap_remove(0))
     }
 
-    /// 不超上限的最大件数对应的推荐方案。头程分档降价、付款和回款错开都会让件数多的反而占用低，
-    /// 不能二分，所以从当前件数往下逐箱找。每个件数先粗算，粗算没有一个方案不超的就不用细算。
+    /// 比当前件数少、不超上限的最大件数对应的方案。头程分档降价、付款和回款错开都会让件数多的
+    /// 反而占用低，不能二分，所以往下逐箱找。每个件数先粗算，粗算没有一个方案不超的就不用细算。
     fn affordable(&self) -> Option<Plan> {
         let minimum = self.input.minimum_order.unwrap_or(0);
         let fewest = self.rules.splits.iter().map(Vec::len).min()? as u32;
@@ -409,10 +432,7 @@ impl Planner<'_> {
         (low..high)
             .rev()
             .filter(|cartons| self.search(*cartons, Some(&known)).is_ok())
-            .find_map(|cartons| {
-                let plan = self.search(cartons, None).ok()?.found.swap_remove(0).plan;
-                (!plan.over_cap()).then_some(plan)
-            })
+            .find_map(|cartons| within_cap(&self.search(cartons, None).ok()?.found).cloned())
     }
 }
 
@@ -426,8 +446,11 @@ fn suggestions(found: &[Candidate], affordable: Option<&Plan>) -> Vec<String> {
             .filter(|plan| plan.peak.amount < best.peak.amount && wanted(plan))
             .min_by_key(|plan| plan.peak.amount)
     };
-    let directions = [
-        ("减少首批", affordable),
+    let mut directions = vec![
+        (
+            "减少首批",
+            affordable.filter(|plan| plan.units < best.units),
+        ),
         (
             "增加批次",
             lowest(&|plan| plan.batches.len() > best.batches.len()),
@@ -437,6 +460,11 @@ fn suggestions(found: &[Candidate], affordable: Option<&Plan>) -> Vec<String> {
             lowest(&|plan| plan.split == best.split && plan.unit_cost() < best.unit_cost()),
         ),
     ];
+    // 不减件数也有方案不超上限时要写出是哪个，上面已经列出一个不超的就不用重复。
+    let mut listed = directions.iter().filter_map(|(_, plan)| *plan);
+    if listed.all(Plan::over_cap) {
+        directions.push(("改用其他拆法或渠道", affordable));
+    }
     directions
         .into_iter()
         .filter_map(|(label, plan)| {
@@ -472,7 +500,11 @@ pub fn first_batch(
     let baseline = planner.baseline()?;
     let best = &found[0];
     let over = best.plan.over_cap();
-    let affordable = if over { planner.affordable() } else { None };
+    let affordable = if over {
+        within_cap(&found).cloned().or_else(|| planner.affordable())
+    } else {
+        None
+    };
     let alternatives: Vec<_> = (0..planner.rules.splits.len())
         .filter_map(|option| found.iter().find(|c| c.option == option))
         .collect();

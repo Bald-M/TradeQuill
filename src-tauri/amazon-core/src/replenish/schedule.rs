@@ -12,7 +12,7 @@ use super::rules::{Rules, Whole, HORIZON, MAX_DAYS};
 use super::{FirstBatchInput, Issue, SalesPhase, Search, Split};
 use crate::cost::detail::{ascending, invalid, Detail, Figure, Result};
 use crate::cost::freight::{check_cartons, terms, Terms};
-use crate::cost::{price_batch, validate, Carton, Cost, Inventory, Season};
+use crate::cost::{price_batch, validate, Carton, Cost, CostInput, Inventory, Season};
 use crate::{Currency, ParamKey, ParamSnapshot};
 
 /// 三条销量线：正常、乐观、保守。
@@ -92,7 +92,7 @@ pub(super) struct Leg {
     pub cartons: u32,
     pub units: u32,
     pub earliest: NaiveDate,
-    /// 第 1 批没有最晚发出日。
+    /// 第 1 批和缺少倒推时段报价的后续批次没有最晚发出日。
     pub latest: Option<NaiveDate>,
     pub dates: Dates,
     pub sold: [Sold; 3],
@@ -112,6 +112,39 @@ pub(super) type Rough = BTreeMap<(usize, [u8; 2], u32), (Rc<Terms>, Rc<Cost>)>;
 pub(super) fn add(date: NaiveDate, days: u32) -> Result<NaiveDate> {
     date.checked_add_days(Days::new(days.into()))
         .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))
+}
+
+impl Rules {
+    fn ready_on(&self, produced: NaiveDate) -> Result<NaiveDate> {
+        add(produced, self.own_warehouse_days.n + self.qc_days.n)
+    }
+
+    /// 前几批合计 `units` 件贴完标并送到货代的日子。工厂代贴标时不用等贴标。
+    fn dispatch(&self, ready: NaiveDate, cost: &CostInput, units: u32) -> Result<NaiveDate> {
+        let labeling = if cost.product.factory_labeled {
+            0
+        } else {
+            units
+                .div_ceil(self.labeling_units_per_day.n)
+                .saturating_add(self.labeling_margin_days.n)
+        };
+        add(ready, labeling.saturating_add(self.handover_days.n))
+    }
+}
+
+/// 检查报价缺口时只排一箱。生产天数还可填写时允许当天完工，避免按默认值排除可用的报价。
+pub fn earliest_dispatch(
+    cost: &CostInput,
+    params: &ParamSnapshot,
+    production_days: Option<u32>,
+) -> Result<NaiveDate> {
+    let rules = Rules::read(params)?;
+    let carton = cost
+        .cartons
+        .first()
+        .ok_or_else(|| invalid("cartons", "至少提供一组标准箱规"))?;
+    let produced = add(cost.ship_on, production_days.unwrap_or(0))?;
+    rules.dispatch(rules.ready_on(produced)?, cost, carton.units)
 }
 
 /// 每天的需求由累计件数保留 6 位小数后相减得到。
@@ -215,7 +248,7 @@ impl<'a> Planner<'a> {
         let rounded = (filled && input.order_units.is_none() && raised.is_none()).then_some(needed);
         notices.extend(raised);
         let produced_on = add(cost.ship_on, production.n)?;
-        let ready_on = add(produced_on, rules.own_warehouse_days.n + rules.qc_days.n)?;
+        let ready_on = rules.ready_on(produced_on)?;
         Ok(Self {
             input,
             params,
@@ -254,22 +287,6 @@ impl<'a> Planner<'a> {
         current.unwrap_or(&seasons[0]).season
     }
 
-    /// 前几批合计 `units` 件贴完标并送到货代的日子。工厂代贴标时不用等贴标。
-    fn earliest(&self, units: u32) -> Result<NaiveDate> {
-        let rules = &self.rules;
-        let labeling = if self.input.cost.product.factory_labeled {
-            0
-        } else {
-            units
-                .div_ceil(rules.labeling_units_per_day.n)
-                .saturating_add(rules.labeling_margin_days.n)
-        };
-        add(
-            self.ready_on,
-            labeling.saturating_add(rules.handover_days.n),
-        )
-    }
-
     fn dates(&self, channel: usize, ship_on: NaiveDate) -> Result<Dates> {
         let quote = &self.quotes[channel][self.season(ship_on) as usize];
         let transit_days = quote.as_ref().map_err(Clone::clone)?.transit_days;
@@ -289,7 +306,7 @@ impl<'a> Planner<'a> {
         channel: usize,
         shelf_by: NaiveDate,
         search: &mut Search,
-    ) -> Result<NaiveDate> {
+    ) -> Result<Option<NaiveDate>> {
         let mut unquoted = None;
         let mut day = shelf_by;
         loop {
@@ -299,11 +316,17 @@ impl<'a> Planner<'a> {
                     if let Some(error) = unquoted {
                         search.skip(self.channel(channel), &error);
                     }
-                    return Ok(day);
+                    return Ok(Some(day));
                 }
                 Ok(_) => unquoted = None,
-                // 下单日之前不再换季，仍没有报价就不用往回找了。
-                Err(error) if day < self.input.cost.ship_on => return Err(error),
+                Err(error) if error.param().is_none_or(|key| key.table != "freight_quote") => {
+                    return Err(error);
+                }
+                // 下单前不再换季。倒推缺报价时不编造期限，仍要按实际最早发出日核价。
+                Err(error) if day <= self.input.cost.ship_on => {
+                    search.skip(self.channel(channel), &error);
+                    return Ok(None);
+                }
                 Err(error) => unquoted = Some(error),
             }
             day = day
@@ -359,14 +382,16 @@ impl<'a> Planner<'a> {
     ) -> Result<Option<Step>> {
         let index = steps.len();
         let ready: u32 = split.cartons[..=index].iter().sum();
-        let earliest = self.earliest(ready * self.carton.units)?;
+        let earliest =
+            self.rules
+                .dispatch(self.ready_on, &self.input.cost, ready * self.carton.units)?;
         let sold_out = steps.iter().map(|s| s.leg.sold[OPTIMISTIC].end()).max();
         let latest = match (steps.first(), sold_out) {
             (Some(first), Some(day)) => {
                 let shelf_by = add(first.leg.dates.shelf_on, day as u32)?
                     .checked_sub_days(Days::new(self.rules.safety_days.n.into()))
                     .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))?;
-                Some(self.latest_ship(channel, shelf_by, search)?)
+                self.latest_ship(channel, shelf_by, search)?
             }
             _ => None,
         };

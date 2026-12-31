@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use amazon_core::cost::{CostInput, Season};
 use amazon_core::replenish::{
-    ramp_sales, FirstBatchInput, SalesPhase, SeasonFrom, REPLENISH_RULE_TABLE,
+    earliest_dispatch, ramp_sales, FirstBatchInput, SalesPhase, SeasonFrom, REPLENISH_RULE_TABLE,
 };
 use amazon_core::selection::{market_tier, MarketInput, SCREEN_RULE_TABLE};
 use amazon_core::{
@@ -422,8 +422,8 @@ impl Gatherer<'_> {
         Some((cost, source))
     }
 
-    /// 淡旺季分段，以及当前时段至少一个渠道有报价。没有成本方案时不知道有哪些渠道，不查报价。
-    fn seasons(&mut self, records: &[ParamRecord], channels: Option<&[String]>) -> Seasons {
+    /// 淡旺季分段，以及可能发货的时段里至少有一份报价。没有成本方案时不知道有哪些渠道，不查报价。
+    fn seasons(&mut self, records: &[ParamRecord], cost: Option<&CostInput>) -> Seasons {
         let found = match seasons(records, self.snapshot.as_of()) {
             Ok(found) => found,
             Err(error) => {
@@ -436,10 +436,28 @@ impl Gatherer<'_> {
             let label = format!("{} 起", segment.from);
             self.inputs.push(PlanInput::label(label, name, source));
         }
-        if let Some(channels) = channels {
-            let season = found.0[0].0.season;
-            if self.quotes(channels, &[season]).is_empty() {
-                let message = format!("缺少有效的头程报价（{}）", channels.join("、"));
+        if let Some(cost) = cost {
+            // 规则未齐时不排除任何时段，参数缺口另列。每批实际使用的报价由排期核对。
+            let earliest = earliest_dispatch(cost, self.snapshot, self.options.production_days)
+                .unwrap_or(cost.ship_on);
+            let start = found
+                .0
+                .partition_point(|(s, _)| s.from <= earliest)
+                .saturating_sub(1);
+            let mut seasons = Vec::new();
+            for (segment, _) in &found.0[start..] {
+                if !seasons.contains(&segment.season) {
+                    seasons.push(segment.season);
+                }
+            }
+            if self.quotes(&cost.channels, &seasons).is_empty() {
+                // 下单那天的时段可能有报价，只是用不上，所以写明缺的是另一个时段。
+                let name = if seasons.contains(&found.0[0].0.season) {
+                    ""
+                } else {
+                    season_text(seasons[0]).1
+                };
+                let message = format!("缺少有效的{name}头程报价（{}）", cost.channels.join("、"));
                 self.gap("rate_unavailable", message);
             }
         }
@@ -710,8 +728,7 @@ pub(super) fn gather(
         g.gap("rules_unavailable", message);
     }
     let plan = g.cost_plan(raw);
-    let channels = plan.as_ref().map(|(cost, _)| cost.channels.as_slice());
-    let (segments, season_until) = g.seasons(records, channels);
+    let (segments, season_until) = g.seasons(records, plan.as_ref().map(|(cost, _)| cost));
     // 上面已经列出的规则，后面读到时不再重复报。
     let listed = unloaded || !factors.is_empty();
     let (Some((cost, plan_ref)), false) = (plan, listed) else {
