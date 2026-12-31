@@ -1769,7 +1769,7 @@ fn a_parameter_only_the_baseline_needs_is_listed_as_lacking() {
     let out = run(&i, &p);
     assert_eq!((&out.plan, out.skipped.len()), (&complete.plan, 0));
     assert_eq!(route(out.baseline.as_ref().unwrap()), ["sea"]);
-    assert_eq!(out.lacking, [peak.clone()]);
+    assert_eq!(out.lacking, std::slice::from_ref(&peak));
 
     // 只有空派时，一次发完缺的是配送费。不能把其他费率错误当成跨季头程报价缺口。
     channels(&mut i, &["air"]);
