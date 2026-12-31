@@ -1,7 +1,7 @@
 // phases: 4
 // 商品档案（#170）。第一阶段从空库开始建档、关联、更正、停用和查询。
 // 第二阶段核对重启后的内容，再逐个触发异常。
-// 第三阶段核对历史、ASIN、不可见字符和候选依据的规则。
+// 第三阶段核对历史、ASIN、不可见字符、候选依据、厂家款号和换款式的规则。
 // 第四阶段只用键盘操作一遍，最后完整备份与恢复。
 
 const STYLE = "SAMPLE-A";
@@ -435,6 +435,31 @@ async function ownerDrafts() {
     "rename-opens-after-saving-other-draft",
   );
   await click("取消", "rename-first-cancel", renaming());
+
+  // 放弃时两张卡片的输入都清掉，包括离开后还留在页面上的那一张。
+  await enter("添加厂家", { 厂家名称: "示例厂丙" });
+  await enter("添加店铺", { 店铺名称: "示例己店" });
+  await click("改名 " + STORE, "rename-over-drafts");
+  await leave("放弃并离开", "drafts-discard");
+  const input = await wait(
+    () => renaming() && field("店铺名称", renaming()),
+    "rename-after-discard",
+  );
+  await check(
+    field("厂家名称").value === "" &&
+      (await count("ops_stores")) === 6 &&
+      (await count("ops_factories")) === 2,
+    "discard-clears-both-cards",
+  );
+  // 正在改名时再点一次同一个按钮，回到输入框，不丢输入，也不询问。
+  fill(input, "改到一半");
+  await click("改名 " + STORE, "rename-same-again");
+  await check(
+    !dialog() && focused(input) && input.value === "改到一半",
+    "rename-again-returns-to-the-input",
+  );
+  await click("取消", "rename-second-cancel", renaming());
+  await leave("放弃并离开", "rename-half-discard");
   await size(false);
 }
 
@@ -475,6 +500,29 @@ async function lookupErrors() {
     "ASIN（选填）": "B0",
   });
   await errorFocus("lookup", form, "查询", "SKU");
+
+  fill(field("ASIN（选填）", form), "");
+  await mark("break-ops_variants");
+  await click("查询", "lookup-read", form);
+  const alert = await wait(
+    () => find('[role="alert"]', form)[0],
+    "lookup-alert",
+  );
+  await wait(() => focused(alert), "lookup-alert-focused", 1000);
+  await check(
+    clean(alert.textContent) === BROKEN &&
+      field("SKU", form).value === SKU &&
+      clean(field("店铺", form).textContent) === STORE,
+    "failed-lookup-keeps-input",
+  );
+  await snap("lookup-failed", false);
+  await mark("heal-ops_variants");
+  await staysFocused("查询", "lookup-keeps-focus", () => form);
+  await wait(
+    () => visible(`${TODAY} 对应 ${STYLE} / ${RED}。`, form),
+    "lookup-again-answered",
+  );
+  await check(!find('[role="alert"]', form).length, "lookup-retry-works");
 }
 
 async function refreshKeepsFocus() {
@@ -1005,11 +1053,16 @@ async function longContent() {
       attributes: [{ name: "尺寸", value: long("LONGSPEC", 80) }],
     },
   });
-  const storeName = long("LONG_STORE_", 100) + long("很长的店铺名称", 100);
-  const store = await invoke("save_ops_product_owner", {
-    input: { kind: "store", revision, name: storeName },
-  });
-  const { factories } = await saved();
+  // 店铺名称最多 80 字，厂家名称最多 160 字，前一半同样不能断行。
+  const names = {
+    store: long("LONG_STORE_", 40) + long("很长的店铺名称", 40),
+    factory: long("LONG_FACTORY_", 80) + long("很长的厂家名称", 80),
+  };
+  const owners = {};
+  for (const [kind, name] of Object.entries(names))
+    owners[kind] = await invoke("save_ops_product_owner", {
+      input: { kind, revision, name },
+    });
   const mapping = {
     variantId,
     effectiveFrom: START,
@@ -1017,14 +1070,14 @@ async function longContent() {
   };
   const storeSku = {
     kind: "storeSku",
-    storeId: store.id,
+    storeId: owners.store.id,
     sku: long("WIDE-SKU-", 40),
     asin: "B0TEST0002",
     fnsku: "X0TEST0002",
   };
   const factory = {
     kind: "factory",
-    factoryId: factories[0].id,
+    factoryId: owners.factory.id,
     articleNo: long("WIDE-ARTICLE-", 80),
     spec: long("很长的厂家规格", 120),
   };
@@ -1036,12 +1089,13 @@ async function longContent() {
   await wait(() => button(code), "long-listed");
   await views("list");
   await section("店铺与厂家", "long-owners");
-  await views("long-owners", () => button("改名 " + storeName));
+  await views("long-store", () => button("改名 " + names.store));
+  await views("long-factory", () => button("改名 " + names.factory));
   await openStyle(code);
   await history(long("SAMPLE-WIDE-", 40));
   await views("long-content");
   await views("long-history", () => find("ol", archive())[0]);
-  await click(`更正 ${storeName} ${storeSku.sku}`, "long-correct-open");
+  await click(`更正 ${names.store} ${storeSku.sku}`, "long-correct-open");
   await wait(() => region("更正店铺 SKU"), "long-correct-form");
   await views("long-correct", () => region("更正店铺 SKU"));
   await click("返回款式", "long-correct-back");
@@ -1340,6 +1394,139 @@ async function candidateOrder() {
   await views("candidate-order", () => region("编码查询").querySelector("h2"));
 }
 
+/** 厂家款号按款号加规格判断：完全相同的拒绝，规格不同互不影响，查询时列出同款号的其他规格。 */
+async function factoryCodes() {
+  const article = { 厂家: FACTORY, 厂家款号: "F-100" };
+  const spec = "厂家规格（选填）";
+  await openStyle();
+  const before = await count("ops_factory_codes");
+  const form = await bindForm(BLUE, "厂家款号", { ...article, [spec]: "红" });
+  await click("保存关联", "factory-save", form);
+  const used = "该厂家的款号和规格已关联其他记录，请核对后更正原映射。";
+  await wait(() => blames(field("厂家款号", form), used), "factory-blamed");
+  await check(
+    field(spec, form).value === "红" &&
+      (await count("ops_factory_codes")) === before,
+    "same-factory-spec-rejected",
+  );
+  await click("返回款式", "factory-back", form);
+  await leave("放弃并离开", "factory-discard");
+
+  await section("编码查询", "factory-lookup");
+  const question = { 编码类型: "厂家款号", ...article };
+  const blue = await ask({ ...question, [spec]: "蓝" });
+  await check(
+    blue.includes(`${TODAY} 对应 ${STYLE} / ${BLUE}。`) &&
+      blue.includes(`${FACTORY} · F-100 / 蓝，${START} 起`),
+    "factory-spec-finds-its-variant",
+  );
+  const yellow = await ask({ ...question, [spec]: "黄" });
+  await check(
+    yellow.includes(`${TODAY} 没有映射。`) &&
+      yellow.includes("同厂家同款号，厂家规格是「红」") &&
+      yellow.includes("同厂家同款号，厂家规格是「蓝」"),
+    "other-factory-specs-listed",
+  );
+  await views("factory-lookup", () => region("编码查询").querySelector("h2"));
+}
+
+/** 更正表单里查找另一个款式，选定它的子款。 */
+async function moveTo(form, style, option) {
+  await click("改到其他款式", "move-open", form);
+  fill(await wait(() => field("查找款式", form), "move-search"), style);
+  // 回车只查找，不提交更正。
+  await key("Enter");
+  const found = () =>
+    find("li button", form).find((el) =>
+      clean(el.textContent).startsWith(style + " "),
+    );
+  await press(await wait(found, "move-found"));
+  const target = () => field("对应子款", form);
+  await wait(
+    () => visible("正在列出 " + style, form) && focused(target()),
+    "move-picked",
+    5000,
+  );
+  await selectOption(target(), option);
+}
+
+/** 关联错了款式时可以改到其他款式，旧映射留在原款式；从那边再更正，也会列出原款式的历史。 */
+async function otherStyle() {
+  const [style, only, sku] = ["SAMPLE-B", "SAMPLE-B-ONE", "SAMPLE-SKU-13"];
+  const revision = null;
+  const { id: styleId } = await invoke("save_ops_style", {
+    input: { revision, code: style, name: "另一个示例款式", notes: "" },
+  });
+  await invoke("save_ops_variant", {
+    input: { revision, styleId, code: only, attributes: [] },
+  });
+  await openStyle();
+  await bind(RED, "店铺 SKU", { 店铺: STORE, SKU: sku }, START);
+  let form = await correctForm(sku);
+  await moveTo(form, style, only + "（单一规格）");
+  await pickDay("生效日期", day(-2));
+  await views("other-style", () => region("更正店铺 SKU"));
+  await click("保存更正", "other-save", form);
+  await wait(() => visible("已保存更正。") && variant(RED), "other-saved");
+  const [left] = await mappings(sku);
+  await openStyle(style);
+  await check(
+    left.on === RED &&
+      left.effectiveTo === day(-2) &&
+      visible(`${STORE} · ${sku}`, variant(only)) &&
+      visible(`${day(-2)} 起`, variant(only)),
+    "mapping-moves-to-another-style",
+  );
+
+  form = await correctForm(sku);
+  await moveTo(form, STYLE, `${BLUE}（颜色：蓝）`);
+  await pickDay("生效日期", day(-4));
+  await check(
+    visible(
+      `${START} 至 ${day(-2)} 对应 ${STYLE} / ${RED}，改为只用到 ${day(-4)}（不含当天）。`,
+      form,
+    ),
+    "history-in-another-style-is-named",
+  );
+  await click("保存更正", "return-save", form);
+  await wait(() => visible("已保存更正。") && variant(only), "return-saved");
+  const { variants } = await saved(style);
+  const [voided] = variants[0].codes;
+  const [first, last] = await mappings(sku);
+  await check(
+    voided.effectiveFrom === voided.effectiveTo &&
+      first.id === left.id &&
+      first.effectiveTo === day(-4) &&
+      last.on === BLUE &&
+      last.effectiveFrom === day(-4) &&
+      last.replacesId === voided.id,
+    "correction-crosses-styles",
+  );
+}
+
+/** 改款式和子款的文字，已有的映射和编号都不变。 */
+async function editText() {
+  await openStyle();
+  const codes = async () =>
+    JSON.stringify((await saved()).variants.map((row) => row.codes));
+  const before = await codes();
+  await click("编辑款式", "style-edit");
+  let form = await enter("编辑款式 " + STYLE, { 款式名称: "示例款式新名" });
+  await click("保存款式", "style-edited", form);
+  await wait(
+    () => visible("已保存款式。") && visible(`${STYLE} 示例款式新名`),
+    "style-renamed",
+  );
+  await click("编辑子款 " + RED, "variant-edit");
+  form = await enter("编辑子款 " + RED, { 内容: "暗红" });
+  await click("保存子款", "variant-edited", form);
+  await wait(
+    () => visible("已保存子款。") && visible("颜色：暗红", variant(RED)),
+    "variant-renamed",
+  );
+  await check((await codes()) === before, "editing-text-keeps-mappings");
+}
+
 async function personalUntouched(name) {
   await check(
     !(await changed("personal", (table) => !table.startsWith("ops_"))).length,
@@ -1617,7 +1804,13 @@ async function paging() {
   await wait(() => visible("第 2 页"), "page-two");
   await key("Enter");
   await wait(() => visible("第 3 页"), "page-three", 5000);
-  await check(Boolean(button(STYLE)), "pages-turn-without-refocusing");
+  const next = find("button").find((el) => clean(el.textContent) === "下一页");
+  await check(
+    Boolean(button(STYLE)) && !button("下一页") && focused(next),
+    "pages-turn-without-refocusing",
+  );
+  await staysFocused("上一页", "previous-page-keeps-focus", archive);
+  await check(visible("第 2 页"), "previous-page-works");
 }
 
 run(async () => {
@@ -1656,6 +1849,9 @@ run(async () => {
     await specialSpaces();
     await lookupMismatch();
     await candidateOrder();
+    await factoryCodes();
+    await otherStyle();
+    await editText();
   } else {
     await keyboardOnly();
     await backupAndRestore();
