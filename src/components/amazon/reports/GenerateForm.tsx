@@ -81,7 +81,9 @@ export function GenerateForm({
       submitLabel="生成"
     >
       <p className="text-xs leading-5 text-muted-foreground">
-        按现有数据和计划发货日生效的参数重算，旧版保留不变。评分和结论要在新版重新填写。
+        {report
+          ? "按现有数据和计划发货日生效的参数重算，旧版保留不变。评分和结论要在新版重新填写。"
+          : "按现有数据和计划发货日生效的参数计算。生成后再评分、评审和给出结论。"}
       </p>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">

@@ -331,15 +331,13 @@ impl ShipCalendar {
         if !remark.is_empty() {
             notes.push(format!("{day} 按{name}报价估算{remark}"));
         }
-        let peak = i64::from(current == Season::Peak);
         let mut lines = vec![
             line(
                 format!("最晚发货日 {day} 属于{name}，按{name}报价时效 {arrive_on} 到仓{remark}"),
                 transit_days.into(),
                 "天",
-                vec![quote.clone()],
+                [vec![quote.clone()], season_refs].concat(),
             ),
-            line(format!("{day} 是否为旺季"), peak, "是=1", season_refs),
             line(
                 format!("{arrive_on} 到仓，收货后 {shelf_on} 上架"),
                 self.receiving.after(arrive_on).n.into(),

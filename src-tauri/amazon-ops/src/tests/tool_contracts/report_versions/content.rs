@@ -115,7 +115,6 @@ fn the_latest_ship_date_uses_the_transit_time_of_its_own_season() {
                 "最晚发货日 2026-05-11 属于淡季，按淡季报价时效 2026-06-03 到仓",
                 Some("23")
             ),
-            ("2026-05-11 是否为旺季", Some("0")),
             ("2026-06-03 到仓，收货后 2026-06-10 上架", Some("7")),
             (
                 "再晚一天（2026-05-12）属于旺季，按旺季报价时效 2026-06-11 到仓、2026-06-18 上架，\
@@ -146,7 +145,7 @@ fn the_latest_ship_date_uses_the_transit_time_of_its_own_season() {
     // 空运两季都是 2 天，正好在旺季开始日上架。
     let air = figure(&shown, "lifecycle.air.latestShipOn");
     assert_eq!(air["value"], "2026-06-08");
-    assert_eq!(array(&air["source"]["lines"]).len(), 3);
+    assert_eq!(array(&air["source"]["lines"]).len(), 2);
 }
 
 #[test]
@@ -162,7 +161,6 @@ fn each_day_is_checked_against_the_quote_in_force_on_that_day() {
                 "最晚发货日 2026-05-09 属于淡季，按淡季报价时效 2026-06-01 到仓",
                 "23",
             ),
-            ("2026-05-09 是否为旺季", "0"),
             ("2026-06-01 到仓，收货后 2026-06-08 上架", "7"),
             (
                 "再晚一天（2026-05-10）属于淡季，按淡季报价时效 2026-06-19 到仓、2026-06-26 上架，\
@@ -175,7 +173,7 @@ fn each_day_is_checked_against_the_quote_in_force_on_that_day() {
     let lines = array(&figure(&shown, LATEST)["source"]["lines"]);
     let quoted_from = |line: usize| &lines[line]["params"][0]["effectiveFrom"];
     assert_eq!(quoted_from(0), "2026-01-01");
-    assert_eq!(quoted_from(3), "2026-05-10", "写明换成了哪一段报价");
+    assert_eq!(quoted_from(2), "2026-05-10", "写明换成了哪一段报价");
     // 旺季报价也变慢时，那天不论属于哪个时段都赶不上，依据仍写那天的报价。
     next_quote(&mut case, "sea/peak", "2026-05-10", 45);
     let (_, shown) = generate(&mut case, &peak_from("2026-06-17"));
@@ -213,7 +211,6 @@ fn each_day_is_checked_against_the_quote_in_force_on_that_day() {
             "最晚发货日 2026-05-18 属于旺季，按旺季报价时效 2026-06-10 到仓",
             "23",
         ),
-        ("2026-05-18 是否为旺季", "1"),
         ("2026-06-10 到仓，收货后 2026-06-17 上架", "7"),
     ];
     assert_eq!(latest_ship(&shown), ("2026-05-18", expected));
@@ -225,7 +222,7 @@ fn each_day_is_checked_against_the_quote_in_force_on_that_day() {
     assert_eq!(day, "2026-05-11");
     let later = "再晚一天（2026-05-12）属于旺季，按旺季报价时效 2026-06-11 到仓、2026-06-18 上架，\
                  晚于 2026-06-17";
-    assert_eq!(lines[3], (later, "30"));
+    assert_eq!(lines[2], (later, "30"));
     assert!(reminders(&shown).is_empty());
 }
 
@@ -251,7 +248,6 @@ fn a_quote_that_lapses_on_the_way_is_an_estimate_and_the_report_says_when_it_end
         );
         let expected = vec![
             (arrival.as_str(), "23"),
-            ("2026-05-18 是否为旺季", "0"),
             ("2026-06-10 到仓，收货后 2026-06-17 上架", "7"),
         ];
         assert_eq!(latest_ship(&shown), ("2026-05-18", expected));
@@ -270,7 +266,7 @@ fn a_quote_that_lapses_on_the_way_is_an_estimate_and_the_report_says_when_it_end
     assert_eq!(day, "2026-05-11");
     let later = "再晚一天（2026-05-12）属于旺季，按旺季报价时效 2026-06-11 到仓、2026-06-18 上架，\
                  晚于 2026-06-17；该报价 2026-05-10 失效，发货前要重新询价";
-    assert_eq!(lines[3], (later, "30"));
+    assert_eq!(lines[2], (later, "30"));
     assert!(reminders(&shown).is_empty());
     // 倒推到计划发货日之前，那时计划用的报价还没有生效。
     let starts = "UPDATE ops_params SET effective_from='2026-05-01' WHERE param_key='sea/off_peak'";
@@ -303,7 +299,6 @@ fn days_without_a_quote_are_skipped_and_the_report_names_them() {
             "最晚发货日 2026-05-11 属于淡季，按淡季报价时效 2026-06-03 到仓",
             "23",
         ),
-        ("2026-05-11 是否为旺季", "0"),
         ("2026-06-03 到仓，收货后 2026-06-10 上架", "7"),
         (peak.as_str(), "7"),
     ];
@@ -554,7 +549,7 @@ fn the_latest_ship_date_needs_the_receiving_days_the_first_batch_plan_uses() {
     let (_, shown) = generate(&mut case, &peak_from("2026-06-17"));
     let (day, lines) = latest_ship(&shown);
     assert_eq!(day, "2026-05-15");
-    assert_eq!(lines[2], ("2026-06-07 到仓，收货后 2026-06-17 上架", "10"));
+    assert_eq!(lines[1], ("2026-06-07 到仓，收货后 2026-06-17 上架", "10"));
     for key in ["receive_days", "receive_days_peak", "peak_months"] {
         let mut case = reviewing();
         let void = format!("UPDATE ops_params SET status='voided' WHERE param_key='{key}'");

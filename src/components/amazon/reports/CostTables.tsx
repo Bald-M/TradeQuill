@@ -130,7 +130,7 @@ export function CostMatrix({
   );
 }
 
-/** 保守、目标、上行三档，各有基准和七项同时冲击两行。 */
+/** 保守、目标、上行三档，各有基准和压力两行。压力是七项冲击同时发生。 */
 export function Scenarios({
   content,
   onFocus,
@@ -147,7 +147,9 @@ export function Scenarios({
       </h3>
       {shocks.length > 0 && (
         <p className="flex flex-wrap gap-x-3 gap-y-1 text-sm">
-          <span className="text-muted-foreground">七项同时冲击：</span>
+          <span className="text-muted-foreground">
+            压力（七项冲击同时发生）：
+          </span>
           {shocks.map((shock) => (
             <span key={shock.key}>
               {shock.label}{" "}
@@ -225,7 +227,7 @@ function ScenarioRow({
   content: ReportContent;
   onFocus: OpenFocus;
 }) {
-  const variant = stressed ? "七项同时冲击" : "基准";
+  const variant = stressed ? "压力" : "基准";
   const name = `${row.label} ${variant}`;
   return (
     <tr className="border-b last:border-b-0">

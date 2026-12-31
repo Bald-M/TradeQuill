@@ -318,6 +318,10 @@ it("explains why a candidate has no report and only offers one in review", async
   );
   await user.click(press("刷新"));
   await user.click(await screen.findByRole("button", { name: "生成报告" }));
+  // 第一次生成，还没有旧版。
+  expect(screen.getByRole("form", { name: "生成报告" })).not.toHaveTextContent(
+    /旧版|新版/,
+  );
   vi.mocked(api.generateReport).mockResolvedValue({
     id: "report-1",
     reportNo: 1,
@@ -556,8 +560,10 @@ it("shows three scenarios with all seven shocks applied at once", async () => {
   const row = (name: RegExp) => within(table).getByRole("row", { name });
   expect(row(/目标 基准/)).toHaveTextContent("4,095 件");
   expect(row(/目标 基准/)).toHaveTextContent("26.3%");
-  expect(row(/上行 七项同时冲击/)).toHaveTextContent("0.71 USD");
+  expect(row(/上行 压力/)).toHaveTextContent("0.71 USD");
   const cost = region("2. 成本结构");
+  // 版本对比、出处和 G7 都叫「压力」。
+  expect(cost).toHaveTextContent("压力（七项冲击同时发生）：");
   expect(cost).toHaveTextContent("售价 -5%");
   expect(cost).toHaveTextContent("退货率 +2 个百分点");
 });
