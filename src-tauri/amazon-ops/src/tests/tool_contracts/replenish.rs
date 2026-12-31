@@ -1406,3 +1406,43 @@ fn the_cost_section_can_cite_a_plan_and_shows_its_complete_cost() {
     reject(&mut case.db, submit, both, "evidence_missing");
     assert_eq!(row(&mut case.db)["plan"]["stale"], true);
 }
+
+/// 首批方案按下单日计算。成本段同时引用两种计算时，报告仍按成本试算的发货日生成。
+#[test]
+fn a_cited_plan_does_not_change_the_ship_date_of_the_report() {
+    let mut case = ready();
+    let id = json!({"candidateId": case.candidate});
+    let ship_on = (real_today() + chrono::Days::new(7)).to_string();
+    let ship = with(id.clone(), json!({"shipOn": ship_on}));
+    let estimate = invoke(&mut case.db, "cost_estimate", ship)["calculationId"].clone();
+    // 方案后算，编号更新。
+    let trial = invoke(&mut case.db, "replenish_simulate", id.clone())["calculationId"].clone();
+    for to in ["shortlisted", "reporting"] {
+        let args = with(case.lease.clone(), json!({"to": to}));
+        invoke(&mut case.db, "task_progress", args);
+    }
+    for section in [
+        "product",
+        "cost",
+        "competition",
+        "lifecycle",
+        "ip",
+        "reviews",
+    ] {
+        let mut args = with(case.lease.clone(), id.clone());
+        args["section"] = json!(section);
+        args["analysis"] = json!("分批发货降低占用");
+        args["evidenceIds"] = json!([case.evidence]);
+        match section {
+            "product" => args["checks"] = reasons(),
+            "cost" => args["calculationIds"] = json!([estimate, trial]),
+            _ => {}
+        }
+        invoke(&mut case.db, "report_section_submit", args);
+    }
+    let args = with(case.lease.clone(), json!({"to": "reviewing"}));
+    invoke(&mut case.db, "task_progress", args);
+    let sql = "SELECT group_concat(ship_on) FROM ops_reports";
+    let saved: String = case.db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(saved, ship_on);
+}
