@@ -882,7 +882,8 @@ async function reviewedDrafts() {
   );
   await check(
     current("流程任务") &&
-      alertText(task(lot(29), COPY)) === unsaved(lot(29), COPY) + REFUSED_NOTE &&
+      alertText(task(lot(29), COPY)) ===
+        unsaved(lot(29), COPY) + REFUSED_NOTE &&
       drafted(lot(29), COPY, "api_key: x-api-key qa-synthetic") &&
       task(lot(29), COPY).contains(document.activeElement) &&
       (await failure(29, COPY)) === null &&
@@ -1032,7 +1033,8 @@ async function refusedFirst() {
   await pause(500);
   await check(
     current("流程任务") &&
-      alertText(task(refused, COPY)) === unsaved(refused, COPY) + REFUSED_NOTE &&
+      alertText(task(refused, COPY)) ===
+        unsaved(refused, COPY) + REFUSED_NOTE &&
       focused(task(refused, COPY)),
     "refused-first-draft-takes-focus",
   );
