@@ -987,22 +987,25 @@ async function planInTheReport(plan) {
     );
 }
 
-/** 填错时焦点在出错的输入框上，原因写在它下面，读屏时一并读出。返回这个输入框。 */
+/**
+ * 填错时焦点在出错的输入框上，只有这一项标为出错，原因写在它下面，读屏时一并读出。
+ * 多选按一组标出，焦点在第一个选项。返回焦点所在的输入框。
+ */
 function wrongField(item, message) {
+  const form = finalizeForm(item);
   const el = document.activeElement;
-  const notes = (el.getAttribute("aria-describedby") ?? "").split(" ");
-  const note = notes
+  const marked = [...(form?.querySelectorAll('[aria-invalid="true"]') ?? [])];
+  const [blamed] = marked;
+  if (marked.length !== 1 || !blamed.contains(el)) return null;
+  if (!el.matches("input, textarea")) return null;
+  const note = (blamed.getAttribute("aria-describedby") ?? "")
+    .split(" ")
     .map((id) => id && document.getElementById(id))
     .find((found) => found && clean(found.textContent) === message);
-  const right =
-    finalizeForm(item)?.contains(el) &&
-    el.matches("input, textarea") &&
-    el.getAttribute("aria-invalid") === "true" &&
+  const below =
     note &&
-    note.getBoundingClientRect().top >= el.getBoundingClientRect().top &&
-    inView(el) &&
-    inView(note);
-  return right ? el : null;
+    note.getBoundingClientRect().top >= blamed.getBoundingClientRect().top;
+  return below && inView(el) && inView(note) ? el : null;
 }
 
 /** 逐项填写，每次都先提交一次没填完的表单，再在确认框里取消一次，最后定款。 */
