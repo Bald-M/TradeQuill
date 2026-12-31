@@ -13,6 +13,13 @@ function mark(step, note) {
   stage = step;
   return invoke("checkpoint", { step, note });
 }
+/** 让模型服务按这几轮回答带工具的请求，每轮的写法见 qa/model.rs 的 Round。 */
+async function script(...rounds) {
+  await mark("script", JSON.stringify(rounds));
+  await mark("model-script");
+}
+/** 模型服务最近收到的 count 个 POST，先收到的在前，每个是 { request, body }。 */
+const bodies = async (count) => JSON.parse(await mark("bodies-" + count));
 const pageErrors = [];
 window.addEventListener("error", (event) => {
   // 浏览器自己的布局提示，不是产品错误。

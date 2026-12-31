@@ -7,10 +7,12 @@
 #[path = "../src/qa/model.rs"]
 mod model;
 
+use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, File},
-    net::TcpListener,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
@@ -332,6 +334,69 @@ fn phases_can_follow_other_leading_comments() {
 #[should_panic(expected = "用到了 PHASE")]
 fn a_script_that_uses_phase_must_declare_phases() {
     read_plan("// 说明\nrun(async () => PHASE);\n");
+}
+
+#[test]
+fn the_model_service_follows_a_script_in_every_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    write("model-behavior", "script");
+    write(
+        "model-script.json",
+        r#"[{ "calls": [{ "name": "cost", "arguments": { "day": "2026-05-01" } }] },
+            { "text": ["合计 ", "{{cost /data/rows/0 2}} 美元"] }]"#,
+    );
+    let port = model::start(dir.path()).unwrap();
+    let ask = |path: &str, history: &str, items: Value| {
+        let body = json!({ "model": "qa-model", "stream": true, "tools": [], history: items });
+        let body = body.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let length = body.len();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\ncontent-length: {length}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let result = r#"{"ok":true,"data":{"rows":["1.3571"]}}"#;
+    for (path, field, history) in [
+        (
+            "/chat/completions",
+            "messages",
+            json!([
+                { "role": "assistant", "tool_calls": [{ "id": "a", "function": { "name": "cost" } }] },
+                { "role": "tool", "tool_call_id": "a", "content": result },
+            ]),
+        ),
+        (
+            "/responses",
+            "input",
+            json!([
+                { "type": "function_call", "call_id": "a", "name": "cost" },
+                { "type": "function_call_output", "call_id": "a", "output": result },
+            ]),
+        ),
+        (
+            "/v1/messages",
+            "messages",
+            json!([
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "a", "name": "cost" }] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "a", "content": result },
+                ] },
+            ]),
+        ),
+    ] {
+        let first = ask(path, field, json!([{ "role": "user", "content": "问题" }]));
+        assert!(first.contains(r#""name":"cost""#), "{path}\n{first}");
+        assert!(first.contains("2026-05-01"), "{path}\n{first}");
+        let second = ask(path, field, history);
+        assert!(second.contains("1.36 美元"), "{path}\n{second}");
+        assert!(!second.contains(r#""name":"cost""#), "{path}\n{second}");
+    }
 }
 
 #[test]

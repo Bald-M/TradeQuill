@@ -221,6 +221,11 @@ pub(crate) async fn checkpoint(
     }
     println!("QA {} p{} {step}", scenario().unwrap_or_default(), phase());
     save(&dir.join("last"), &step)?;
+    // 模型服务的脚本，不进公开的 notes.txt。
+    if step == "script" {
+        save(&dir.join("model-script.json"), note.unwrap_or_default())?;
+        return Ok(None);
+    }
     if let Some(note) = note {
         fs::OpenOptions::new()
             .create(true)
@@ -252,6 +257,15 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             return Ok(Some(
                 fs::read_to_string(dir.join("model-requests.txt")).unwrap_or_default(),
             ))
+        }
+        "bodies" => {
+            let count: usize = rest
+                .parse()
+                .map_err(logged("QA_STEP", "请写要读几个请求。"))?;
+            let lines = fs::read_to_string(dir.join("model-bodies.jsonl")).unwrap_or_default();
+            let lines: Vec<&str> = lines.lines().collect();
+            let recent = &lines[lines.len().saturating_sub(count)..];
+            return Ok(Some(format!("[{}]", recent.join(","))));
         }
         "model" => save(&dir.join("model-behavior"), rest)?,
         "small" => resize(&window, false, 0)?,
