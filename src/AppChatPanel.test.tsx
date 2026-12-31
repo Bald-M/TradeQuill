@@ -168,7 +168,7 @@ async function openBoard() {
   return user;
 }
 
-it("carries a streaming reply and an unsent draft between the page and the panel", async () => {
+it("carries a streaming reply from the page to the panel and back", async () => {
   const user = userEvent.setup();
   render(<App />);
   await user.click(nav("AI 对话"));
@@ -185,6 +185,20 @@ it("carries a streaming reply and an unsent draft between the page and the panel
   expect(within(panel).getByText("第一段，第二段")).toBeVisible();
   // The same element, not a second copy or a remount.
   expect(await input()).toBe(box);
+
+  await user.click(nav("AI 对话"));
+  expect(await input()).toBe(box);
+  expect(screen.getByText("第一段，第二段")).toBeVisible();
+  expect(sendChatMessage).toHaveBeenCalledOnce();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("keeps the reply and an unsent draft while a personal page hides the panel", async () => {
+  const user = await openBoard();
+  await user.click(toggle());
+  const box = await input();
+  await user.type(box, "你好{Enter}");
+  act(() => push({ kind: "text", text: "第一段" }));
   await user.type(box, "下一条");
 
   await user.click(nav("客户管理"));
@@ -195,8 +209,7 @@ it("carries a streaming reply and an unsent draft between the page and the panel
   await user.click(nav("AI 对话"));
   expect(await input()).toBe(box);
   expect(box).toHaveValue("下一条");
-  expect(screen.getByText("第一段，第二段")).toBeVisible();
-  expect(sendChatMessage).toHaveBeenCalledOnce();
+  expect(screen.getByText("第一段")).toBeVisible();
   expect(stopChatReply).not.toHaveBeenCalled();
 });
 
