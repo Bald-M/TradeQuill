@@ -811,10 +811,9 @@ async function budget() {
     "spent-budget-test-not-sent",
   );
   await small("test-spent", () => part("ai-test-heading"));
-  // 还在小窗口里，从输入框按 Enter 发送：原因就在输入框上方，不滚动也看得到。
+  // 还在小窗口里。新建对话后焦点在输入框，按 Enter 发送：原因就在输入框上方，不滚动也看得到。
   await newChat();
-  window.scrollTo(0, 0);
-  box().focus();
+  await check(focused(box()) && seen(box()), "new-chat-focuses-the-message");
   fill(box(), "SAMPLE spent");
   await key("Enter");
   await wait(problem, "spent-chat-refused");
