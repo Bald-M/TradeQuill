@@ -47,7 +47,8 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | `cache_lookup`                    | 只有这个任务                                 | 不提供，它会返回整个任务的证据原文 |
 
 - 只附带一个候选时，`data_query` 的 `evidence` 只给两种原文：单独查这个商品的（参数里只有它的 ASIN），和它自己的 1688 报价。类目或关键词列表、批量详情等证据里还有其他商品，只返回 `evidenceId`、`source`、`tool`、`fetchedAt` 和说明 `note`。其他查询本来就只返回这个候选的记录。报告草稿是 Agent 写的文字，平台不检查里面有没有提到别的商品。
-- 任务和候选由平台填写。模型换成别的任务或候选，或只给类目时返回 `scope_denied`。`source_query`、`task_claim` 和提交类工具返回 `permission_denied`。因此对话不会联网取证、消耗卖家精灵次数、领取任务或占用租约。
+- 任务和候选由平台填写。模型换成别的任务或候选，或只给类目时返回 `scope_denied`。表中没有列出的工具返回 `permission_denied`，包括 `source_query`、`task_claim`、提交类工具，以及 `replenish_simulate` 和 `replenish_plan_get`。因此对话不会联网取证、消耗卖家精灵次数、领取任务、占用租约或测算首批方案。
+- 由人保存的首批方案只随 `data_query` 的成本段草稿附摘要：件数、批数、资金占用最高点和单件完整成本，逐行明细用 `costLines` 查。对话也不能定款。
 - 对话一律按只读执行，与登记的权限无关。`cost_estimate` 照常保存试算记录，`cache_lookup` 命中照常记一条零消耗用量。
 - 每次调用前重新核对内置 Agent 是否启用。已停用返回 `AGENT_DISABLED`，读不到接入库返回 `AGENT_UNAVAILABLE`。
 - 交给平台的每次调用都写一条审计，记在「内置 Agent」名下，超出范围或没有权限的也记。参数和结果不写入审计或会话。
