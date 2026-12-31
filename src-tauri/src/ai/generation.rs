@@ -360,7 +360,7 @@ async fn run_with<C, T>(
     result
 }
 
-mod checks;
+pub(super) mod checks;
 pub mod competitor;
 pub mod conversation;
 pub mod lead;

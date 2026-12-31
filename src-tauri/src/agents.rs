@@ -183,4 +183,4 @@ pub struct AgentOverview {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

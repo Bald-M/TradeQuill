@@ -40,7 +40,7 @@ pub(super) fn ascii_digits(text: &str) -> String {
 /// Digits attached to letters before them form a model name ("A100", "XR-500") and
 /// are kept whole, so "100" cannot be borrowed from "A100".
 /// A thousands separator is read as part of the number; any other comma ends it.
-pub(super) fn numbers(text: &str) -> Vec<String> {
+pub(in crate::ai) fn numbers(text: &str) -> Vec<String> {
     let text = ascii_digits(text);
     let chars: Vec<char> = text.chars().collect();
     let mut found = Vec::new();

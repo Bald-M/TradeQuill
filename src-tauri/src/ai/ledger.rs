@@ -35,7 +35,7 @@ pub struct Error {
 type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

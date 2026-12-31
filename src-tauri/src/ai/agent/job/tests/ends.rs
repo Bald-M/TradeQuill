@@ -1,0 +1,409 @@
+//! 每一种结束：状态、原因、发了几次请求，以及任务有没有放回。
+
+use super::*;
+
+/// 没有做完就停下。任务已放回，其他 Agent 可以立即领取。
+#[track_caller]
+fn stops(
+    mut desk: Desk,
+    provider: Provider,
+    (end, requests): (&str, usize),
+    answer: impl FnMut(usize, &Seen) -> Say + Send + 'static,
+) -> Value {
+    let done = desk.run(provider, desk.input(), answer);
+    assert_eq!((done.end().as_str(), done.requests.len()), (end, requests));
+    assert!(done.job["finishedAt"].is_string() && done.job["stage"].is_null());
+    desk.assert_put_back(end.split(' ').nth(1).unwrap());
+    done.job
+}
+
+fn rules() -> Say {
+    Say::Calls(vec![("rules_get", json!({}))])
+}
+
+/// 做一次改动，之后照常回复。
+fn first(
+    mut change: impl FnMut() + Send + 'static,
+    then: fn() -> Say,
+) -> impl FnMut(usize, &Seen) -> Say + Send + 'static {
+    move |round, _| {
+        if round == 1 {
+            change();
+        }
+        then()
+    }
+}
+
+#[test]
+fn a_model_that_never_finishes_stops_after_sixty_rounds() {
+    let job = stops(Desk::new(), Deepseek, ("failed ROUND_LIMIT", 60), |_, _| {
+        rules()
+    });
+    assert_eq!(
+        (&job["rounds"], &job["lastTool"]),
+        (&json!(60), &json!("rules_get"))
+    );
+    assert_eq!(job["costUsd"], "0.05994");
+}
+
+#[test]
+fn a_model_that_does_not_answer_in_time_is_stopped() {
+    let mut desk = Desk::new();
+    let vendor = vendor(Deepseek, |_, _| Say::Silent);
+    let (_, mut run) = desk.start(Deepseek, &vendor.url, desk.input()).unwrap();
+    assert_eq!(run.limit, Duration::from_secs(45 * 60));
+    run.limit = Duration::from_millis(300);
+    block_on(run.execute());
+    let job = desk.latest();
+    assert_eq!(
+        (&job["status"], &job["errorCode"]),
+        (&json!("failed"), &json!("TIME_LIMIT"))
+    );
+    // 请求已经发出，没有收到用量，费用不能当作 0。
+    assert_eq!((&job["rounds"], &job["costUsd"]), (&json!(0), &Value::Null));
+    desk.assert_put_back("TIME_LIMIT");
+}
+
+#[test]
+fn vendor_errors_refusals_and_cut_off_output_have_their_own_reasons() {
+    let raw = |stream: String| move |_: usize, _: &Seen| Say::Raw(http("200 OK", &stream));
+    let error = |_: usize, _: &Seen| Say::Raw(http("500 Internal Server Error", "{}"));
+    let job = stops(Desk::new(), Anthropic, ("failed PROVIDER_ERROR", 1), error);
+    assert_eq!(job["rounds"], 0);
+    for (provider, refused, cut) in [
+        (Anthropic, "refusal", "max_tokens"),
+        (Deepseek, "content_filter", "length"),
+    ] {
+        let end = ("failed REFUSED", 1);
+        stops(Desk::new(), provider, end, raw(ending(provider, refused)));
+        let end = ("failed OUTPUT_LIMIT", 1);
+        stops(Desk::new(), provider, end, raw(ending(provider, cut)));
+    }
+}
+
+#[test]
+fn a_model_that_stops_without_submitting_or_repeats_a_mistake_is_not_a_success() {
+    let end = ("failed NO_SUBMISSION", 1);
+    stops(Desk::new(), Anthropic, end, |_, _| Say::Done);
+    // 不能跳过步骤，连续三轮同样的错误就停。
+    let end = ("failed TOOL_FAILED", 3);
+    stops(Desk::new(), Deepseek, end, |_, _| {
+        Say::Calls(vec![advance("reporting")])
+    });
+}
+
+#[test]
+fn a_change_to_the_cap_or_the_price_stops_the_next_request() {
+    let desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let lower = first(move || set_cap(&dir, Some("0.01")), rules);
+    let job = stops(desk, Deepseek, ("failed MODEL_BUDGET_EXCEEDED", 1), lower);
+    // 没有获准发送的请求不算轮数，也不算费用。
+    assert_eq!(
+        (&job["rounds"], &job["costUsd"]),
+        (&json!(1), &json!("0.000999"))
+    );
+
+    let desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let remove = first(move || set_cap(&dir, None), rules);
+    stops(desk, Deepseek, ("failed MODEL_CAP_REQUIRED", 1), remove);
+
+    let desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let void = move || {
+        let sql = "UPDATE ops_params SET status='voided' WHERE table_name='model.price'";
+        let db = storage::open(dir.clone()).unwrap();
+        assert_eq!(db.execute(sql, []).unwrap(), 2);
+    };
+    let end = ("failed MODEL_PRICE_MISSING", 1);
+    stops(desk, Deepseek, end, first(void, rules));
+}
+
+#[test]
+fn an_unreadable_ledger_stops_the_job_and_the_result_is_saved_once_it_is_back() {
+    let desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let version = store::SCHEMA_VERSION;
+    let lock_out = move || {
+        let local = store::open(&dir).unwrap();
+        local.pragma_update(None, "user_version", 99).unwrap();
+        // 收尾要写的也是这个库，过一会恢复正常。
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            local.pragma_update(None, "user_version", version).unwrap();
+        });
+    };
+    let done = || Say::Calls(vec![("no_such_tool", json!({}))]);
+    let end = ("failed MODEL_USAGE_UNAVAILABLE", 1);
+    stops(desk, Deepseek, end, first(lock_out, done));
+}
+
+#[test]
+fn stopping_while_the_model_is_answering_puts_the_task_back() {
+    let desk = Desk::new();
+    let (runtime, dir) = (desk.runtime.clone(), desk.path().to_owned());
+    let press_stop = move || {
+        let running = list(&runtime, &dir, &[]).unwrap().running.unwrap();
+        // 别的编号不影响正在运行的这次。
+        stop(&runtime, &dir, "SAMPLE-1").unwrap();
+        stop(&runtime, &dir, &running.record.id).unwrap();
+        // 之后再改设置，原因仍是先发生的那个。
+        runtime.cancel();
+    };
+    let end = ("cancelled STOPPED", 1);
+    let job = stops(desk, Deepseek, end, first(press_stop, || Say::Silent));
+    assert_eq!(job["costUsd"], Value::Null);
+
+    let desk = Desk::new();
+    let runtime = desk.runtime.clone();
+    let end = ("cancelled SETTINGS_CHANGED", 1);
+    let change = first(move || runtime.cancel(), || Say::Silent);
+    stops(desk, Anthropic, end, change);
+}
+
+#[test]
+fn a_change_made_before_the_first_request_stops_it_from_being_sent() {
+    let mut desk = Desk::new();
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let (job, run) = desk.start(Deepseek, &vendor.url, desk.input()).unwrap();
+    desk.runtime.cancel();
+    block_on(run.execute());
+    let id = &job.record.id;
+    // 已经结束的，再停一次也算成功。
+    stop(&desk.runtime, desk.path(), id).unwrap();
+    assert!(vendor.requests.lock().unwrap().is_empty());
+    let job = desk.latest();
+    assert_eq!(job["errorCode"], "SETTINGS_CHANGED");
+    assert_eq!(job["costUsd"], "0");
+    desk.assert_put_back("SETTINGS_CHANGED");
+}
+
+#[test]
+fn disabling_the_built_in_agent_stops_the_job_before_the_next_call() {
+    // 模型正在回复时停用：它要求的调用不执行。
+    let desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let calls = || Say::Calls(vec![cached(), ("rules_get", json!({}))]);
+    let done = desk.run(Deepseek, desk.input(), first(move || disable(&dir), calls));
+    assert_eq!(done.end(), "cancelled AGENT_DISABLED");
+    assert_eq!(done.requests.len(), 1);
+    assert_eq!(
+        desk.audit(),
+        ["task_claim ok", "cache_lookup denied AGENT_DISABLED"]
+    );
+    let mut desk = desk;
+    desk.assert_put_back("AGENT_DISABLED");
+
+    // 两轮之间停用：不再请求模型。
+    let mut desk = {
+        drop(desk);
+        Desk::new()
+    };
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let (_, run) = desk.start(Deepseek, &vendor.url, desk.input()).unwrap();
+    disable(desk.path());
+    block_on(run.execute());
+    assert!(vendor.requests.lock().unwrap().is_empty());
+    assert_eq!(desk.latest()["errorCode"], "AGENT_DISABLED");
+    desk.assert_put_back("AGENT_DISABLED");
+}
+
+#[test]
+fn an_exception_reported_by_the_model_leaves_the_task_on_hold() {
+    let mut desk = Desk::new();
+    let done = desk.run(Anthropic, desk.input(), |_, _| {
+        let fail = json!({ "reason": "dataMissing", "note": "缺少合成样品的重量" });
+        // 上报之后，同一轮剩下的调用也不执行。
+        Say::Calls(vec![("task_fail", fail), cached()])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed TASK_FAILED", 1)
+    );
+    assert_eq!(desk.audit(), ["task_claim ok", "task_fail ok"]);
+    let task = desk.task();
+    let exception = Some(ExceptionKind::DataMissing);
+    assert_eq!(
+        (task.hold, task.exception),
+        (Some(Hold::Exception), exception)
+    );
+    assert_eq!(desk.runs(), ["failed 缺少合成样品的重量"]);
+    assert_eq!(desk.claim_elsewhere().unwrap_err().code, "no_task");
+}
+
+#[test]
+fn an_exception_raised_by_the_platform_has_the_same_reason() {
+    let desk = Desk::new();
+    desk.enable_source();
+    let input = TaskInput {
+        allow_source: true,
+        ..desk.input()
+    };
+    let done = desk.run(Deepseek, input, |_, _| {
+        let arguments = json!({ "marketplace": "US", "asin": "B0TEST0001" });
+        let query = json!({ "tool": "asin_review_list", "arguments": arguments });
+        Say::Calls(vec![("source_query", query)])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed TASK_FAILED", 1)
+    );
+    let refused = "source_query error quota_exhausted";
+    assert_eq!(desk.audit(), ["task_claim ok", refused]);
+    assert_eq!(desk.task().exception, Some(ExceptionKind::QuotaExhausted));
+}
+
+#[test]
+fn a_task_taken_away_by_a_person_is_left_as_they_set_it() {
+    let assign = Action::Assign {
+        assignee: None,
+        agent: Some("another-agent".into()),
+    };
+    for (action, hold) in [
+        (Action::Pause, Some(Hold::Paused)),
+        (Action::Cancel, Some(Hold::Cancelled)),
+        (Action::Rerun, None),
+        (assign, None),
+    ] {
+        let desk = Desk::new();
+        let (dir, task) = (desk.path().to_owned(), desk.task.clone());
+        let mut action = Some(action);
+        let change = move || act(&dir, &task, action.take().unwrap());
+        let calls = || Say::Calls(vec![cached()]);
+        let done = desk.run(Deepseek, desk.input(), first(change, calls));
+        // 任务不在手里了，不再花钱请求模型。
+        assert_eq!(
+            (done.end().as_str(), done.requests.len()),
+            ("failed LEASE_LOST", 1)
+        );
+        let task = desk.task();
+        assert_eq!((task.hold, task.exception), (hold, None));
+        assert!(!desk.runs()[0].contains("后台任务"), "{:?}", desk.runs());
+    }
+}
+
+#[test]
+fn a_lease_that_ran_out_while_the_computer_slept_is_reported_as_lost() {
+    let mut desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let sleep = move || expire(&storage::open(dir.clone()).unwrap());
+    let calls = || Say::Calls(vec![("task_progress", json!({}))]);
+    let done = desk.run(Deepseek, desk.input(), first(sleep, calls));
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed LEASE_LOST", 1)
+    );
+    desk.claim_elsewhere().unwrap();
+}
+
+#[test]
+fn a_missing_purchase_price_has_its_own_reason_however_the_model_reacts() {
+    let without_notes = |desk: &Desk| TaskInput {
+        notes: String::new(),
+        ..desk.input()
+    };
+    type Reaction = fn(usize, &Seen) -> Say;
+    let gives_up: Reaction = |_, _| Say::Done;
+    let tries_once: Reaction = |round, seen| match round {
+        3 => Say::Calls(vec![price(seen)]),
+        _ => {
+            assert_eq!(seen.error(), "price_not_in_notes");
+            Say::Done
+        }
+    };
+    let insists: Reaction = |_, seen| Say::Calls(vec![price(seen)]);
+    let skips: Reaction = |_, _| Say::Calls(vec![advance("shortlisted")]);
+    for (reaction, requests) in [(gives_up, 3), (tries_once, 4), (insists, 5), (skips, 5)] {
+        let mut desk = Desk::new();
+        let done = desk.run(Deepseek, without_notes(&desk), after_screening(reaction));
+        assert_eq!(
+            (done.end().as_str(), done.requests.len()),
+            ("failed PRICE_MISSING", requests)
+        );
+        assert_eq!(desk.task().status, Stage::Pricing);
+        let candidates = candidates::list(&desk.db, &desk.task).unwrap();
+        let mut metrics = candidates[0].metrics.iter();
+        assert!(metrics.all(|metric| metric.name != "purchase_price"));
+        desk.assert_put_back("PRICE_MISSING");
+    }
+    // 价格补上以后再停下，就不是缺价格。
+    let desk = Desk::new();
+    let done = desk.run(
+        Deepseek,
+        desk.input(),
+        after_screening(|round, seen| match round {
+            3 => Say::Calls(vec![price(seen)]),
+            _ => Say::Done,
+        }),
+    );
+    assert_eq!(done.end(), "failed NO_SUBMISSION");
+}
+
+#[test]
+fn a_risk_that_needs_a_person_ends_the_job_and_the_next_one_continues_from_there() {
+    let mut desk = Desk::new();
+    let levels = params::ParamInput {
+        id: None,
+        version: 1,
+        table: "screen_rule".into(),
+        key: "risk_levels".into(),
+        content: params::Content::Json(
+            json!({ "P0": [], "P1": [], "P2": ["liquid_paste_powder"], "P3": [] }),
+        ),
+        effective_from: "2026-01-01".into(),
+        effective_to: None,
+        status: params::Status::Active,
+        document: Some("合成样本".into()),
+    };
+    params::save(&mut desk.db, &Actor::local_human(), levels).unwrap();
+    let done = desk.run(Deepseek, desk.input(), |round, seen| match round {
+        1 => Say::Calls(vec![cached()]),
+        2 => {
+            let (name, mut arguments) = submit(seen);
+            let risk = json!({ "code": "liquid_paste_powder", "note": "需核实包装内液体" });
+            arguments["items"][0]["risks"] = json!([risk]);
+            Say::Calls(vec![(name, arguments), advance("pricing")])
+        }
+        3 => Say::Calls(vec![price(seen), advance("shortlisted")]),
+        _ => {
+            assert_eq!(seen.error(), "human_review_required");
+            Say::Done
+        }
+    });
+    assert_eq!(done.end(), "failed HUMAN_REVIEW_REQUIRED");
+    assert_eq!(desk.task().status, Stage::Pricing);
+
+    // 再次开始时从停下的阶段接着做。
+    let next = desk.run(Deepseek, desk.input(), |_, seen| {
+        assert_eq!(seen.briefing["stage"], "pricing");
+        assert_eq!(seen.briefing["playbook"]["goal"], "补录合成样品的采购价");
+        Say::Done
+    });
+    // 价格已经有了，这次停下只是没有提交。
+    assert_eq!(next.end(), "failed NO_SUBMISSION");
+    assert_ne!(next.job["id"], done.job["id"]);
+}
+
+#[test]
+fn loading_another_database_stops_the_job_and_leaves_the_new_data_alone() {
+    let mut desk = Desk::new();
+    let other = tempfile::tempdir().unwrap();
+    storage::open(other.path().into()).unwrap();
+    let source = other.path().join("tradequill.sqlite3");
+    // Windows 不能替换还开着的文件。
+    desk.db = Connection::open_in_memory().unwrap();
+    let (runtime, dir) = (desk.runtime.clone(), desk.path().to_owned());
+    let (loaded, wait) = std::sync::mpsc::channel();
+    let load = move || {
+        // 与导入命令的顺序相同：先停任务，再替换数据库。
+        runtime.cancel();
+        let result = storage::restore::import_database(dir.clone(), &source);
+        loaded.send(result).unwrap();
+    };
+    let done = desk.run(Deepseek, desk.input(), first(load, || Say::Silent));
+    assert_eq!(done.end(), "cancelled SETTINGS_CHANGED");
+    wait.recv().unwrap().unwrap();
+    let db = storage::open(desk.path().into()).unwrap();
+    assert!(tasks::list(&db).unwrap().is_empty());
+}

@@ -1005,7 +1005,7 @@ async fn probe_success_and_failures() {
 }
 
 mod jobs;
-mod selection;
+pub(crate) mod selection;
 
 #[tokio::test]
 async fn a_live_session_cannot_switch_identity_or_keep_revoked_submit_permission() {

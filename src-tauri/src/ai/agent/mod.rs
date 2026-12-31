@@ -2,6 +2,7 @@
 //! 循环只管轮次、上限和记录；能调用什么、能看哪些资料由工具宿主决定。
 
 pub(super) mod host;
+pub(crate) mod job;
 mod protocol;
 pub(super) mod provenance;
 

@@ -126,20 +126,10 @@ impl ScopedHost {
             .into_iter()
             .filter(|(_, limit)| candidate.is_none() || *limit != Limit::Task)
             .collect();
-        let tools = allowed.iter().filter_map(|(name, limit)| {
-            let tool = TOOLS.iter().find(|tool| tool.name == *name)?;
-            let mut schema = (tool.input_schema)();
-            hide(&mut schema, *limit, candidate.is_some());
-            Some(ToolSpec {
-                name: tool.name,
-                description: tool.description,
-                schema,
-            })
-        });
         Ok(Self {
             dir: Arc::new(dir.to_owned()),
             agent,
-            tools: tools.collect(),
+            tools: declare(&allowed, candidate.is_some()),
             allowed,
             task: task.id,
             candidate: candidate.map(|c| c.id.clone()),
@@ -249,6 +239,29 @@ fn pin(arguments: &mut Map<String, Value>, name: &str, value: &str) -> Result<()
     }
 }
 
+fn declare(allowed: &[(&'static str, Limit)], one_candidate: bool) -> Vec<ToolSpec> {
+    let tools = allowed.iter().filter_map(|(name, limit)| {
+        let tool = TOOLS.iter().find(|tool| tool.name == *name)?;
+        let mut schema = (tool.input_schema)();
+        hide(&mut schema, *limit, one_candidate);
+        Some(ToolSpec {
+            name: tool.name,
+            description: tool.description,
+            schema,
+        })
+    });
+    tools.collect()
+}
+
+/// 附带整个任务时声明的只读工具，后台任务也用这一份。
+pub(super) fn task_tools() -> Vec<ToolSpec> {
+    declare(&ALLOWED, false)
+}
+
+pub(super) fn reads(name: &str) -> bool {
+    ALLOWED.iter().any(|(allowed, _)| *allowed == name)
+}
+
 /// 从声明里去掉由平台填写的参数，模型不会以为可以换任务或候选。
 fn hide(schema: &mut Map<String, Value>, limit: Limit, one_candidate: bool) {
     let remove = |schema: &mut Map<String, Value>, holder: &str, name: &str| {
@@ -278,7 +291,7 @@ fn hide(schema: &mut Map<String, Value>, limit: Limit, one_candidate: bool) {
     }
 }
 
-fn optional(schema: &mut Map<String, Value>, name: &str) {
+pub(super) fn optional(schema: &mut Map<String, Value>, name: &str) {
     if let Some(Value::Array(required)) = schema.get_mut("required") {
         required.retain(|field| field != name);
     }
