@@ -247,6 +247,7 @@ fn a_cost_question_gets_a_sourced_number_an_audit_row_and_the_total_cost() {
                     "tool": "cost_estimate", "at": citation["at"],
                     "value": "1.3571428571428571428571428571", "unit": "USD",
                     "path": "output.rows[0].offPeak.landed.amount",
+                    "place": "B0TEST0001 · 淡季 · 到岸成本 · 渠道 air", "others": [],
                 }],
                 "tools": [{ "tool": "cost_estimate", "ok": true, "errorCode": null }],
                 "createdAt": message["createdAt"],

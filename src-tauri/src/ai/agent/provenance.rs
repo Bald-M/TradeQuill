@@ -1,7 +1,11 @@
 //! 对话里数字的出处：`collect` 从平台工具结果取出带来源的数字，`cite` 逐个核对回复里的数字。
 //! 只比对数值、币种和单位，不判断整句话是否正确；对不上的一律算未核实。
 
+mod place;
+
+use amazon_ops::candidates::Candidate;
 use chrono::{DateTime, NaiveDate, Utc};
+use place::Place;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -38,6 +42,18 @@ pub(crate) struct Fact {
     /// 取数或计算的时间；参数是生效日期。成本明细没有带时间。
     pub at: Option<String>,
     pub source: SourceRef,
+    /// 给用户看的位置，如“B0TEST0001 · 淡季 · 到岸成本 · 渠道 air”。
+    pub place: Option<String>,
+    /// 之前的回复里与它同样一致的其他数字，只用来说明位置，不参与核对。
+    pub others: Vec<Fact>,
+}
+
+/// 同样一致、但在别处的平台数字。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Spot {
+    pub value: String,
+    pub unit: Option<String>,
+    pub place: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,28 +81,45 @@ pub(crate) struct Citation {
     pub value: Option<String>,
     pub unit: Option<String>,
     pub path: Option<String>,
+    // 以下两项早期的回复没有保存。
+    pub place: Option<String>,
+    #[serde(default)]
+    pub others: Vec<Spot>,
 }
 
 impl Citation {
     /// 取回平台数字，供同一会话后面的回复核对。
     pub(crate) fn fact(&self) -> Option<Fact> {
-        Some(Fact {
+        let mut fact = Fact {
             value: decimal(self.value.as_deref()?)?,
             unit: self.unit.clone(),
             path: self.path.clone()?,
             tool: self.tool.clone()?,
             at: self.at.clone(),
             source: self.source.clone()?,
-        })
+            place: self.place.clone(),
+            others: Vec::new(),
+        };
+        let elsewhere = |spot: &Spot| {
+            Some(Fact {
+                value: decimal(&spot.value)?,
+                unit: spot.unit.clone(),
+                place: Some(spot.place.clone()),
+                ..fact.clone()
+            })
+        };
+        fact.others = self.others.iter().filter_map(elsewhere).collect();
+        Some(fact)
     }
 }
 
 /// 取出一次成功的工具结果里带来源的数字。来源取最近一层的记录，没有来源的数字不算；
-/// 汇总和规则判断当场算出的数没有记录，来源就是工具本身。
-pub(crate) fn collect(tool: &str, result: &Value) -> Vec<Fact> {
+/// 汇总和规则判断当场算出的数没有记录，来源就是工具本身。`candidates` 用来说明数字属于谁。
+pub(crate) fn collect(tool: &str, result: &Value, candidates: &[Candidate]) -> Vec<Fact> {
     let mut facts = Vec::new();
     let scope = Scope {
         tool,
+        place: Place::among(candidates),
         ..Scope::default()
     };
     walk(result, "", "", &scope, &mut facts);
@@ -129,9 +162,11 @@ pub(crate) fn cite(text: &str, facts: &[Fact], user_text: &str) -> Vec<Citation>
                 source: fact.map(|f| f.source.clone()),
                 tool: fact.map(|f| f.tool.clone()),
                 at: fact.and_then(|f| f.at.clone()),
-                value: fact.map(|f| f.value.to_string()),
+                value: fact.map(|f| f.value.normalize().to_string()),
                 unit: fact.and_then(|f| f.unit.clone()),
                 path: fact.map(|f| f.path.clone()),
+                place: fact.and_then(|f| f.place.clone()),
+                others: fact.map_or_else(Vec::new, |f| mention.others(facts, f)),
             }
         })
         .collect()
@@ -150,18 +185,21 @@ struct Scope<'a> {
     table: Option<&'a str>,
     currency: Option<&'a str>,
     unit: Option<&'a str>,
+    place: Place<'a>,
 }
 
 impl<'a> Scope<'a> {
     fn enter(&self, object: &'a Map<String, Value>) -> Self {
         let own = |key: &str| object.get(key).and_then(Value::as_str);
+        let outside = self.outside || own("trust") == Some("untrusted");
         let mut scope = Self {
-            outside: self.outside || own("trust") == Some("untrusted"),
+            outside,
             currency: own("currency").or(self.currency),
             unit: own("unit")
                 .filter(|unit| !unit.is_empty())
                 .or_else(|| own("key").and_then(key_unit))
                 .or(self.unit),
+            place: self.place.enter(object, outside),
             ..self.clone()
         };
         if scope.outside {
@@ -257,6 +295,8 @@ fn walk<'a>(value: &'a Value, key: &str, path: &str, scope: &Scope<'a>, facts: &
             tool: scope.tool.into(),
             at: scope.at.map(Into::into),
             source,
+            place: scope.place.describe(scope.tool, path, scope.outside),
+            others: Vec::new(),
         });
     }
 }
@@ -305,6 +345,9 @@ fn decimal(text: &str) -> Option<Decimal> {
     let number = Decimal::from_str_exact(text).ok()?;
     text.bytes().all(plain).then_some(number)
 }
+
+/// 界面列出 8 处，多存的一处表示还有。
+const MAX_OTHERS: usize = 9;
 
 // ---- 文字里的数字 ----
 
@@ -599,6 +642,33 @@ impl Mention {
             }
         }
         best.map(|((exact, ..), fact)| (exact, fact))
+    }
+
+    /// 选中的数字之外，还有哪些平台数字也一致，完全相等的在前。同一个佣金在每个渠道和
+    /// 时段都一样，只说一处会让人以为模型写错了。
+    fn others(&self, facts: &[Fact], chosen: &Fact) -> Vec<Spot> {
+        let mut listed: Vec<&str> = chosen.place.as_deref().into_iter().collect();
+        let mut spots = Vec::new();
+        for fact in facts.iter().flat_map(|f| [f].into_iter().chain(&f.others)) {
+            let (Some(place), Some(exact)) = (&fact.place, self.agrees(fact)) else {
+                continue;
+            };
+            if listed.iter().any(|known| place::covers(known, place)) {
+                continue;
+            }
+            listed.push(place);
+            spots.push((
+                exact,
+                Spot {
+                    value: fact.value.normalize().to_string(),
+                    unit: fact.unit.clone(),
+                    place: place.clone(),
+                },
+            ));
+        }
+        spots.sort_by_key(|(exact, _)| !exact);
+        spots.truncate(MAX_OTHERS);
+        spots.into_iter().map(|(_, spot)| spot).collect()
     }
 
     /// 平台数字换成这里的写法后是否一致，true 表示不用四舍五入也相等。

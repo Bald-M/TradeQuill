@@ -901,6 +901,7 @@ fn numbers_are_checked_against_this_reply_earlier_ones_and_the_user() {
             "cost_estimate",
             &json!({ "calculationId": "k0", "calculatedAt": "2026-12-30T08:00:00Z",
                 "output": { "margin": "0.4012" } }),
+            &[],
         ),
         "",
     );

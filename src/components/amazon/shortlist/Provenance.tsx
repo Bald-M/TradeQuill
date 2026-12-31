@@ -34,9 +34,12 @@ type ParameterFocus = Extract<Focus, { kind: "parameter" }>["parameter"];
 export function Provenance({
   focus,
   onClose,
+  children,
 }: {
   focus: Focus;
   onClose: () => void;
+  /** 打开的一方已经知道的内容，排在出处前面。 */
+  children?: React.ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
 
@@ -72,6 +75,7 @@ export function Provenance({
               </Button>
             </Dialog.Close>
           </div>
+          {children}
           {focus.kind === "evidence" && (
             <SourceDetail evidenceId={focus.evidenceId} />
           )}

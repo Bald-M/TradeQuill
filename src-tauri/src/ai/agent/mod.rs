@@ -7,7 +7,7 @@ pub(super) mod provenance;
 
 use std::{collections::BTreeMap, time::Duration};
 
-use amazon_ops::tools::ToolError;
+use amazon_ops::{candidates::Candidate, tools::ToolError};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -47,6 +47,10 @@ pub(crate) trait ToolHost {
     fn tools(&self) -> &[ToolSpec];
     /// 名称和参数由模型给出，未经检查。
     async fn call(&self, name: &str, arguments: Map<String, Value>) -> Result<Value, ToolError>;
+    /// 资料里的候选，用来说明回复里的数字属于谁。
+    fn candidates(&self) -> &[Candidate] {
+        &[]
+    }
 }
 
 /// 生成过程中推给界面的事件。
@@ -295,8 +299,12 @@ impl Calls {
             let content = match outcome {
                 Ok(content) => {
                     self.failures.remove(&name);
-                    self.facts
-                        .extend(provenance::collect(&call.name, &content["data"]));
+                    let candidates = host.candidates();
+                    self.facts.extend(provenance::collect(
+                        &call.name,
+                        &content["data"],
+                        candidates,
+                    ));
                     content
                 }
                 Err(error) => {

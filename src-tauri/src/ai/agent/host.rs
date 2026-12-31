@@ -66,7 +66,7 @@ pub(crate) struct ScopedHost {
     allowed: Vec<(&'static str, Limit)>,
     task: String,
     /// 任务里的全部候选。
-    candidates: Vec<String>,
+    candidates: Vec<Candidate>,
     /// 只附带任务时为空。
     candidate: Option<Candidate>,
     system: String,
@@ -150,7 +150,7 @@ impl ScopedHost {
             allowed,
             task: task.id,
             candidate: candidate.cloned(),
-            candidates: candidates.into_iter().map(|c| c.id).collect(),
+            candidates,
             system: format!("{PROMPT}\n附带资料：{context}"),
         })
     }
@@ -192,7 +192,7 @@ impl ScopedHost {
         match (&self.candidate, arguments.get("candidateId")) {
             (Some(candidate), _) => pin(arguments, "candidateId", &candidate.id),
             (None, None | Some(Value::Null)) => Ok(()),
-            (None, Some(given)) if self.candidates.iter().any(|id| given == id) => Ok(()),
+            (None, Some(given)) if self.candidates.iter().any(|c| *given == c.id) => Ok(()),
             (None, Some(_)) => Err(out_of_scope()),
         }
     }
@@ -268,6 +268,10 @@ impl ToolHost for ScopedHost {
 
     fn tools(&self) -> &[ToolSpec] {
         &self.tools
+    }
+
+    fn candidates(&self) -> &[Candidate] {
+        &self.candidates
     }
 
     async fn call(

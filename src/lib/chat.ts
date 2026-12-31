@@ -64,6 +64,13 @@ export interface Citation {
   source: CitationSource | null;
   tool: string | null;
   at: string | null;
+  /** The platform's own number, before the reply rounded it. */
+  value?: string | null;
+  unit?: string | null;
+  /** Where it stands, in words. Missing when unknown, as in replies stored before this was kept. */
+  place?: string | null;
+  /** Other platform numbers that match as well. The platform keeps at most 9. */
+  others?: { value: string; unit: string | null; place: string }[];
 }
 
 export interface ChatToolCall {
