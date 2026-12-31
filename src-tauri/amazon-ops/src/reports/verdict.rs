@@ -40,14 +40,16 @@ fn blocked(message: impl Into<String>) -> Error {
 
 /// 结论和定款只有负责人能提交，沿用费率库的负责人绑定。还没有绑定时由提交人自己确认。
 fn require_owner(access: Access, confirmed: bool) -> Result<()> {
-    let message = match access {
+    let refused = |message: &str| Error::new("OPS_OWNER_REQUIRED", message);
+    Err(match access {
         Access::Owner => return Ok(()),
         Access::Unbound if confirmed => return Ok(()),
-        Access::Unbound => "本机还没有绑定负责人，请先确认你是负责人。",
-        Access::Member => "本机不是绑定的负责人，不能给结论和定款。",
-        Access::Unavailable => "读不到负责人身份，请检查系统钥匙串后重试。",
-    };
-    Err(Error::new("OPS_OWNER_REQUIRED", message))
+        Access::Unbound => {
+            refused("本机还没有绑定负责人，请先确认你是负责人。").at("ownerConfirmed")
+        }
+        Access::Member => refused("本机不是绑定的负责人，不能给结论和定款。"),
+        Access::Unavailable => refused("读不到负责人身份，请检查系统钥匙串后重试。"),
+    })
 }
 
 fn same_task(task: &Task, version: i64) -> Result<()> {
@@ -165,7 +167,8 @@ pub(crate) fn conclude_in(
 ) -> Result<()> {
     actor.require_human("评审结论").map_err(rejected)?;
     require_owner(access, input.owner_confirmed)?;
-    let reason = review_reason(&input.reason, "结论理由").map_err(rejected)?;
+    let reason = review_reason(&input.reason, "结论理由")
+        .map_err(|message| rejected(message).at("reason"))?;
     let target = Target::open(tx, &input.report_id)?;
     let previous = active(tx, &target.report.candidate_id)?;
     let unchanged = previous.as_ref().is_some_and(|last| {
@@ -180,7 +183,7 @@ pub(crate) fn conclude_in(
         let score = scored(tx, &target.task.id, &target.report.id)?;
         let blockers = State::read(tx, &target, score.as_ref(), today)?.keep_blockers();
         if !blockers.is_empty() {
-            return Err(rejected(sentences(&blockers)));
+            return Err(rejected(sentences(&blockers)).at("decision"));
         }
     }
     let Target { report, task, .. } = target;
@@ -416,7 +419,7 @@ pub fn update_vetting(conn: &mut Connection, actor: &Actor, input: &VettingInput
         .map_err(vetting_rejected)?;
     let note = input.note.trim();
     if !note.is_empty() && !text_ok(note, 1000) {
-        return Err(vetting_rejected("备注不能超过 1000 字或包含凭据。"));
+        return Err(vetting_rejected("备注不能超过 1000 字或包含凭据。").at("note"));
     }
     transact(conn, |tx| {
         let read = || {
@@ -445,7 +448,8 @@ pub fn update_vetting(conn: &mut Connection, actor: &Actor, input: &VettingInput
             return Err(changed("清单已更新，请刷新后重试。"));
         }
         if input.done && before.code == RECALCULATE && note.is_empty() {
-            return Err(vetting_rejected("请填写备注，写明按哪一版报告核对了利润。"));
+            let message = "请填写备注，写明按哪一版报告核对了利润。";
+            return Err(vetting_rejected(message).at("note"));
         }
         if before.done == input.done && before.note == note {
             return Ok(());
@@ -680,13 +684,14 @@ fn pick_competitors(
     template: &Template,
     sample: &Value,
     chosen: &[CompetitorInput],
-) -> std::result::Result<Value, String> {
+) -> Result<Value> {
+    let refused = |message: &str| blocked(message).at("competitors");
     let (min, max) = (template.competitor_min, template.competitor_max);
     if !(min..=max).contains(&chosen.len()) {
-        return Err(format!(
+        return Err(refused(&format!(
             "请选 {min} 到 {max} 个对标竞品，现在是 {} 个。",
             chosen.len()
-        ));
+        )));
     }
     let known = sample["competitors"].as_array();
     let mut seen = BTreeSet::new();
@@ -697,15 +702,13 @@ fn pick_competitors(
                 .into_iter()
                 .flatten()
                 .find(|row| row["asin"] == item.asin.as_str())
-                .ok_or("有竞品不在本版的样本里，请重新选择。")?;
+                .ok_or_else(|| refused("有竞品不在本版的样本里，请重新选择。"))?;
             if !seen.insert(&item.asin) {
-                return Err("对标竞品不能重复。".into());
+                return Err(refused("对标竞品不能重复。"));
             }
-            Ok(json!({
-                "asin": item.asin,
-                "title": row["title"],
-                "reason": review_reason(&item.reason, "竞品的入选理由")?,
-            }))
+            let reason = review_reason(&item.reason, "竞品的入选理由")
+                .map_err(|message| blocked(message).at(format!("{}-reason", item.asin)))?;
+            Ok(json!({ "asin": item.asin, "title": row["title"], "reason": reason }))
         })
         .collect()
 }
@@ -729,7 +732,8 @@ fn ready(
 ) -> Result<Ready> {
     actor.require_human("定款").map_err(blocked)?;
     require_owner(access, input.owner_confirmed)?;
-    let reason = review_reason(&input.reason, "定款理由").map_err(blocked)?;
+    let reason = review_reason(&input.reason, "定款理由")
+        .map_err(|message| blocked(message).at("reason"))?;
     let target = Target::read(tx, &input.report_id)?;
     same_task(&target.task, input.task_version)?;
     let score = scored(tx, &target.task.id, &target.report.id)?;
@@ -741,7 +745,7 @@ fn ready(
         return Err(blocked(format!("还不能定款：{}", sentences(&blockers))));
     };
     let sample = &content(tx, &report.id)?["sample"];
-    let competitors = pick_competitors(template, sample, &input.competitors).map_err(blocked)?;
+    let competitors = pick_competitors(template, sample, &input.competitors)?;
     Ok(Ready {
         report,
         task,

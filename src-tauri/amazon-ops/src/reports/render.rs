@@ -1271,6 +1271,11 @@ impl<'a> Draft<'a> {
         let mut competitors = GateView::new("G4", "竞品", &["concentration", "amazonRetail"]);
         competitors.add_rule("concentration", &rules.concentration);
         competitors.add_rule("amazonRetail", &rules.amazon_retail);
+        // 市场指标不一定来自完整样本，指标齐全时也可能没有抽样。
+        if let Some(reason) = &self.sample.reason {
+            let message = format!("竞品抽样：{reason}定款时要从抽样里挑对标竞品。");
+            competitors.add("pending", message);
+        }
 
         let mut product = GateView::new("G5", "产品定义", &[]);
         for code in CHECK_CODES {

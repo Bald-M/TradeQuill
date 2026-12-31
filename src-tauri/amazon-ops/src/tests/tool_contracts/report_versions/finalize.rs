@@ -456,6 +456,38 @@ fn sources_with(text: &str) -> Vec<String> {
     found
 }
 
+/// 对标竞品只能从本版的抽样里挑，没有抽样时要写明，不能让人到定款表单里才发现选不出来。
+#[test]
+fn a_report_without_sampled_competitors_leaves_the_competitor_gate_open() {
+    let mut case = drafted();
+    // 商品自己的证据也能带市场指标，但里面没有排名靠前的其他商品。
+    let changed = case.db.execute(
+        "UPDATE ops_metrics SET evidence_id=?1 WHERE name='rank5_monthly_units'",
+        [&case.evidence],
+    );
+    assert_eq!(changed.unwrap(), 2);
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (report, _) = latest(&case.db, &case.candidates[0]);
+    reports::score(&mut case.db, &human(), &scoring(&report, STRONG)).unwrap();
+
+    let shown = view(&mut case.db, &report);
+    assert_eq!(shown["content"]["sample"]["competitors"], json!([]));
+    let gate = array(&shown["gates"])
+        .iter()
+        .find(|gate| gate["gate"] == "G4")
+        .unwrap();
+    assert_eq!(gate["status"], "pending");
+    assert_eq!(
+        gate["reasons"],
+        json!(["竞品抽样：还没有这个精准类目的完整 Top100 样本。定款时要从抽样里挑对标竞品。"])
+    );
+    // 和其他缺数据的门禁一样，可以先留，定款前要处理。
+    assert_eq!(shown["keepBlockers"], json!([]));
+    let pending = json!({"code":"gatePending","message":"门禁待处理：G4 竞品。"});
+    assert!(array(&shown["blockers"]).contains(&pending));
+    conclude(&mut case, 0, Verdict::Keep).unwrap();
+}
+
 /// 进入「定款」只有一条路：人在报告里提交，逐项核对后由报告模块推进。
 #[test]
 fn the_report_is_the_only_way_into_finalized() {

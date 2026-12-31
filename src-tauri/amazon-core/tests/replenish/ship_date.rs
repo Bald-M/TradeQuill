@@ -115,7 +115,6 @@ fn a_quote_lapsing_on_the_way_is_only_an_estimate() {
                  该报价 2026-09-01 失效，发货前要重新询价",
                 "30 天",
             ),
-            line("2026-09-06 是否为旺季", "0 是=1"),
             line("2026-10-06 到仓，收货后 2026-10-20 上架", "14 天"),
         ],
     );
@@ -146,7 +145,6 @@ fn a_slower_next_quote_is_used_from_the_day_it_starts() {
                 "最晚发货日 2026-09-02 属于淡季，按淡季报价时效 2026-10-02 到仓",
                 "30 天",
             ),
-            line("2026-09-02 是否为旺季", "0 是=1"),
             line("2026-10-02 到仓，收货后 2026-10-16 上架", "14 天"),
             line(
                 "再晚一天（2026-09-03）属于淡季，按淡季报价时效 2026-10-13 到仓、2026-10-27 上架，\
@@ -178,7 +176,6 @@ fn peak_season_and_its_quote_may_start_on_the_same_day() {
                 "最晚发货日 2026-09-01 属于旺季，按旺季报价时效 2026-10-06 到仓",
                 "35 天",
             ),
-            line("2026-09-01 是否为旺季", "1 是=1"),
             line("2026-10-06 到仓，收货后 2026-10-20 上架", "14 天"),
         ],
     );
@@ -204,7 +201,6 @@ fn an_unquoted_period_is_skipped_and_named() {
                 "最晚发货日 2026-08-31 属于淡季，按淡季报价时效 2026-09-30 到仓",
                 "30 天",
             ),
-            line("2026-08-31 是否为旺季", "0 是=1"),
             line("2026-09-30 到仓，收货后 2026-10-07 上架", "7 天"),
             line(skipped, "6 天"),
         ],
@@ -228,7 +224,7 @@ fn an_unquoted_period_is_skipped_and_named() {
     });
     let (_, found) = both(&renewed);
     assert_eq!(found.notes, [skipped]);
-    let cited = found.lines[3].params.iter().map(|r| r.id.as_str());
+    let cited = found.lines[2].params.iter().map(|r| r.id.as_str());
     assert_eq!(cited.collect::<Vec<_>>(), ["peak", "peak again"]);
 }
 

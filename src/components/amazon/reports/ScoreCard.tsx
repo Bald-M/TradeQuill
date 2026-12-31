@@ -232,6 +232,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
       current.map((item, i) => (i === index ? { ...item, ...patch } : item)),
     );
   const form = useReportForm({
+    id,
     dirty: useDraftChanged(scores),
     check: () => {
       for (const [index, { label, max }] of dimensions.entries()) {

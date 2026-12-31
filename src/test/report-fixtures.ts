@@ -570,6 +570,8 @@ export function overview(
         marketplace: "US",
         title: "硅胶烘焙垫",
         excluded: false,
+        exclusionReasons: [],
+        ruledOut: false,
         versions: [version()],
         decision: null,
         finalized: false,

@@ -609,6 +609,8 @@ it("offers what the page shows, not the task asked about on another page", async
         ...tray,
         marketplace: "US",
         excluded: false,
+        exclusionReasons: [],
+        ruledOut: false,
         versions: [],
         decision: null,
         finalized: false,

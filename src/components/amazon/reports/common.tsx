@@ -327,14 +327,21 @@ interface Problem {
   late?: boolean;
 }
 
+/** 页面上没有对应的输入框时不指明，原因写在表单底部。 */
+const located = (field?: string) =>
+  field && document.getElementById(field) ? field : undefined;
+
 /** 报告页各表单共用的提交：校验、写入、收起并重读。 */
 export function useReportForm<T>({
+  id,
   dirty,
   check,
   submit,
   editor,
   onSaved = () => editor.saved(),
 }: {
+  /** 输入框 id 的前缀，后面是「-」和提交的参数名，平台拒绝时按这个名字找到输入框。 */
+  id: string;
   dirty: boolean;
   /** 返回要提示的问题，没有问题返回空字符串。 */
   check: () => string | Problem;
@@ -351,7 +358,7 @@ export function useReportForm<T>({
   const valid = () => {
     const found = check();
     const next = typeof found === "string" ? { message: found } : found;
-    setProblem(next.message ? next : null);
+    setProblem(next.message ? { ...next, field: located(next.field) } : null);
     return !next.message;
   };
   /**
@@ -365,7 +372,12 @@ export function useReportForm<T>({
     try {
       result = await submit();
     } catch (failure) {
-      setProblem({ message: errorText(failure), late: !leaving });
+      const field = (failure as { field?: string } | null)?.field;
+      setProblem({
+        message: errorText(failure),
+        field: field && located(`${id}-${field}`),
+        late: !leaving,
+      });
       setBusy(false);
       return false;
     }
