@@ -163,7 +163,7 @@ async function oldDataShown(name) {
   await nav("ops-board");
   await wait(() => visible("文件夹", region("任务看板")), "old-task");
   await check(
-    visible("类目节点：123:456", region("任务看板")),
+    Boolean(region("操作：类目节点：123:456（待评审）")),
     "old-data-shown-" + name,
   );
   await snap("old-tasks-" + name);

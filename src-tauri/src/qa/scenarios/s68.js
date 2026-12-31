@@ -901,10 +901,10 @@ async function sources() {
 /** 填旺季开始日期生成第 2 版，核对最晚发货日；条件不变时不加版本。 */
 /** 弹窗打开时页面不能滚动，滚动条占宽度的系统上断点会跟着变，后面的版面不该改变。 */
 async function behindDialog() {
+  // 弹窗打开时其余内容对读屏隐藏，find 找不到，直接取门禁那一排。
+  const strip = find("li button", region(GATES))[0].closest("ol");
   const columns = () =>
-    getComputedStyle(find("ol", region(GATES))[0]).gridTemplateColumns.split(
-      " ",
-    ).length;
+    getComputedStyle(strip).gridTemplateColumns.split(" ").length;
   const height = () => document.documentElement.scrollHeight;
   const before = [columns(), height()];
   await press(figure("产品基本情况 售价"));
