@@ -508,6 +508,12 @@ describe("ChatWorkspace", () => {
     await waitFor(() =>
       expect(offers()).toEqual(["附带当前任务「类目节点：Kitchen」"]),
     );
+    // The row cuts long names off; both stay readable in full.
+    for (const name of [
+      "候选 B0TEST0001「硅胶烘焙垫」",
+      "任务「类目节点：Kitchen」",
+    ])
+      expect(screen.getByTitle(name)).toHaveTextContent(name);
   });
 
   it("keeps the chat unchanged when attaching fails, and shows the platform's reason", async () => {

@@ -1130,6 +1130,7 @@ export function ChatWorkspace({
                     >
                       <span
                         role={missing ? "alert" : undefined}
+                        title={missing ? undefined : contextName(session)}
                         className={`min-w-0 py-1 ${missing ? "wrap-anywhere" : "truncate"}`}
                       >
                         {missing
@@ -1158,7 +1159,7 @@ export function ChatWorkspace({
                       onClick={() => changeContext(offer)}
                     >
                       <Paperclip aria-hidden="true" />
-                      <span className="truncate">
+                      <span className="truncate" title={contextName(offer)}>
                         附带当前{contextName(offer)}
                       </span>
                     </Button>
