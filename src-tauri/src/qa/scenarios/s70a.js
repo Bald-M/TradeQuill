@@ -1038,16 +1038,25 @@ async function interrupted(status, shown, tag) {
   const usage = await adds(tag);
   const list = await everyRequest();
   const unknown = list.filter((row) => row.status === "unknown").length;
+  // 开始时间改早以后，它按时间排在别的请求后面。
+  const index = list.findIndex(
+    (row) =>
+      row.costUsd === null && micros(row.estimatedUsd) === reservation(CRASHED),
+  );
   await check(
-    list[0].status === status &&
-      micros(list[0].estimatedUsd) === reservation(CRASHED) &&
+    list[index]?.status === status &&
+      list.every((row) => row.status !== "pending" || row === list[index]) &&
       usage.unknownCount === unknown,
     tag + "-keeps-the-reservation",
   );
   await openRequests(tag);
+  for (let page = 1; page <= Math.floor(index / 20); page++) {
+    await click("下一页", tag + "-next", card());
+    await wait(() => says(`第 ${page + 1} 页，共`), tag + "-page");
+  }
   await check(
-    rows()[0].slice(1).join("|") ===
-      `DeepSeek · ${MODEL}|用量未知|${shown(list[0].estimatedUsd)}` &&
+    rows()[index % 20].slice(1).join("|") ===
+      `DeepSeek · ${MODEL}|用量未知|${shown(list[index].estimatedUsd)}` &&
       says(
         `${unknown} 次请求待核实：没有收到用量，按预留金额计入，不会自动退回。`,
         month(),
