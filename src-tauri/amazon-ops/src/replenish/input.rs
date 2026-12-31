@@ -165,6 +165,12 @@ pub(super) struct Record {
     pub seasons: Vec<SeasonView>,
     /// 各候选渠道当时有效的报价，淡旺季都算。没有被选中的也记下，之后有增减或改动才看得出来。
     pub quotes: Vec<ParamRefView>,
+    /// 当时没有可用版本、让某些渠道或拆法算不出来的参数，表名和键。算完才知道，保存时补上。
+    #[serde(default)]
+    pub missing: Vec<(String, String)>,
+    /// 同上，但当时有版本，只是取值无效。
+    #[serde(default)]
+    pub rejected: Vec<ParamRefView>,
 }
 
 impl Record {
@@ -766,6 +772,8 @@ pub(super) fn gather(
             inputs: g.inputs,
             seasons: segments.iter().map(SeasonView::from).collect(),
             quotes,
+            missing: Vec::new(),
+            rejected: Vec::new(),
         },
         lines: g.lines,
         season_until,

@@ -9,6 +9,7 @@ mod plan;
 mod rules;
 mod schedule;
 
+pub use plan::grouped;
 pub use rules::{default_replenish_rules, ramp_sales, REPLENISH_RULE_TABLE};
 
 use std::cell::RefCell;
@@ -21,8 +22,8 @@ use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::cost::detail::invalid;
 use crate::cost::{Billed, CostInput, Season};
-use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamSnapshot};
-use plan::{grouped, yuan};
+use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamKey, ParamSnapshot};
+use plan::yuan;
 use schedule::{Planner, Rough, Step};
 
 /// 正常线的日销，从上架后第 `from_day` 天起生效。
@@ -84,6 +85,8 @@ pub struct FirstBatch {
     pub suggestions: Vec<String>,
     /// 没有比较的渠道或拆法及原因。
     pub skipped: Vec<String>,
+    /// 缺失或取值无效、让某些组合算不出来的参数，补齐以后结果可能不同。
+    pub lacking: Vec<ParamKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,16 +243,27 @@ struct Candidate {
 }
 
 /// 同一下单件数的全部可行方案，以及没有比较的组合。
-#[derive(Default)]
 struct Search<'a> {
     found: Vec<Candidate>,
     skipped: BTreeSet<String>,
     errors: Vec<CoreError>,
+    /// 各次搜索共用，见 [`FirstBatch::lacking`]。
+    lacking: &'a RefCell<BTreeSet<ParamKey>>,
     /// 粗算只看有没有方案可能不超上限，这里记着已经算过的费用。
     rough: Option<&'a RefCell<Rough>>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    fn new(planner: &'a Planner, rough: Option<&'a RefCell<Rough>>) -> Self {
+        Self {
+            found: Vec::new(),
+            skipped: BTreeSet::new(),
+            errors: Vec::new(),
+            lacking: &planner.lacking,
+            rough,
+        }
+    }
+
     fn add(&mut self, split: &Split, planner: &Planner, steps: &[Rc<Step>]) {
         match planner.plan(split.shares, steps) {
             Ok(plan) if self.rough.is_some() && plan.over_cap() => {}
@@ -267,6 +281,7 @@ impl Search<'_> {
 
     fn skip(&mut self, channel: &str, error: &CoreError) {
         self.skipped.insert(format!("渠道 {channel}：{error}"));
+        self.lacking.borrow_mut().extend(error.param().cloned());
     }
 
     fn fail(&mut self, channel: &str, error: CoreError) {
@@ -337,14 +352,11 @@ fn allocate(cartons: u32, split: &[Decimal]) -> Option<Vec<u32>> {
 
 impl Planner<'_> {
     fn search<'a>(
-        &self,
+        &'a self,
         cartons: u32,
         rough: Option<&'a RefCell<Rough>>,
     ) -> Result<Search<'a>, CoreError> {
-        let mut search = Search {
-            rough,
-            ..Search::default()
-        };
+        let mut search = Search::new(self, rough);
         for (option, shares) in self.rules.splits.iter().enumerate() {
             match allocate(cartons, shares) {
                 Some(cartons) => {
@@ -368,7 +380,7 @@ impl Planner<'_> {
 
     /// 一次全部发出，单件完整成本最低的渠道。
     fn baseline(&self) -> Result<Candidate, CoreError> {
-        let mut search = Search::default();
+        let mut search = Search::new(self, None);
         let split = Split {
             option: 0,
             shares: &[Decimal::ONE],
@@ -482,6 +494,7 @@ pub fn first_batch(
             Vec::new()
         },
         skipped: skipped.into_iter().collect(),
+        lacking: planner.lacking.take().into_iter().collect(),
     };
     let sold_out = found.iter().flat_map(|c| &c.plan.batches);
     let until = sold_out.map(|batch| batch.sold_out_on).max();
