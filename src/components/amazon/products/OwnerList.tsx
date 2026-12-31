@@ -3,8 +3,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
 import { saveOwner, type Owner, type OwnerKind } from "@/lib/product-archive";
+import { fillingOutside } from "../focus";
 import { ownerNames } from "./CodeFields";
 import {
+  AnnounceErrors,
   canMoveFocus,
   focusOn,
   missing,
@@ -29,7 +31,7 @@ function OwnerForm({
   saved: () => Promise<boolean>;
 }) {
   const label = ownerNames[kind];
-  const { ref, draft, set, busy, error, save } = useDraftForm({
+  const { ref, draft, set, busy, error, announce, save } = useDraftForm({
     initial: { name: owner?.name ?? "" },
     check: (value) => missing(value, { name: `请填写${label}名称。` }),
     write: ({ name }) => saveOwner(kind, owner, name),
@@ -37,8 +39,10 @@ function OwnerForm({
     fallback: `保存${label}失败，请重试。`,
   });
   // 名单较长时，改名表单打开在窗口下方，聚焦后才看得见。
+  // 选“保存后离开”时要等保存完成才打开，那时用户可能已经在别处输入，不移动。
   useEffect(() => {
-    if (owner) focusOn(ref.current?.querySelector("input"));
+    if (owner && !fillingOutside(ref.current))
+      focusOn(ref.current?.querySelector("input"));
   }, []);
   return (
     <form
@@ -52,15 +56,16 @@ function OwnerForm({
       }}
     >
       <fieldset disabled={busy} className="min-w-0">
-        <TextField
-          name="name"
-          label={label + "名称"}
-          value={draft.name}
-          change={(name) => set({ name })}
-          maxLength={limits[kind]}
-          // 用户已经在另一张卡片里输入时焦点不会移过来，错误靠读屏播报。
-          error={error && <span role="alert">{error.message}</span>}
-        />
+        <AnnounceErrors.Provider value={announce}>
+          <TextField
+            name="name"
+            label={label + "名称"}
+            value={draft.name}
+            change={(name) => set({ name })}
+            maxLength={limits[kind]}
+            error={error?.message}
+          />
+        </AnnounceErrors.Provider>
       </fieldset>
       <div className="flex flex-wrap justify-end gap-2">
         {owner && (
