@@ -834,6 +834,78 @@ fn any_parameter_that_changes_the_plan_makes_the_saved_one_stale() {
     }
 }
 
+/// 界面类型在 `src/lib/first-batch.ts`，改字段名要两边一起改。
+#[test]
+fn plans_serialize_with_the_field_names_the_screen_reads() {
+    let mut case = ready();
+    case.save(&human());
+    let page = json!(plans::list(&mut case.db, 1, today()).unwrap());
+    let detail = json!(case.detail());
+    let fields = |value: &Value, expected: &str| {
+        let mut names: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        assert_eq!(names.join(" "), expected);
+    };
+    fields(&page, "entries page pageSize total");
+    assert_eq!(page["entries"][0], detail["entry"]);
+    fields(&detail, "canLoadRules defaults entry latest missing");
+    fields(
+        &detail["defaults"],
+        "adCostUsd depositShare minimumOrder orderUnits productionDays sales salesSource",
+    );
+    fields(&detail["defaults"]["sales"][0], "dailyUnits fromDay");
+    let entry = &detail["entry"];
+    fields(
+        entry,
+        "asin candidateId latest stage taskId taskTitle title",
+    );
+    fields(
+        &entry["latest"],
+        "batches calculatedAt calculationId completePerUnit finalizable peak stale units",
+    );
+    let latest = &detail["latest"];
+    fields(
+        latest,
+        "affordableUnits alternatives baseline calculatedAt calculatedBy calculationId cap cash \
+         events finalizable inputs lines orderOn plan readyOn skipped stale staleReason suggestions",
+    );
+    for plan in [
+        &latest["plan"],
+        &latest["alternatives"][0],
+        &latest["baseline"],
+    ] {
+        fields(
+            plan,
+            "batches completePerUnit conservativePeak issues peak peakOn split stockOutDays \
+             storagePerUnit units",
+        );
+    }
+    let plan = &latest["plan"];
+    fields(
+        &plan["batches"][0],
+        "arriveOn billable cartons channel completePerUnit coverDays daysToSell duty freight \
+         funds handling labelBy latestShipOn number placement purchase shelfOn shipOn soldOutOn \
+         storagePerUnit units",
+    );
+    fields(&plan["batches"][0]["billable"], "unit value");
+    fields(&plan["peak"], "amount currency");
+    fields(&plan["stockOutDays"], "conservative expected optimistic");
+    fields(&plan["issues"][0], "batch blocking code message");
+    fields(&latest["cash"][0], "occupied on");
+    fields(&latest["events"][0], "amount kind label on");
+    fields(
+        &latest["inputs"][0],
+        "evidenceId label origin reference unit value",
+    );
+    fields(&latest["lines"][0], "item params unit value");
+    // 失败时只有错误码和原因。
+    let error = plans::latest(&case.db, "missing", today()).unwrap_err();
+    assert_eq!(
+        json!(error),
+        json!({"code": "candidate_missing", "message": "没有找到这个候选。"})
+    );
+}
+
 // ---------- Agent 工具与报告 ----------
 
 #[test]
