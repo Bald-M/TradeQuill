@@ -21,6 +21,7 @@ import {
   type ReportOverview,
   type ReportView,
 } from "@/lib/amazon-reports";
+import { fillingOutside } from "@/lib/focus";
 import type { ShortlistPreset } from "./Shortlist";
 import { shortTime, type Focus } from "./shortlist/common";
 import { Provenance } from "./shortlist/Provenance";
@@ -240,7 +241,9 @@ export function Reports({
     },
     close: () => {
       setForm("");
-      formOpener.current?.focus();
+      const opener = formOpener.current;
+      // 保存较慢时，用户可能已经在对话栏里输入，不抢焦点。
+      if (!fillingOutside(opener?.closest("section"))) opener?.focus();
     },
     saved: (nextReportId) => {
       editor.close();

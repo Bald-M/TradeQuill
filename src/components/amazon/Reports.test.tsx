@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -95,6 +96,28 @@ afterEach(() => {
   vi.resetAllMocks();
   vi.useRealTimers();
 });
+
+/** 平台还没有回答的一次写入，由测试决定什么时候成功或失败。 */
+function hold(write: (...args: never[]) => Promise<unknown>) {
+  let resolve!: (value: unknown) => void;
+  let reject!: (reason: unknown) => void;
+  vi.mocked(write).mockReturnValueOnce(
+    new Promise((done, fail) => {
+      resolve = done;
+      reject = fail;
+    }),
+  );
+  return {
+    answer: (value?: unknown) => act(async () => resolve(value)),
+    refuse: (reason: unknown) => act(async () => reject(reason)),
+  };
+}
+
+/** 报告旁边可以开着对话栏，等平台回答时用户可能正在里面输入。 */
+function besideChat() {
+  render(<textarea aria-label="消息" />);
+  return screen.getByLabelText("消息");
+}
 
 /** 固定今天，只替换 Date，不影响异步等待。 */
 function setToday(day: string) {
@@ -1355,6 +1378,133 @@ it("moves focus to the problem after a confirmed verdict was refused", async () 
   expect(alert).toHaveFocus();
   expect(screen.getByLabelText("理由（必填）")).toHaveValue("头部集中");
 });
+
+it("returns to the button that opened a form when it is saved with Enter", async () => {
+  const user = await show();
+  await user.click(press("添加评分", "团队评审"));
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  await user.type(
+    screen.getByLabelText("评审人姓名（自填）"),
+    "评审人甲{Enter}",
+  );
+  await ready("添加评分", "团队评审");
+  expect(api.reviewReport).toHaveBeenCalledTimes(1);
+  expect(press("添加评分", "团队评审")).toHaveFocus();
+});
+
+it("leaves a message being typed alone when a rating is slow to save", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("添加评分", "团队评审"));
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  const saving = hold(api.reviewReport);
+  await user.click(press("保存", "团队评审"));
+  await user.type(message, "前");
+  await saving.answer();
+  await ready("添加评分", "团队评审");
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+});
+
+it("leaves a message being typed alone when a new version is slow to generate", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("生成新版本", "硅胶烘焙垫"));
+  const generating = hold(api.generateReport);
+  await user.click(press("生成", "硅胶烘焙垫"));
+  await user.type(message, "前");
+  twoVersions();
+  vi.mocked(api.getReport).mockResolvedValue(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  await generating.answer({ id: "report-2", reportNo: 2, created: true });
+  expect(await screen.findByText("已生成第 2 版。")).toBeVisible();
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+});
+
+it("reports a late refusal without pulling the focus out of a message", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("添加评分", "团队评审"));
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  const saving = hold(api.reviewReport);
+  await user.click(press("保存", "团队评审"));
+  await user.type(message, "前");
+  await saving.refuse("报告已有新版本，请刷新。");
+  expect(within(region("团队评审")).getByRole("alert")).toHaveTextContent(
+    "报告已有新版本，请刷新。",
+  );
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+  expect(screen.getByLabelText("评审人姓名（自填）")).toHaveValue("评审人甲");
+});
+
+it.each([
+  ["重新评分", "综合评分"],
+  ["添加评分", "团队评审"],
+  ["修改评审人甲的评分", "团队评审"],
+  ["修改结论", "负责人结论"],
+  ["更新「试发布观察 2–3 天」", "定款前排雷清单"],
+  ["定款", "定款交接"],
+])(
+  "opens %s in %s after a slow save without taking the focus from a message",
+  async (name, part) => {
+    const user = await show(
+      sample.kept({
+        reviews: [
+          {
+            id: "review-1",
+            version: 3,
+            reviewer: "评审人甲",
+            rating: 4,
+            comment: "",
+            updatedAt: "2026-12-15T08:00:00.000Z",
+          },
+        ],
+        averageRating: "4",
+      }),
+    );
+    const message = besideChat();
+    await user.click(press("生成新版本", "硅胶烘焙垫"));
+    await user.type(screen.getByLabelText("目标日销"), "20");
+    const generating = hold(api.generateReport);
+    await user.click(press(name, part));
+    await user.click(press("保存后离开"));
+    await waitFor(() => expect(api.generateReport).toHaveBeenCalled());
+    await user.type(message, "前");
+    await generating.answer({ id: "report-1", reportNo: 1, created: false });
+    await waitFor(() =>
+      expect(press(name, part)).toHaveAttribute("aria-expanded", "true"),
+    );
+    await user.keyboard("后");
+    expect(message).toHaveValue("前后");
+  },
+);
+
+it.each([
+  ["is refused", "4", "报告已有新版本，请刷新。"],
+  ["is incomplete", "", "请选择 1 到 5 分。"],
+])(
+  "moves focus to the problem when the form saved before leaving %s",
+  async (_, rating, problem) => {
+    const user = await show();
+    const message = besideChat();
+    await user.click(press("添加评分", "团队评审"));
+    await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+    if (rating) await user.click(screen.getByRole("radio", { name: rating }));
+    vi.mocked(api.reviewReport).mockRejectedValueOnce(problem);
+    // WebKit 点按钮不移动焦点，对话框关闭后焦点回到消息框，用户并没有在里面输入。
+    await user.click(message);
+    fireEvent.click(press("评分", "综合评分"));
+    await user.click(press("保存后离开"));
+    const alert = await within(region("团队评审")).findByRole("alert");
+    expect(alert).toHaveTextContent(problem);
+    await waitFor(() => expect(alert).toHaveFocus());
+  },
+);
 
 it("says when a task can no longer be rerun", async () => {
   await show();

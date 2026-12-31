@@ -108,7 +108,7 @@ function VettingForm({ item, editor }: { item: VettingItem; editor: Editor }) {
       )}
       <label className="flex items-center gap-2 text-sm">
         <Checkbox
-          autoFocus
+          autoFocus={form.autoFocus}
           checked={done}
           onChange={(event) => setDone(event.target.checked)}
         />
@@ -348,7 +348,7 @@ function FinalizeForm({
             <label className="flex items-start gap-2 text-sm">
               <Checkbox
                 className="mt-0.5"
-                autoFocus={index === 0}
+                autoFocus={form.autoFocus && index === 0}
                 checked={asin in picked}
                 onChange={(event) =>
                   setPicked((current) => {

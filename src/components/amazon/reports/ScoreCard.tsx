@@ -285,7 +285,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
               </label>
               <Input
                 id={`${id}-${code}-score`}
-                autoFocus={index === 0}
+                autoFocus={form.autoFocus && index === 0}
                 inputMode="decimal"
                 {...form.invalid(`${id}-${code}-score`)}
                 value={scores[index].score}

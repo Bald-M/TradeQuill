@@ -167,7 +167,7 @@ function ReviewForm({
         </label>
         <Input
           id={`${id}-name`}
-          autoFocus={!review}
+          autoFocus={form.autoFocus && !review}
           readOnly={!!review}
           maxLength={80}
           value={reviewer}
@@ -182,7 +182,7 @@ function ReviewForm({
               <input
                 type="radio"
                 name={`${id}-rating`}
-                autoFocus={value === review?.rating}
+                autoFocus={form.autoFocus && value === review?.rating}
                 className="size-4 accent-primary dark:scheme-dark"
                 checked={rating === value}
                 onChange={() => setRating(value)}
@@ -330,8 +330,8 @@ function VerdictForm({
       title={`「${title}」的结论`}
       submitLabel="保存结论"
       submitRef={submit}
-      onSubmit={async () => {
-        if (verdict !== "drop") return form.save();
+      onSubmit={async (leaving) => {
+        if (verdict !== "drop") return form.save(leaving);
         if (form.valid()) setConfirming(true);
         return false;
       }}
@@ -345,6 +345,7 @@ function VerdictForm({
                 type="radio"
                 name={`${id}-verdict`}
                 autoFocus={
+                  form.autoFocus &&
                   value === (keepBlockers.length ? "undecided" : "keep")
                 }
                 className="size-4 accent-primary dark:scheme-dark"
