@@ -1273,7 +1273,8 @@ async function otherCandidate() {
     { text: ["平台没有给出成本，", "大约是 2.50 美元。"] },
   );
   await answered("other-candidate");
-  await mark("other-candidate-reply", last().innerText);
+  // 步骤名不能以 other- 开头，那是启动第二个进程的命令。
+  await mark("reply-other-candidate", last().innerText);
   const text = await keepBodies(2, "other-candidate-requests");
   await check(
     has(last(), "平台工具：试算成本失败：缺少证据或指标") &&

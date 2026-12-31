@@ -654,7 +654,7 @@ async function views(name, target, modes = TWO) {
   await theme(false);
   if (shape === "small") await size(false);
   if (scrolled.size) await mark("scrolls-" + name, [...scrolled].join("\n"));
-  if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
+  if (wide.size) await mark("overflow-" + name, [...wide].join("\n"));
   await check(!wide.size, "fits-" + name);
   if (bars.length)
     await check(bars.every(Boolean), "scrollbars-match-the-theme-" + name);

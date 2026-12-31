@@ -253,7 +253,7 @@ async function views(name, target) {
     for (const el of overflowing())
       wide.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
   });
-  if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
+  if (wide.size) await mark("overflow-" + name, [...wide].join("\n"));
   await check(!wide.size, "fits-" + name);
 }
 

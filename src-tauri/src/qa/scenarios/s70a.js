@@ -245,7 +245,7 @@ function measure(target) {
     wide.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
 }
 async function fits(name) {
-  if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
+  if (wide.size) await mark("overflow-" + name, [...wide].join("\n"));
   await check(!wide.size, "fits-" + name);
 }
 /** 两种窗口、两种主题各一张。 */
