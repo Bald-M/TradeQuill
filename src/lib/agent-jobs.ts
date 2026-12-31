@@ -96,7 +96,7 @@ const reasons: Record<string, string> = {
   PROVIDER_ERROR: "模型厂商返回错误",
   REFUSED: "模型拒绝回答",
   OUTPUT_LIMIT: "模型输出过长，被截断",
-  LEASE_LOST: "任务被暂停、改派、重跑或取消",
+  LEASE_LOST: "任务被暂停、改派、重跑或取消，或锁定到期",
   NO_SUBMISSION: "模型停下来，但没有提交结果",
   PRICE_MISSING: "缺少采购价",
   HUMAN_REVIEW_REQUIRED: "有风险要先由人核对",

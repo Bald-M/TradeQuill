@@ -560,7 +560,7 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
     "a task paused elsewhere",
     { errorCode: "LEASE_LOST" },
     { status: "screening", hold: "paused" },
-    /已结束：任务被暂停、改派、重跑或取消。以卡片现在的状态为准。$/,
+    /已结束：任务被暂停、改派、重跑或取消，或锁定到期。以卡片现在的状态为准。$/,
   ],
   [
     "a task paused after it was released",
@@ -622,7 +622,7 @@ it("ends the run on the card when the task is reassigned elsewhere", async () =>
   await pass(2000);
   expect(item("Kitchen")).toHaveTextContent("Agentclaude");
   expect(item("Kitchen")).toHaveTextContent(
-    "已结束：任务被暂停、改派、重跑或取消。以卡片现在的状态为准。",
+    "已结束：任务被暂停、改派、重跑或取消，或锁定到期。以卡片现在的状态为准。",
   );
   expect(
     within(item("Kitchen")).queryByRole("button", { name: HAND_OVER }),
