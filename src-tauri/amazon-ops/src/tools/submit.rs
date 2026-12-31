@@ -155,8 +155,24 @@ pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fie
     Ok(item)
 }
 
+/// Top100 样本里的一个商品，按月销量从高到低排列。
+pub(crate) struct SampleRow {
+    pub(crate) asin: String,
+    pub(crate) title: Option<String>,
+    /// 只认美元售价，没有或币种不符时为空。
+    pub(crate) price: Option<Decimal>,
+    pub(crate) monthly_sales: u32,
+}
+
 // 只从同一精准类目的完整首页计算。缺项、乱序或混用销量口径时不生成市场指标。
 fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decimal, Decimal)> {
+    let rows = market_rows(row, task_input)?;
+    let total: u64 = rows.iter().map(|item| u64::from(item.monthly_sales)).sum();
+    Some((Decimal::from(total), Decimal::from(rows[4].monthly_sales)))
+}
+
+/// 市场指标和报告的竞品样本共用同一份校验。
+pub(crate) fn market_rows(row: &evidence::Evidence, task_input: &Value) -> Option<Vec<SampleRow>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Sample {
@@ -177,6 +193,10 @@ fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decima
         monthly_sales: u32,
         monthly_sales_scope: String,
         node_id_path: String,
+        // 只用于展示，缺少或格式不对时不影响市场指标。
+        title: Option<Value>,
+        price: Option<Box<RawValue>>,
+        currency: Option<Value>,
     }
     let args = &row.arguments;
     let category = args["categoryId"].as_str()?;
@@ -206,23 +226,33 @@ fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decima
         return None;
     }
     let mut seen = BTreeSet::new();
-    let mut total = 0u64;
     let mut previous = u32::MAX;
-    for item in &sample.items {
+    let mut rows = Vec::with_capacity(sample.items.len());
+    for item in sample.items {
+        let asin = asin(&item.asin).ok()?;
         if item.node_id_path != category
             || item.monthly_sales_scope != "representative_variant"
-            || !seen.insert(asin(&item.asin).ok()?)
+            || !seen.insert(asin.clone())
             || item.monthly_sales > previous
         {
             return None;
         }
         previous = item.monthly_sales;
-        total += u64::from(previous);
+        let usd = item.currency.is_none_or(|currency| currency == "USD");
+        rows.push(SampleRow {
+            asin,
+            title: item
+                .title
+                .and_then(|title| title.as_str().map(str::to_string))
+                .filter(|title| text_ok(title, 512)),
+            price: item
+                .price
+                .filter(|_| usd)
+                .and_then(|raw| value_for("price", "USD", &raw).ok()),
+            monthly_sales: item.monthly_sales,
+        });
     }
-    Some((
-        Decimal::from(total),
-        Decimal::from(sample.items[4].monthly_sales),
-    ))
+    Some(rows)
 }
 
 impl Input for Candidates {

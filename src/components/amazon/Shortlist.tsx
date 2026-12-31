@@ -44,12 +44,18 @@ type Tasks =
       tasks: BoardCard[];
     };
 
-export function Shortlist() {
+/** 从选品报告打开时沿用报告的任务、发货日、渠道和日销。 */
+export interface ShortlistPreset extends ShortlistOptions {
+  taskId: string;
+  asOf: string;
+}
+
+export function Shortlist({ preset }: { preset?: ShortlistPreset }) {
   const [tasks, setTasks] = useState<Tasks>({ kind: "loading" });
-  const [taskId, setTaskId] = useState("");
-  const [asOf, setAsOf] = useState(localDateValue());
-  const [channel, setChannel] = useState("");
-  const [daily, setDaily] = useState("");
+  const [taskId, setTaskId] = useState(preset?.taskId ?? "");
+  const [asOf, setAsOf] = useState(preset?.asOf ?? localDateValue());
+  const [channel, setChannel] = useState(preset?.channel ?? "");
+  const [daily, setDaily] = useState(preset?.dailySales ?? "");
   const validDaily =
     daily === "" ||
     (/^\d{1,9}(\.\d{1,3})?$/.test(daily) && /[1-9]/.test(daily));

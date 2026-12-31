@@ -81,7 +81,13 @@ fn failure(code: &'static str) -> impl FnOnce(String) -> OpsError {
     move |message| OpsError { code, message }
 }
 
-fn check_id(id: &str) -> Result<(), OpsError> {
+impl From<OpsError> for amazon_ops::reports::Error {
+    fn from(error: OpsError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+pub(crate) fn check_id(id: &str) -> Result<(), OpsError> {
     if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() {
         return Err(failure("OPS_INVALID_ID")("请刷新后选择有效的记录。".into()));
     }
@@ -241,7 +247,7 @@ pub(crate) async fn get_ops_shortlist(
     .map_err(failure("OPS_SHORTLIST_UNAVAILABLE"))
 }
 
-fn ship_date(value: &str) -> Result<chrono::NaiveDate, OpsError> {
+pub(crate) fn ship_date(value: &str) -> Result<chrono::NaiveDate, OpsError> {
     value
         .parse::<chrono::NaiveDate>()
         .ok()
@@ -353,6 +359,7 @@ mod tests {
         .unwrap();
         amazon_ops::migrate_uids(&tx).unwrap();
         amazon_ops::migrate_usage_runs(&tx).unwrap();
+        amazon_ops::migrate_reports(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
         assert_eq!(detail["paramRefs"][0]["version"], 3);

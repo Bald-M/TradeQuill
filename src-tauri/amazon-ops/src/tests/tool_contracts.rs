@@ -6,6 +6,7 @@ use serde_json::Value;
 mod analysis;
 mod cache;
 mod cost;
+mod report_versions;
 mod reports;
 mod submission;
 mod work;

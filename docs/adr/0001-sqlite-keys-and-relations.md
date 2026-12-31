@@ -27,11 +27,12 @@
 
 旧库还为[线索评估、复核和核实要点](../../src-tauri/src/leads/evaluation.rs)声明了级联删除。目前没有删除 `lead_candidates` 的业务操作，这些关联由清单检查。
 
-运营模块有七处写入直接调用 `require_reference`。
+运营模块有九处写入直接调用 `require_reference`。
 
 - [候选与指标](../../src-tauri/amazon-ops/src/candidates.rs)的 `create_in` 检查任务，`set_metric_in` 检查候选和来源（证据或计算记录）。
 - [证据与用量](../../src-tauri/amazon-ops/src/evidence.rs)的 `record_in` 检查任务，`insert_usage` 检查任务和证据。
 - [任务运行](../../src-tauri/amazon-ops/src/tasks.rs)的 `start_run_in`、[计算记录](../../src-tauri/amazon-ops/src/params.rs)的 `record_calculation_in` 和[建议](../../src-tauri/amazon-ops/src/suggestions.rs)的 `insert` 检查任务。
+- [选品报告](../../src-tauri/amazon-ops/src/reports/mod.rs)的 `save` 检查候选和两条计算记录，[定款](../../src-tauri/amazon-ops/src/reports/verdict.rs)的 `record_finalization` 检查备货方案的计算记录。评审、结论和清单在同一事务里先读到所属报告或结论再写入。
 
 备份时按快照原版本检查。恢复归档的 [`validate_database`](../../src-tauri/src/storage/backup.rs) 和手动加载的 [`stage_database`](../../src-tauri/src/storage/restore.rs) 都先按旧副本的原版本检查，暂存迁移后按当前版本复查。替换完成后，[`replace_with`](../../src-tauri/src/storage/restore.rs) 再检查一次。例如旧版 `ops_task_runs.task_id` 匹配 `ops_tasks.id`，从 schema 20 起匹配 `ops_tasks.uid`。引用值不变。
 
@@ -43,6 +44,6 @@
 
 ## 影响与回退
 
-- **新增关联必须登记进逻辑关联清单**，注明首次适用的版本。[`RELATIONS`](../../src-tauri/src/storage/relations.rs) 汇总各版本的关联，包括[运营模块](../../src-tauri/amazon-ops/src/lib.rs)的 `LOGICAL_RELATIONS` 和 `SHORTLIST_RELATIONS`。直接执行 SQL 可以绕过写入校验，业务代码必须在事务内检查引用并处理删除，变更关联时也要验证旧备份。
+- **新增关联必须登记进逻辑关联清单**，注明首次适用的版本。[`RELATIONS`](../../src-tauri/src/storage/relations.rs) 汇总各版本的关联，包括[运营模块](../../src-tauri/amazon-ops/src/lib.rs)的 `LOGICAL_RELATIONS`、`SHORTLIST_RELATIONS` 和 `REPORT_RELATIONS`。直接执行 SQL 可以绕过写入校验，业务代码必须在事务内检查引用并处理删除，变更关联时也要验证旧备份。
 - [业务库升级](../../src-tauri/src/storage.rs)在 `IMMEDIATE` 事务首次写入前自动备份已有旧库和附件。升级、恢复和手动加载前的 `.tqbackup` 在 `safety-backups/` 合计保留最近 3 份。[Agent 接入库](../../src-tauri/src/agents/store.rs)从版本 1 升级前单独在 `agent-access-backups/` 保存并校验本机快照，不随业务备份迁移。
 - 重建表和备份需要额外磁盘空间。两个库独立提交，各自备份失败就停止该库升级，迁移失败回滚该库事务。旧应用拒绝打开更高版本的库，回退时需分别使用兼容的升级前副本。详见[备份与恢复](../backup-restore.md)。

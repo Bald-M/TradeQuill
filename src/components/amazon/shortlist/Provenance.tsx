@@ -16,6 +16,7 @@ import {
 import {
   statusLabels,
   p2Labels,
+  riskStatus,
   shortTime,
   type Focus,
   seasonText,
@@ -90,6 +91,7 @@ export function Provenance({
                 {focus.risk.level ?? "未分级"} · {focus.risk.code}
                 {focus.risk.note && `；备注：${focus.risk.note}`}
               </p>
+              <p>状态：{riskStatus(focus.risk)}</p>
               {focus.risk.decidedReason && (
                 <p>
                   判定：
@@ -111,6 +113,36 @@ export function Provenance({
             <>
               <RuleDetail cell={focus.cell} />
               <InputSources inputs={focus.inputs} />
+            </>
+          )}
+          {focus.kind === "calculation" && (
+            <>
+              {focus.value && (
+                <p className="font-medium tabular-nums">{focus.value}</p>
+              )}
+              {focus.calculationId && (
+                <SourceDetail calculationId={focus.calculationId} />
+              )}
+              <Breakdown lines={focus.lines} />
+            </>
+          )}
+          {focus.kind === "gate" && (
+            <>
+              <p>结论：{focus.status}</p>
+              {focus.reasons.length > 0 && (
+                <ul className="list-disc pl-5">
+                  {focus.reasons.map((reason) => (
+                    <li key={reason}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+              {focus.rules.map((rule) => (
+                <section key={rule.label} className="space-y-2 border-t pt-3">
+                  <h3 className="font-medium">{rule.label}</h3>
+                  <RuleDetail cell={rule.cell} />
+                  <InputSources inputs={rule.inputs} />
+                </section>
+              ))}
             </>
           )}
           {focus.kind === "cost" && (
