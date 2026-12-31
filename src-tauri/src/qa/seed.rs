@@ -5,6 +5,7 @@
 
 mod s70a;
 mod s70b;
+mod s70bup;
 mod s70up;
 
 use super::{fault, StepError};
@@ -22,6 +23,7 @@ pub(super) fn run(name: &str, dir: &Path) -> Result<Option<String>, StepError> {
         _ => match name.split_once('-') {
             Some(("s70a", step)) => s70a::run(step, dir),
             Some(("s70b", step)) => s70b::run(step, dir),
+            Some(("s70bup", step)) => s70bup::run(step, dir),
             Some(("s70up", step)) => s70up::run(step, dir),
             _ => Err(fault("QA_SEED", "没有这个种子。")),
         },
