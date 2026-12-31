@@ -12,20 +12,22 @@ mod legacy;
 mod product;
 mod review;
 pub use cost::{Options, Preview as CostPreview};
+pub(crate) use finance::planned_ad_cost;
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
 pub(crate) use review::{report_exclusions, risk_reviews};
 
 use std::collections::BTreeMap;
 
+use amazon_core::replenish::default_replenish_rules;
 use amazon_core::selection::{
     amazon_retail, concentration, cpc, default_screen_rules, market_tier, risk_screen,
     AmazonRetailInput, ConcentrationBand, ConcentrationInput, CpcInput, MarketInput, MarketTier,
     RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share,
 };
 use amazon_core::{
-    Breakdown, Calculation, CoreError, Currency, Money, ParamRef, ParamSnapshot, ParamSource,
-    ParamStatus,
+    Breakdown, Calculation, CoreError, Currency, Money, ParamRecord, ParamRef, ParamSnapshot,
+    ParamSource, ParamStatus,
 };
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
@@ -85,6 +87,7 @@ pub mod metric {
 }
 
 const DEFAULT_RULES_DOCUMENT: &str = "需求-01 第 6 节（选品约束 V1.1）默认值";
+const REPLENISH_RULES_DOCUMENT: &str = "需求-04 第 1–7 节（首批补货）默认值";
 
 // ---------- 写入 ----------
 
@@ -673,7 +676,27 @@ fn p2_decision(text: Option<&str>) -> Option<P2Decision> {
     serde_json::from_value(value["decision"].clone()).ok()
 }
 
-/// 把选品约束 V1.1 的默认规则以「已生效」写入参数表，只补参数表里还没有的键。
+/// 参数表里还没有的默认规则：选品约束 V1.1 和首批补货参数。已作废的键视为没有。
+pub(crate) fn missing_defaults(records: &[ParamRecord], from: NaiveDate) -> Vec<ParamRecord> {
+    let source = |document: &str| ParamSource {
+        document: Some(document.into()),
+        entered_by: String::new(),
+        confirmed_by: None,
+        confirmed_at: None,
+    };
+    default_screen_rules(from, source(DEFAULT_RULES_DOCUMENT))
+        .into_iter()
+        .chain(default_replenish_rules(
+            from,
+            source(REPLENISH_RULES_DOCUMENT),
+        ))
+        .filter(|default| {
+            !latest_by_id(records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
+        })
+        .collect()
+}
+
+/// 把默认规则以「已生效」写入参数表，只补参数表里还没有的键。
 /// 返回写入的条数。
 pub fn load_default_rules(
     conn: &mut Connection,
@@ -681,33 +704,23 @@ pub fn load_default_rules(
     today: NaiveDate,
 ) -> Result<usize, String> {
     actor.require_human("载入默认规则")?;
-    let source = ParamSource {
-        document: Some(DEFAULT_RULES_DOCUMENT.into()),
-        entered_by: actor.to_string(),
-        confirmed_by: Some(actor.to_string()),
-        confirmed_at: Some(param_store::confirmed_now()),
-    };
+    let confirmed_at = param_store::confirmed_now();
     write(conn, |tx| {
-        let existing = param_store::records(tx)?;
-        let mut loaded = 0;
-        for mut record in default_screen_rules(today, source.clone()) {
-            let present = latest_by_id(&existing)
-                .any(|r| r.key == record.key && r.status != ParamStatus::Voided);
-            if present {
-                continue;
-            }
+        let missing = missing_defaults(&param_store::records(tx)?, today);
+        let loaded = missing.len();
+        for mut record in missing {
             record.id = new_id();
+            record.source.entered_by = actor.to_string();
+            record.source.confirmed_by = Some(actor.to_string());
+            record.source.confirmed_at = Some(confirmed_at);
             param_store::insert_version(tx, actor, record, false)?;
-            loaded += 1;
         }
         Ok(loaded)
     })
 }
 
-fn latest_by_id(
-    records: &[amazon_core::ParamRecord],
-) -> impl Iterator<Item = &amazon_core::ParamRecord> {
-    let mut latest: BTreeMap<&str, &amazon_core::ParamRecord> = BTreeMap::new();
+fn latest_by_id(records: &[ParamRecord]) -> impl Iterator<Item = &ParamRecord> {
+    let mut latest: BTreeMap<&str, &ParamRecord> = BTreeMap::new();
     for record in records {
         let slot = latest.entry(record.id.as_str()).or_insert(record);
         if record.version > slot.version {
@@ -743,7 +756,7 @@ impl From<&ParamRef> for ParamRefView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineView {
     pub item: String,
@@ -752,7 +765,7 @@ pub struct LineView {
     pub params: Vec<ParamRefView>,
 }
 
-fn lines(breakdown: &Breakdown) -> Vec<LineView> {
+pub(crate) fn lines(breakdown: &Breakdown) -> Vec<LineView> {
     breakdown
         .lines
         .iter()
@@ -1363,19 +1376,7 @@ pub fn view_with_options(
     let records = param_store::records(conn)?;
     let params = ParamSnapshot::resolve(&records, as_of);
     let unavailable = rules_unavailable(&params, as_of);
-    let can_load_defaults = default_screen_rules(
-        as_of,
-        ParamSource {
-            document: None,
-            entered_by: String::new(),
-            confirmed_by: None,
-            confirmed_at: None,
-        },
-    )
-    .iter()
-    .any(|default| {
-        !latest_by_id(&records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
-    });
+    let can_load_defaults = !missing_defaults(&records, as_of).is_empty();
 
     let candidates = candidates::list(conn, task_id)?;
     let mut checks = by_candidate(

@@ -98,7 +98,7 @@ impl Stage {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|stage| stage.as_str() == value)
     }
 
@@ -131,7 +131,7 @@ impl Stage {
         !self.decided_by_human()
     }
 
-    fn closed(self) -> bool {
+    pub(crate) fn closed(self) -> bool {
         matches!(self, Self::Dropped | Self::Finalized)
     }
 }

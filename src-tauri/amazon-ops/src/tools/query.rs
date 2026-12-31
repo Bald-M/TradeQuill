@@ -5,7 +5,7 @@ use super::{
 };
 use crate::params as records;
 use amazon_core::selection::summarize;
-use rusqlite::{params, Row, Transaction};
+use rusqlite::{params, Connection, Row, Transaction};
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -259,7 +259,7 @@ fn usage(row: &Row<'_>) -> Result<Value> {
     }))
 }
 
-pub(super) struct Metric {
+pub(crate) struct Metric {
     pub name: String,
     pub value: Decimal,
     pub unit: String,
@@ -290,7 +290,7 @@ fn read_metric(row: &Row<'_>) -> Result<Metric> {
 }
 
 fn metrics(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     s: &Scope,
     name: Option<&str>,
     limit: u32,
@@ -384,7 +384,8 @@ impl Input for Summary {
     }
 }
 
-pub(super) fn for_candidate(tx: &Transaction<'_>, id: &str) -> Result<Vec<Metric>> {
+/// 候选的全部有效指标及出处，读取时逐份校验证据。
+pub(crate) fn for_candidate(tx: &Connection, id: &str) -> Result<Vec<Metric>> {
     let scope = Scope {
         task_id: None,
         category: None,

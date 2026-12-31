@@ -1,0 +1,558 @@
+//! 首批备货分批方案（需求-04 第 2–7 节、需求-01 F8，#61）。
+//!
+//! 输入取自证据和参数，数字全部由 `amazon-core` 计算；这里负责取数、保存计算记录，
+//! 并在定款前核对方案是否仍然有效。
+//!
+//! - 渠道多时计算要几秒，所以取数和保存各开一个短事务，计算时不占数据库锁。
+//! - 人工填写的数写进计算记录并标明来源，不写回参数表。
+//! - Agent 保存的试算只供报告引用，界面和定款只认人保存的方案。
+
+mod input;
+mod view;
+
+pub use input::{Defaults, Options, Phase};
+pub use view::*;
+
+use std::collections::BTreeSet;
+
+use amazon_core::cost::Season;
+use amazon_core::replenish::{first_batch, order_units};
+use amazon_core::{Calculation, CoreError, ParamKey, ParamRecord, ParamSnapshot};
+use chrono::NaiveDate;
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::shortlist::{self, ParamRefView};
+use crate::tasks::Stage;
+use crate::tools::for_candidate;
+use crate::{candidates, params as param_store, Actor};
+use input::{gather, metric_label, seasons, Gap, Inputs, Record};
+use view::SeasonView;
+
+/// 计算记录的类型。
+pub(crate) const KIND: &str = "replenish.firstBatch";
+/// 列表每页条数，页码从 1 开始。
+pub const PAGE_SIZE: u32 = 30;
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Error {
+    pub code: &'static str,
+    pub message: String,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn storage() -> Error {
+    Error::new("storage_unavailable", "运营数据暂不可用，请稍后重试。")
+}
+
+// 存储层的错误可能带表名或外部值，不往外传。
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        storage()
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(_: serde_json::Error) -> Self {
+        storage()
+    }
+}
+
+impl From<String> for Error {
+    fn from(_: String) -> Self {
+        storage()
+    }
+}
+
+/// 输入不合法时只给原因；参数类错误带参数键名，方便去参数表核对。
+fn core_error(error: &CoreError) -> Error {
+    match error {
+        CoreError::InvalidInput { reason, .. } => Error::new("first_batch_invalid", reason.clone()),
+        _ => Error::new("rate_unavailable", error.to_string()),
+    }
+}
+
+/// 美国站的选品候选和它所在的任务。
+struct Candidate {
+    id: String,
+    task_id: String,
+    task_title: String,
+    stage: Stage,
+    asin: String,
+    title: String,
+}
+
+const CANDIDATES: &str = "SELECT c.uid, t.uid, t.title, t.status, c.asin, c.title
+    FROM ops_candidates c JOIN ops_tasks t ON t.uid = c.task_id
+    WHERE c.deleted = 0 AND c.marketplace = 'US' AND t.deleted = 0 AND t.module = 'selection'";
+
+fn candidate_row(r: &Row<'_>) -> rusqlite::Result<Candidate> {
+    let stage: String = r.get(3)?;
+    Ok(Candidate {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        task_title: r.get(2)?,
+        stage: Stage::parse(&stage).ok_or(rusqlite::Error::InvalidQuery)?,
+        asin: r.get(4)?,
+        title: r.get(5)?,
+    })
+}
+
+fn candidate(conn: &Connection, id: &str) -> Result<Candidate> {
+    conn.query_row(&format!("{CANDIDATES} AND c.uid = ?1"), [id], candidate_row)
+        .optional()?
+        .ok_or_else(|| Error::new("candidate_missing", "没有找到这个候选。"))
+}
+
+// ---------- 测算与保存 ----------
+
+/// 算好但还没保存的方案。
+pub(crate) struct Draft {
+    inputs: Inputs,
+    calculation: Calculation<Outcome>,
+}
+
+fn unready(gaps: Vec<Gap>) -> Error {
+    let code = gaps.first().map_or("evidence_missing", |gap| gap.code);
+    let reasons: Vec<_> = gaps.into_iter().map(|gap| gap.message).collect();
+    Error::new(code, format!("还不能测算：{}。", reasons.join("；")))
+}
+
+/// 在一个短读事务里取数，事务结束后再计算。
+pub(crate) fn compute(
+    conn: &mut Connection,
+    candidate_id: &str,
+    options: &Options,
+    today: NaiveDate,
+) -> Result<Draft> {
+    let gathered = {
+        let tx = conn.transaction()?;
+        let records = param_store::records(&tx)?;
+        gather(
+            &tx,
+            &candidate(&tx, candidate_id)?,
+            options,
+            &records,
+            today,
+        )?
+    };
+    let inputs = gathered.ready().map_err(unready)?;
+    let Calculation {
+        result,
+        mut breakdown,
+    } = first_batch(&inputs.core, &inputs.snapshot).map_err(|e| core_error(&e))?;
+    breakdown.lines.extend(inputs.lines.iter().cloned());
+    let last = inputs.core.seasons.last();
+    let last = last.map_or(Season::OffPeak, |segment| segment.season);
+    Ok(Draft {
+        calculation: Calculation {
+            result: Outcome::new(&result, (inputs.season_until, last)),
+            breakdown,
+        },
+        inputs,
+    })
+}
+
+impl Draft {
+    /// 计算期间没有占着数据库，写入前先确认用到的证据和参数没有变。
+    pub(crate) fn save(
+        &self,
+        tx: &Transaction<'_>,
+        actor: &Actor,
+        today: NaiveDate,
+    ) -> Result<String> {
+        let record = &self.inputs.record;
+        let candidate = candidate(tx, &record.candidate_id)?;
+        if candidate.stage.closed() {
+            return Err(Error::new(
+                "task_closed",
+                "任务已定款或已淘汰，不能再保存首批方案。",
+            ));
+        }
+        let records = param_store::records(tx)?;
+        let unchanged = gather(tx, &candidate, &record.options, &records, today)?
+            .ready()
+            .is_ok_and(|now| now.record == *record && now.snapshot == self.inputs.snapshot);
+        if !unchanged {
+            return Err(Error::new(
+                "first_batch_changed",
+                "测算期间证据或参数有更新，这次没有保存，请再试一次。",
+            ));
+        }
+        Ok(param_store::record_calculation_in(
+            tx,
+            actor,
+            Some(self.inputs.task_id.clone()),
+            KIND,
+            record,
+            &self.calculation,
+        )?)
+    }
+}
+
+/// 只试算，不写库。
+pub fn preview(
+    conn: &mut Connection,
+    candidate_id: &str,
+    options: &Options,
+    today: NaiveDate,
+) -> Result<FirstBatch> {
+    let draft = compute(conn, candidate_id, options, today)?;
+    Ok(FirstBatch {
+        calculation_id: None,
+        calculated_at: None,
+        calculated_by: None,
+        stale: false,
+        stale_reason: None,
+        lines: shortlist::lines(&draft.calculation.breakdown),
+        outcome: draft.calculation.result,
+        inputs: draft.inputs.record.inputs,
+    })
+}
+
+/// 重新计算并保存，返回保存后的方案。
+pub fn record(
+    conn: &mut Connection,
+    actor: &Actor,
+    candidate_id: &str,
+    options: &Options,
+    today: NaiveDate,
+) -> Result<FirstBatch> {
+    let draft = compute(conn, candidate_id, options, today)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = draft.save(&tx, actor, today)?;
+    let saved = tx.query_row(&format!("{SAVED} AND uid = ?1"), [&id], saved_row)?;
+    let view = parse(saved)?.view(&tx, &param_store::records(&tx)?, today)?;
+    tx.commit()?;
+    Ok(view)
+}
+
+// ---------- 读取保存过的方案 ----------
+
+/// 一条保存过的方案。
+struct Saved {
+    id: String,
+    at: String,
+    by: String,
+    record: Record,
+    refs: Vec<ParamRefView>,
+    outcome: Outcome,
+}
+
+const SAVED: &str = "SELECT uid, updated_at, updated_by, input, param_refs, output
+    FROM ops_calculations WHERE kind = 'replenish.firstBatch' AND deleted = 0";
+
+fn saved_row(r: &Row<'_>) -> rusqlite::Result<[String; 6]> {
+    Ok([
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ])
+}
+
+fn parse([id, at, by, input, refs, output]: [String; 6]) -> Result<Saved> {
+    Ok(Saved {
+        id,
+        at,
+        by,
+        record: serde_json::from_str(&input)?,
+        refs: serde_json::from_str(&refs)?,
+        outcome: serde_json::from_str(&output)?,
+    })
+}
+
+/// 最近一次人保存的方案。
+fn latest_saved(conn: &Connection, task_id: &str, candidate_id: &str) -> Result<Option<Saved>> {
+    conn.query_row(
+        &format!(
+            "{SAVED} AND task_id = ?1 AND json_extract(input, '$.candidateId') = ?2
+             AND updated_by GLOB 'human:?*'
+             ORDER BY julianday(updated_at) DESC, uid DESC LIMIT 1"
+        ),
+        [task_id, candidate_id],
+        saved_row,
+    )
+    .optional()?
+    .map(parse)
+    .transpose()
+}
+
+/// 原因里最多列五项，其余只报个数。
+fn shorten<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
+    let items: Vec<_> = items.into_iter().collect();
+    let shown: Vec<_> = items.iter().take(5).map(AsRef::as_ref).collect();
+    let more = items.len() - shown.len();
+    let shown = shown.join("、");
+    if more == 0 {
+        shown
+    } else {
+        format!("{shown} 等 {} 项", items.len())
+    }
+}
+
+impl Saved {
+    /// 所用参数、淡旺季分段和证据只要有一项不是现在这一版，就要重新测算。
+    fn stale_reason(
+        &self,
+        conn: &Connection,
+        records: &[ParamRecord],
+        today: NaiveDate,
+    ) -> Result<Option<String>> {
+        let mut reasons = Vec::new();
+        let current = ParamSnapshot::resolve(records, today);
+        let valid = |r: &&ParamRefView| {
+            let found = current.get(&ParamKey::new(&r.table, &r.key));
+            found.is_ok_and(|now| now.id == r.id && now.version == r.version)
+        };
+        let changed: BTreeSet<_> = self
+            .refs
+            .iter()
+            .filter(|r| !valid(r))
+            .map(|r| format!("{}/{}", r.table, r.key))
+            .collect();
+        if !changed.is_empty() {
+            reasons.push(format!("所用参数已更新或失效：{}", shorten(changed)));
+        }
+        let ordered = self.record.order_on.parse().map_err(|_| storage())?;
+        let same = seasons(records, ordered).is_ok_and(|(now, _)| {
+            now.iter()
+                .map(SeasonView::from)
+                .eq(self.record.seasons.iter().cloned())
+        });
+        if !same {
+            reasons.push("淡旺季参数已更新".into());
+        }
+        let metrics = match for_candidate(conn, &self.record.candidate_id) {
+            Ok(metrics) => metrics,
+            Err(error) if error.code == "evidence_missing" => Vec::new(),
+            Err(_) => return Err(storage()),
+        };
+        let key = |m: &Value| {
+            let evidence = &m["origin"]["evidenceId"];
+            [&m["name"], &m["value"], &m["unit"], evidence].map(Value::clone)
+        };
+        let replaced: Vec<_> = self
+            .record
+            .metrics
+            .iter()
+            .filter(|used| !metrics.iter().any(|now| key(&now.data) == key(used)))
+            .filter_map(|used| used["name"].as_str().map(metric_label))
+            .collect();
+        if !replaced.is_empty() {
+            reasons.push(format!("所用证据已更新或失效：{}", shorten(replaced)));
+        }
+        Ok((!reasons.is_empty()).then(|| format!("{}。", reasons.join("；"))))
+    }
+
+    fn brief(&self, conn: &Connection, records: &[ParamRecord], today: NaiveDate) -> Result<Brief> {
+        let plan = &self.outcome.plan;
+        Ok(Brief {
+            calculation_id: self.id.clone(),
+            calculated_at: self.at.clone(),
+            units: plan.units,
+            batches: plan.batches.len(),
+            peak: plan.peak.clone(),
+            complete_per_unit: plan.complete_per_unit.clone(),
+            finalizable: self.outcome.finalizable,
+            stale: self.stale_reason(conn, records, today)?.is_some(),
+        })
+    }
+
+    fn view(
+        self,
+        conn: &Connection,
+        records: &[ParamRecord],
+        today: NaiveDate,
+    ) -> Result<FirstBatch> {
+        let stale_reason = self.stale_reason(conn, records, today)?;
+        let breakdown: String = conn.query_row(
+            "SELECT breakdown FROM ops_calculations WHERE uid = ?1",
+            [&self.id],
+            |r| r.get(0),
+        )?;
+        Ok(FirstBatch {
+            calculation_id: Some(self.id),
+            calculated_at: Some(self.at),
+            calculated_by: Some(self.by),
+            stale: stale_reason.is_some(),
+            stale_reason,
+            outcome: self.outcome,
+            inputs: self.record.inputs,
+            lines: serde_json::from_str(&breakdown)?,
+        })
+    }
+}
+
+/// 最近一次人保存的方案，没有保存过为空。
+pub fn latest(
+    conn: &Connection,
+    candidate_id: &str,
+    today: NaiveDate,
+) -> Result<Option<FirstBatch>> {
+    let candidate = candidate(conn, candidate_id)?;
+    let records = param_store::records(conn)?;
+    latest_saved(conn, &candidate.task_id, candidate_id)?
+        .map(|saved| saved.view(conn, &records, today))
+        .transpose()
+}
+
+/// 最近一次人保存的方案的摘要。简化表和报告的成本部分用它，没有时要写明尚未测算。
+pub(crate) fn brief(
+    conn: &Connection,
+    task_id: &str,
+    candidate_id: &str,
+    records: &[ParamRecord],
+    today: NaiveDate,
+) -> Result<Option<Brief>> {
+    latest_saved(conn, task_id, candidate_id)?
+        .map(|saved| saved.brief(conn, records, today))
+        .transpose()
+}
+
+fn entry(
+    conn: &Connection,
+    candidate: Candidate,
+    records: &[ParamRecord],
+    today: NaiveDate,
+) -> Result<Entry> {
+    Ok(Entry {
+        latest: brief(conn, &candidate.task_id, &candidate.id, records, today)?,
+        candidate_id: candidate.id,
+        task_id: candidate.task_id,
+        task_title: candidate.task_title,
+        stage: candidate.stage,
+        asin: candidate.asin,
+        title: Some(candidate.title).filter(|title| !title.trim().is_empty()),
+    })
+}
+
+/// 未淘汰、未定款任务里的候选，最近更新或保存过方案的在前。
+pub fn list(conn: &mut Connection, page: u32, today: NaiveDate) -> Result<Page> {
+    if !(1..=1_000_000).contains(&page) {
+        return Err(Error::new("first_batch_invalid", "页码应从 1 开始。"));
+    }
+    let tx = conn.transaction()?;
+    let open = format!("{CANDIDATES} AND t.status NOT IN ('dropped', 'finalized')");
+    let total = tx.query_row(&format!("SELECT count(*) FROM ({open})"), [], |r| r.get(0))?;
+    let found = {
+        // 各表的 UTC 文本写法不一样，换算成时间再比。
+        let mut stmt = tx.prepare(&format!(
+            "{open} ORDER BY max(julianday(c.updated_at), coalesce((
+                SELECT max(julianday(k.updated_at)) FROM ops_calculations k
+                WHERE k.task_id = t.uid AND k.kind = 'replenish.firstBatch' AND k.deleted = 0
+                  AND k.updated_by GLOB 'human:?*'
+                  AND json_extract(k.input, '$.candidateId') = c.uid), 0)) DESC, c.uid DESC
+             LIMIT ?1 OFFSET ?2"
+        ))?;
+        let offset = i64::from(page - 1) * i64::from(PAGE_SIZE);
+        let rows = stmt.query_map(params![PAGE_SIZE, offset], candidate_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let records = param_store::records(&tx)?;
+    let entries = found
+        .into_iter()
+        .map(|candidate| entry(&tx, candidate, &records, today))
+        .collect::<Result<_>>()?;
+    Ok(Page {
+        entries,
+        total,
+        page,
+        page_size: PAGE_SIZE,
+    })
+}
+
+/// 一个候选的缺口、表单默认值和最近保存的方案。
+pub fn detail(conn: &mut Connection, candidate_id: &str, today: NaiveDate) -> Result<Detail> {
+    let tx = conn.transaction()?;
+    let candidate = candidate(&tx, candidate_id)?;
+    let records = param_store::records(&tx)?;
+    let gathered = gather(&tx, &candidate, &Options::default(), &records, today)?;
+    let mut missing: Vec<_> = gathered.gaps.iter().map(|g| g.message.clone()).collect();
+    let mut defaults = gathered.defaults.clone();
+    if let Ok(inputs) = gathered.ready() {
+        match order_units(&inputs.core, &inputs.snapshot) {
+            Ok(units) => defaults.options.order_units = Some(units),
+            // 日销或件数不合适时人可以改，试算会给出原因；只有参数问题才算缺口。
+            Err(CoreError::InvalidInput { .. }) => {}
+            Err(error) => missing.push(core_error(&error).message),
+        }
+    }
+    Ok(Detail {
+        can_load_rules: !shortlist::missing_defaults(&records, today).is_empty(),
+        missing,
+        defaults,
+        latest: latest_saved(&tx, &candidate.task_id, candidate_id)?
+            .map(|saved| saved.view(&tx, &records, today))
+            .transpose()?,
+        entry: entry(&tx, candidate, &records, today)?,
+    })
+}
+
+// ---------- 定款 ----------
+
+/// 候选能否定款：要有人保存过方案、没有阻止项，并且所用参数和证据还是现在这一版。
+/// 不能时返回给人看的原因。
+pub fn require_finalizable(
+    conn: &Connection,
+    task_id: &str,
+    candidate_id: &str,
+    today: NaiveDate,
+) -> std::result::Result<(), String> {
+    let check = || -> Result<Option<String>> {
+        let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
+            return Ok(Some("还没有人保存过首批方案".into()));
+        };
+        let records = param_store::records(conn)?;
+        if let Some(reason) = saved.stale_reason(conn, &records, today)? {
+            let reason = reason.trim_end_matches('。');
+            return Ok(Some(format!("首批方案已过期（{reason}）")));
+        }
+        let blocking: Vec<_> = saved.outcome.plan.blocking().collect();
+        Ok((!saved.outcome.finalizable).then(|| blocking.join("；")))
+    };
+    match check() {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => Err(reason),
+        Err(error) => Err(error.message),
+    }
+}
+
+/// 任务的定款关口：至少一个候选可以定款。按候选定款时直接用 [`require_finalizable`]。
+pub(crate) fn require_any_finalizable(
+    conn: &Connection,
+    task_id: &str,
+    today: NaiveDate,
+) -> std::result::Result<(), String> {
+    let mut reasons = Vec::new();
+    for candidate in candidates::list(conn, task_id)? {
+        match require_finalizable(conn, task_id, &candidate.id, today) {
+            Ok(()) => return Ok(()),
+            Err(reason) => reasons.push(format!("{}：{reason}", candidate.asin)),
+        }
+    }
+    if reasons.is_empty() {
+        return Err("任务下没有候选，不能定款。".into());
+    }
+    let more = reasons.len().saturating_sub(5);
+    reasons.truncate(5);
+    let rest = if more == 0 {
+        String::new()
+    } else {
+        format!("；另有 {more} 个候选也不满足")
+    };
+    Err(format!("还不能定款。{}{rest}。", reasons.join("；")))
+}

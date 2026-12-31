@@ -9,6 +9,8 @@ pub(crate) use cost::{estimate, Trial};
 mod package;
 mod playbook;
 mod query;
+pub(crate) use query::{for_candidate, Metric};
+mod replenish;
 mod report;
 mod rules;
 pub(crate) mod submit;
