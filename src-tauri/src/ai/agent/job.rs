@@ -19,7 +19,7 @@ use amazon_ops::{tasks::Stage, tools::ToolError};
 use chrono::{Local, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::{sync::oneshot, time};
 
 use super::{converse, protocol, End, ToolHost};
@@ -35,6 +35,7 @@ use crate::{
         load_settings, normalize, AiSettings, SecretStore, TestPlan,
     },
     sources::budget,
+    storage::Workspace,
 };
 use host::JobHost;
 
@@ -111,6 +112,7 @@ impl JobRuntime {
     }
 
     fn begin(&self, dir: &Path) -> Result<(Slot, oneshot::Receiver<()>)> {
+        let (workspace, _guard) = Workspace::read(dir).map_err(unavailable)?;
         // 本进程和其他进程里正在运行的任务都持有这把锁。
         let lock = jobs::try_lock(dir).map_err(unavailable)?.ok_or_else(|| {
             Error::new(
@@ -130,7 +132,14 @@ impl JobRuntime {
             _lock: lock,
         });
         let runtime = self.clone();
-        Ok((Slot { runtime, id }, stopped))
+        Ok((
+            Slot {
+                runtime,
+                id,
+                workspace,
+            },
+            stopped,
+        ))
     }
 
     fn enter(&self, stage: Stage) {
@@ -147,12 +156,16 @@ impl JobRuntime {
     /// 工具因本机存储出错而失败，模型改不了，不必再请求。加载数据库和恢复备份会先要求停止
     /// 再占用数据，那时失败的原因是停止。
     fn storage_failed(&self, code: &str) -> bool {
+        if code == "workspace_changed" {
+            self.cancel();
+        }
         code == "storage_unavailable" && self.reason().is_none()
     }
 }
 
 /// 占用中的名额，丢弃时让出。
 struct Slot {
+    workspace: Workspace,
     runtime: JobRuntime,
     id: String,
 }
@@ -296,6 +309,10 @@ impl Ready {
     ) -> Result<Self> {
         let (slot, stopped) = runtime.begin(dir)?;
         let plan = plan(dir, &slot.id)?;
+        let _guard = dispatch::workspace_guard(dir, Some(slot.workspace))?;
+        if let Some(reason) = runtime.reason() {
+            return Err(Error::new(reason, "后台任务已停止，请核对设置后重试。"));
+        }
         let identity = super::host::identity(dir, true)?;
         Ok(Self {
             slot,
@@ -317,7 +334,6 @@ fn prepare(
     runtime: &JobRuntime,
     dir: &Path,
     allow_source: bool,
-    notes: String,
     plan: impl FnOnce(&Path, &str) -> Result<TestPlan>,
 ) -> Result<(Ready, Vec<protocol::ToolSpec>)> {
     let ready = Ready::new(runtime, dir, plan)?;
@@ -335,10 +351,7 @@ fn prepare(
             ));
         }
     }
-    let tools = host::declarations(allow_source);
-    // 说明书要领取后才有，这里按已知的内容估算。真正发送前账本还会按完整请求核对一次。
-    ready.afford(host::PROMPT, &tools, notes)?;
-    Ok((ready, tools))
+    Ok((ready, host::declarations(allow_source)))
 }
 
 /// 核对条件，由平台领取指定的任务并记下这次运行。返回的 [`Run`] 由调用方放到后台执行。
@@ -362,41 +375,66 @@ pub(crate) async fn start(
     }
     let dir = Arc::new(dir);
     let (ready, tools) = blocking({
-        let (runtime, dir, notes) = (runtime.clone(), dir.clone(), notes.clone());
-        move || prepare(&runtime, &dir, allow_source, notes, plan)
+        let (runtime, dir) = (runtime.clone(), dir.clone());
+        move || prepare(&runtime, &dir, allow_source, plan)
     })
     .await?;
 
-    // 领取失败时原样返回平台的原因。
-    let claim = Map::from_iter([("taskId".to_owned(), json!(task_id))]);
-    let claim = dispatch::call(dir.clone(), &ready.identity, "task_claim", claim).await?;
-    let briefing = json!({
-        "today": Local::now().date_naive().to_string(),
-        "stage": claim["stage"],
-        "input": claim["input"],
-        "playbook": claim["playbook"],
-        "notes": { "trust": "untrusted", "data": notes },
-    });
+    // 说明书和任务输入由领取工具提供。先在领取事务内核对完整的首轮请求，
+    // 不够支付时任务阶段、租约和业务审计一起回滚。真正发送仍由账本原子预留。
+    let started = std::time::Instant::now();
+    let agent = ready.identity.ops.id.clone();
+    let claimed = blocking({
+        let dir = dir.clone();
+        move || {
+            let approve = |db: &rusqlite::Transaction<'_>, claim: &Value| {
+                let briefing = json!({
+                    "today": Local::now().date_naive().to_string(),
+                    "stage": claim["stage"],
+                    "input": claim["input"],
+                    "playbook": claim["playbook"],
+                    "notes": { "trust": "untrusted", "data": notes },
+                })
+                .to_string();
+                let first = protocol::Item::User(briefing.clone());
+                let plan = &ready.plan;
+                let body = protocol::body(plan, host::PROMPT, &tools, &[first], true);
+                plan.ledger
+                    .ready_in(db, plan.provider, &plan.model, &body)?;
+                if let Some(reason) = ready.slot.runtime.reason() {
+                    return Err(Error::new(reason, "后台任务已停止。"));
+                }
+                Ok(briefing)
+            };
+            let (claim, briefing) = dispatch::claim(
+                &dir,
+                &ready.identity.ops,
+                &task_id,
+                ready.slot.workspace,
+                approve,
+            )?;
+            Ok::<_, Error>((ready, tools, notes, claim, briefing))
+        }
+    })
+    .await;
+    let error = claimed
+        .as_ref()
+        .err()
+        .map(|e| ToolError::new(e.code, "领取未完成。"));
+    dispatch::audit(dir.clone(), agent, "task_claim", started, error.as_ref()).await;
+    let (ready, tools, notes, claim, briefing) = claimed?;
     let Ready {
         slot,
         stopped,
         plan,
         identity,
     } = ready;
-    let host = JobHost::new(
-        dir.clone(),
-        runtime.clone(),
-        slot.id.clone(),
-        identity.ops,
-        notes,
-        tools,
-        &claim,
-    );
+    let host = JobHost::new(dir.clone(), &slot, identity.ops, notes, tools, &claim);
     let run = Run {
         dir,
         host,
         plan,
-        briefing: briefing.to_string(),
+        briefing,
         slot,
         stopped,
         limit: TIME_LIMIT,
@@ -454,7 +492,8 @@ pub(crate) struct Run<H = JobHost> {
 
 impl<H: Background> Run<H> {
     fn record(&self) -> Result<AgentJob> {
-        let db = store::open(&self.dir).map_err(unavailable)?;
+        let mut local = store::open(&self.dir).map_err(unavailable)?;
+        let db = local.transaction()?;
         let id = &self.slot.id;
         let claim = self.host.claim();
         let job = NewJob {
@@ -472,7 +511,9 @@ impl<H: Background> Run<H> {
         }
         let record = jobs::get(&db, id).map_err(unavailable)?;
         let record = record.ok_or_else(|| unavailable("后台任务记录暂不可用，请重试。"))?;
-        view(&self.slot.runtime, &db, record)
+        let job = view(&self.slot.runtime, &db, record)?;
+        db.commit()?;
+        Ok(job)
     }
 
     /// 运行到结束。模型写的文字只在内存里，不保存也不显示。

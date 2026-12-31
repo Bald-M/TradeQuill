@@ -195,6 +195,8 @@ it("tells an original that never mentions tax from one that does", () => {
     "美东空派：21KG起，48元/KG。体积重除6000，时效15天",
     "双清到门",
     "private syntax",
+    "联系人 Daphne",
+    "taxi service",
   ])
     expect(mentionsTax(text), text).toBe(false);
 });

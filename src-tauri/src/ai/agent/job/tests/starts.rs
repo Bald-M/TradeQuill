@@ -62,6 +62,32 @@ fn a_missing_condition_is_reported_before_the_task_is_claimed() {
     });
 }
 
+#[test]
+fn the_first_request_must_fit_including_the_task_input_and_playbook() {
+    let desk = Desk::new();
+    let choice = ModelChoice {
+        provider: Deepseek,
+        model: MODEL.into(),
+    };
+    let plan = plan(desk.path(), &*desk.keys, choice, JobKind::Task, "dry").unwrap();
+    let input = desk.input();
+    // 恰好够提示词、工具和补充资料，没有给任务输入和说明书留钱。
+    let first = protocol::Item::User(input.notes.clone());
+    let body = protocol::body(
+        &plan,
+        host::PROMPT,
+        &host::declarations(false),
+        &[first],
+        true,
+    );
+    let micros = body.to_string().len() as u64 * 3 + body["max_tokens"].as_u64().unwrap() * 15;
+    set_cap(
+        desk.path(),
+        Some(&format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)),
+    );
+    assert_eq!(refused(&desk, MODEL, input).0, "MODEL_BUDGET_EXCEEDED");
+}
+
 /// 系统钥匙串打不开。
 struct Locked;
 
@@ -263,6 +289,24 @@ fn a_job_that_cannot_be_recorded_puts_the_task_back_without_running() {
     assert_eq!(desk.runs(), ["failed 后台任务没有开始"]);
     assert_eq!(desk.task().exception, None);
     desk.claim_elsewhere().unwrap();
+}
+
+#[test]
+fn a_failed_initial_progress_write_leaves_no_running_job() {
+    let desk = Desk::new();
+    desk.local()
+        .execute(
+            "CREATE TRIGGER full BEFORE UPDATE OF last_tool ON agent_jobs
+         BEGIN SELECT RAISE(ABORT,'full'); END",
+            [],
+        )
+        .unwrap();
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let started = desk.start(Deepseek, &vendor.url, desk.input());
+    assert_eq!(started.err().unwrap().code, "AGENT_UNAVAILABLE");
+    assert!(vendor.requests.lock().unwrap().is_empty());
+    assert!(jobs::running(&desk.local()).unwrap().is_none());
+    assert_eq!(desk.runs(), ["failed 后台任务没有开始"]);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::ai::{
     agent::provenance::{digits, half_width},
-    generation::checks::{english_dates, MonthPart},
+    generation::checks::{day_number, MONTHS},
 };
 
 /// 币种、单位和说明。紧贴在数字前面也不算编号，如“RMB45.5”“KG12”“MOQ21”。
@@ -33,28 +33,27 @@ pub(super) struct Figures {
 
 impl Figures {
     pub fn new(text: &str, today: NaiveDate) -> Self {
-        let chars = half_width(text);
-        let named = english_dates(text).into_iter();
-        let named = named.filter_map(|(month, part)| match part {
-            MonthPart::Day(day) => Some((None, month, day)),
-            _ => None,
-        });
+        let mut chars = half_width(text);
         let mut figures = Self {
             numbers: HashSet::new(),
-            days: named.collect(),
+            days: HashSet::new(),
             years: HashSet::new(),
-            words: words(&chars).collect(),
+            words: HashSet::new(),
             today,
         };
         let mut at = 0;
         while at < chars.len() {
-            at = if chars[at].is_ascii_digit() {
+            at = if let Some(end) = figures.english_date(&chars, at) {
+                chars[at..end].fill(' ');
+                end
+            } else if chars[at].is_ascii_digit() {
                 let date = figures.date(&chars, at);
                 date.unwrap_or_else(|| figures.number(&chars, at))
             } else {
                 at + 1
             };
         }
+        figures.words = words(&chars).collect();
         figures
     }
 
@@ -161,6 +160,60 @@ impl Figures {
     fn date(&mut self, chars: &[char], start: usize) -> Option<usize> {
         self.chinese_date(chars, start)
             .or_else(|| self.numeric_date(chars, start))
+    }
+
+    /// “Dec 20, 2025”“20th of December”“20-Dec-2025”。连年份一次读完，
+    /// 避免把日和年再当成金额或时效，也不能把有年份的日期当成本年度。
+    fn english_date(&mut self, chars: &[char], start: usize) -> Option<usize> {
+        if !chars[start].is_ascii_alphanumeric()
+            || start > 0 && chars[start - 1].is_ascii_alphanumeric()
+        {
+            return None;
+        }
+        let token = |at: usize| {
+            let text: String = chars[at..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .take(10)
+                .collect();
+            let end = at + text.len();
+            (!text.is_empty() && !chars.get(end).is_some_and(char::is_ascii_alphanumeric))
+                .then(|| (text.to_ascii_lowercase(), end))
+        };
+        let gap = |at: usize, marks: &str| {
+            let at = skip(chars, at);
+            if chars.get(at).is_some_and(|c| marks.contains(*c)) {
+                skip(chars, at + 1)
+            } else {
+                at
+            }
+        };
+        let month = |name: &str| {
+            MONTHS
+                .iter()
+                .position(|names| names.contains(&name))
+                .map(|m| m as u32 + 1)
+        };
+        let (first, end) = token(start)?;
+        let (month, day, end) = if let Some(month) = month(&first) {
+            if first == "may" && chars[start] == 'm' {
+                return None;
+            }
+            let (second, end) = token(gap(end, ".-"))?;
+            (month, day_number(&second)?, end)
+        } else {
+            let day = day_number(&first)?;
+            let (mut second, mut end) = token(gap(end, "-"))?;
+            if second == "of" {
+                (second, end) = token(skip(chars, end))?;
+            }
+            let end = end + usize::from(chars.get(end) == Some(&'.'));
+            (month(&second)?, day, end)
+        };
+        let year_at = gap(end, ",，-");
+        let year = part(chars, year_at).filter(|(_, after)| *after - year_at == 4);
+        let (year, end) = year.map_or((None, end), |(year, after)| (Some(year as i32), after));
+        self.insert(year, month, day).then_some(end)
     }
 
     /// “2026年12月20日”“12月20号”“12月20-26日”，字之间可以有空格。
@@ -489,6 +542,24 @@ mod tests {
             assert!(!day(text, "2026-12-21"), "{text}");
             assert!(!day(text, "2025-12-20"), "{text}");
         }
+    }
+
+    #[test]
+    fn english_dates_keep_explicit_years_and_cannot_supply_prices() {
+        for text in [
+            "Dec 20, 2025",
+            "20 December 2025",
+            "Dec. 20th 2025",
+            "20-Dec-2025",
+        ] {
+            assert!(day(text, "2025-12-20"), "{text}");
+            assert!(!day(text, "2026-12-20"), "{text}");
+            assert!(!number(text, "20"), "{text}");
+            assert!(!number(text, "2025"), "{text}");
+        }
+        assert!(number("Dec 20, 2025, USD 20", "20"));
+        assert!(day("valid until Dec 20", "2026-12-20"));
+        assert!(!number("valid until Dec 20", "20"));
     }
 
     #[test]

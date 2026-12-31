@@ -118,6 +118,16 @@ pub(super) fn check(
     Ok((tasks::get(tx, task_id)?, tasks::get_run(tx, lease_id)?))
 }
 
+/// 后台任务在同一事务里检查归属再调用读取工具，避免失租后仍写入用量和试算。
+pub fn check_lease(
+    tx: &Transaction<'_>,
+    caller: &Caller,
+    task_id: &str,
+    lease_id: &str,
+) -> Result<()> {
+    check(tx, caller, task_id, lease_id).map(drop)
+}
+
 /// 结束持有中的领取，不标记异常，阶段和已提交的内容不变，其他 Agent 可以立即领取。
 /// 只供平台停止自己的后台任务，不在 [`super::TOOLS`] 里，Agent 只能用 task_fail 上报异常。
 pub fn release(

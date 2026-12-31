@@ -124,12 +124,14 @@ pub(crate) async fn start(
         let host = QuoteHost {
             dir: dir.clone(),
             runtime,
+            workspace: slot.workspace,
             job: slot.id.clone(),
             agent: identity.ops.id,
             previews,
             original,
             today,
             figures,
+            mentions_tax: mentions_tax(&text),
             tools,
             state: Mutex::default(),
         };
@@ -173,6 +175,7 @@ struct State {
 pub(crate) struct QuoteHost {
     dir: Arc<PathBuf>,
     runtime: JobRuntime,
+    workspace: storage::Workspace,
     /// 这次运行的编号。
     job: String,
     agent: String,
@@ -180,6 +183,7 @@ pub(crate) struct QuoteHost {
     original: Original,
     today: NaiveDate,
     figures: Figures,
+    mentions_tax: bool,
     tools: Vec<ToolSpec>,
     state: Mutex<State>,
 }
@@ -188,6 +192,23 @@ pub(crate) struct QuoteHost {
 #[serde(deny_unknown_fields)]
 struct Submission {
     drafts: Vec<Value>,
+}
+
+/// 和录入页的 mentionsTax 使用相同的税务术语。双清本身不能证明报价含税。
+fn mentions_tax(text: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+
+    text.contains(['税', '稅'])
+        || text
+            .nfkc()
+            .collect::<String>()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| {
+                matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "ddp" | "ddu" | "dap" | "tax" | "taxes" | "duty" | "duties" | "vat"
+                )
+            })
 }
 
 impl QuoteHost {
@@ -243,6 +264,17 @@ impl QuoteHost {
             .remove("effectiveFrom")
             .filter(|date| !date.is_null());
         let to = detail.remove("effectiveTo");
+        // 原文完全未提税时不能因为模型猜测包税而免算关税。其他字段仍按原结构校验。
+        if !self.mentions_tax {
+            if let Some(value) = detail
+                .get_mut("quote")
+                .and_then(|q| q.get_mut("tax_included"))
+            {
+                if *value == true {
+                    *value = json!(false);
+                }
+            }
+        }
         detail.insert("kind".into(), json!("freight"));
         serde_json::from_value(json!({
             "detail": detail,
@@ -255,8 +287,10 @@ impl QuoteHost {
     async fn save(&self, drafts: Vec<Draft>) -> Result<Vec<Revision>> {
         let (dir, runtime, agent) = (self.dir.clone(), self.runtime.clone(), self.agent.clone());
         let (previews, original) = (self.previews.clone(), self.original.clone());
+        let workspace = self.workspace;
         blocking(move || {
             let _access = storage::shared_access().map_err(ToolError::from)?;
+            let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
             // 停止、导入和恢复都是先提出要求，再动数据。
             if runtime.reason().is_some() {
                 return Err(Error::new("stopped", "已要求停止。"));
@@ -296,6 +330,9 @@ impl QuoteHost {
             ),
             "preview_expired" => ToolError::new("preview_expired", "原件预览已失效，没有写入。"),
             "stopped" => ToolError::new("stopped", "已要求停止，没有写入。"),
+            "workspace_changed" => {
+                ToolError::new("workspace_changed", "本地数据已被替换，没有写入。")
+            }
             _ => ToolError::unavailable(),
         })
     }
@@ -350,11 +387,13 @@ impl ToolHost for QuoteHost {
         }
     }
 
-    /// 停用或原件已更换时不再请求模型。读不出来时先继续，账本会拦住下一次请求。
+    /// 停用、换库或原件已更换时不再请求模型。
     async fn before_round(&self, completed: u32) -> std::result::Result<(), ToolError> {
         let (dir, job) = (self.dir.clone(), self.job.clone());
         let (previews, original) = (self.previews.clone(), self.original.clone());
+        let workspace = self.workspace;
         let ready = blocking(move || {
+            let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
             identity(&dir, true)?;
             match previews.text(&original) {
@@ -368,10 +407,7 @@ impl ToolHost for QuoteHost {
         if let Err(error) = &ready {
             self.observe(error.code);
         }
-        match ready {
-            Err(error) if self.finished() => Err(error),
-            _ => Ok(()),
-        }
+        ready
     }
 
     /// 写入一次就结束，分开提交会漏掉后面的，所以一轮只接受一次调用。

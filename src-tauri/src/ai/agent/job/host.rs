@@ -134,6 +134,7 @@ fn blocker(code: &str) -> Option<&'static str> {
 pub(crate) struct JobHost {
     dir: Arc<PathBuf>,
     runtime: JobRuntime,
+    workspace: storage::Workspace,
     /// 这次运行的编号。
     job: String,
     caller: Caller,
@@ -146,10 +147,9 @@ pub(crate) struct JobHost {
 
 impl JobHost {
     /// `claim` 是 `task_claim` 的返回。
-    pub fn new(
+    pub(super) fn new(
         dir: Arc<PathBuf>,
-        runtime: JobRuntime,
-        job: String,
+        slot: &super::Slot,
         caller: Caller,
         notes: String,
         tools: Vec<ToolSpec>,
@@ -164,11 +164,12 @@ impl JobHost {
             outcome: None,
         };
         state.enter(claim);
-        runtime.enter(state.stage);
+        slot.runtime.enter(state.stage);
         Self {
             dir,
-            runtime,
-            job,
+            runtime: slot.runtime.clone(),
+            workspace: slot.workspace,
+            job: slot.id.clone(),
             caller,
             task: text("taskId"),
             lease: text("leaseId"),
@@ -234,6 +235,7 @@ impl JobHost {
         let (dir, job, task) = (self.dir.clone(), self.job.clone(), self.task.clone());
         // 只留平台认识的名称，模型编出来的不显示。
         let tool = self.declares(name).then(|| name.to_owned());
+        let (workspace, lease) = (self.workspace, self.lease.clone());
         let reads = host::reads(name);
         let admitted = blocking(move || {
             if let Some(tool) = tool {
@@ -242,7 +244,7 @@ impl JobHost {
             }
             let identity = host::identity(&dir, true)?;
             // 候选会在运行中增加，范围每次重新读取。
-            let scope = reads.then(|| ScopedHost::open(&dir, &task, None));
+            let scope = reads.then(|| ScopedHost::for_job(&dir, &task, lease, workspace));
             Ok::<_, ToolError>((identity, scope.transpose()?))
         })
         .await?;
@@ -294,6 +296,7 @@ impl JobHost {
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
         let _access = storage::shared_access()?;
+        let _guard = dispatch::workspace_guard(&self.dir, Some(self.workspace))?;
         work(&mut storage::open((*self.dir).clone())?)
     }
 
@@ -345,11 +348,13 @@ impl Background for JobHost {
         let note = format!("内置 Agent 后台任务已停止：{reason}");
         let released = retry(|| self.release(&note));
         // 收尾前刚被人暂停、改派或取消，平台已经改了状态。
-        let gone = released.is_err_and(|error| error.code == "lease_invalid");
-        if gone && status == JobStatus::Failed {
-            return Some(self.lost());
+        match released {
+            Ok(()) => error,
+            Err(e) if e.code == "lease_invalid" && status == JobStatus::Failed => Some(self.lost()),
+            Err(e) if e.code == "lease_invalid" => Some("LEASE_LOST"),
+            Err(e) if e.code == "workspace_changed" => Some("SETTINGS_CHANGED"),
+            Err(_) => Some("STORAGE_FAILED"),
         }
-        error
     }
 
     fn unfinished(&self) -> &'static str {
@@ -403,7 +408,15 @@ impl ToolHost for JobHost {
             Ok((_, Some(scope))) => scope.call(name, arguments).await,
             Ok((identity, None)) => {
                 self.fill(&mut arguments);
-                dispatch::call(self.dir.clone(), &identity, name, arguments).await
+                dispatch::call_in(
+                    self.dir.clone(),
+                    &identity,
+                    name,
+                    arguments,
+                    Some(self.workspace),
+                    None,
+                )
+                .await
             }
             Err(error) => {
                 let (dir, agent) = (self.dir.clone(), self.caller.id.clone());
@@ -427,21 +440,20 @@ impl ToolHost for JobHost {
         }
     }
 
-    /// 停用、失去任务时不再请求模型，不为已经暂停的任务花钱。读不出来时先继续，
-    /// 本机库一直不可用的话，账本会拦住下一次请求。
+    /// 每轮先核实租约。任务不再可用或无法核实时，不再发出付费请求。
     async fn before_round(&self, completed: u32) -> Result<(), ToolError> {
         let (dir, job) = (self.dir.clone(), self.job.clone());
         let (task, lease) = (self.task.clone(), self.lease.clone());
+        let workspace = self.workspace;
         let held = blocking(move || {
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
             let identity = host::identity(&dir, true)?;
             let _access = storage::shared_access()?;
-            let runs = tasks::list_runs(&storage::open((*dir).clone())?, &task)?;
-            let held = |run: &tasks::TaskRun| run.id == lease && run.outcome == "running";
-            if !runs.iter().any(held) {
-                return Err(ToolError::new("lease_invalid", "任务已不归这次运行。"));
-            }
-            Ok(identity)
+            let _guard = dispatch::workspace_guard(&dir, Some(workspace))?;
+            let mut db = storage::open((*dir).clone())?;
+            let tx = db.transaction()?;
+            tools::check_lease(&tx, &identity.ops, &task, &lease)?;
+            Ok::<_, ToolError>(identity)
         })
         .await;
         let due = Utc::now() - self.state().renewed > RENEW;
@@ -449,16 +461,26 @@ impl ToolHost for JobHost {
             Ok(identity) if due => {
                 let mut renewal = Map::new();
                 self.fill(&mut renewal);
-                dispatch::call(self.dir.clone(), &identity, "task_progress", renewal).await
+                dispatch::call_in(
+                    self.dir.clone(),
+                    &identity,
+                    "task_progress",
+                    renewal,
+                    Some(workspace),
+                    None,
+                )
+                .await
             }
             Ok(_) => return Ok(()),
             Err(error) => Err(error),
         };
         self.observe("task_progress", &result);
-        match result {
-            Err(error) if self.finished() => Err(error),
-            _ => Ok(()),
+        if let Err(error) = &result {
+            if self.runtime.storage_failed(error.code) {
+                self.state().outcome = Some(Outcome::StorageFailed);
+            }
         }
+        result.map(drop)
     }
 
     fn finished(&self) -> bool {

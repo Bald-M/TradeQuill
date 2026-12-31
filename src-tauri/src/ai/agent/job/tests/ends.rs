@@ -285,7 +285,16 @@ fn a_task_taken_away_by_a_person_is_left_as_they_set_it() {
         let mut action = Some(action);
         let change = move || act(&dir, &task, action.take().unwrap());
         let calls = || Say::Calls(vec![cached()]);
+        let usage = || {
+            desk.db
+                .query_row("SELECT count(*) FROM ops_usage", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+                .unwrap()
+        };
+        let before = usage();
         let done = desk.run(Deepseek, desk.input(), first(change, calls));
+        assert_eq!(usage(), before, "失租后不能留下新的缓存用量");
         // 任务不在手里了，不再花钱请求模型。
         assert_eq!(
             (done.end().as_str(), done.requests.len()),
@@ -413,6 +422,62 @@ fn a_risk_that_needs_a_person_ends_the_job_and_the_next_one_continues_from_there
     // 价格已经有了，这次停下只是没有提交。
     assert_eq!(next.end(), "failed NO_SUBMISSION");
     assert_ne!(next.job["id"], done.job["id"]);
+}
+
+/// 复制回同一份库，任务、租约和时间戳都相同。
+pub(super) fn reload_same_workspace(dir: &Path) {
+    let other = tempfile::tempdir().unwrap();
+    let source = other.path().join("copy.sqlite3");
+    let db = storage::open(dir.into()).unwrap();
+    db.execute("VACUUM INTO ?1", [source.to_str().unwrap()])
+        .unwrap();
+    drop(db);
+    storage::import_database(dir.into(), &source).unwrap();
+}
+
+#[test]
+fn loading_a_copy_during_key_lookup_cannot_claim_the_restored_task() {
+    let mut desk = Desk::new();
+    desk.db = Connection::open_in_memory().unwrap();
+    let runtime = desk.runtime.clone();
+    let keys = desk.keys.clone();
+    let prepare = move |dir: &Path, id: &str| {
+        let choice = ModelChoice {
+            provider: Deepseek,
+            model: MODEL.into(),
+        };
+        let plan = plan(dir, &*keys, choice, JobKind::Task, id)?;
+        runtime.cancel();
+        reload_same_workspace(dir);
+        Ok(plan)
+    };
+    let result = block_on(start(
+        &desk.runtime,
+        desk.path().into(),
+        desk.input(),
+        prepare,
+    ));
+    let db = storage::open(desk.path().into()).unwrap();
+    assert!(tasks::list_runs(&db, &desk.task).unwrap().is_empty());
+    assert!(result.is_err());
+}
+
+#[test]
+fn finishing_a_cancelled_job_does_not_release_the_restored_lease() {
+    let mut desk = Desk::new();
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let (_, run) = desk.start(Deepseek, &vendor.url, desk.input()).unwrap();
+    let lease = tasks::list_runs(&desk.db, &desk.task).unwrap().remove(0);
+    desk.db = Connection::open_in_memory().unwrap();
+    desk.runtime.cancel();
+    reload_same_workspace(desk.path());
+    block_on(run.execute());
+    let db = storage::open(desk.path().into()).unwrap();
+    let after = tasks::list_runs(&db, &desk.task).unwrap().remove(0);
+    assert_eq!(after.id, lease.id);
+    assert_eq!(after.outcome, "running");
+    assert_eq!(after.version, lease.version);
+    assert!(vendor.requests.lock().unwrap().is_empty());
 }
 
 #[test]

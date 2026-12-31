@@ -182,6 +182,40 @@ fn refused(run: &Run<QuoteHost>, wrong: Call) -> &'static str {
 }
 
 #[test]
+fn a_quote_from_the_old_workspace_cannot_be_saved_after_replacement() {
+    let mut desk = Desk::new();
+    let run = desk.hold_quote(&Previews::default(), pasted());
+    desk.db = Connection::open_in_memory().unwrap();
+    // 另一个窗口没有这个运行的取消句柄。
+    super::ends::reload_same_workspace(desk.path());
+    assert!(call(&run, drafts(&[west()])).is_err());
+    desk.db = storage::open(desk.path().into()).unwrap();
+    desk.assert_nothing_saved();
+}
+
+#[test]
+fn no_tax_terms_always_defaults_to_tax_excluded() {
+    for (suffix, expected) in [
+        ("", false),
+        (" 联系人 Daphne", false),
+        (" ＤＤＰ", true),
+        (" 包税", true),
+    ] {
+        let desk = Desk::new();
+        let text = format!("{TEXT}{suffix}");
+        let run = desk.hold_quote(&Previews::default(), Original::Text { text });
+        let mut draft = west();
+        draft["quote"]["tax_included"] = json!(true);
+        call(&run, drafts(&[draft])).unwrap();
+        assert_eq!(
+            desk.saved()[0].detail["quote"]["tax_included"],
+            expected,
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
 fn pasted_text_becomes_pending_drafts_with_the_original_attached() {
     for provider in [Anthropic, Deepseek] {
         let desk = Desk::new();

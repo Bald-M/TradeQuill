@@ -131,7 +131,7 @@ export function toDraft(f: FreightFields): Draft {
 
 /** 原文有没有提到税或 DDP、DDU 一类条款。只写「双清」不算，它不说明税由谁付。 */
 export function mentionsTax(text: string) {
-  return /[税稅]|(?:^|[^a-z])(?:dd[pu]|dap|tax|dut(?:y|ies)|vat)/i.test(
+  return /[税稅]|(?:^|[^a-z])(?:dd[pu]|dap|tax(?:es)?|dut(?:y|ies)|vat)(?![a-z])/i.test(
     text.normalize("NFKC"),
   );
 }

@@ -62,6 +62,7 @@ enum Limit {
 /// 以内置 Agent 的只读身份调用平台工具，范围固定为附带的任务或候选。
 pub(crate) struct ScopedHost {
     workspace: storage::Workspace,
+    lease: Option<String>,
     dir: Arc<PathBuf>,
     agent: String,
     allowed: Vec<(&'static str, Limit)>,
@@ -145,6 +146,7 @@ impl ScopedHost {
             .collect();
         Ok(Self {
             workspace,
+            lease: None,
             dir: Arc::new(dir.to_owned()),
             agent,
             tools: declare(&allowed, candidate.is_some()),
@@ -154,6 +156,19 @@ impl ScopedHost {
             candidates,
             system: format!("{PROMPT}\n附带资料：{context}"),
         })
+    }
+
+    /// 后台任务每次重读候选，仍须绑定最初的工作区和当前租约。
+    pub(super) fn for_job(
+        dir: &Path,
+        task: &str,
+        lease: String,
+        workspace: storage::Workspace,
+    ) -> Result<Self, ToolError> {
+        let _guard = dispatch::workspace_guard(dir, Some(workspace))?;
+        let mut host = Self::open(dir, task, None)?;
+        host.lease = Some(lease);
+        Ok(host)
     }
 
     /// 缺少的任务和候选补上，写成别的就拒绝。
@@ -291,6 +306,9 @@ impl ToolHost for ScopedHost {
                     name,
                     arguments,
                     Some(self.workspace),
+                    self.lease
+                        .as_ref()
+                        .map(|id| (self.task.clone(), id.clone())),
                 )
                 .await?;
                 self.narrow(result).await

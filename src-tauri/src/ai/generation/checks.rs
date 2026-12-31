@@ -95,7 +95,7 @@ pub(in crate::ai) fn numbers(text: &str) -> Vec<String> {
 }
 
 /// English month names and abbreviations, January first.
-const MONTHS: [&[&str]; 12] = [
+pub(in crate::ai) const MONTHS: [&[&str]; 12] = [
     &["january", "jan"],
     &["february", "feb"],
     &["march", "mar"],
@@ -120,7 +120,7 @@ pub(in crate::ai) enum MonthPart {
     Month,
 }
 
-fn day_number(word: &str) -> Option<u32> {
+pub(in crate::ai) fn day_number(word: &str) -> Option<u32> {
     let digits = ["st", "nd", "rd", "th"]
         .iter()
         .find_map(|suffix| word.strip_suffix(suffix))

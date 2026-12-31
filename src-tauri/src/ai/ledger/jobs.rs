@@ -21,9 +21,24 @@ impl Ledger {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
+        business(dir, |db| self.ready_in(db, provider, model, body))
+    }
+
+    /// 领取时复用业务事务，价格与任务内容取自同一份库。
+    pub(in crate::ai) fn ready_in(
+        &self,
+        db: &Connection,
+        provider: Provider,
+        model: &str,
+        body: &Value,
+    ) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
         let request = self.request(provider, model, body)?;
         let today = local_date(Utc::now());
-        let price = price(dir, &request, today)?;
+        let price = model_prices::resolve(db, (provider.account(), model), today)
+            .map_err(|_| Error::unavailable())?;
         admit(&open(dir)?, &request, price.as_ref(), today)?;
         Ok(())
     }

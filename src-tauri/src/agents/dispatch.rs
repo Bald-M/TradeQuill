@@ -25,7 +25,7 @@ pub(crate) async fn call(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<Value, ToolError> {
-    call_in(dir, id, name, args, None).await
+    call_in(dir, id, name, args, None, None).await
 }
 
 /// 多轮对话在最初选定的业务库中执行，防止等待模型期间换库后读写新数据。
@@ -35,9 +35,10 @@ pub(crate) async fn call_in(
     name: &str,
     args: Map<String, Value>,
     workspace: Option<crate::storage::Workspace>,
+    read_lease: Option<(String, String)>,
 ) -> Result<Value, ToolError> {
     let started = Instant::now();
-    let outcome = execute(dir.clone(), id.clone(), name, args, workspace).await;
+    let outcome = execute(dir.clone(), id.clone(), name, args, workspace, read_lease).await;
     audit(
         dir,
         id.ops.id.clone(),
@@ -55,6 +56,7 @@ async fn execute(
     name: &str,
     args: Map<String, Value>,
     workspace: Option<crate::storage::Workspace>,
+    read_lease: Option<(String, String)>,
 ) -> Result<Value, ToolError> {
     let tool = tools::TOOLS
         .iter()
@@ -93,6 +95,13 @@ async fn execute(
         let _access = crate::storage::shared_access()?;
         let _guard = workspace_guard(&dir, workspace)?;
         let mut db = crate::storage::open((*dir).clone())?;
+        if let Some((task, lease)) = read_lease {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tools::check_lease(&tx, &caller, &task, &lease)?;
+            let value = tool.call_in_transaction(&tx, &caller, Value::Object(args))?;
+            tx.commit()?;
+            return Ok(value);
+        }
         let result = tool.call_with_source(&mut db, &caller, Value::Object(args), |conn, query| {
             crate::sources::query::Proxy {
                 dir: &dir,
@@ -110,6 +119,31 @@ async fn execute(
     })
     .await
     .map_err(|_| ToolError::unavailable())?
+}
+
+/// 领取工具会开始租约，还可能推进阶段。调用方根据实际返回的说明书核对预算，
+/// 检查不通过时回滚全部变化。这里在阻塞线程执行，调用方随后记录本次审计。
+pub(crate) fn claim<T, E: From<ToolError>>(
+    dir: &std::path::Path,
+    caller: &tools::Caller,
+    task: &str,
+    workspace: crate::storage::Workspace,
+    approve: impl FnOnce(&rusqlite::Transaction<'_>, &Value) -> Result<T, E>,
+) -> Result<(Value, T), E> {
+    let tool = tools::TOOLS
+        .iter()
+        .find(|tool| tool.name == "task_claim")
+        .ok_or_else(ToolError::unavailable)?;
+    let _access = crate::storage::shared_access().map_err(ToolError::from)?;
+    let _guard = workspace_guard(dir, Some(workspace))?;
+    let mut db = crate::storage::open(dir.to_owned()).map_err(ToolError::from)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(ToolError::from)?;
+    let claim = tool.call_in_transaction(&tx, caller, serde_json::json!({"taskId": task}))?;
+    let checked = approve(&tx, &claim)?;
+    tx.commit().map_err(ToolError::from)?;
+    Ok((claim, checked))
 }
 
 /// 在同一次业务库加载中完成工具调用。MCP 的独立请求不依赖前一轮。
