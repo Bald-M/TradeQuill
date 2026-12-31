@@ -287,7 +287,7 @@ function Risks({
 
 /** 首批方案另行保存，不属于报告快照，所以单独取当前方案。 */
 function BatchCost({
-  handoff: { plan, planReason },
+  handoff: { plan, planReason, closed },
   onFocus,
 }: {
   handoff: Handoff;
@@ -304,13 +304,17 @@ function BatchCost({
             label="首批方案单件完整成本"
             onFocus={onFocus}
           />
-          {plan.stale && (
-            <span className="text-xs text-muted-foreground">方案已过期</span>
+          {(plan.stale || closed) && (
+            <span className="text-xs text-muted-foreground">
+              {closed ? "任务已结束，这是最后保存的方案" : "方案已过期"}
+            </span>
           )}
         </p>
       ) : (
         <p className="text-muted-foreground">
-          缺数据{planReason && `：${planReason}`}
+          {closed
+            ? "任务已结束，没有保存首批方案。"
+            : `缺数据${planReason ? `：${planReason}` : ""}`}
         </p>
       )}
     </div>

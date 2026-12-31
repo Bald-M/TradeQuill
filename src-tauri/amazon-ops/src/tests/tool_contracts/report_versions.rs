@@ -1190,11 +1190,13 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
         let finalize = FinalizeInput {
             report_id: report.clone(),
             task_version: input.task_version,
+            plan_calculation_id: String::new(),
             competitors: Vec::new(),
             reason: "定款".into(),
             owner_confirmed: true,
         };
-        let refused = reports::finalize(&mut case.db, &store, &human(), &finalize, date(TODAY));
+        let today = || date(TODAY);
+        let refused = reports::finalize(&mut case.db, &store, &human(), &finalize, today);
         assert_eq!(refused.unwrap_err().code, "OPS_OWNER_REQUIRED");
     }
     assert_eq!(fingerprint(&case.db), before);
@@ -1391,10 +1393,18 @@ fn plan_by(
     replenish::record(&mut case.db, actor, candidate, &options, date(TODAY))
 }
 
+/// 照页面现在显示的内容填好的定款输入，包括最近保存的方案。
 fn finalizing(case: &Case, report: &str, asins: &[&str]) -> FinalizeInput {
+    let candidate = "SELECT candidate_id FROM ops_reports WHERE uid=?1";
+    let candidate: String = case
+        .db
+        .query_row(candidate, [report], |r| r.get(0))
+        .unwrap();
+    let plan = replenish::latest(&case.db, &candidate, date(TODAY)).unwrap();
     FinalizeInput {
         report_id: report.into(),
         task_version: tasks::get(&case.db, &case.task).unwrap().version,
+        plan_calculation_id: plan.and_then(|p| p.calculation_id).unwrap_or_default(),
         competitors: asins
             .iter()
             .map(|asin| CompetitorInput {
@@ -1421,7 +1431,8 @@ fn finalize_by(
     today: &str,
 ) -> Result<(), reports::Error> {
     let before = fingerprint(&case.db);
-    let result = reports::finalize(&mut case.db, &LocalKey, actor, input, date(today));
+    let today = || date(today);
+    let result = reports::finalize(&mut case.db, &LocalKey, actor, input, today);
     if result.is_err() {
         assert_eq!(fingerprint(&case.db), before);
     }

@@ -1240,10 +1240,12 @@ pub fn get(
     // 定款后显示当时交接的方案，之后参数和证据再变也不影响它。
     let (plan, plan_blocker) = match &finalization {
         Some(done) => (Some(done["plan"].clone()), None),
-        None => handoff::first_batch(&tx, &target.task.id, candidate_id, today)?,
+        None => handoff::first_batch(&tx, &target.task, candidate_id, today)?,
     };
     let missing = plan_blocker.as_ref().filter(|_| plan.is_none());
     let plan_reason = missing.map(|blocker| blocker.message.clone());
+    // 没有定款的产品在任务结束后也不能再换方案，界面要写明，不引导去重新测算。
+    let closed = finalization.is_none() && target.task.status.closed();
     let blockers = state.blockers(plan_blocker);
     let (dimensions, dimensions_reason) = match dimensions(&target.snapshot(&tx)?) {
         Ok(dimensions) => (dimensions, None),
@@ -1287,6 +1289,7 @@ pub fn get(
             "competitorMax": template.competitor_max,
             "plan": plan,
             "planReason": plan_reason,
+            "closed": closed,
         }),
         finalization,
         blockers,

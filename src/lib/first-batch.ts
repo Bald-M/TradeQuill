@@ -141,6 +141,8 @@ export interface FirstBatch {
 
 export interface FirstBatchDetail {
   entry: FirstBatchEntry;
+  /** 产品已定款或任务已结束、不能再保存方案的原因，这时只供查看。 */
+  closedReason: string | null;
   canLoadRules: boolean;
   missing: string[];
   defaults: FirstBatchOptions & { salesSource: string };

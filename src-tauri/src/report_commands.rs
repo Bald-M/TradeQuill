@@ -176,7 +176,7 @@ pub(crate) async fn finalize_ops_candidate(
 ) -> Response<()> {
     check_id(&input.report_id)?;
     task(app, move |conn| {
-        reports::finalize(conn, &OWNER, &Actor::local_human(), &input, today())
+        reports::finalize(conn, &OWNER, &Actor::local_human(), &input, today)
     })
     .await
 }

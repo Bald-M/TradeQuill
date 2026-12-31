@@ -187,7 +187,9 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - 进入待评审之后，任务状态由 [`settle`](../src-tauri/amazon-ops/src/reports/verdict.rs) 一处推进，与触发它的写入在同一事务。触发时机是给出结论、定款、放行或撤销放行风险、判定 P2、保存 `screen_rule/risk_levels`，以及任务从暂停或异常中恢复。风险规则因生效期自然切换时没有写入，到下次触发时才核对。
 - 已定款的产品先于排除判断，定款后被排除仍按已定款计。有报告的产品被排除、还能重新放行，又没有被选「砍」时，任务不进入 `dropped` 和 `finalized`，因为这两个状态不能撤回。评审前就被排除的产品没有报告，不等它。
 - 选「留」和定款的阻止条件由同一处计算：读取报告时列出原因，提交时在写事务里重新核对，通过后才写入。
-- 首批方案（#61）有没有过期、能不能定款，只由[补货模块](../src-tauri/amazon-ops/src/replenish.rs)的 `require_finalizable` 判断，[报告](../src-tauri/amazon-ops/src/reports/handoff.rs)把结果整理成阻止原因和交接内容。定款先在写事务外按当天重算方案（`Finalizable::check`），再在同一写事务里核对全部条件和方案的输入，然后写入。重算可能要几秒，期间不占写锁。
+- 首批方案（#61）有没有过期、能不能定款，只由[补货模块](../src-tauri/amazon-ops/src/replenish.rs)判断，[报告](../src-tauri/amazon-ops/src/reports/handoff.rs)把结果整理成阻止原因和交接内容。显示用 `standing`，不能再保存新方案时不判断过期，与补货计划页一致。定款关口用 `require_finalizable`，任何时候都判断。
+- 定款先在写事务外按当天重算方案（`Finalizable::check`），再在同一写事务里重新取本地日期，核对全部条件和方案的输入，然后写入。重算可能要几秒，期间不占写锁。
+- 定款输入带读取时的任务版本 `taskVersion` 和页面显示的方案编号 `planCalculationId`。方案编号不是最近由人保存的那份时拒绝，负责人没有看过的方案不会被定款。
 - 定款时把方案摘要存进 `ops_finalizations.plan`，`plan_calculation_id` 指向完整的计算记录。之后读取已定款产品的报告，只显示这份摘要，不再判断过期。
 
 ### 报告接口
@@ -204,7 +206,7 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 | `update_ops_vetting_item` | 更新一条排雷清单                                                                                   | `OPS_VETTING_REJECTED`                        |
 | `finalize_ops_candidate`  | 定款                                                                                               | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
 
-失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定、版本号不一致，或定款核对期间首批方案有更新，为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
+失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定、版本号不一致、首批方案另存过，或定款核对期间日期、证据或参数有变化，为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
 
 ## 备份与回退
 

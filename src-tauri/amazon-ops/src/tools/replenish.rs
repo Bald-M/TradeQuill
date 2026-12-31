@@ -84,9 +84,13 @@ impl Input for Latest {
         check_id(&self.candidate_id)?;
         let today = Local::now().date_naive();
         let plan = replenish::latest(tx, &self.candidate_id, today).map_err(tool_error)?;
-        view(plan.ok_or_else(|| {
+        let mut plan = view(plan.ok_or_else(|| {
             ToolError::new("plan_unavailable", "该候选还没有由人保存的首批方案。")
-        })?)
+        })?)?;
+        // 已经结束的方案不再判断过期，要写明只供查看，免得转述成还可以定款。
+        let closed = replenish::closed_reason(tx, &self.candidate_id).map_err(tool_error)?;
+        plan["closedReason"] = json!(closed);
+        Ok(plan)
     }
 }
 

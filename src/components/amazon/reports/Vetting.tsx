@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Textarea } from "@/components/ui/input";
 import { useNavigationSaving } from "@/components/ui/unsaved-changes";
-import { actorLabel } from "@/lib/amazon-ops";
+import { actorLabel, errorText } from "@/lib/amazon-ops";
 import {
   finalizeCandidate,
   updateVettingItem,
@@ -188,7 +188,12 @@ export function HandoffPanel({
               </ul>
             </div>
           )}
-          <Plan plan={handoff.plan} onOpen={onOpenPlan} onFocus={onFocus} />
+          <Plan
+            plan={handoff.plan}
+            closed={handoff.closed}
+            onOpen={onOpenPlan}
+            onFocus={onFocus}
+          />
           {editor.form === "finalize" && (
             <FinalizeForm report={report} title={title} editor={editor} />
           )}
@@ -203,10 +208,13 @@ export function HandoffPanel({
 
 function Plan({
   plan,
+  closed = false,
   onOpen,
   onFocus,
 }: {
   plan: ReportFirstBatch | null;
+  /** 任务已结束，不能再保存新方案。 */
+  closed?: boolean;
   /** 打开补货计划页的这个候选。 */
   onOpen: () => void;
   onFocus: OpenFocus;
@@ -219,6 +227,9 @@ function Plan({
       <h3 className="text-sm font-medium">首批备货方案</h3>
       {plan ? (
         <>
+          {closed && (
+            <p className="text-sm">任务已结束，这是最后保存的方案。</p>
+          )}
           {(plan.stale || !plan.finalizable) && (
             <div className="space-y-1 text-sm">
               <p id={id}>
@@ -260,12 +271,16 @@ function Plan({
         </>
       ) : (
         <p className="text-sm text-muted-foreground">
-          还没有保存首批方案，请到「补货计划」测算并保存。
+          {closed
+            ? "任务已结束，没有保存首批方案。"
+            : "还没有保存首批方案，请到「补货计划」测算并保存。"}
         </p>
       )}
-      <Button size="sm" variant="outline" disabled={saving} onClick={onOpen}>
-        {plan ? "打开补货计划" : "去补货计划测算"}
-      </Button>
+      {(plan || !closed) && (
+        <Button size="sm" variant="outline" disabled={saving} onClick={onOpen}>
+          {plan ? "打开补货计划" : "去补货计划测算"}
+        </Button>
+      )}
     </div>
   );
 }
@@ -347,17 +362,27 @@ function FinalizeForm({
         return "请确认你是负责人，再提交定款。";
       return "";
     },
-    submit: () =>
-      finalizeCandidate({
-        reportId: report.version.id,
-        taskVersion: report.task.version,
-        competitors: chosen.map(({ asin }) => ({
-          asin,
-          reason: picked[asin].trim(),
-        })),
-        reason: reason.trim(),
-        ownerConfirmed,
-      }),
+    submit: async () => {
+      try {
+        return await finalizeCandidate({
+          reportId: report.version.id,
+          taskVersion: report.task.version,
+          planCalculationId: plan?.calculationId ?? "",
+          competitors: chosen.map(({ asin }) => ({
+            asin,
+            reason: picked[asin].trim(),
+          })),
+          reason: reason.trim(),
+          ownerConfirmed,
+        });
+      } catch (failure) {
+        // 打开页面之后方案或任务变了：先换成最新内容，填过的留着，由负责人核对后再确认一次。
+        const code = (failure as { code?: string } | null)?.code;
+        if (code === "OPS_REPORT_CHANGED" && (await editor.reload()))
+          throw new Error(`${errorText(failure)}已重新读取，填写的内容还在。`);
+        throw failure;
+      }
+    },
     editor,
   });
   return (

@@ -301,6 +301,7 @@ function list(
 function detail(overrides: Partial<FirstBatchDetail> = {}): FirstBatchDetail {
   return {
     entry: entry(),
+    closedReason: null,
     canLoadRules: false,
     missing: [],
     defaults: {
@@ -1821,27 +1822,104 @@ it("shows the usual notice when a candidate from a report cannot be read", async
   expect(await screen.findByText(/还没有可以测算的候选产品/)).toBeVisible();
 });
 
-it("keeps a finished task's plan readable and passes on why it cannot be saved", async () => {
+const productFinalized = "该产品已定款，不能再保存首批方案。";
+const taskEnded = "任务已定款或已淘汰，不能再保存首批方案。";
+
+/** 不能再保存之后，页面上不该还有的说法和操作。 */
+function expectReadOnly() {
+  expect(
+    screen.queryByText(/可定款|由人决定|重新测算|请重新试算|点「试算」/),
+  ).toBeNull();
+  for (const name of [/试算/, /保存/, /填入/])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+}
+
+it.each([
+  // 任务还在等另一个产品，阶段仍是排雷中，只能靠这句看出它已定款。
+  ["vetting", productFinalized],
+  ["dropped", taskEnded],
+] as const)(
+  "keeps the last plan readable once a product in %s can no longer change it",
+  async (stage, closedReason) => {
+    serve({
+      get_ops_first_batch: [
+        detail({ entry: entry({ stage }), closedReason, latest: saved() }),
+      ],
+    });
+    mount(undefined, { ...target, stage });
+    expect(
+      await screen.findByRole("heading", { name: "已保存的方案" }),
+    ).toBeVisible();
+    expect(screen.getByText(closedReason)).toBeVisible();
+    expect(
+      screen.getByText("这是最后保存的方案，保存时没有阻止定款的问题。"),
+    ).toBeVisible();
+    // 上次人工填写的值不用再填回。
+    expect(screen.queryByRole("group", { name: /人工填写/ })).toBeNull();
+    expectReadOnly();
+  },
+);
+
+it("lists what stopped the last plan without suggesting changes after the task ended", async () => {
+  const { calculationId, calculatedAt, calculatedBy } = saved();
+  const over = overLimit({ calculationId, calculatedAt, calculatedBy });
+  serve({
+    get_ops_first_batch: [detail({ closedReason: taskEnded, latest: over })],
+  });
+  mount(undefined, target);
+  expect(
+    await screen.findByRole("list", {
+      name: "这是最后保存的方案，保存时有阻止定款的问题：",
+    }),
+  ).toHaveTextContent("超出 11,230 元");
+  expect(screen.queryByText(/可以这样调整|不超上限最多可下/)).toBeNull();
+  expectReadOnly();
+});
+
+it("does not ask for data or a trial when an ended task never had a plan", async () => {
   serve({
     get_ops_first_batch: [
-      detail({ entry: entry({ stage: "finalized" }), latest: saved() }),
-    ],
-    save_ops_first_batch: [
-      fail("任务已定款或已淘汰，不能再保存首批方案。", "task_closed"),
+      detail({
+        closedReason: taskEnded,
+        missing: ["缺少单件重量的证据"],
+        canLoadRules: true,
+      }),
     ],
   });
-  const user = mount(undefined, { ...target, stage: "finalized" });
+  mount(undefined, target);
   expect(
-    await screen.findByRole("heading", { name: "已保存的方案" }),
+    await screen.findByText(`${taskEnded}没有保存过首批方案。`),
   ).toBeVisible();
-  expect(
-    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 定款"),
-  ).toBeVisible();
-  await user.click(button("保存方案"));
+  expect(screen.queryByText(/资料不全|缺少单件重量/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /载入/ })).toBeNull();
+  expectReadOnly();
+});
+
+it("says why saving is refused and turns read-only when the product was finalized meanwhile", async () => {
+  const refreshed = deferred<FirstBatchDetail>();
+  serve({
+    list_ops_first_batches: [list()],
+    get_ops_first_batch: [detail({ latest: saved() }), refreshed.promise],
+    save_ops_first_batch: [fail(productFinalized, "task_closed")],
+  });
+  const user = mount(undefined, target);
+  await user.click(await screen.findByRole("button", { name: "保存方案" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "保存失败：任务已定款或已淘汰，不能再保存首批方案。输入已保留。",
+    `保存失败：${productFinalized}输入已保留。`,
   );
-  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+  await user.click(button("刷新"));
+  // 刷新期间填的内容用不上了，不提示重新试算，离开时也不再问。
+  await user.type(screen.getByLabelText("下单件数（件）"), "600");
+  await act(async () =>
+    refreshed.resolve(
+      detail({ closedReason: productFinalized, latest: saved() }),
+    ),
+  );
+  expect(screen.getByText(productFinalized)).toBeVisible();
+  expectReadOnly();
+  await user.click(button("返回列表"));
+  expect(await screen.findByRole("table")).toBeVisible();
 });
 
 it("keeps the last trial when the next one fails and ignores answers after leaving", async () => {
