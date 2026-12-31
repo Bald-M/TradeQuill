@@ -141,7 +141,8 @@ export function AgentJobDialog({
         variant="outline"
         onClick={() => {
           onClose();
-          onOpenSettings(page);
+          // 等焦点回到打开它的按钮，未保存提示里选「继续编辑」时才能回到那里。
+          requestAnimationFrame(() => onOpenSettings(page));
         }}
       >
         去设置

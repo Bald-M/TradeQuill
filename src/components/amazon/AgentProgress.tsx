@@ -14,8 +14,10 @@ export function AgentProgress({
   job: AgentJob;
   stage?: string;
   jobs: ReturnType<typeof useAgentJobs>;
-  stopRef?: Ref<HTMLButtonElement>;
+  stopRef: Ref<HTMLButtonElement>;
 }) {
+  const title =
+    job.kind === "quote" ? "内置 Agent 正在识别报价" : "内置 Agent 运行中";
   const rows = [
     ["阶段", stage],
     [
@@ -28,7 +30,7 @@ export function AgentProgress({
   return (
     <div
       role="group"
-      aria-label="内置 Agent 运行中"
+      aria-label={title}
       className="space-y-2 rounded-md border p-2 text-xs"
     >
       <p className="flex items-center gap-1.5 font-medium">
@@ -36,7 +38,7 @@ export function AgentProgress({
           aria-hidden="true"
           className="size-3.5 animate-spin motion-reduce:animate-none"
         />
-        内置 Agent 运行中
+        {title}
       </p>
       <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-muted-foreground">
         {rows.map(
@@ -73,4 +75,29 @@ export function AgentProgress({
 function cost(usd: string | null) {
   if (usd === null) return "未知（有请求没有单价或用量待核实）";
   return /[1-9]/.test(usd) ? `估算 $${usd}` : "还没有已结算的费用";
+}
+
+/** 读不到运行状态。有运行时会自动重试，没有时由人重试。 */
+export function AgentReadError({
+  jobs: { running, error, refresh },
+}: {
+  jobs: ReturnType<typeof useAgentJobs>;
+}) {
+  if (!error) return null;
+  return (
+    <div
+      role="alert"
+      className="flex flex-wrap items-center gap-2 text-sm text-destructive"
+    >
+      <p>
+        读取内置 Agent 运行状态失败：{error}
+        {running && "正在重试，下面是上次读到的进度。"}
+      </p>
+      {!running && (
+        <Button size="sm" variant="outline" onClick={() => void refresh()}>
+          重试
+        </Button>
+      )}
+    </div>
+  );
 }

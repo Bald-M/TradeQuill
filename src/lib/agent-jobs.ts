@@ -114,6 +114,21 @@ export function jobResult({ kind, status, errorCode, records }: AgentJob) {
   return `${label}：${reasons[errorCode] ?? `原因代码 ${errorCode}`}`;
 }
 
+/** 平台已收尾的结束原因：选品任务已放回，报价识别没有写入草稿。其余原因不猜。 */
+export const settledCodes: readonly (string | null)[] = [
+  "STOPPED",
+  "SETTINGS_CHANGED",
+  "AGENT_DISABLED",
+  "MODEL_BUDGET_EXCEEDED",
+  "ROUND_LIMIT",
+  "TIME_LIMIT",
+  "PROVIDER_ERROR",
+  "REFUSED",
+  "OUTPUT_LIMIT",
+  "NO_SUBMISSION",
+  "VALUE_NOT_IN_TEXT",
+];
+
 /** 只显示平台给出的错误。其他错误可能带本机路径，换成统一说法。 */
 export function jobError(error: unknown): {
   code: string | null;

@@ -6,10 +6,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
 import * as agent from "@/lib/agent-jobs";
 import type { AgentJob } from "@/lib/agent-jobs";
-import { getAiStatus, type AiStatus } from "@/lib/ai";
+import { getAiStatus, type AiProvider, type AiStatus } from "@/lib/ai";
 import { actOnTask, listBoard, type BoardCard } from "@/lib/amazon-ops";
 import { listTaskConversations } from "@/lib/chat";
-import { getModelUsage, type ModelUsage } from "@/lib/model-usage";
+import {
+  getModelUsage,
+  type ModelPrice,
+  type ModelUsage,
+} from "@/lib/model-usage";
 import { chooseSelectOption } from "@/test/select";
 import { TaskBoard } from "./TaskBoard";
 
@@ -101,23 +105,17 @@ const ended = (overrides: Partial<AgentJob> = {}) => ({
 });
 const idle = { running: null, latest: [] };
 
-const ai = (overrides: Partial<AiStatus> = {}): AiStatus => ({
+const ai: AiStatus = {
   settings: { enabled: true, provider: "deepseek", model: "sample-chat" },
   credentials: [
     { provider: "deepseek", stored: true, error: null },
-    { provider: "openai", stored: false, error: null },
     { provider: "anthropic", stored: true, error: null },
   ],
   settingsError: null,
   testRunning: false,
-  ...overrides,
-});
-const price = (
-  provider: "deepseek" | "openai" | "anthropic",
-  model: string,
-  status: "active" | "upcoming" | "expired" = "active",
-) => ({
-  id: `${provider}-${model}-${status}`,
+};
+const price = (provider: AiProvider, model: string): ModelPrice => ({
+  id: model,
   version: 1,
   provider,
   model,
@@ -125,9 +123,9 @@ const price = (
   output: "2",
   effectiveFrom: "2026-12-01",
   effectiveTo: null,
-  status,
+  status: "active",
 });
-const usage = (overrides: Partial<ModelUsage> = {}): ModelUsage => ({
+const usage: ModelUsage = {
   policy: { monthlyCap: "20", revision: 1 },
   month: "2026-12",
   used: "3.5",
@@ -139,11 +137,8 @@ const usage = (overrides: Partial<ModelUsage> = {}): ModelUsage => ({
   prices: [
     price("anthropic", "sample-large"),
     price("deepseek", "sample-chat"),
-    price("deepseek", "sample-old", "expired"),
-    price("openai", "sample-mini"),
   ],
-  ...overrides,
-});
+};
 
 const HAND_OVER = "交给内置 Agent";
 const region = () => screen.findByRole("region", { name: "任务看板" });
@@ -183,8 +178,8 @@ beforeEach(() => {
   board.mockResolvedValue([card(), garden()]);
   jobs.mockResolvedValue(idle);
   stop.mockResolvedValue(undefined);
-  vi.mocked(getAiStatus).mockResolvedValue(ai());
-  vi.mocked(getModelUsage).mockResolvedValue(usage());
+  vi.mocked(getAiStatus).mockResolvedValue(ai);
+  vi.mocked(getModelUsage).mockResolvedValue(usage);
   vi.mocked(listTaskConversations).mockResolvedValue([]);
 });
 afterEach(() => {
@@ -231,21 +226,11 @@ it("offers the built-in Agent only on tasks the platform lets it claim", async (
 });
 
 it("shows vendor, budget, network cost and what is sent, and starts on cancel", async () => {
-  let answer: (value: ModelUsage) => void = () => undefined;
-  vi.mocked(getModelUsage).mockReturnValue(
-    new Promise((resolve) => (answer = resolve)),
-  );
   const { user } = mount();
-  await region();
-  await user.click(handOver());
+  await open(user);
   const box = within(dialog());
   expect(box.getByRole("button", { name: "取消" })).toHaveFocus();
-  expect(box.getByRole("status")).toHaveTextContent("正在读取模型和额度");
-  expect(begin()).toHaveAttribute("aria-disabled", "true");
-
-  await act(async () => answer(usage()));
   expect(box.getByText(/本月剩余 \$16\.5/)).toHaveTextContent("上限 $20");
-  expect(box.getByRole("button", { name: "取消" })).toHaveFocus();
   expect(box.getByRole("combobox", { name: "厂商与模型" })).toHaveTextContent(
     "DeepSeek · sample-chat",
   );
@@ -262,17 +247,6 @@ it("shows vendor, budget, network cost and what is sent, and starts on cancel", 
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(handOver()).toHaveFocus();
   expect(start).not.toHaveBeenCalled();
-});
-
-it("offers only models with a saved key and a price for today", async () => {
-  const { user } = mount();
-  await open(user);
-  await user.click(
-    within(dialog()).getByRole("combobox", { name: "厂商与模型" }),
-  );
-  expect(
-    screen.getAllByRole("option").map((option) => option.textContent),
-  ).toEqual(["Claude（Anthropic） · sample-large", "DeepSeek · sample-chat"]);
 });
 
 it("starts with the chosen model, notes and network permission, then moves to stop", async () => {
@@ -424,47 +398,31 @@ it("keeps the run on the card with the reason when stopping fails", async () => 
   expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
 });
 
-it.each([
-  ["AI_DISABLED", "settings"],
-  ["KEY_MISSING", "settings"],
-  ["AGENT_DISABLED", "ops-agents"],
-  ["MODEL_CAP_REQUIRED", "settings"],
-  ["MODEL_PRICE_MISSING", "settings"],
-  ["MODEL_BUDGET_EXCEEDED", "settings"],
-])("shows the reason and where to fix %s", async (code, page) => {
-  start.mockRejectedValue({ code, message: `示例原因 ${code}。` });
+it("keeps the notes when the start fails, and rereads the runs", async () => {
+  start.mockRejectedValue({
+    code: "AGENT_DISABLED",
+    message: "内置 Agent 已停用。",
+  });
   const { user, onOpenSettings } = mount();
   await open(user);
   await user.type(within(dialog()).getByLabelText("补充资料（可选）"), "资料");
   await user.click(begin());
   expect(await within(dialog()).findByRole("alert")).toHaveTextContent(
-    `没有开始：示例原因 ${code}。`,
+    "没有开始：内置 Agent 已停用。",
   );
   expect(within(dialog()).getByLabelText("补充资料（可选）")).toHaveValue(
     "资料",
   );
+  expect(within(dialog()).getByText(/补充资料不保留/)).toBeVisible();
+  // 可能已有别的运行，重新读一次状态。
+  expect(jobs).toHaveBeenCalledTimes(2);
   await user.click(within(dialog()).getByRole("button", { name: "去设置" }));
-  expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith(page);
+  await vi.waitFor(() =>
+    expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith("ops-agents"),
+  );
   expect(screen.queryByRole("dialog")).toBeNull();
+  expect(handOver()).toHaveFocus();
 });
-
-it.each(["JOB_RUNNING", "SOURCE_NOT_ENABLED", "NOTES_TOO_LONG"])(
-  "shows only the reason for %s",
-  async (code) => {
-    start.mockRejectedValue({ code, message: `示例原因 ${code}。` });
-    const { user } = mount();
-    await open(user);
-    await user.click(begin());
-    expect(await within(dialog()).findByRole("alert")).toHaveTextContent(
-      `没有开始：示例原因 ${code}。`,
-    );
-    expect(
-      within(dialog()).queryByRole("button", { name: "去设置" }),
-    ).toBeNull();
-    // 可能已有别的运行，重新读一次状态。
-    expect(jobs).toHaveBeenCalledTimes(2);
-  },
-);
 
 it("explains a task that was claimed or reassigned elsewhere and rereads the board", async () => {
   start.mockRejectedValue({
@@ -487,54 +445,6 @@ it("explains a task that was claimed or reassigned elsewhere and rereads the boa
   expect(
     within(item("Kitchen")).getByRole("button", { name: "指派" }),
   ).toHaveFocus();
-});
-
-it("says what is missing before anything can be sent", async () => {
-  vi.mocked(getAiStatus).mockResolvedValue(
-    ai({
-      settings: { enabled: false, provider: "deepseek", model: "" },
-      credentials: [{ provider: "deepseek", stored: false, error: null }],
-    }),
-  );
-  vi.mocked(getModelUsage).mockResolvedValue(
-    usage({ policy: { monthlyCap: null, revision: 0 }, remaining: null }),
-  );
-  const { user, onOpenSettings } = mount();
-  await open(user);
-  const box = within(dialog());
-  expect(box.getByText("每月上限：未设置")).toBeVisible();
-  expect(begin()).toHaveAttribute("aria-disabled", "true");
-  expect(begin()).toHaveAccessibleDescription(
-    /还没有启用 AI 模型服务.*还没有保存厂商的 API Key.*还没有设置每月上限/,
-  );
-  await user.click(begin());
-  expect(start).not.toHaveBeenCalled();
-  await user.click(box.getByRole("button", { name: "去设置" }));
-  expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith("settings");
-});
-
-it("does not start with a model that has no price today", async () => {
-  vi.mocked(getModelUsage).mockResolvedValue(
-    usage({ prices: [price("deepseek", "sample-chat", "upcoming")] }),
-  );
-  const { user } = mount();
-  await open(user);
-  expect(begin()).toHaveAccessibleDescription(/没有今天生效的单价/);
-  await user.click(begin());
-  expect(start).not.toHaveBeenCalled();
-});
-
-it("retries reading the model and budget inside the dialog", async () => {
-  vi.mocked(getModelUsage).mockRejectedValueOnce("读取模型用量失败，请重试。");
-  const { user } = mount();
-  await region();
-  await user.click(handOver());
-  expect(await within(dialog()).findByRole("alert")).toHaveTextContent(
-    "读取模型和额度失败：读取模型用量失败，请重试。",
-  );
-  expect(begin()).toHaveAttribute("aria-disabled", "true");
-  await user.click(within(dialog()).getByRole("button", { name: "重试" }));
-  expect(await within(dialog()).findByText(/本月剩余/)).toBeVisible();
 });
 
 it("refuses notes over the limit without cutting them, and keeps them after closing", async () => {

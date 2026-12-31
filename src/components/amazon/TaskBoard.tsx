@@ -37,6 +37,7 @@ import {
 } from "@/lib/amazon-ops";
 import { taskContext, type ChatContext } from "@/lib/chat";
 import type { SettingsPage } from "./AgentJobDialog";
+import { AgentReadError } from "./AgentProgress";
 import { HandOverDialog, TaskRun, claimable } from "./TaskAgent";
 import { TaskConversations } from "./TaskConversations";
 import { useAgentJobs } from "./useAgentJobs";
@@ -334,26 +335,7 @@ export function TaskBoard({
               刷新失败：{loadError.replace(/。$/, "")}。下面是上次读取的内容。
             </p>
           )}
-          {jobs.error && (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center gap-2 text-sm text-destructive"
-            >
-              <p>
-                读取内置 Agent 运行状态失败：{jobs.error}
-                {running && "正在重试，下面是上次读到的进度。"}
-              </p>
-              {!running && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void jobs.refresh()}
-                >
-                  重试
-                </Button>
-              )}
-            </div>
-          )}
+          <AgentReadError jobs={jobs} />
           <div
             role="group"
             aria-label="筛选任务"

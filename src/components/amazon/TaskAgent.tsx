@@ -4,6 +4,7 @@ import { Textarea } from "@/components/ui/input";
 import {
   BUILTIN_AGENT,
   jobResult,
+  settledCodes,
   startAgentTask,
   type AgentJob,
 } from "@/lib/agent-jobs";
@@ -30,20 +31,6 @@ export function claimable(card: BoardCard) {
   );
 }
 
-/** 结束时平台已把任务放回的原因。 */
-const RELEASED = [
-  "STOPPED",
-  "SETTINGS_CHANGED",
-  "AGENT_DISABLED",
-  "MODEL_BUDGET_EXCEEDED",
-  "ROUND_LIMIT",
-  "TIME_LIMIT",
-  "PROVIDER_ERROR",
-  "REFUSED",
-  "OUTPUT_LIMIT",
-  "NO_SUBMISSION",
-];
-
 /** 任务现在怎样、下一步做什么。没有列出的原因不猜。 */
 function nextStep({ status, errorCode }: AgentJob, card: BoardCard) {
   if (status === "succeeded") return "";
@@ -59,7 +46,7 @@ function nextStep({ status, errorCode }: AgentJob, card: BoardCard) {
     failed &&
       card.hold === "exception" &&
       "原因见上方的异常说明，点「已处理」后可重新开始。",
-    RELEASED.includes(errorCode ?? "") &&
+    settledCodes.includes(errorCode) &&
       (claimable(card) ? "任务已放回，可重新开始。" : "任务已放回。"),
     noPrice && "缺少采购价：请补充资料后再开始，或由外部 Agent 补录。",
   ]
