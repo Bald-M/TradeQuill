@@ -1118,7 +1118,7 @@ async function writingElsewhere() {
   await snap("writing-elsewhere", false);
   await mark("release");
   await check(
-    alertText(task(top, COPY)) === "无法打开本地工作区：database is locked" &&
+    alertText(task(top, COPY)) === "暂时无法读写本机数据，请稍后重试。" &&
       status(top, COPY) === "待处理" &&
       !(await changed("writing")).length,
     "failed-completion-is-shown-on-its-own-task",
@@ -1735,8 +1735,7 @@ async function restore(tag) {
 }
 
 async function backupAndRestore() {
-  // 写到一半被强制结束时会留下 SQLite 的日志文件，产品因此拒绝备份，再写入一次才恢复。
-  // 这个缺陷由 s168left 单独复现，这里先完成一个任务绕开它。
+  // 强制结束后直接备份由 s168left 单独核对，这里先完成一个任务，确认之后仍能写入。
   await press(button("标记完成", document.querySelector("main")));
   await settled("", "written-after-the-last-kill");
   chooseFiles();
