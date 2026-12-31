@@ -1128,6 +1128,63 @@ it("compares scores and ratings even when the report sections did not change", a
   expect(ops.getCalculationSource).toHaveBeenCalledWith("score-old");
 });
 
+it("does not present the old band in a comparison while G8 needs rescoring", async () => {
+  twoVersions();
+  const version = sample.version({
+    id: "report-2",
+    reportNo: 2,
+    total: "82",
+    band: null,
+  });
+  const user = await show(sample.report({ version }));
+  vi.mocked(api.compareReports).mockResolvedValue(
+    sample.diff({
+      target: version,
+      assessments: [
+        { score: null, reviews: [] },
+        { score: sample.score(), reviews: [] },
+      ],
+    }),
+  );
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  const panel = region("版本对比");
+  expect(await within(panel).findByText("82 分 · 待重新评分")).toBeVisible();
+  expect(panel).not.toHaveTextContent("82 分 · 有条件通过");
+});
+
+it("opens today's unresolved risk separately from the shipping-day plan", async () => {
+  setToday("2026-12-15");
+  const pending = {
+    code: "riskPending",
+    message: "按今天的规则还有风险待处理。",
+  };
+  const user = await show(
+    sample.report({
+      version: sample.version({
+        shipOn: "2026-12-20",
+        channel: "air",
+        dailySales: "15",
+      }),
+      keepBlockers: [pending],
+      blockers: [pending],
+    }),
+  );
+  await user.click(press("按今天的规则核对风险"));
+  expect(openShortlist).toHaveBeenCalledWith({
+    taskId: "t1",
+    asOf: "2026-12-15",
+    channel: "air",
+    dailySales: "15",
+  });
+  await user.click(press("打开选品简化表"));
+  expect(openShortlist).toHaveBeenLastCalledWith({
+    taskId: "t1",
+    asOf: "2026-12-20",
+    channel: "air",
+    dailySales: "15",
+  });
+});
+
 it("never calls two versions the same while their basis differs", async () => {
   twoVersions();
   const user = await show(
@@ -2402,7 +2459,10 @@ it("blocks finalizing over the cap and lists every reason of the plan", async ()
   const panel = region("定款交接");
   // 平台把原因合成一句放在阻止原因里，下面已经逐条列出，不重复一遍。
   expect(panel).toHaveTextContent("还不能定款：首批方案有阻止项，原因见下方。");
-  expect(within(panel).getAllByRole("listitem")).toHaveLength(3);
+  expect(within(panel).getAllByRole("listitem")).toHaveLength(5);
+  expect(
+    within(panel).getByRole("list", { name: "分批发货" }),
+  ).toHaveTextContent("第 2 批 · 海运");
   expect(planFigures(panel)).toContain(
     "资金占用最高点 61,200.00 CNY：查看出处",
   );
@@ -2451,6 +2511,8 @@ it("asks for a new calculation once the saved first batch is out of date", async
     "排雷清单还有 1 项未完成。",
     "首批方案已过期，原因见下方。",
     ...reasons,
+    "第 1 批 · 空运 · 540 件 · 2026-12-20 发货",
+    "第 2 批 · 海运 · 1,000 件 · 2026-12-23 发货",
   ]);
   const list = within(panel).getByRole("list", {
     name: "方案已过期，需要重新测算：",
@@ -2511,7 +2573,7 @@ it("presents the first batch of an ended task as the last one", async () => {
     within(panel).getByRole("list", { name: "方案不可定款：" }),
   ).toHaveTextContent(reasons[0]);
   expect(panel).not.toHaveTextContent(/过期|测算/);
-  expect(planFigures(panel)).toHaveLength(5);
+  expect(planFigures(panel)).toHaveLength(7);
   const cost = region("2. 成本结构");
   expect(cost).toHaveTextContent("任务已结束，这是最后保存的方案");
   expect(cost).not.toHaveTextContent("方案已过期");
@@ -2835,7 +2897,7 @@ it("shows the stored handoff after finalizing without claiming the next modules"
   const panel = region("定款交接");
   expect(panel).toHaveTextContent("已定款");
   expect(panel).toHaveTextContent("头部参照");
-  expect(planFigures(panel)).toHaveLength(5);
+  expect(planFigures(panel)).toHaveLength(7);
   expect(panel).toHaveTextContent(
     "竞品跟踪和动态补货尚未实现，这里只保存内容，不会自动推送。",
   );

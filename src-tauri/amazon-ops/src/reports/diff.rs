@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 
 use super::render::{check_label, COST_FIELDS, SECTIONS};
 use super::{
-    all_gates, content, reviews, score_view, scored, version_summary, ReportVersion, Result,
-    Review, Target,
+    all_gates, conclusion, content, reviews, score_view, scored, version_summary, ReportVersion,
+    Result, Review, Target,
 };
 use crate::shortlist::ParamRefView;
 
@@ -121,8 +121,12 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
         let score = scored(&tx, &version.task.id, &version.report.id)?;
         let rescore = version.rescore(score.as_ref(), &version.snapshot(&tx)?);
         let reviews = reviews(&tx, &version.report.id)?;
-        let summary = version_summary(&version.report, score.as_ref(), &reviews);
         let gates = all_gates(&version.report, score.as_ref(), rescore);
+        let verdict = score
+            .as_ref()
+            .filter(|_| !rescore)
+            .and_then(|s| conclusion(&gates, s));
+        let summary = version_summary(&version.report, score.as_ref(), &reviews, verdict.as_ref());
         let assessment = Assessment {
             score: score.as_ref().map(score_view),
             reviews,
@@ -131,7 +135,8 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
     };
     let (left, left_gates, left_scores) = read(&base)?;
     let (right, right_gates, right_scores) = read(&target)?;
-    let assessments = (!left_scores.same(&right_scores)).then_some([left_scores, right_scores]);
+    let assessments = (left.band != right.band || !left_scores.same(&right_scores))
+        .then_some([left_scores, right_scores]);
     let gates: Vec<_> = left_gates
         .into_iter()
         .zip(right_gates)

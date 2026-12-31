@@ -502,18 +502,7 @@ impl Target {
 
     /// 评分之后规则换了版本，旧分数不能再算通过。
     fn rescore(&self, score: Option<&param_store::CalculationRecord>, now: &ParamSnapshot) -> bool {
-        self.changing()
-            && score
-                .and_then(|score| score.param_refs.as_array())
-                .into_iter()
-                .flatten()
-                .any(|used| {
-                    let text = |field: &str| used[field].as_str().unwrap_or_default();
-                    let current = now.get(&ParamKey::new(text("table"), text("key")));
-                    current.map_or(true, |rule| {
-                        used["id"] != rule.id || used["version"] != rule.version
-                    })
-                })
+        self.changing() && score.is_some_and(|score| scoring_rules_changed(score, now))
     }
 
     fn lock(&self) -> Option<&'static str> {
@@ -1080,20 +1069,28 @@ pub struct ReportVersion {
     pub band: Option<&'static str>,
 }
 
-fn version_view(conn: &Connection, task_id: &str, report: &Stored) -> Result<ReportVersion> {
-    let reviews = reviews(conn, &report.id)?;
-    let score = scored(conn, task_id, &report.id)?;
-    Ok(version_summary(report, score.as_ref(), &reviews))
+/// 按该版的计划发货日核对评分时引用的规则。总览、报告和对比都不把旧评分当作新结论。
+fn scoring_rules_changed(score: &param_store::CalculationRecord, now: &ParamSnapshot) -> bool {
+    score
+        .param_refs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|used| {
+            let text = |field: &str| used[field].as_str().unwrap_or_default();
+            let current = now.get(&ParamKey::new(text("table"), text("key")));
+            current.map_or(true, |rule| {
+                used["id"] != rule.id || used["version"] != rule.version
+            })
+        })
 }
 
 fn version_summary(
     report: &Stored,
     score: Option<&param_store::CalculationRecord>,
     reviews: &[Review],
+    conclusion: Option<&ConclusionView>,
 ) -> ReportVersion {
-    let band = score
-        .and_then(|score| conclusion(&all_gates(report, Some(score), false), score))
-        .map(|conclusion| conclusion.band);
     ReportVersion {
         id: report.id.clone(),
         report_no: report.report_no,
@@ -1106,7 +1103,7 @@ fn version_summary(
         ratings: reviews.len(),
         average_rating: average(reviews),
         total: score.and_then(|s| s.output["total"].as_str().map(String::from)),
-        band,
+        band: conclusion.map(|c| c.band),
     }
 }
 
@@ -1155,6 +1152,8 @@ pub fn overview(
     }
     let risks = risks(&tx, task_id, today)?;
     let mut rows = Vec::new();
+    // 同一任务的各候选共用参数记录，仅需为最新、仍在评审的评分解析快照。
+    let mut rules = None;
     for candidate in candidates::list(&tx, task_id)? {
         let mut stmt = tx.prepare(
             "SELECT uid FROM ops_reports WHERE candidate_id = ?1 AND deleted = 0
@@ -1165,9 +1164,34 @@ pub fn overview(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut versions = Vec::new();
         let mut title = None;
+        let is_final = finalized(&tx, &candidate.id)?;
         for id in ids {
             let report = find(&tx, &id)?;
-            versions.push(version_view(&tx, task_id, &report)?);
+            let ratings = reviews(&tx, &id)?;
+            let score = scored(&tx, task_id, &id)?;
+            let check_rules = versions.is_empty() && !is_final && in_review(task.status);
+            let rescore = if let Some(score) = score.as_ref().filter(|_| check_rules) {
+                let records = match &rules {
+                    Some(records) => records,
+                    None => rules.insert(param_store::records(&tx)?),
+                };
+                scoring_rules_changed(
+                    score,
+                    &ParamSnapshot::resolve(records, report.options.ship_on),
+                )
+            } else {
+                false
+            };
+            let verdict = score
+                .as_ref()
+                .filter(|_| !rescore)
+                .and_then(|s| conclusion(&all_gates(&report, Some(s), false), s));
+            versions.push(version_summary(
+                &report,
+                score.as_ref(),
+                &ratings,
+                verdict.as_ref(),
+            ));
             title = title.or(report.title);
         }
         rows.push(CandidateReports {
@@ -1179,7 +1203,7 @@ pub fn overview(
             ruled_out: risks.rules_out(&candidate.id),
             versions,
             decision: verdict::active(&tx, &candidate.id)?,
-            finalized: finalized(&tx, &candidate.id)?,
+            finalized: is_final,
             candidate_id: candidate.id,
         });
     }
@@ -1297,9 +1321,19 @@ pub fn get(
         .unwrap_or_else(template::builtin);
     if let Some(fields) = content.as_object_mut() {
         fields.remove("gates");
+        fields.remove("vettingTemplate");
     }
+    let conclusion = score
+        .as_ref()
+        .filter(|_| !state.rescore)
+        .and_then(|score| conclusion(&state.gates, score));
     Ok(ReportView {
-        version: version_summary(&target.report, score.as_ref(), &reviews),
+        version: version_summary(
+            &target.report,
+            score.as_ref(),
+            &reviews,
+            conclusion.as_ref(),
+        ),
         candidate_id: target.report.candidate_id.clone(),
         task: TaskRef::from(&target.task),
         access,
@@ -1308,11 +1342,7 @@ pub fn get(
         ship_passed: state.ship_passed,
         locked_reason: target.lock(),
         content,
-        // 规则变了就等重新评分，不用旧分数下结论。
-        conclusion: score
-            .as_ref()
-            .filter(|_| !state.rescore)
-            .and_then(|score| conclusion(&state.gates, score)),
+        conclusion,
         keep_blockers: state.keep_blockers(),
         dimensions,
         dimensions_reason,

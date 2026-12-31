@@ -724,6 +724,18 @@ function Report({
   const [comparing, setComparing] = useState(false);
   const title = content.product.titleZh ?? content.candidate.title;
   const newest = candidate.versions[0];
+  const checkRiskToday =
+    version.shipOn !== localDateValue() &&
+    [...report.keepBlockers, ...report.blockers].some(
+      ({ code }) => code === "riskPending",
+    );
+  const openShortlist = (asOf: string) =>
+    onOpenShortlist({
+      taskId: task.id,
+      asOf,
+      channel: version.channel,
+      dailySales: version.dailySales,
+    });
   return (
     <>
       <section aria-labelledby="report-title" className="space-y-3">
@@ -855,18 +867,23 @@ function Report({
         <Button
           size="sm"
           variant="outline"
-          onClick={() =>
-            onOpenShortlist({
-              taskId: task.id,
-              asOf: version.shipOn,
-              channel: version.channel,
-              dailySales: version.dailySales,
-            })
-          }
+          onClick={() => openShortlist(version.shipOn)}
         >
           打开选品简化表
         </Button>
       </p>
+      {checkRiskToday && (
+        <p className="text-sm leading-6">
+          今天仍有待处理的风险。{" "}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => openShortlist(localDateValue())}
+          >
+            按今天的规则核对风险
+          </Button>
+        </p>
+      )}
       <ScoreCard report={report} editor={editor} onFocus={onFocus} />
       <Sections content={content} handoff={report.handoff} onFocus={onFocus} />
       <Reviews report={report} editor={editor} onFocus={onFocus} />

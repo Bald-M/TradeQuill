@@ -375,7 +375,7 @@ function AssessmentColumn({
         <>
           {source(
             "综合评分",
-            `${score.total} 分 · ${bandLabels[version.band ?? score.band]}`,
+            `${score.total} 分 · ${version.band ? bandLabels[version.band] : "待重新评分"}`,
           )}
           <ul className="space-y-1">
             {score.dimensions.map(

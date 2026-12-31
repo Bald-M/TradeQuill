@@ -167,8 +167,9 @@ pub(crate) struct SampleRow {
     /// 只认美元售价，没有或币种不符时为空。
     pub(crate) price: Option<Decimal>,
     pub(crate) monthly_sales: u32,
-    pub(crate) bsr: Option<u32>,
-    pub(crate) retail: Option<bool>,
+    /// 补充字段缺失和格式错误须分别显示，都不影响已核验的月销量。
+    pub(crate) bsr: Option<Result<u64>>,
+    pub(crate) retail: Option<Result<bool>>,
 }
 
 // 只从同一精准类目的完整首页计算。缺项、乱序或混用销量口径时不生成市场指标。
@@ -259,10 +260,14 @@ pub(crate) fn market_rows(row: &evidence::Evidence, task_input: &Value) -> Optio
                 .filter(|_| usd)
                 .and_then(|raw| value_for("price", "USD", &raw).ok()),
             monthly_sales: item.monthly_sales,
-            bsr: item
-                .bsr
-                .and_then(|raw| value_for("bsr", "名", &raw).ok()?.to_u32()),
-            retail: item.is_amazon_retail.and_then(|value| value.as_bool()),
+            bsr: item.bsr.map(|raw| {
+                value_for("bsr", "名", &raw)?
+                    .to_u64()
+                    .ok_or_else(evidence_missing)
+            }),
+            retail: item
+                .is_amazon_retail
+                .map(|value| value.as_bool().ok_or_else(evidence_missing)),
         });
     }
     Some(rows)

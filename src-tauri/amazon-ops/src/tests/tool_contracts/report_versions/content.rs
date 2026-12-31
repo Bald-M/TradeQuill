@@ -703,6 +703,12 @@ fn incomplete_or_invalid_evidence_never_substitutes_sales_rank_for_bsr_or_missin
         "competition.retailShare",
     ] {
         let shown = figure(content, key);
+        let expected = match key {
+            "cost.bsrPriceRange" | "competition.bsrUnits" | "competition.retailShare" => "missing",
+            _ => "error",
+        };
+        assert_eq!(shown["state"], expected, "{key}");
+        assert!(!shown["reason"].as_str().unwrap().is_empty());
         assert!(
             shown["value"].is_null() && shown["source"].is_null(),
             "{key}"
@@ -1040,6 +1046,21 @@ fn a_comparison_shows_the_gate_the_report_page_shows() {
     };
     assert_eq!(g8(&mut case), Some((json!("pass"), json!([]))));
     renew(&mut case, "screen_rule/score_strong_min", |_| {});
+    let report = view(&mut case.db, &second);
+    let diff = compare(&mut case, &first, &second);
+    assert_eq!(diff["target"]["total"], "87");
+    assert_eq!(diff["target"]["band"], Value::Null);
+    assert_eq!(report["version"]["band"], Value::Null);
+    assert_eq!(report["score"]["band"], "strong");
+    let board = overview(&mut case);
+    let selected = array(&board["candidates"])
+        .iter()
+        .flat_map(|r| array(&r["versions"]))
+        .find(|v| v["id"] == second)
+        .unwrap();
+    assert_eq!(selected["total"], "87");
+    assert_eq!(selected["band"], Value::Null);
+    assert!(report["content"].get("vettingTemplate").is_none());
     let page = gate(&view(&mut case.db, &second), "G8");
     assert_eq!(page["status"], "pending");
     let expected = (page["status"].clone(), page["reasons"].clone());
@@ -1093,7 +1114,7 @@ fn report_only_supplementary_data_obeys_the_same_limits_as_product_measurements(
         "cost.searchPriceRange",
         "lifecycle.type",
     ] {
-        assert_eq!(figure(content, key)["state"], "missing", "{key}");
+        assert_eq!(figure(content, key)["state"], "error", "{key}");
     }
     for key in [
         "competition.searchResults",
@@ -1101,4 +1122,38 @@ fn report_only_supplementary_data_obeys_the_same_limits_as_product_measurements(
     ] {
         assert_eq!(figure(content, key)["value"], "0", "{key}");
     }
+}
+
+#[test]
+fn malformed_sample_fields_and_classification_remain_distinct_from_a_missing_series() {
+    let mut case = drafted_with(
+        |item| {
+            item["lifecycleType"] = json!("未经定义的类型");
+            item["monthlySearchTrend"] = json!([
+                {"month":"2026-02","searches":12},{"month":"2026-01","searches":0}
+            ]);
+            item["searchPagePricesUsd"] = json!([[12]]);
+            item["coreKeywordSearchResults"] = Value::Null;
+        },
+        |n, item| {
+            item["bsr"] = if n == 100 { json!("x") } else { json!(n) };
+            item["isAmazonRetail"] = if n == 21 { json!("no") } else { json!(false) };
+        },
+    );
+    progress(&mut case.db, &case.lease, "reviewing");
+    let (first, _) = latest(&case.db, &case.candidates[0]);
+    let result = view(&mut case.db, &first);
+    let content = &result["content"];
+    for key in [
+        "competition.retailShare",
+        "competition.bsrUnits",
+        "cost.bsrPriceRange",
+        "lifecycle.type",
+    ] {
+        assert_eq!(figure(content, key)["state"], "error", "{key}");
+    }
+    for key in ["competition.searchResults", "cost.searchPriceRange"] {
+        assert_eq!(figure(content, key)["state"], "missing", "{key}");
+    }
+    assert_eq!(figure(content, "lifecycle.trend.2026-01")["value"], "0");
 }

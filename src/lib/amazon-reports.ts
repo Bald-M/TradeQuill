@@ -93,6 +93,7 @@ export interface ReportVersion {
   ratings: number;
   averageRating: string | null;
   total: string | null;
+  /** 没有评分或最新版的评分规则已变化。后者保留 total 供核对。 */
   band: Band | null;
 }
 

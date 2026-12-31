@@ -446,21 +446,22 @@ export function ReportForm({
   const alert = useRef<HTMLParagraphElement>(null);
   const submitRef = useRef<HTMLButtonElement>(null);
   const [question, setQuestion] = useState<{
-    resolve: (confirmed: boolean) => void;
+    leaving: boolean;
+    resolve: (saved: boolean | PromiseLike<boolean>) => void;
   } | null>(null);
   const answer = (confirmed: boolean) => {
     setQuestion(null);
-    question?.resolve(confirmed);
+    // 确认时立即进入保存状态，同时禁用离开页面的操作。
+    question?.resolve(confirmed && form.save(question.leaving));
   };
   // “保存后离开”要等二次确认和写入都成功。取消、写入失败或重读失败都留在原页。
   const onSubmit = async (leaving = false) => {
     if (form.busy || question) return false;
     if (confirmation) {
       if (!form.valid()) return false;
-      const confirmed = await new Promise<boolean>((resolve) =>
-        setQuestion({ resolve }),
+      return new Promise<boolean>((resolve) =>
+        setQuestion({ leaving, resolve }),
       );
-      if (!confirmed) return false;
     }
     return form.save(leaving);
   };
