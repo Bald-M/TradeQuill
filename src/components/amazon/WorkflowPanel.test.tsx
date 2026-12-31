@@ -148,6 +148,7 @@ const unavailable = {
   code: "OPS_WORKFLOW_FAILED",
   message: "运营数据操作失败，请重试。",
 };
+const refused = () => Promise.reject(unavailable);
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -598,6 +599,106 @@ it("leaves focus in a draft that is being written when a completed task is read 
   expect(note).toHaveValue("缺卖点");
 });
 
+it.each([
+  {
+    when: "another failure report is not saved",
+    trigger: "确认失败",
+    first: [],
+    last: refused,
+    shows: /没有保存：运营数据操作失败/,
+  },
+  {
+    when: "a completed task cannot be read again",
+    trigger: "标记完成",
+    first: [receipt()],
+    last: refused,
+    shows: /^刷新失败/,
+  },
+  {
+    when: "unfinished events have been processed",
+    trigger: "继续处理 1 条未完成事件",
+    first: [{ processed: 1, remaining: 0 }],
+    last: () => page([flow()]),
+    shows: "已处理 1 条未完成事件。",
+  },
+])(
+  "keeps focus and the page where a draft is being written when $when",
+  async ({ trigger, first, last, shows }) => {
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const waiting = deferred<void>();
+    invoke.mockResolvedValueOnce(page([flow()], { pendingEvents: 1 }));
+    for (const value of first) invoke.mockResolvedValueOnce(value);
+    invoke.mockImplementationOnce(() => waiting.promise.then(last));
+    render(<WorkflowPanel />);
+    await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+    await draftFailure(user, "文案准备", "缺");
+    const note = screen.getByRole("textbox", { name: /失败说明/ });
+    if (trigger === "确认失败") await draftFailure(user, "图片准备", "缺图");
+    await user.click(screen.getAllByRole("button", { name: trigger })[0]);
+    await user.click(note);
+    scroll.mockClear();
+    await act(async () => waiting.resolve());
+    expect(screen.getByText(shows)).toBeVisible();
+    expect(note).toHaveFocus();
+    expect(scroll).not.toHaveBeenCalled();
+    await user.keyboard("卖点");
+    expect(note).toHaveValue("缺卖点");
+  },
+);
+
+it.each(["textbox", "combobox", "option"])(
+  "does not scroll to a failed action while a %s of another task has focus",
+  async (role) => {
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const saving = deferred<void>();
+    invoke
+      .mockResolvedValueOnce(page([flow()]))
+      .mockImplementationOnce(() => saving.promise.then(refused));
+    render(<WorkflowPanel />);
+    await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+    await draftFailure(user, "文案准备", "缺");
+    const task = row("图片准备");
+    await user.click(
+      actions("图片准备").getByRole("button", { name: "标记完成" }),
+    );
+    await user.click(screen.getByRole(role === "textbox" ? role : "combobox"));
+    if (role === "combobox")
+      await user.click(screen.getByRole("option", { name: "费率过期" }));
+    const field = document.activeElement;
+    expect(screen.getAllByRole(role)).toContain(field);
+    scroll.mockClear();
+    await act(async () => saving.resolve());
+    // 选项展开时，页面其余部分对辅助技术隐藏。
+    expect(within(task).getByRole("alert", { hidden: true })).toHaveTextContent(
+      "运营数据操作失败，请重试。",
+    );
+    expect(field).toHaveFocus();
+    expect(scroll).not.toHaveBeenCalled();
+  },
+);
+
+it("scrolls to a failed action when nothing else is being filled in", async () => {
+  const user = userEvent.setup();
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  const saving = deferred<void>();
+  invoke
+    .mockResolvedValueOnce(page([flow()]))
+    .mockImplementationOnce(() => saving.promise.then(refused));
+  render(<WorkflowPanel />);
+  await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+  await user.click(
+    actions("图片准备").getByRole("button", { name: "标记完成" }),
+  );
+  // 焦点已到别处的按钮上，但没有在填写。
+  actions("文案准备").getByRole("button", { name: "暂停" }).focus();
+  await act(async () => saving.resolve());
+  expect(scroll.mock.contexts).toEqual([
+    within(row("图片准备")).getByRole("alert"),
+  ]);
+});
+
 it("scrolls to a completed task that already holds focus, as after a click in WebKit", async () => {
   invoke
     .mockResolvedValueOnce(page([flow()]))
@@ -894,6 +995,52 @@ it("still says what is missing when the next draft's task turns out to have a ne
     within(row("文案准备")).getByRole("combobox", { name: "失败原因" }),
   ).toHaveFocus();
 });
+
+it.each([
+  { state: "not saved", first: [], shows: /没有保存：运营数据操作失败/ },
+  {
+    state: "saved but not read again",
+    first: [{}],
+    shows: "已记录「图片准备」失败。",
+  },
+  {
+    state: "refused as out of date",
+    first: [],
+    shows: /没有保存：现在显示的内容可能已过期/,
+  },
+])(
+  "stops at a draft that was $state on leave even if WebKit gives focus back to another draft",
+  async ({ state, first, shows }) => {
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    invoke.mockResolvedValueOnce(page([flow()]));
+    for (const value of first) invoke.mockResolvedValueOnce(value);
+    invoke.mockImplementationOnce(() => later(null)().then(refused));
+    const left = await renderGuarded();
+    await draftFailure(user, "图片准备", "缺图");
+    await draftFailure(user, "文案准备", "缺卖点");
+    const note = within(row("文案准备")).getByRole("textbox");
+    if (state === "refused as out of date") {
+      await press(user, "刷新");
+      await screen.findByText(/^刷新失败/);
+      await user.click(note);
+    }
+    // WebKit 点按钮不给按钮焦点，弹窗关闭后焦点还给之前写的输入框。
+    act(() => note.blur());
+    fireEvent.click(screen.getByRole("button", { name: "离开" }));
+    const returned = vi.fn();
+    note.addEventListener("focus", returned);
+    await press(user, "保存后离开");
+    const message = await screen.findByText(shows);
+    await waitFor(() =>
+      expect(state === "not saved" ? row("图片准备") : message).toHaveFocus(),
+    );
+    expect(returned).toHaveBeenCalledOnce();
+    // 最后滚动到错误或结果提示，任务比窗口高时也能看到。
+    expect(scroll.mock.contexts.slice(-1)).toEqual([message]);
+    expect(left).not.toHaveBeenCalled();
+  },
+);
 
 it("waits for a running refresh before saving a draft on leave", async () => {
   const user = userEvent.setup();
