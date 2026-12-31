@@ -108,19 +108,21 @@ macOS Apple Silicon，分支上还没有合入 [#168](https://github.com/Bald-M/
 
 ## 2026-12-31 合并 #168、#170、#61 之后
 
-与 [#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170)、[#61](https://github.com/Bald-M/TradeQuill/issues/61) 以及 [#70](https://github.com/Bald-M/TradeQuill/issues/70) 的第一次交付合到一起，受测代码为提交 `6917584`，之后只改了文档。上文各节是合并之前的结果，数量不含这些功能的测试。环境为 macOS 15.2（Apple Silicon）、Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
+与 [#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170)、[#61](https://github.com/Bald-M/TradeQuill/issues/61) 以及 [#70](https://github.com/Bald-M/TradeQuill/issues/70) 的第一次交付合到一起，受测代码为提交 `97a23d4`，之后只改了文档。上文各节是合并之前的结果，数量不含这些功能的测试。环境为 macOS 15.2（Apple Silicon）、Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
 
 - 报告的迁移接在商品档案之后，业务库升级至 schema 24，共 29 张 `ops_` 表。测试分别从 v0.2.0 的 schema 21、含流程任务和商品档案的 schema 23 升级，核对最后一张表建不成时整体回滚、重试、重复启动、恢复升级前备份和原有数据不变。从 schema 21、22、23 升级后的表结构与全新安装一致。
 - 「定款」只能在报告页按产品提交。#61 原来在推进任务阶段时做的检查已经去掉。每个候选的首批方案能否定款的检查保留，供报告接入后使用。
 - 合并后发现一处问题并修正。报告的成本段可以同时引用成本试算和首批方案。方案算得更晚时，进入待评审自动生成的报告把方案的下单日当成了计划发货日。现在只取成本试算的发货日。新增的 1 项测试在修改前失败，修改后通过。
+- 第一次合并（`6917584`）之后，#168、#170 和 #61 又有后续修正，已全部合入，下表是合入后重跑的结果。其中一项关系到数据安全：原来另一个窗口正在写入时，恢复备份或加载数据库照常进行，对方写的内容会丢失。现在会停下，保留当前数据并提示稍后重试。把它的测试放到合入前的代码上，恢复照常完成，测试失败。合入后通过。
+- 上文偶尔失败的「结论被拒绝后焦点停在原因上」，合入后又失败过一次。用例原来固定等 20 毫秒就让平台回答，负载高时会早于确认框交还焦点。现在等焦点回到提交按钮后再回答，断言没有放宽。在负载较高时连跑 8 次都通过，去掉页面移动焦点的代码后会失败。
 
-| 命令                                                                                                                                                                     | 结果                                          |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops`                                                                                                 | 通过 247 项，失败 0 项                        |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- amazon_ops_commands rate_commands product_commands report_commands storage:: agents:: ai:: sources::` | 主程序通过 302 项，失败 0 项，按设置跳过 3 项 |
-| `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`                | 通过                                          |
-| `pnpm format:check`、`pnpm typecheck`                                                                                                                                    | 通过                                          |
-| `pnpm exec vitest run`，只跑应用导航、新手引导、亚马逊运营、设置、对话和 `src/lib` 的 25 个文件                                                                          | 通过 390 项，失败 0 项                        |
+| 命令                                                                                                                                                                     | 结果                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-core -p amazon-ops`                                                                                  | amazon-core 通过 160 项，amazon-ops 通过 250 项，失败 0 项 |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- amazon_ops_commands rate_commands product_commands report_commands storage:: agents:: ai:: sources::` | 主程序通过 304 项，失败 0 项，按设置跳过 3 项              |
+| `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`                | 通过                                                       |
+| `pnpm format:check`、`pnpm typecheck`                                                                                                                                    | 通过                                                       |
+| `pnpm exec vitest run`，只跑应用导航、新手引导、亚马逊运营、设置、对话和 `src/lib` 的 25 个文件                                                                          | 通过 401 项，失败 0 项                                     |
 
 没有在本机重跑全量测试、应用构建和浏览器预览。两个平台的完整检查以 PR 的检查为准。
 
