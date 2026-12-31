@@ -21,7 +21,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{webview::PageLoadEvent, Manager};
 
-use crate::storage::{backup, restore::RestoreRuntime};
+use crate::storage::{self, backup, restore::RestoreRuntime};
 
 pub(crate) const IDENTIFIER: &str = "com.tradequill.sprint4.qa";
 const DATABASES: [&str; 2] = ["tradequill.sqlite3", "agent-access.sqlite3"];
@@ -323,6 +323,12 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             let runtime = app.state::<RestoreRuntime>();
             return json(runtime.prepare_restore(dir, &chosen()?));
         }
+        // 「加载数据库文件」选中文件、确认之后的部分，和 lib.rs 的 import_database 相同。
+        "import" => {
+            app.state::<crate::ChatRuntime>().0.cancel();
+            let source = chosen()?.with_extension("sqlite3");
+            return json(storage::import_database(dir.to_path_buf(), &source).map(Some));
+        }
         "finish" | "fail" => {
             drop(locked(&HOLD).take());
             let healthy = DATABASES.iter().try_fold(true, |healthy, name| {
@@ -620,10 +626,14 @@ mod native {
                 .set_focus()
                 .map_err(logged("QA_KEY", "无法激活窗口。"))?;
         }
-        for kind in ["rawKeyDown", "char", "keyUp"] {
-            if kind == "char" && text.is_empty() {
-                continue;
-            }
+        // 按下和字符一次发完。分两次发时，页面会在中间移动焦点，字符就落到别的控件上：
+        // 选完下拉项焦点回到触发按钮，迟到的回车又把它点开。
+        let down = if text.is_empty() {
+            "rawKeyDown"
+        } else {
+            "keyDown"
+        };
+        for kind in [down, "keyUp"] {
             let mut event = json!({
                 "type": kind,
                 "key": key,
@@ -632,7 +642,7 @@ mod native {
                 "nativeVirtualKeyCode": number,
                 "modifiers": shift,
             });
-            if kind == "char" {
+            if kind == "keyDown" {
                 event["text"] = text.into();
                 event["unmodifiedText"] = text.into();
             }
