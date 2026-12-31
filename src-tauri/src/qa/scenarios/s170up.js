@@ -2,7 +2,7 @@
 // prepare 1: s170up-old
 // prepare 3: s170up-newer
 // 商品档案（#170）的升级。旧库是 v0.2.0 的 schema 21，各业务都有合成数据。
-// 第一阶段：升级中途失败时还原，重试后先备份再升级。第二阶段：重启不再升级，
+// 第一阶段：升级中途失败时还原，重试后先备份再升级，再从空档案建档。第二阶段：重启不再升级，
 // 升级前备份可以恢复。第三阶段：更高版本的库被拒绝打开。
 
 /** 旧库的结构版本，v0.2.0 发布时的。 */
@@ -123,19 +123,70 @@ async function oldDataShown(name) {
   await check(true, "old-data-shown-" + name);
 }
 
-/** 升级后的库可以建档和关联。 */
+/** 升级后的库可以建档和关联。档案还是空的，没有名单和候选时，各处要写明原因和下一步。 */
 async function newArchive() {
+  const section = (name) => click(name, "section-open", region("商品档案分区"));
+  const variant = () => region("子款 " + VARIANT);
   await nav("ops-products");
-  await click("店铺与厂家", "owners-open");
-  let form = await enter("添加店铺", { 店铺名称: "示例一店" });
-  await submit("添加店铺", "已添加店铺。", "owner-save", form);
-  await click("商品", "list-open");
+  await section("店铺与厂家");
+  await wait(() => visible("还没有店铺。"), "no-owners");
+  await check(visible("还没有厂家。"), "empty-owner-lists");
+  await shots("no-owners");
+  await section("编码查询");
+  const add = (name) => `还没有${name}，请先在「店铺与厂家」中添加。`;
+  await wait(() => visible(add("店铺")), "no-store-to-ask");
+  await shots("lookup-no-store");
+  await enter("编码查询", { 编码类型: "厂家款号" });
+  await wait(() => visible(add("厂家")), "no-factory-to-ask");
+  await check(!visible(add("店铺")), "lookup-says-which-list-is-empty");
+  await snap("lookup-no-factory");
+
+  await section("商品");
   await click("新建款式", "style-open");
-  form = await enter("新建款式", { 款式编号: STYLE, 款式名称: "升级后新建" });
+  let form = await enter("新建款式", {
+    款式编号: STYLE,
+    款式名称: "升级后新建",
+  });
   await submit("保存款式", "已新建款式。", "style-save", form);
   await click("新建子款", "variant-open");
   form = await enter("新建子款", { 子款编号: VARIANT });
   await submit("保存子款", "已新建子款。", "variant-save", form);
+  await click(`为 ${VARIANT} 关联厂家款号`, "factory-open");
+  await wait(() => visible("还没有厂家，请先添加。"), "no-factory");
+  await check(
+    Boolean(button("去添加厂家")) && !region("关联厂家款号"),
+    "binding-needs-a-factory",
+  );
+  await snap("bind-no-factory");
+  await click("返回款式", "factory-back");
+  await wait(variant, "factory-left");
+  await click(`为 ${VARIANT} 关联店铺 SKU`, "store-open");
+  await wait(() => visible("还没有店铺，请先添加。"), "no-store");
+  await check(
+    Boolean(button("去添加店铺")) && !region("关联店铺 SKU"),
+    "binding-needs-a-store",
+  );
+  await shots("bind-no-store");
+  await click("去添加店铺", "store-add");
+  form = await enter("添加店铺", { 店铺名称: "示例一店" });
+  await submit("添加店铺", "已添加店铺。", "owner-save", form);
+
+  await section("编码查询");
+  form = await enter("编码查询", { 店铺: "示例一店", SKU: "SAMPLE-UP-1" });
+  await click("查询", "ask", form);
+  await wait(() => visible("查询结果"), "asked");
+  await check(
+    visible(
+      "没有映射，也没有可参考的子款。请在「商品」中打开对应子款后关联。",
+    ) && !button("选择此子款 " + VARIANT),
+    "lookup-without-candidates",
+  );
+  await shots("no-candidates", () =>
+    find("h2", form)[0].scrollIntoView({ block: "center" }),
+  );
+  await section("商品");
+  await click(STYLE, "style-again");
+  await wait(variant, "variant-again");
   await click(`为 ${VARIANT} 关联店铺 SKU`, "bind-open");
   form = await enter("关联店铺 SKU", {
     店铺: "示例一店",
@@ -144,7 +195,7 @@ async function newArchive() {
   });
   await submit("保存关联", "已保存关联。", "bind-save", form);
   await check(
-    visible("示例一店 · SAMPLE-UP-1", region("子款 " + VARIANT)) &&
+    visible("示例一店 · SAMPLE-UP-1", variant()) &&
       (await mark("count-ops_store_skus")) === "1",
     "archive-works-after-upgrade",
   );
@@ -223,7 +274,9 @@ run(async () => {
     await failedUpgrade();
     await upgrade();
     await oldDataShown("after-upgrade");
+    inspect = measureText;
     await newArchive();
+    await textContrast("ops-products");
     await mark("keep-upgraded");
   } else if (PHASE === 2) {
     await restart();

@@ -1,8 +1,9 @@
-// phases: 4
+// phases: 5
 // 商品档案（#170）。第一阶段从空库开始建档、关联、更正、停用和查询。
 // 第二阶段核对重启后的内容，再逐个触发异常。
 // 第三阶段核对历史、ASIN、不可见字符、候选依据、厂家款号和换款式的规则。
-// 第四阶段只用键盘操作一遍，最后完整备份与恢复。
+// 第四阶段只用键盘操作一遍，再完整备份与恢复，最后翻页。
+// 第五阶段核对厂家规格的依据、更早历史作废、查找款式和几种拒绝，以及运营总览和功能导览的说明。
 
 const STYLE = "SAMPLE-A";
 const RED = "SAMPLE-A-RED";
@@ -69,21 +70,26 @@ const spilling = () =>
   });
 /**
  * 四种窗口和主题各一张，并核对没有横向溢出，按钮里的文字也没有高出边框。target 是要滚到的位置。
- * known 为真时，高出边框只记进 notes.txt，不算失败，用于已经上报的缺陷。
+ * known 为真时放过选择框高出边框，只记进 notes.txt，断言名字里写明；这是已经上报的缺陷。
  */
 async function views(name, target, known = false) {
-  const [wide, tall] = [new Set(), new Set()];
+  const [wide, tall, reported] = [new Set(), new Set(), new Set()];
   await shots(name, async () => {
     window.scrollTo(0, 0);
     target?.().scrollIntoView({ block: "start" });
     for (const el of overflowing())
       wide.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
     for (const el of spilling())
-      tall.add(`${innerWidth} ${el.offsetHeight} ${clean(el.innerText)}`);
+      (known && el.dataset.slot === "select-trigger" ? reported : tall).add(
+        `${innerWidth} ${el.offsetHeight} ${clean(el.innerText)}`,
+      );
   });
-  if (tall.size) await mark("tall-" + name, [...tall].join("\n"));
-  if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
-  await check(!wide.size && (known || !tall.size), "fits-" + name);
+  for (const [kind, found] of Object.entries({ wide, tall, reported }))
+    if (found.size) await mark(`${kind}-${name}`, [...found].join("\n"));
+  await check(
+    !wide.size && !tall.size,
+    `fits-${name}${known ? "-except-select-height" : ""}`,
+  );
 }
 
 /** 按标签填写一个表单，下拉框按文字选，其余直接填。 */
@@ -135,6 +141,13 @@ async function errorFocus(name, form, submit, input) {
   }
   await mark(`focus-${name}-${moved}-of-${rounds}`);
   await check(moved === rounds, "error-focused-" + name);
+  // 出错字段的样式会盖住焦点环，有没有焦点看起来一样。这个缺陷已经上报，只记录。
+  const el = wrong();
+  const look = lookOf(el);
+  el.blur();
+  const same = lookOf(el) === look;
+  el.focus();
+  await mark(`error-focus-${name}-${same ? "looks-the-same" : "is-marked"}`);
 }
 /** 读取期间按钮不能丢掉焦点，否则键盘用户要从页面开头重新找过来。 */
 async function staysFocused(name, tag, scope) {
@@ -152,9 +165,8 @@ async function staysFocused(name, tag, scope) {
 
 const dayButton = (date) =>
   dialog()?.querySelector(`button[data-date="${date}"]`);
-/** 用日历选日期，需要时翻到前面或后面的月份。 */
-async function pickDay(label, date) {
-  await click("选择" + label, "calendar-open");
+/** 在打开的日历里点选一天，需要时翻到前面或后面的月份。 */
+async function markDay(date) {
   const month = () => dialog()?.querySelector("button[data-date]");
   await wait(month, "calendar-month");
   while (!dayButton(date)) {
@@ -162,6 +174,11 @@ async function pickDay(label, date) {
     await click(later ? "下一月" : "上一月", "calendar-turn", dialog());
   }
   await press(dayButton(date));
+  await wait(() => visible("已选：" + date, dialog()), "calendar-marked");
+}
+async function pickDay(label, date) {
+  await click("选择" + label, "calendar-open");
+  await markDay(date);
   await click("应用", "calendar-apply", dialog());
   await wait(() => field(label).value === date, "calendar-filled");
 }
@@ -591,6 +608,7 @@ async function bindings() {
   await click("选择生效日期", "calendar-shot");
   await wait(() => dayButton(TODAY), "calendar-shown");
   await views("calendar");
+  await markDay(YESTERDAY);
   await click("取消选择", "calendar-cancel", dialog());
   await wait(() => !dialog(), "calendar-cancelled");
   await check(field("生效日期", form).value === TODAY, "cancel-keeps-date");
@@ -689,6 +707,7 @@ async function correction() {
 }
 
 async function lookups(ids) {
+  await mark("keep-lookup");
   await section("编码查询", "lookup-open");
   const question = { 店铺: STORE, SKU };
   const answer = (date) => `${date} 对应 ${STYLE} / ${RED}。`;
@@ -707,10 +726,7 @@ async function lookups(ids) {
       present.includes("映射编号 " + ids.current),
     "same-day-gives-new-mapping",
   );
-  await check(
-    ids.old !== ids.current && (await count("ops_store_skus")) === 4,
-    "lookup-writes-nothing",
-  );
+  await check(!(await changed("lookup")).length, "lookup-writes-nothing");
 }
 
 async function endAndRebind() {
@@ -1119,7 +1135,7 @@ async function longContent() {
   await views("long-history", () => find("ol", archive())[0]);
   await click(`更正 ${names.store} ${storeSku.sku}`, "long-correct-open");
   await wait(() => region("更正店铺 SKU"), "long-correct-form");
-  // 已上报的缺陷：macOS 上打开表单后把窗口变窄，选择框不会跟着变高。
+  // macOS 上打开表单后把窗口变窄，选择框不会跟着变高。
   const known = QA.os === "macos";
   await views("long-correct", () => region("更正店铺 SKU"), known);
   await click("返回款式", "long-correct-back");
@@ -1563,7 +1579,7 @@ async function factoryHistory() {
 async function factorySpecs() {
   const spec = "厂家规格（选填）";
   const article = (number) => ({ 厂家: FACTORY, 厂家款号: number });
-  const name = (color) => `${FACTORY} F-300 / ${color}`;
+  const name = (color, number = "F-300") => `${FACTORY} ${number} / ${color}`;
   /** 今天查一种规格，按页面顺序列出每个候选子款的每条依据。 */
   const reasons = async (number, color) => {
     await section("编码查询", "specs-lookup");
@@ -1578,8 +1594,8 @@ async function factorySpecs() {
       )
       .join("\n");
   };
-  const end = async (color) => {
-    await click("停用 " + name(color), "specs-end");
+  const end = async (...code) => {
+    await click("停用 " + name(...code), "specs-end");
     const form = await enter("停用厂家款号", { 停用原因: "合成停用" });
     await click("确认停用", "specs-end-save", form);
     await wait(() => visible("已停用映射。") && variant(RED), "specs-ended");
@@ -1632,6 +1648,321 @@ async function factorySpecs() {
     "each-spec-lists-its-own-history",
   );
   await views("factory-specs", () => region("编码查询").querySelector("h2"));
+  const [bright, plain] = [
+    await reasons("F-300", "大红"),
+    await reasons("F-300", "蓝"),
+  ];
+  await check(
+    bright ===
+      [
+        red + past("", TODAY, "停用"),
+        red + past("蓝", TODAY, "停用"),
+        red + past("红", day(-3), "已更正"),
+      ].join("\n") &&
+      plain ===
+        [
+          red + past("", TODAY, "停用"),
+          red + past("大红", TODAY, "停用"),
+          red + past("红", day(-3), "已更正"),
+        ].join("\n"),
+    "ended-spec-comes-before-other-specs",
+  );
+
+  // 两个子款各用一种规格，都停用后查哪种规格，用过它的子款就排在前面。
+  await openStyle();
+  await bind(RED, "厂家款号", { ...article("F-400"), [spec]: "红" }, START);
+  await bind(BLUE, "厂家款号", { ...article("F-400"), [spec]: "蓝" }, START);
+  await end("红", "F-400");
+  await end("蓝", "F-400");
+  await check(
+    (await reasons("F-400", "蓝")) ===
+      [blue + past("", TODAY, "停用"), red + past("红", TODAY, "停用")].join(
+        "\n",
+      ),
+    "ended-specs-asked-for-blue",
+  );
+  await check(
+    (await reasons("F-400", "红")) ===
+      [red + past("", TODAY, "停用"), blue + past("蓝", TODAY, "停用")].join(
+        "\n",
+      ),
+    "ended-specs-asked-for-red",
+  );
+  await views("ended-specs", () => region("编码查询").querySelector("h2"));
+}
+
+/**
+ * 更正到更早时，更早的历史有的缩短、有的作废，保存前逐条写明。再更正到第一条映射的起始日，
+ * 那一条也作废，已经作废的不再列出。
+ */
+async function voidedHistory() {
+  const sku = "SAMPLE-SKU-14";
+  const listed = (form) =>
+    find("li", form)
+      .map((el) => clean(el.innerText))
+      .join("\n");
+  const line = (from, to, code, effect) =>
+    `${from} 至 ${to} 对应 ${STYLE} / ${code}，${effect}`;
+  const periods = async () =>
+    (await mappings(sku))
+      .map((row) => [row.on, row.effectiveFrom, row.effectiveTo].join(" "))
+      .join("\n");
+  /** 这几天各查一次，返回每天对应的映射编号。 */
+  const answers = async (...dates) => {
+    await section("编码查询", "voids-lookup");
+    await enter("编码查询", { 店铺: STORE, SKU: sku });
+    const ids = [];
+    for (const date of dates) {
+      const text = await ask({ 日期: date });
+      ids.push(/映射编号 ([0-9a-f-]{36})/.exec(text)[1]);
+    }
+    return ids.join();
+  };
+  await openStyle();
+  await bind(RED, "店铺 SKU", { 店铺: STORE, SKU: sku }, START);
+  await correct(sku, { "ASIN（选填）": "B0TEST0014" }, day(-3));
+  await correct(sku, { "FNSKU（选填）": "X0TEST0014" }, day(-1));
+
+  let form = await correctForm(sku, TO_BLUE);
+  await pickDay("生效日期", day(-4));
+  await check(
+    visible("原映射会作废，以后按日期查不到它。", form) &&
+      listed(form) ===
+        [
+          line(day(-3), day(-1), RED, "会作废。"),
+          line(START, day(-3), RED, `改为只用到 ${day(-4)}（不含当天）。`),
+        ].join("\n"),
+    "correction-names-history-to-be-voided",
+  );
+  const area = () => field("生效日期", form).closest("[data-field]");
+  await views("correct-voids", area);
+  await click("保存更正", "voids-save", form);
+  await wait(() => visible("已保存更正。") && variant(RED), "voids-saved");
+  let rows = await mappings(sku);
+  await check(
+    (await periods()) ===
+      [
+        `${RED} ${START} ${day(-4)}`,
+        `${RED} ${day(-3)} ${day(-3)}`,
+        `${RED} ${day(-1)} ${day(-1)}`,
+        `${BLUE} ${day(-4)} `,
+      ].join("\n") &&
+      (await answers(START, day(-4), day(-2), TODAY)) ===
+        [rows[0].id, rows[3].id, rows[3].id, rows[3].id].join(),
+    "voided-history-is-skipped-by-date",
+  );
+
+  await openStyle();
+  const TO_RED = { 对应子款: `${RED}（颜色：暗红）` };
+  form = await correctForm(sku, TO_RED);
+  await pickDay("生效日期", START);
+  await check(
+    listed(form) === line(START, day(-4), RED, "会作废。"),
+    "first-mapping-to-be-voided",
+  );
+  await views("correct-voids-first", area);
+  await click("保存更正", "voids-first-save", form);
+  await wait(() => visible("已保存更正。") && variant(RED), "voids-first-done");
+  const shown = (await history(RED)).filter((row) => row.text.includes(sku));
+  variant(RED).querySelector("ol").scrollIntoView({ block: "start" });
+  await snap("voids-history", false);
+  rows = await mappings(sku);
+  await check(
+    (await periods()) ===
+      [
+        `${RED} ${START} ${START}`,
+        `${RED} ${day(-3)} ${day(-3)}`,
+        `${RED} ${day(-1)} ${day(-1)}`,
+        `${BLUE} ${day(-4)} ${day(-4)}`,
+        `${RED} ${START} `,
+      ].join("\n") &&
+      shown.length === 4 &&
+      shown.filter((row) => row.text.includes("已作废")).length === 3 &&
+      (await answers(START, day(-4), TODAY)) ===
+        [rows[4].id, rows[4].id, rows[4].id].join(),
+    "every-day-follows-the-last-correction",
+  );
+}
+
+/** 更正时查找其他款式：没有匹配、匹配太多和读取失败各有说明，焦点留在查找框。 */
+async function findOtherStyle() {
+  await openStyle();
+  const form = await correctForm(OTHER);
+  await click("改到其他款式", "find-open", form);
+  const input = await wait(() => field("查找款式", form), "find-input");
+  await check(focused(input), "find-style-takes-focus");
+  const results = () => find("li button", form);
+  const look = async (text, answer, tag) => {
+    fill(input, text);
+    await key("Enter");
+    await wait(() => visible(answer, form), tag);
+  };
+  const area = () => field("对应子款", form).closest("[data-field]");
+  await look("SAMPLE-NOTHING", "没有匹配的款式。", "find-none");
+  await check(!results().length, "find-style-without-match");
+  await views("find-none", area);
+  await look(
+    "SAMPLE-P",
+    "共 60 款，只列出前 30 款，请输入更完整的内容。",
+    "find-many",
+  );
+  await check(results().length === 30, "find-style-with-too-many-matches");
+  await views("find-many", area);
+  await mark("break-ops_styles");
+  await key("Enter");
+  await wait(() => blames(input, BROKEN), "find-failed");
+  await check(
+    results().length === 30 && input.value === "SAMPLE-P",
+    "failed-find-keeps-input-and-results",
+  );
+  await views("find-failed", area);
+  await mark("heal-ops_styles");
+  await look("SAMPLE-B", "找到 1 款，选择后列出它的子款。", "find-one");
+  await check(
+    results().length === 1 &&
+      !visible(BROKEN, form) &&
+      input.getAttribute("aria-invalid") === "false" &&
+      focused(input),
+    "find-style-works-again",
+  );
+  await click("返回款式", "find-back", form);
+  await leave("放弃并离开", "find-discard");
+}
+
+/** 四种平台拒绝：每次都写明原因，焦点到出错的地方，输入留着，数据不变。 */
+async function refusals() {
+  const sku = "SAMPLE-SKU-15";
+  const stored = async (code) => JSON.stringify(await mappings(code));
+  await openStyle();
+  let form = await bindForm(BLUE, "店铺 SKU", { 店铺: STORE, SKU: sku });
+  await pickDay("生效日期", day(1));
+  await click("保存关联", "future-save", form);
+  const from = field("生效日期", form);
+  await wait(() => blames(from, "生效日期不能晚于今天。"), "future-blamed");
+  await check(
+    inView(from) &&
+      from.value === day(1) &&
+      field("SKU", form).value === sku &&
+      (await stored(sku)) === "[]",
+    "future-start-rejected",
+  );
+  await snap("future-start", false);
+  await pickDay("生效日期", TODAY);
+  await click("保存关联", "future-fixed", form);
+  await wait(() => visible("已保存关联。") && variant(BLUE), "future-bound");
+
+  /** 没有对应字段的原因写在表单底部，焦点移到这条说明。 */
+  const refused = async (message, tag) => {
+    const alert = () => find('[role="alert"]', form)[0];
+    await wait(() => clean(alert()?.textContent) === message, tag);
+    await wait(() => focused(alert()) && inView(alert()), tag + "-focus", 1000);
+  };
+  const before = await stored(sku);
+  form = await correctForm(sku);
+  await click("保存更正", "same-save", form);
+  await refused("内容没有变化。", "same-refused");
+  await check(
+    field("来源", form).value === SOURCE &&
+      field("更正原因", form).value === "合成更正" &&
+      (await stored(sku)) === before,
+    "unchanged-correction-rejected",
+  );
+  await snap("unchanged-correction", false);
+
+  // 表单打开期间，同一条映射在别处停用了。
+  const [{ id, version }] = await mappings(sku);
+  const revision = { id, version };
+  const elsewhere = { effectiveTo: TODAY, reason: "在别处停用" };
+  await invoke("end_ops_product_code", {
+    input: { kind: "store", revision, ...elsewhere },
+  });
+  const ended = await stored(sku);
+  fill(field("FNSKU（选填）", form), "X0TEST0015");
+  await click("保存更正", "stale-save", form);
+  await refused("档案已变更，请刷新后重试。", "stale-refused");
+  await check(
+    field("FNSKU（选填）", form).value === "X0TEST0015" &&
+      field("更正原因", form).value === "合成更正" &&
+      ended !== before &&
+      (await stored(sku)) === ended,
+    "stale-correction-rejected",
+  );
+  await snap("stale-correction", false);
+  await click("返回款式", "stale-back", form);
+  await leave("放弃并离开", "stale-discard");
+  const current = () => button(`更正 ${STORE} ${sku}`);
+  await wait(current, "stale-detail");
+  await click("刷新", "stale-refresh", region("款式 " + STYLE));
+  await wait(() => button("新建子款") && !current(), "stale-refreshed");
+  await check(
+    (await history(BLUE)).some(
+      (row) => row.id === id && row.text.includes("结束原因：在别处停用"),
+    ),
+    "refresh-shows-the-other-change",
+  );
+
+  await click(`停用 ${STORE} ${OTHER}`, "early-open");
+  form = await enter("停用店铺 SKU", { 停用原因: "合成停用" });
+  await pickDay("停用日期", YESTERDAY);
+  const kept = await stored(OTHER);
+  await click("确认停用", "early-save", form);
+  const to = field("停用日期", form);
+  const early = `停用日期不能早于生效日期 ${TODAY}。`;
+  await wait(() => blames(to, early), "early-blamed");
+  await check(
+    inView(to) &&
+      to.value === YESTERDAY &&
+      field("停用原因", form).value === "合成停用" &&
+      (await stored(OTHER)) === kept,
+    "end-before-start-rejected",
+  );
+  await snap("end-before-start", false);
+  await click("返回款式", "early-back", form);
+  await leave("放弃并离开", "early-discard");
+}
+
+/**
+ * 保存还没返回时左侧导航不可用，焦点移不过去。先移到顶栏按钮的，保存后会到刚才的子款：
+ * DESIGN.md 只要求刷新和读取完成时不移动，这里只记录。
+ */
+async function leaveWhileSaving() {
+  await openStyle();
+  const values = { 店铺: STORE, SKU: "SAMPLE-SKU-16" };
+  const form = await bindForm(BLUE, "店铺 SKU", values);
+  const header = button("功能导览");
+  let locked;
+  await held(async () => {
+    await press(button("保存关联", form));
+    await wait(() => visible("正在保存…", form), "away-saving", 2000);
+    locked = !navButton("overview") && !navButton("ops-board");
+    header.focus();
+    await pause(300);
+  });
+  await wait(() => visible("已保存关联。") && variant(BLUE), "away-saved");
+  await pause(300);
+  await check(locked, "navigation-waits-for-the-save");
+  await mark(`focus-after-save-${focused(header) ? "stays" : "moves"}`);
+}
+
+/** 商品档案上线时改过的两处说明：运营总览和功能导览。总览的表格本来就要左右滚动，只看整页。 */
+async function introductions() {
+  await nav("ops-overview");
+  await check(
+    visible("可在本机使用任务看板、选品简化表、商品档案、物流费率库和"),
+    "overview-names-the-archive",
+  );
+  await shots("ops-overview");
+  await click("功能导览", "tour-open");
+  await wait(dialog, "tour-opened");
+  while (!visible("亚马逊运营 · 团队", dialog()))
+    await click("下一步", "tour-next", dialog());
+  await check(
+    visible("在商品档案关联款式、厂家款号和店铺 SKU", dialog()),
+    "tour-explains-the-archive",
+  );
+  await views("tour");
+  await click("跳过", "tour-leave", dialog());
+  await wait(() => !dialog(), "tour-left");
 }
 
 /** 更正表单里查找另一个款式，返回结果里的这一项。 */
@@ -1808,11 +2139,11 @@ async function editText() {
   await check((await codes()) === before, "editing-text-keeps-mappings");
 }
 
+/** 个人业务的所有表与操作前的副本逐行逐列相同。 */
+const personalSame = async () =>
+  !(await changed("personal", (table) => !table.startsWith("ops_"))).length;
 async function personalUntouched(name) {
-  await check(
-    !(await changed("personal", (table) => !table.startsWith("ops_"))).length,
-    "personal-tables-unchanged-" + name,
-  );
+  await check(await personalSame(), "personal-tables-unchanged-" + name);
   await nav("business");
   await click("产品、报价与订单", "personal-open");
   await click("产品档案", "personal-products");
@@ -1840,7 +2171,19 @@ async function personalUntouched(name) {
     ),
   );
   await wait(() => visible("个人业务的供应商备注"), "personal-supplier-detail");
-  await check(!visible(SECOND), "personal-supplier-shown-" + name);
+  // 团队名单里也有「示例厂甲」，另有「示例厂乙」；这里只能看到个人的那一个。
+  const team = (await saved()).factories.map((factory) => factory.name);
+  const listed = find("main button").filter((el) =>
+    el.textContent.includes("示例厂"),
+  );
+  await check(
+    team.includes(FACTORY) &&
+      team.includes("示例厂乙") &&
+      listed.length === 1 &&
+      listed[0].textContent.includes(FACTORY) &&
+      !visible("示例厂乙"),
+    "personal-supplier-shown-" + name,
+  );
   await snap("personal-supplier-" + name);
 }
 
@@ -1867,18 +2210,70 @@ async function afterRestart() {
   await snap("restart-history", false);
 }
 
-/** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
-const unseen = new Set();
+/** 整个元素都在窗口和每层滚动框里，中间没有被盖住。比窗口还高的，露出的部分占满半个窗口即可。 */
+function wholeInView(el) {
+  let [top, left, bottom, right] = [0, 0, innerHeight, innerWidth];
+  for (let node = el.parentElement; node; node = node.parentElement) {
+    const { overflowX, overflowY } = getComputedStyle(node);
+    if (node === document.body || overflowX + overflowY === "visiblevisible")
+      continue;
+    const box = node.getBoundingClientRect();
+    [top, left] = [Math.max(top, box.top), Math.max(left, box.left)];
+    bottom = Math.min(bottom, box.bottom);
+    right = Math.min(right, box.right);
+  }
+  const box = el.getBoundingClientRect();
+  if (box.height > bottom - top)
+    return (
+      Math.min(bottom, box.bottom) - Math.max(top, box.top) >=
+      (bottom - top) / 2
+    );
+  const middle = document.elementFromPoint(
+    box.left + box.width / 2,
+    box.top + box.height / 2,
+  );
+  return (
+    box.top >= top - 1 &&
+    box.left >= left - 1 &&
+    box.bottom <= bottom + 1 &&
+    box.right <= right + 1 &&
+    Boolean(middle) &&
+    (el.contains(middle) || middle.contains(el))
+  );
+}
+/** 焦点标识会改到的样式。 */
+function lookOf(el) {
+  settle();
+  const style = getComputedStyle(el);
+  return [
+    style.outlineStyle,
+    style.outlineWidth,
+    style.boxShadow,
+    style.borderTopColor,
+    style.backgroundColor,
+  ].join();
+}
+/** 只按 Tab，直到焦点落在目标上。经过的每个控件都要整个看得见，并且和没有焦点时的样子不同。 */
+const [stops, unseen, unmarked] = [new Set(), new Set(), new Set()];
 async function tabTo(target, tag, step = "Tab") {
+  const title = (el) =>
+    nameOf(el) ||
+    clean(el.labels?.[0]?.textContent) ||
+    clean(el.textContent).slice(0, 60);
   await wait(target, tag);
   for (let presses = 0; presses < 60; presses++) {
     if (focused(target())) return;
+    const last = document.activeElement;
+    const look = lookOf(last);
     await mark("key-" + step);
     await pause(60);
     const el = document.activeElement;
-    const { top, bottom, height } = el.getBoundingClientRect();
-    if (el !== document.body && height && (bottom < 1 || top > innerHeight - 1))
-      unseen.add(nameOf(el) || clean(el.textContent));
+    // 保存后焦点会由脚本移到容器上，容器不是 Tab 能到的控件，没有焦点标识。
+    const left = el !== last && last.tabIndex >= 0 && last.isConnected;
+    if (left && lookOf(last) === look) unmarked.add(title(last));
+    if (el === document.body) continue;
+    stops.add(title(el));
+    if (!wholeInView(el)) unseen.add(title(el));
   }
   stage = tag;
   throw Error("unreachable");
@@ -1894,6 +2289,7 @@ async function choose(target, downs, text, tag) {
   await wait(() => find('[role="option"]').length, tag + "-open");
   await pause(300);
   for (let presses = 0; presses < downs; presses++) await key("Down");
+  await snap(tag.replace("kb", "keyboard") + "-options", false);
   await key("Enter");
   await wait(() => clean(target()?.textContent) === text, tag + "-chosen");
 }
@@ -1912,6 +2308,7 @@ async function keyboardOnly() {
   await type("1701");
   await tabTo(() => field("款式名称", form), "kb-style-name");
   await type("1702");
+  await snap("keyboard-style", false);
   await tabTo(() => button("保存款式", form), "kb-style-save");
   await key("Enter");
   await wait(() => visible("已新建款式。"), "kb-style-saved");
@@ -1927,6 +2324,7 @@ async function keyboardOnly() {
   await type("1");
   await tabTo(() => field("内容", form), "kb-spec-value");
   await type("2");
+  await snap("keyboard-variant", false);
   await tabTo(() => button("保存子款", form), "kb-variant-save");
   await key("Enter");
   await wait(() => visible("已新建子款。") && variant("1703"), "kb-variant");
@@ -1980,8 +2378,11 @@ async function keyboardOnly() {
     "keyboard-lookup-works",
   );
   await snap("keyboard-lookup", false);
+  await mark("tab-stops", [...stops].join("\n"));
   if (unseen.size) await mark("unseen-focus", [...unseen].join("\n"));
   await check(!unseen.size, "keyboard-focus-stays-in-view");
+  if (unmarked.size) await mark("unmarked-focus", [...unmarked].join("\n"));
+  await check(!unmarked.size, "keyboard-focus-is-marked");
   await theme(false);
   await size(false);
 }
@@ -2097,6 +2498,7 @@ async function paging() {
 }
 
 run(async () => {
+  inspect = measureText;
   if (PHASE === 1) {
     await mark("seed-s170");
     await mark("keep-personal");
@@ -2134,14 +2536,26 @@ run(async () => {
     await candidateOrder();
     await factoryCodes();
     await factoryHistory();
-    await factorySpecs();
     await otherStyle();
     await focusLeftAlone();
     await editText();
-  } else {
+  } else if (PHASE === 4) {
     await keyboardOnly();
     await backupAndRestore();
     await personalUntouched("after-restore");
     await paging();
+  } else {
+    await nav("ops-products");
+    await wait(() => region("款式列表"), "last-list");
+    // 翻页用的款式排在前面，先筛选出示例款式，后面每次回到列表都只有它。
+    await search(STYLE, "last-filter");
+    await factorySpecs();
+    await voidedHistory();
+    await findOtherStyle();
+    await refusals();
+    await leaveWhileSaving();
+    await introductions();
+    await check(await personalSame(), "personal-tables-unchanged-at-the-end");
   }
+  await textContrast("ops-products");
 });
