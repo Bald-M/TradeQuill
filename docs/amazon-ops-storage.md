@@ -214,7 +214,7 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 | `update_ops_vetting_item` | 更新一条排雷清单                                                                                   | `OPS_VETTING_REJECTED`                        |
 | `finalize_ops_candidate`  | 定款                                                                                               | `OPS_FINALIZE_BLOCKED`、`OPS_OWNER_REQUIRED`  |
 
-失败时返回 `{ code, message }`。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定、版本号不一致，或定款核对期间首批方案有更新，为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
+失败时返回 `{ code, message }`。有些拒绝能对应到一个输入项，这时另带 `field`，写参数名，如 `reviewer`；多条里的一条写成「编号-字段」，如 `market_top5-score`。页面据此把焦点移到那个输入框，没有 `field` 时原因写在表单底部。编号无效为 `OPS_INVALID_ID`，日期无效为 `OPS_INVALID_SHIP_DATE`。报告已有新版本、任务已锁定、版本号不一致，或定款核对期间首批方案有更新，为 `OPS_REPORT_CHANGED`，刷新后重试。读取失败为 `OPS_REPORT_UNAVAILABLE`。
 
 ## 备份与回退
 

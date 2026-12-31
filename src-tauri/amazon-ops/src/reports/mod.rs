@@ -46,6 +46,9 @@ pub use crate::rates::Access;
 pub struct Error {
     pub code: &'static str,
     pub message: String,
+    /// 出错的输入项，名字与提交的参数一致，多条里的一条写成「编号-字段」。说不清是哪一项时没有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 impl Error {
@@ -53,7 +56,13 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            field: None,
         }
+    }
+
+    fn at(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
     }
 }
 
@@ -429,7 +438,7 @@ pub fn generate(
         let board = Board::read(tx, &task_id, options).map_err(not_generated)?;
         let draft = Draft::prepare(tx, &board, candidate_id, round, options)?;
         if !draft.channel_known() {
-            return Err(not_generated("该产品的已确认方案不含所选渠道。"));
+            return Err(not_generated("该产品的已确认方案不含所选渠道。").at("channel"));
         }
         save(tx, actor, &draft, candidate_id, round, Origin::Manual)
     })
@@ -676,12 +685,13 @@ pub fn score(conn: &mut Connection, actor: &Actor, input: &ScoreInput) -> Result
                     invalid_score(format!(
                         "「{label}」的得分须在 0–{max} 之间，最多两位小数。"
                     ))
+                    .at(format!("{code}-score"))
                 })?;
             basis.push(DimensionInput {
                 code: code.clone(),
                 score: d(score),
                 reason: review_reason(&given.reason, &format!("「{label}」的打分依据"))
-                    .map_err(invalid_score)?,
+                    .map_err(|message| invalid_score(message).at(format!("{code}-reason")))?,
             });
             scores.push(DimensionScore {
                 code: code.clone(),
@@ -941,14 +951,14 @@ pub fn review(conn: &mut Connection, actor: &Actor, input: &ReviewInput) -> Resu
     actor.require_human("评审").map_err(invalid_review)?;
     let reviewer = input.reviewer.trim();
     if !tools::text_ok(reviewer, 80) || reviewer.contains(['\n', '\t']) {
-        return Err(invalid_review("评审人名字需要 1–80 个字，不能包含凭据。"));
+        return Err(invalid_review("评审人名字需要 1–80 个字，不能包含凭据。").at("reviewer"));
     }
     if !(1..=5).contains(&input.rating) {
-        return Err(invalid_review("评分须为 1–5 的整数。"));
+        return Err(invalid_review("评分须为 1–5 的整数。").at("rating"));
     }
     let comment = input.comment.trim();
     if !comment.is_empty() && !tools::text_ok(comment, 1000) {
-        return Err(invalid_review("意见不能超过 1000 字或包含凭据。"));
+        return Err(invalid_review("意见不能超过 1000 字或包含凭据。").at("comment"));
     }
     transact(conn, |tx| {
         let target = Target::open(tx, &input.report_id)?;
@@ -1007,7 +1017,9 @@ pub fn review(conn: &mut Connection, actor: &Actor, input: &ReviewInput) -> Resu
                 audit::updated(tx, actor, entity, before, &after)?;
                 Ok(())
             }
-            (Some(_), None) => Err(changed("这个名字在本版已有评分，请刷新后修改那一条。")),
+            (Some(_), None) => {
+                Err(changed("这个名字在本版已有评分，请刷新后修改那一条。").at("reviewer"))
+            }
             _ => Err(changed("评分已被更新，请刷新后重试。")),
         }
     })
