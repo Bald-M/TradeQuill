@@ -1239,14 +1239,25 @@ it("does not send a rating twice when only the refresh after it failed", async (
   expect(screen.getByLabelText("评审人姓名（自填）")).toHaveValue("评审人甲");
   // 保存失败后焦点落到提示上，输入还在。
   expect(screen.getByRole("alert")).toHaveFocus();
+  // 要说清已经写进去了，免得人再交一次。再刷新仍失败时也一样，直到读到新内容。
+  const saved =
+    "已保存，但刷新失败。点「刷新」重新读取，不用再次提交。下面是上次读取的内容。";
   vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
   await user.click(press("保存", "团队评审"));
-  // 要说清已经写进去了，免得人再交一次。
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "已保存，但刷新失败。点「刷新」重新读取，不用再次提交。下面是上次读取的内容。",
-  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(saved);
   expect(screen.queryByLabelText("评审人姓名（自填）")).not.toBeInTheDocument();
+  vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
   await user.click(press("刷新"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(saved);
+  await user.click(press("刷新"));
+  await waitFor(() =>
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+  );
+  vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
+  await user.click(press("刷新"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "刷新失败：读取失败。下面是上次读取的内容。",
+  );
   expect(api.reviewReport).toHaveBeenCalledTimes(2);
 });
 
@@ -1305,7 +1316,7 @@ it("says when a task can no longer be rerun", async () => {
   const panel = region("负责人结论");
   // 多产品任务里给了一个结论之后仍然可以重跑。
   expect(panel).toHaveTextContent(
-    "任务里没有被排除的产品都有结论之后，任务不能再重跑或取消",
+    "任务里所有未被排除的产品都有结论之后，任务不能再重跑或取消",
   );
   expect(panel).not.toHaveTextContent("给出结论后任务不能重跑");
 });

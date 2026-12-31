@@ -262,7 +262,7 @@ export function VerdictPanel({
       )}
       {denied && <p className="text-sm text-muted-foreground">{denied}</p>}
       <p className="text-xs leading-5 text-muted-foreground">
-        选「留」会生成定款前排雷清单。任务里没有被排除的产品都有结论之后，任务不能再重跑或取消，分析文字不再变化，之后的新版本只更新数字。
+        选「留」会生成定款前排雷清单。任务里所有未被排除的产品都有结论之后，任务不能再重跑或取消，分析文字不再变化，之后的新版本只更新数字。
       </p>
       {editor.form === "verdict" && (
         <VerdictForm report={report} title={title} editor={editor} />

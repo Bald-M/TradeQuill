@@ -92,7 +92,7 @@ export function Reports({
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
-  /** 刷新失败之前刚写入成功，要说明不用再提交一次。 */
+  /** 写入成功之后还没有重新读到，刷新失败时要说明不用再提交一次。 */
   const [unread, setUnread] = useState(false);
   const [message, setMessage] = useState("");
   const request = useRef(0);
@@ -107,7 +107,7 @@ export function Reports({
       setSelection(target);
       setLoading(true);
       setLoadError("");
-      setUnread(saved);
+      if (saved) setUnread(true);
       try {
         let wanted = target;
         if (refreshTasks) {
@@ -134,6 +134,7 @@ export function Reports({
           candidate?.versions[0];
         const report = version ? await getReport(version.id) : null;
         if (current !== request.current) return false;
+        setUnread(false);
         setLoaded({
           overview,
           candidateId: candidate?.candidateId ?? null,
