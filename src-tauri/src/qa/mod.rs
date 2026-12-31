@@ -254,6 +254,13 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
                 .ok_or(fault("QA_WINDOW", "窗口高度修正值不合法。"))?;
             resize(&window, which == "large", gap)?;
         }
+        // 隐藏后页面对 WebKit 不可见，和锁屏、合盖时一样。
+        "hide" => window
+            .hide()
+            .map_err(logged("QA_WINDOW", "无法隐藏窗口。"))?,
+        "show" => window
+            .show()
+            .map_err(logged("QA_WINDOW", "无法显示窗口。"))?,
         "shot" => native::capture(&window, &unused(dir, step))?,
         "key" => native::press(&window, rest)?,
         "hold" => {
@@ -607,5 +614,20 @@ mod native {
             devtools(window, "Input.dispatchKeyEvent", event)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_shot_name_keeps_every_image() {
+        let dir = tempfile::tempdir().unwrap();
+        for expected in ["shot-board.png", "shot-board-2.png", "shot-board-3.png"] {
+            let path = unused(dir.path(), "shot-board");
+            assert_eq!(path, dir.path().join(expected));
+            fs::write(path, "png").unwrap();
+        }
     }
 }
