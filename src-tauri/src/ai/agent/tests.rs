@@ -718,6 +718,54 @@ fn a_missing_count_leaves_the_total_unknown() {
 }
 
 #[test]
+fn only_rounds_the_vendor_may_have_processed_count() {
+    let _serial = crate::storage::TEST_DATA_GATE.blocking_lock();
+    let part = sse(&[chunk(json!({ "content": "再看成本。" }))]);
+    let part = format!("HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n{part}");
+    let refused = http("429 Too Many Requests", "{}");
+    let failed = http("500 Internal Server Error", "{}");
+    let (known, unknown) = ((Some(123), Some(42)), (None, None));
+    for (second, stop_at, row, tokens) in [
+        // 处理前就被拒绝，没有用量，合计就是第一轮的。
+        (refused, "", "chat released -/-", known),
+        // 服务可能已经处理，不知道用了多少。
+        (failed, "", "chat unknown -/-", unknown),
+        (part.clone(), "", "chat unknown -/-", unknown),
+        (part, "text", "chat unknown -/-", unknown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // 要停在第二轮的正文时，第一轮不能有正文。
+        let first = if stop_at.is_empty() {
+            "先查规则。"
+        } else {
+            ""
+        };
+        let setup = Setup {
+            plan: metered(dir.path(), None),
+            hold: !stop_at.is_empty(),
+            stop_at,
+            ..setup(vec![round(first, &[("rules_get", "{}")]), second])
+        };
+        let answer = run(setup, |_| Ok(json!({}))).answer;
+        assert_eq!(ledger_rows(dir.path()), ["chat settled 123/42", row]);
+        let reply = answer.reply.unwrap();
+        assert_eq!((reply.input_tokens, reply.output_tokens), tokens, "{row}");
+        let counted = if tokens == known { 1 } else { 2 };
+        assert_eq!(answer.requests.len(), counted, "{row}");
+    }
+
+    // 还没有发送就停止，预留退回。
+    let dir = tempfile::tempdir().unwrap();
+    let before = Setup {
+        plan: metered(dir.path(), None),
+        stop_at: "start",
+        ..setup(Vec::new())
+    };
+    assert!(run(before, |_| unreachable!()).answer.requests.is_empty());
+    assert_eq!(ledger_rows(dir.path()), ["chat released -/-"]);
+}
+
+#[test]
 fn a_later_round_over_the_cap_is_not_sent_and_what_arrived_is_kept() {
     let _serial = crate::storage::TEST_DATA_GATE.blocking_lock();
     let dir = tempfile::tempdir().unwrap();

@@ -315,11 +315,6 @@ fn refused(status: u16, detail: Option<&str>) -> bool {
 pub(super) struct Reservation(Option<Entry>);
 
 impl Reservation {
-    /// 账本编号，用来把费用对应到保存后的回复。
-    pub(super) fn id(&self) -> Option<String> {
-        self.0.as_ref().map(|entry| entry.uid.clone())
-    }
-
     /// 这次请求的请求体。内容必须从这里发出，才知道有没有开始发送。
     pub(super) fn body(&self, body: &Value) -> reqwest::Body {
         let entry = self.0.as_ref();
@@ -337,22 +332,22 @@ impl Reservation {
 
     /// 请求体已经丢弃而且从未读取，说明内容没有发出，也不会再发，和被拒绝的一样退回预留。
     /// 其余情况厂商可能已经处理，按用量结算，没有用量的留作待核实。
-    fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Result<()>>> {
+    fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Option<String>>> {
         let mut entry = self.0.take()?;
         let unsent = Arc::get_mut(&mut entry.sent).is_some_and(|sent| !*sent.get_mut());
         Some(spawn_blocking(move || {
             if unsent || entry.refused {
-                entry.close("released", None, &reported)
-            } else {
-                entry.settle(&reported)
+                let _ = entry.close("released", None, &reported);
+                return None;
             }
+            let _ = entry.settle(&reported);
+            Some(entry.uid)
         }))
     }
 
-    pub(super) async fn settle(mut self, reported: Reported) {
-        if let Some(task) = self.finish(reported) {
-            let _ = task.await;
-        }
+    /// 返回账本编号，用来把费用对应到保存后的回复。退回的没有用量和费用，返回空。
+    pub(super) async fn settle(mut self, reported: Reported) -> Option<String> {
+        self.finish(reported)?.await.ok()?
     }
 }
 

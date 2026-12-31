@@ -704,7 +704,7 @@ fn request_body(plan: &TestPlan, turns: &[Turn]) -> serde_json::Value {
 pub struct Outcome {
     pub reply: Option<Reply>,
     pub error: Option<String>,
-    /// The ledger entries of the requests that were sent.
+    /// The ledger entries of the requests the vendor may have processed.
     pub requests: Vec<String>,
     pub trail: Trail,
 }
@@ -957,9 +957,9 @@ async fn stream(
     }
 }
 
-/// Sends one request and feeds the streamed reply to `reader`. Returns its ledger entry, if
-/// it was sent, and the error that ended it, if one did. The highest possible cost is
-/// reserved first, so a request over the monthly cap is never sent.
+/// Sends one request and feeds the streamed reply to `reader`. Returns its ledger entry,
+/// unless it was not sent or was refused, and the error that ended it, if one did. The
+/// highest possible cost is reserved first, so a request over the monthly cap is never sent.
 pub(super) async fn send(
     plan: &TestPlan,
     path: &str,
@@ -1006,15 +1006,12 @@ pub(super) async fn send(
             receive(plan, response, &mut reservation, reader, interrupt, on_text).await
         }
     };
-    let request = reservation.id();
     let reported = reader.reported();
-    reservation
-        .settle(Reported {
-            model: reported.model.map(|model| redact(&model, Some(&plan.key))),
-            ..reported
-        })
-        .await;
-    (request, error)
+    let request = reservation.settle(Reported {
+        model: reported.model.map(|model| redact(&model, Some(&plan.key))),
+        ..reported
+    });
+    (request.await, error)
 }
 
 /// Reads the reply into `reader` and tells `reservation` how the vendor answered. Returns

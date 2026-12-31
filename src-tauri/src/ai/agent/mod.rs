@@ -88,7 +88,7 @@ pub(crate) struct Answer {
     pub reply: Option<Reply>,
     /// 没有正常答完的原因，可以直接显示。
     pub error: Option<String>,
-    /// 已发出的请求在账本里的编号，这条回复的费用按它们合计。
+    /// 可能已经计费的请求在账本里的编号，这条回复的费用按它们合计。
     pub requests: Vec<String>,
     pub tools: Vec<ToolRun>,
     /// 平台工具给出的数字。

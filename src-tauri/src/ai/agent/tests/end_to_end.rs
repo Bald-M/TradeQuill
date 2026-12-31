@@ -459,6 +459,7 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
         "500 Internal Server Error",
         r#"{"error":{"message":"SAMPLE"}}"#,
     );
+    let limited = http("429 Too Many Requests", r#"{"error":{"message":"SAMPLE"}}"#);
     let ok = ("cost_estimate", None);
     for (replies, hook, error, status, tools, cost) in [
         // 用量未知的那次请求让合计也未知。
@@ -469,6 +470,15 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
             "interrupted",
             vec![ok],
             None,
+        ),
+        // 处理前就被拒绝的那次不计入，合计只算第一次。
+        (
+            vec![asks(), limited],
+            None,
+            "SAMPLE",
+            "interrupted",
+            vec![ok],
+            Some("0.000999"),
         ),
         (
             vec![asks()],
@@ -524,6 +534,7 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
         let stored = desk.messages();
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[1]["id"], reply["id"]);
+        assert_eq!(reply["inputTokens"].is_null(), cost.is_none(), "{error}");
         let cost = cost.map(Value::from);
         assert_eq!(stored[1].get("costUsd"), cost.as_ref(), "{error}");
         assert!(!desk.runtime.is_running());
