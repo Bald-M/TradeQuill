@@ -1640,6 +1640,12 @@ async function workFailures() {
 }
 
 async function fieldErrors() {
+  // 刷新后方案重新读取，不再和表单对应。改动表单还会不会提示重新试算，只记录。
+  enter({ orderUnits: "900" });
+  await mark("edited-after-refresh", `提示重新试算：${says(EDITED)}`);
+  await snap("edited-after-refresh", false);
+  enter({ orderUnits: "" });
+  await calculate("试算", "可定款", "errors-base");
   enter({
     orderUnits: "0",
     minimumOrder: "1.5",
