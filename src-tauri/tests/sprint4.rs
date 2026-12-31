@@ -228,11 +228,16 @@ fn launch(
         command.env(variable, "127.0.0.1,localhost");
     }
 
+    let outcome = || fs::read_to_string(root.join("outcome")).unwrap_or_default();
     let mut app = App(command.spawn().unwrap());
     let start = Instant::now();
     let ended = loop {
         if let Some(status) = app.0.try_wait().unwrap() {
             break Ok(status);
+        }
+        // 步骤 crash：直接杀掉进程，不经过应用自己的退出流程。
+        if outcome() == "crash" {
+            app.0.kill().unwrap();
         }
         if start.elapsed() > STARTUP && !root.join("last").exists() {
             break Err("页面脚本没有开始，先用 node --check 检查脚本".to_owned());
@@ -240,13 +245,17 @@ fn launch(
         if start.elapsed() > LIMIT {
             break Err(format!("超过 {} 秒", LIMIT.as_secs()));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(20));
     };
     drop(app);
 
     print!("{}", fs::read_to_string(&output).unwrap_or_default());
     let last = fs::read_to_string(root.join("last")).unwrap_or_default();
-    let outcome = fs::read_to_string(root.join("outcome")).unwrap_or_default();
+    let outcome = outcome();
+    if let (Ok(status), "crash") = (&ended, outcome.as_str()) {
+        println!("QA {name} p{phase} 已强制结束（{status}）");
+        return Ok(());
+    }
     if passed(&ended, &outcome) {
         return Ok(());
     }

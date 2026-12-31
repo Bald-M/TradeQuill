@@ -100,8 +100,18 @@ pub(crate) fn secrets<T>(
 /// 模型地址只用端口拼成，不可能指向外网；没有给端口时指向不可用的端口。
 #[cfg(not(test))]
 pub(crate) fn model_endpoint() -> &'static str {
-    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    URL.get_or_init(|| format!("http://127.0.0.1:{}", port("TRADEQUILL_QA_MODEL_PORT")))
+    static URLS: std::sync::OnceLock<[String; 2]> = std::sync::OnceLock::new();
+    let [plain, tls] = URLS.get_or_init(|| {
+        let port = port("TRADEQUILL_QA_MODEL_PORT");
+        ["http", "https"].map(|scheme| format!("{scheme}://127.0.0.1:{port}"))
+    });
+    // 行为 tls 见 qa/model.rs：同一个端口收下连接，但不回应握手。
+    let behavior = dir().map(|dir| fs::read_to_string(dir.join("model-behavior")));
+    if matches!(behavior, Ok(Ok(name)) if name == "tls") {
+        tls
+    } else {
+        plain
+    }
 }
 
 fn port(variable: &str) -> u16 {
@@ -243,6 +253,7 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
                 fs::read_to_string(dir.join("model-requests.txt")).unwrap_or_default(),
             ))
         }
+        "model" => save(&dir.join("model-behavior"), rest)?,
         "small" => resize(&window, false, 0)?,
         "large" => resize(&window, true, 0)?,
         "size" => {
@@ -286,6 +297,8 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             return Ok(Some(count.to_string()));
         }
         "seed" => return seed::run(rest, dir),
+        // 由测试程序强制结束进程，应用没有收尾的机会。页面可以继续操作，中断落在哪一步不固定。
+        "crash" => save(&dir.join("outcome"), "crash")?,
         "keep" => snapshot::keep(dir, rest)?,
         "compare" => {
             let kept = snapshot::kept(dir, rest);

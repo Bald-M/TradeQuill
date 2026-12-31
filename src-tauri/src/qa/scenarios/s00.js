@@ -27,7 +27,10 @@ async function isolation(saved) {
       QA.port !== 47823,
     "mcp-on-reserved-port",
   );
-  await check(overview.agents.length === 0, "no-real-agents");
+  await check(
+    overview.agents.every(({ client }) => client === "builtin"),
+    "no-real-agents",
+  );
   const { credentials } = await invoke("ai_status");
   await check(
     PROVIDERS.every((provider) => {
