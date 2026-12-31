@@ -37,6 +37,7 @@ const STUCK =
   "条未能处理，事件仍保存在本机。请稍后重试，或把应用升级到最新版本。";
 const STALE = "下面是上次读取的内容。";
 const EXPIRED = "现在显示的内容可能已过期，请先刷新。";
+const REFRESH_FIRST = "内容可能已过期，请先刷新。";
 const REFUSED_NOTE = "失败说明不能超过 500 字或包含凭据。";
 /** 失败说明没有保存成功时，错误前面写明是哪条流程的哪个任务，写法与卡片标题一致。 */
 const unsaved = (card, label) => {
@@ -958,6 +959,11 @@ async function reviewedDrafts() {
   await mark("break-ops_events");
   await click("刷新", "expired-refresh");
   await wait(() => visible("刷新失败："), "expired");
+  // 刷新失败的提示在页面顶部，表单里也要写明为什么不能保存。
+  await check(
+    visible(REFRESH_FIRST, task(lot(32), IMAGES)),
+    "form-says-refresh-first",
+  );
   await click("选品任务", "expired-leave");
   await answer("保存后离开", "expired-leave");
   await wait(() => visible(EXPIRED) && tab("流程任务"), "expired-message");
@@ -1069,6 +1075,26 @@ async function refusedFirst() {
     [waiting, IMAGES],
   ])
     await click("取消", "refused-first-close", task(card, label));
+}
+
+/** 64 字符的商品和店铺编号写进错误后也要换行，不能被卡片裁掉。 */
+async function longNames() {
+  const card = () =>
+    find("main section").find((el) => visible("SAMPLE-LONG-STYLE-", el));
+  const written = await runs();
+  await draft(card, COPY, "api_key: x-api-key qa-synthetic");
+  await click("确认失败", "long-name-save", task(card, COPY));
+  await wait(
+    () => alertText(task(card, COPY)) && button("刷新"),
+    "long-name-error",
+  );
+  await check(
+    alertText(task(card, COPY)) === unsaved(card, COPY) + REFUSED_NOTE &&
+      (await runs()) === written,
+    "long-name-error-says-which-flow",
+  );
+  await views("long-name-error", () => task(card, COPY));
+  await click("取消", "long-name-close", task(card, COPY));
 }
 
 /**
@@ -1825,6 +1851,7 @@ const phases = {
     await unsavedDraft();
     await reviewedDrafts();
     await refusedFirst();
+    await longNames();
     await writingElsewhere();
     await unfinishedDraft(9, COPY, 10, "reason");
     await size(true);
