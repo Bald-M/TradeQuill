@@ -433,8 +433,14 @@ async function ownerDrafts() {
     "rename-opens-after-saving-other-draft",
   );
   await click("取消", "rename-first-cancel", renaming());
+  await size(false);
+}
 
-  // 名单较长时改名表单在窗口下方，打开后焦点进入输入框，取消后回到原按钮。
+/** 名单较长时改名表单在窗口下方：打开后焦点进入输入框，取消或保存后回到原按钮。 */
+async function renameFocus() {
+  await size(true);
+  await section("店铺与厂家", "rename-open");
+  const renaming = () => region("修改店铺 " + STORE);
   const trigger = await wait(() => button("改名 " + STORE), "rename-ready");
   trigger.focus();
   await key("Enter");
@@ -1579,6 +1585,7 @@ run(async () => {
     await list();
     await duplicates();
     await ownerDrafts();
+    await renameFocus();
     await lookupErrors();
     await refreshKeepsFocus();
     await conflict();
