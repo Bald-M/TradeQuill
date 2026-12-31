@@ -1174,6 +1174,12 @@ it("lists the manual values of a reopened plan until each one is filled in again
   await user.type(units, "40");
   expect(pending()).toHaveLength(3);
   expect(pending()).not.toContain("下单件数 540 件");
+  // 填好的项只隐藏，仍占位置，正在填的输入框不会跳。
+  expect(
+    within(
+      screen.getByRole("group", { name: "上次人工填写的值" }),
+    ).getAllByRole("listitem", { hidden: true }),
+  ).toHaveLength(4);
   // 换成别的数就是不沿用，不再提醒。
   await user.type(screen.getByLabelText("定金比例（%）"), "3");
   expect(pending()).not.toContain("定金比例 50 %");
