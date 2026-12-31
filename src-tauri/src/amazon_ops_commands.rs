@@ -1,11 +1,12 @@
-//! 亚马逊运营的业务 IPC（#61、#62、#66、#67）。界面只能读取，以及以本机操作人身份新建任务、在看板上
+//! 亚马逊运营的业务 IPC（#61、#62、#66、#67、#168）。界面只能读取，以及以本机操作人身份新建任务、在看板上
 //! 指派/暂停/继续/取消/重跑/处理异常、保存参数和处理建议，以及在选品简化表上放行门槛、
-//! 判定 P2 风险、载入默认规则，测算并保存首批方案；状态推进、证据、指标、六项打勾、风险标记、
+//! 判定 P2 风险、载入默认规则，测算并保存首批方案，以及完成流程任务或报告失败、继续未处理完的
+//! 事件、回放合成样例；事件与流程任务的生成、状态推进、证据、指标、六项打勾、风险标记、
 //! 计算记录、用量和审计只由 Rust 端写入。
 
 use crate::{app_data_dir, storage, storage_task};
 use amazon_ops::{
-    audit, candidates, evidence, params, replenish, shortlist, suggestions, tasks, Actor,
+    audit, candidates, evidence, params, replenish, shortlist, suggestions, tasks, workflow, Actor,
 };
 
 async fn ops_task<T: Send + 'static>(
@@ -327,6 +328,98 @@ pub(crate) async fn decide_ops_p2(
     .map_err(failure("OPS_P2_REJECTED"))
 }
 
+impl From<workflow::Error> for OpsError {
+    fn from(error: workflow::Error) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+fn flow_unavailable() -> OpsError {
+    failure("OPS_WORKFLOW_FAILED")("暂时无法读写本机数据，请稍后重试。".into())
+}
+
+/// 打开失败的原文可能是 SQLite 的英文说明或本机路径，不交给界面。
+fn flow_in<T>(
+    data_dir: std::path::PathBuf,
+    operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, workflow::Error>,
+) -> Result<T, OpsError> {
+    let mut conn = storage::open(data_dir).map_err(|_| flow_unavailable())?;
+    operation(&mut conn).map_err(OpsError::from)
+}
+
+async fn flow_task<T: Send + 'static>(
+    app: tauri::AppHandle,
+    operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, workflow::Error> + Send + 'static,
+) -> Result<T, OpsError> {
+    let data_dir = app_data_dir(&app).map_err(|_| flow_unavailable())?;
+    storage_task(move || Ok(flow_in(data_dir, operation)))
+        .await
+        .map_err(|_| flow_unavailable())?
+        .map_err(failure("OPS_WORKFLOW_FAILED"))?
+}
+
+#[tauri::command]
+pub(crate) async fn list_ops_flows(
+    app: tauri::AppHandle,
+    page: u32,
+) -> Result<workflow::FlowPage, OpsError> {
+    flow_task(app, move |conn| {
+        // 同一页的事件、任务和阻塞原因来自同一份快照。
+        let tx = conn.transaction()?;
+        workflow::flows(&tx, page)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn complete_ops_flow_task(
+    app: tauri::AppHandle,
+    id: String,
+    version: i64,
+) -> Result<workflow::Receipt, OpsError> {
+    check_id(&id)?;
+    flow_task(app, move |conn| {
+        workflow::complete(conn, &Actor::local_human(), &id, version)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn fail_ops_flow_task(
+    app: tauri::AppHandle,
+    id: String,
+    version: i64,
+    reason: tasks::ExceptionKind,
+    note: String,
+) -> Result<tasks::Task, OpsError> {
+    check_id(&id)?;
+    flow_task(app, move |conn| {
+        workflow::fail(conn, &Actor::local_human(), &id, version, reason, &note)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn resume_ops_events(
+    app: tauri::AppHandle,
+) -> Result<workflow::Recovery, OpsError> {
+    flow_task(app, workflow::recover).await
+}
+
+#[tauri::command]
+pub(crate) async fn replay_ops_event_sample(
+    app: tauri::AppHandle,
+    input: workflow::SampleInput,
+) -> Result<workflow::Receipt, OpsError> {
+    flow_task(app, move |conn| {
+        workflow::replay_sample(conn, &Actor::local_human(), input)
+    })
+    .await
+}
+
 /// 测算可能要几秒，放在阻塞线程里；服务层只在取数和保存时各开一个短事务，其他页面照常读写。
 async fn first_batch_task<T: Send + 'static>(
     app: tauri::AppHandle,
@@ -394,6 +487,22 @@ mod tests {
     }
 
     #[test]
+    fn a_library_that_cannot_be_opened_does_not_leak_its_path_or_sqlite_text() {
+        let dir = std::env::temp_dir().join(format!("tq-flow-{}", uuid::Uuid::now_v7()));
+        // 数据库文件的位置是一个目录，SQLite 打不开。
+        std::fs::create_dir_all(dir.join("tradequill.sqlite3")).unwrap();
+        let raw = storage::open(dir.clone()).err().unwrap();
+        let error = flow_in(dir.clone(), workflow::recover).err().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            raw.contains("tradequill.sqlite3") || raw.contains("unable to open"),
+            "{raw}"
+        );
+        assert_eq!(error.code, "OPS_WORKFLOW_FAILED");
+        assert_eq!(error.message, "暂时无法读写本机数据，请稍后重试。");
+    }
+
+    #[test]
     fn cost_estimates_and_first_batches_can_be_read_in_full_but_not_other_calculations() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
@@ -414,6 +523,8 @@ mod tests {
         .unwrap();
         amazon_ops::migrate_uids(&tx).unwrap();
         amazon_ops::migrate_usage_runs(&tx).unwrap();
+        amazon_ops::migrate_workflow(&tx).unwrap();
+        amazon_ops::migrate_products(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
         assert_eq!(detail["paramRefs"][0]["version"], 3);

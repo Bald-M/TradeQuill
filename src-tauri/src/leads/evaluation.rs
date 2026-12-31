@@ -381,35 +381,63 @@ fn contains_phrase(text: &str, phrase: &str) -> bool {
     !phrase.is_empty() && text.windows(phrase.len()).any(|w| w == phrase.as_slice())
 }
 
-fn cite(index: usize, evidence: &Evidence, needle: &str) -> Citation {
-    let haystack = source_words(evidence);
-    let lower = haystack.to_lowercase();
-    // Byte offsets only line up when lowercasing kept every character's length.
-    let found = (lower.len() == haystack.len())
-        .then(|| lower.find(needle))
-        .flatten();
-    let excerpt = match found {
-        Some(at) => {
-            let start = lower[..at]
-                .char_indices()
-                .rev()
-                .nth(40)
-                .map_or(0, |(i, _)| i);
-            haystack
-                .get(start..)
-                .unwrap_or(&haystack)
-                .chars()
-                .take(160)
-                .collect()
-        }
-        None => haystack.chars().take(160).collect(),
+/// Excerpts hold at most this many characters, the leading ellipsis included.
+const EXCERPT_CHARS: usize = 160;
+
+/// Byte range of the first whole words in `text` that satisfy `hit`. Asking the rule that
+/// matched keeps the two in step: "India" is not located inside an earlier "Indiana".
+/// A source holds at most 1000 characters, so asking the rule at every cut is cheap.
+fn locate(text: &str, hit: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
+    let between_words = |at: &usize| {
+        text.is_char_boundary(*at)
+            && !(text[..*at].ends_with(char::is_alphanumeric)
+                && text[*at..].starts_with(char::is_alphanumeric))
     };
+    // The shortest beginning that satisfies the rule ends with the match.
+    let end = (0..=text.len())
+        .filter(between_words)
+        .find(|&end| hit(&text[..end].to_lowercase()))?;
+    let at = (0..end)
+        .rev()
+        .filter(between_words)
+        .find(|&at| hit(&text[at..end].to_lowercase()))?;
+    Some((at, end))
+}
+
+/// Quotes a source from shortly before the words that satisfy `hit`, or from its beginning
+/// when none do. An ellipsis marks text left out before the quote.
+fn cite(index: usize, evidence: &Evidence, hit: impl Fn(&str) -> bool) -> Citation {
+    let text = source_words(evidence);
+    let start = locate(&text, hit).map_or(0, |(at, end)| {
+        // Back from the 41st character before the match to where a word starts. Chinese puts
+        // no spaces between words, so any of its characters will do.
+        let start = text[..at]
+            .char_indices()
+            .rev()
+            .skip(40)
+            .find(|&(i, c)| {
+                ('\u{4e00}'..='\u{9fff}').contains(&c)
+                    || (!c.is_whitespace() && text[..i].ends_with(char::is_whitespace))
+            })
+            .map_or(0, |(i, _)| i);
+        // A word such as a long link may leave no room for the match.
+        if text[start..end].chars().count() < EXCERPT_CHARS {
+            start
+        } else {
+            at
+        }
+    });
+    let mark = if start > 0 { "…" } else { "" };
     Citation {
         evidence_index: index,
         title: evidence.title.clone(),
         url: evidence.url.clone(),
         retrieved_at: evidence.retrieved_at.clone(),
-        excerpt,
+        excerpt: mark
+            .chars()
+            .chain(text[start..].chars())
+            .take(EXCERPT_CHARS)
+            .collect(),
         manual: evidence.manual,
     }
 }
@@ -465,7 +493,7 @@ pub fn assess(profile: &Criteria, domain: &str, evidence: &[Evidence]) -> Assess
             Dimension::Product,
             FindingStatus::Matched,
             format!("人工来源提到 {}。", hits.join("、")),
-            vec![cite(i, &evidence[i], &hits[0])],
+            vec![cite(i, &evidence[i], |t| contains_word(t, &hits[0]))],
         ),
         (false, None) => finding(
             Dimension::Product,
@@ -521,7 +549,7 @@ pub fn assess(profile: &Criteria, domain: &str, evidence: &[Evidence]) -> Assess
                 Dimension::Market,
                 FindingStatus::Matched,
                 format!("人工来源提到 {name}。"),
-                vec![cite(i, &evidence[i], &name.to_lowercase())],
+                vec![cite(i, &evidence[i], |t| contains_phrase(t, name))],
             ),
             (false, None, Some(other)) => site(
                 format!(
@@ -559,7 +587,7 @@ pub fn assess(profile: &Criteria, domain: &str, evidence: &[Evidence]) -> Assess
                         Dimension::BuyerType,
                         FindingStatus::Matched,
                         format!("人工来源出现「{word}」。"),
-                        vec![cite(i, &evidence[i], word)],
+                        vec![cite(i, &evidence[i], |t| contains_word(t, word))],
                     ),
                     None => finding(
                         Dimension::BuyerType,
@@ -584,7 +612,7 @@ pub fn assess(profile: &Criteria, domain: &str, evidence: &[Evidence]) -> Assess
                 "有企业网站 {domain} 的人工核实来源，共 {} 条。",
                 evidence.iter().filter(|e| own_site(e)).count()
             ),
-            vec![cite(i, &evidence[i], "")],
+            vec![cite(i, &evidence[i], |_| false)],
         ),
         _ => finding(
             Dimension::Verifiable,

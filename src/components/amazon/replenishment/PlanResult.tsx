@@ -11,6 +11,7 @@ import { actorLabel } from "@/lib/amazon-ops";
 import type { BatchPlan, FirstBatch, PlanInput } from "@/lib/first-batch";
 import {
   count,
+  displayMoney,
   scroller,
   shortTime,
   td,
@@ -460,6 +461,13 @@ const origins: Record<PlanInput["origin"], string> = {
   manual: "人工填写",
 };
 
+/** 倍数常常除不尽，存档留完整的商，显示沿用「≈」写法。 */
+function shorten<Row extends { value: string; unit: string }>(row: Row): Row {
+  if (row.unit !== "倍") return row;
+  const value = displayMoney({ amount: row.value, currency: "" }).trim();
+  return { ...row, value };
+}
+
 function Sources({ result }: { result: FirstBatch }) {
   const [open, setOpen] = useState(false);
   // 同一份证据可同时提供重量、尺寸和售价，只取一次出处。
@@ -472,7 +480,8 @@ function Sources({ result }: { result: FirstBatch }) {
       ]);
   const row = (input: PlanInput, index: number) => (
     <p key={index}>
-      {input.label}：{input.value} {input.unit} · {origins[input.origin]}
+      {input.label}：{shorten(input).value} {input.unit} ·{" "}
+      {origins[input.origin]}
       {input.reference && ` · ${paramText(input.reference)}`}
     </p>
   );
@@ -501,7 +510,7 @@ function Sources({ result }: { result: FirstBatch }) {
             {result.inputs.filter((input) => !input.evidenceId).map(row)}
           </div>
         </div>
-        <Breakdown lines={result.lines} />
+        <Breakdown lines={result.lines.map(shorten)} />
       </CollapsibleContent>
     </Collapsible>
   );

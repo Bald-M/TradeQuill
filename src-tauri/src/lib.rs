@@ -5,6 +5,7 @@ mod backup_commands;
 mod catalog;
 mod leads;
 mod pages;
+mod product_commands;
 mod qa;
 mod quote_pdf;
 mod rate_commands;
@@ -35,10 +36,20 @@ fn storage_task<T: Send + 'static>(
     })
 }
 
+/// 启动、恢复备份和加载数据库后，界面都从这里读取工作区，写入中断的运营事件随之继续处理。
+/// 处理失败不影响打开：事件仍为 pending，由「流程任务」页显示并可手动继续。
+fn open_workspace(data_dir: std::path::PathBuf) -> Result<storage::WorkspaceStatus, String> {
+    let status = storage::initialize(data_dir.clone())?;
+    if let Ok(mut conn) = storage::open(data_dir) {
+        let _ = amazon_ops::workflow::recover(&mut conn);
+    }
+    Ok(status)
+}
+
 #[tauri::command]
 async fn workspace_status(app: tauri::AppHandle) -> Result<storage::WorkspaceStatus, String> {
     let data_dir = app_data_dir(&app)?;
-    storage_task(move || storage::initialize(data_dir))
+    storage_task(move || open_workspace(data_dir))
         .await
         .map_err(|error| format!("本地存储任务失败：{error}"))?
 }
@@ -778,7 +789,14 @@ async fn list_chat_messages(
     app: tauri::AppHandle,
     session_id: i64,
 ) -> Result<Vec<ai::chat::Message>, String> {
-    chat_task(&app, move |db| ai::chat::messages(db, session_id)).await
+    let dir = app_data_dir(&app)?;
+    chat_task(&app, move |db| {
+        let mut messages = ai::chat::messages(db, session_id)?;
+        // 账本读不出来时，对话仍可查看，只是费用未知。
+        let _ = ai::ledger::attach_costs(&dir, &mut messages);
+        Ok(messages)
+    })
+    .await
 }
 
 /// Sends `content` (or, without it, regenerates the last reply) with `choice`, streaming
@@ -822,7 +840,11 @@ async fn chat_reply(
         },
     )
     .await?;
-    chat_task(&app, move |db| ai::chat::save_outcome(db, target, outcome)).await
+    let dir = app_data_dir(&app)?;
+    chat_task(&app, move |db| {
+        ai::chat::save_reply(&dir, db, target, outcome)
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -1024,6 +1046,19 @@ async fn set_lead_candidate_status(
         leads::set_candidate_status(dir, candidate_id, status, name)
     })
     .await
+}
+
+#[tauri::command]
+async fn rename_lead_candidate(
+    app: tauri::AppHandle,
+    candidate_id: i64,
+    name: String,
+) -> Result<leads::Candidate, leads::LeadError> {
+    catalog_task(app, move |dir| {
+        Ok(leads::rename_candidate(dir, candidate_id, &name))
+    })
+    .await
+    .map_err(leads::rename_failed)?
 }
 
 #[tauri::command]
@@ -1355,6 +1390,7 @@ async fn agent_overview(
             .map(|s| s.port)
             .unwrap_or(agents::server::DEFAULT_PORT);
         let conn = agents::store::open(&dir)?;
+        agents::registry::builtin(&conn)?;
         Ok(agents::AgentOverview {
             service,
             port,
@@ -1460,6 +1496,45 @@ async fn test_agent_connection(
     .await?
     .ok_or("未找到该 Agent 的令牌，请重置令牌后重试。")?;
     agents::probe::run(port, token).await
+}
+
+async fn model_ledger<T: Send + 'static>(
+    app: tauri::AppHandle,
+    operation: impl FnOnce(&std::path::Path) -> Result<T, ai::ledger::Error> + Send + 'static,
+) -> Result<T, ai::ledger::Error> {
+    let dir = app_data_dir(&app).map_err(|_| ai::ledger::Error::unavailable())?;
+    tauri::async_runtime::spawn_blocking(move || operation(&dir))
+        .await
+        .map_err(|_| ai::ledger::Error::unavailable())?
+}
+
+#[tauri::command]
+async fn model_usage(app: tauri::AppHandle) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    model_ledger(app, ai::ledger::usage).await
+}
+
+#[tauri::command]
+async fn save_model_policy(
+    app: tauri::AppHandle,
+    input: ai::ledger::Policy,
+) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    model_ledger(app, |dir| ai::ledger::save_policy(dir, input)).await
+}
+
+#[tauri::command]
+async fn save_model_price(
+    app: tauri::AppHandle,
+    input: ai::ledger::PriceInput,
+) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    model_ledger(app, |dir| ai::ledger::save_price(dir, input)).await
+}
+
+#[tauri::command]
+async fn list_model_requests(
+    app: tauri::AppHandle,
+    page: i64,
+) -> Result<ai::ledger::RequestPage, ai::ledger::Error> {
+    model_ledger(app, move |dir| ai::ledger::requests(dir, page)).await
 }
 
 #[tauri::command]
@@ -1635,6 +1710,7 @@ pub fn run() {
             get_lead_search,
             mark_lead_candidate,
             set_lead_candidate_status,
+            rename_lead_candidate,
             list_lead_candidates,
             lead_rules,
             lead_default_profile,
@@ -1665,6 +1741,10 @@ pub fn run() {
             reset_agent_token,
             test_agent_connection,
             source_status,
+            model_usage,
+            save_model_policy,
+            save_model_price,
+            list_model_requests,
             source_usage,
             save_source_policy,
             set_source_credential,
@@ -1693,6 +1773,15 @@ pub fn run() {
             rate_commands::export_ops_rate_original,
             rate_commands::preview_ops_rate_impact,
             rate_commands::recalculate_ops_rates,
+            product_commands::list_ops_products,
+            product_commands::get_ops_product,
+            product_commands::lookup_ops_product_code,
+            product_commands::save_ops_product_owner,
+            product_commands::save_ops_style,
+            product_commands::save_ops_variant,
+            product_commands::bind_ops_product_code,
+            product_commands::correct_ops_product_code,
+            product_commands::end_ops_product_code,
             amazon_ops_commands::list_ops_params,
             amazon_ops_commands::save_ops_param,
             amazon_ops_commands::list_ops_suggestions,
@@ -1703,6 +1792,11 @@ pub fn run() {
             amazon_ops_commands::override_ops_rule,
             amazon_ops_commands::revoke_ops_override,
             amazon_ops_commands::decide_ops_p2,
+            amazon_ops_commands::list_ops_flows,
+            amazon_ops_commands::complete_ops_flow_task,
+            amazon_ops_commands::fail_ops_flow_task,
+            amazon_ops_commands::resume_ops_events,
+            amazon_ops_commands::replay_ops_event_sample,
             amazon_ops_commands::list_ops_first_batches,
             amazon_ops_commands::get_ops_first_batch,
             amazon_ops_commands::preview_ops_first_batch,

@@ -22,7 +22,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use crate::cost::detail::invalid;
 use crate::cost::{Billed, CostInput, Season};
 use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamSnapshot};
-use plan::yuan;
+use plan::{grouped, yuan};
 use schedule::{Planner, Rough, Step};
 
 /// 正常线的日销，从上架后第 `from_day` 天起生效。
@@ -218,7 +218,7 @@ impl Plan {
         let channels: Vec<_> = self.channels().collect();
         format!(
             "{} 件分 {} 批（{}）",
-            self.units,
+            grouped(&self.units.to_string()),
             channels.len(),
             channels.join("→")
         )

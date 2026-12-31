@@ -27,6 +27,8 @@ fn test_database(rates: bool) -> Connection {
     migrate_shortlist(&tx).unwrap();
     migrate_uids(&tx).unwrap();
     migrate_usage_runs(&tx).unwrap();
+    migrate_workflow(&tx).unwrap();
+    migrate_products(&tx).unwrap();
     tx.commit().unwrap();
     conn
 }
@@ -249,6 +251,13 @@ fn write_everything(conn: &mut Connection) {
     };
     shortlist::decide_p2(conn, &human(), judged, date("2026-06-01")).unwrap();
     tasks::finish_run(conn, &agent(), &run.id, 2, None).unwrap();
+    let sample = crate::workflow::SampleInput {
+        sample: crate::workflow::SourceKind::UpstreamCompleted,
+        store_id: None,
+        object_version: "1".into(),
+    };
+    crate::workflow::replay_sample(conn, &human(), sample).unwrap();
+    products::write_archive(conn);
 }
 
 fn date(text: &str) -> chrono::NaiveDate {
@@ -260,7 +269,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 13);
+    assert_eq!(tables.len(), 21);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -981,7 +990,12 @@ fn suggestions_need_basis_and_a_human_decision() {
 #[test]
 fn ops_tables_reference_only_ops_tables() {
     let tables = ops_tables(&db());
-    for &(child, _, parent, _) in LOGICAL_RELATIONS.iter().chain(SHORTLIST_RELATIONS) {
+    for &(child, _, parent, _) in LOGICAL_RELATIONS
+        .iter()
+        .chain(SHORTLIST_RELATIONS)
+        .chain(WORKFLOW_RELATIONS)
+        .chain(PRODUCT_RELATIONS)
+    {
         for table in [child, parent] {
             assert!(
                 table.starts_with("ops_") && tables.iter().any(|name| name == table),
@@ -1568,4 +1582,10 @@ mod shortlist_view {
 
 mod tool_contracts;
 
+mod model_prices;
+
 mod rates;
+
+mod workflow;
+
+mod products;

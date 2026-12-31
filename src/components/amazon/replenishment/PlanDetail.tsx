@@ -31,9 +31,12 @@ const sameDraft = (a: Draft, b: Draft) =>
 export function PlanDetail({
   entry,
   onBack,
+  onRetry,
 }: {
   entry: FirstBatchEntry;
   onBack: () => void;
+  /** 点「重试」时先调用：按钮随提示移除，焦点要交给整个视图。 */
+  onRetry: () => void;
 }) {
   const { candidateId } = entry;
   const [detail, setDetail] = useState<FirstBatchDetail | null>(null);
@@ -50,6 +53,8 @@ export function PlanDetail({
   const [attempts, setAttempts] = useState(0);
   const [problem, setProblem] = useState("");
   const [notice, setNotice] = useState("");
+  const [rulesNotice, setRulesNotice] = useState("");
+  const rulesTip = useRef<HTMLParagraphElement>(null);
   const form = useRef<HTMLFormElement>(null);
   // 读取、试算和保存共用一个序号，只有最后一次操作的结果才显示。
   const request = useRef(0);
@@ -83,6 +88,12 @@ export function PlanDetail({
     };
   }, [load]);
 
+  // 「确认载入」已经移除，焦点交给提示。用户移到了别的控件时不动。
+  useEffect(() => {
+    if (rulesNotice && document.activeElement?.contains(rulesTip.current))
+      rulesTip.current?.focus();
+  }, [rulesNotice]);
+
   const { options, errors } = readDraft(draft);
   const { title, asin, taskTitle, stage } = detail?.entry ?? entry;
   // 平台不返回上次保存的表单，留空的项会悄悄变回默认值，所以列出还没有填回的人工值，直到重新保存。
@@ -101,6 +112,7 @@ export function PlanDetail({
     // 保存不用等试算，平台保存时会重新计算。
     if (busy === "save" || busy === kind) return false;
     setAttempts((count) => count + 1);
+    setRulesNotice("");
     setNotice("");
     setProblem("");
     if (Object.keys(errors).length) return false;
@@ -166,7 +178,11 @@ export function PlanDetail({
               variant="outline"
               aria-disabled={loading}
               onClick={() => {
-                if (!loading) guard(() => void load());
+                if (!loading)
+                  guard(() => {
+                    setRulesNotice("");
+                    void load();
+                  });
               }}
             >
               <RefreshCw
@@ -186,7 +202,13 @@ export function PlanDetail({
             className="space-y-3 rounded-md border border-destructive/30 bg-destructive/10 p-4"
           >
             <p>读取首批方案失败：{loadError}</p>
-            <Button variant="outline" onClick={() => void load()}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                onRetry();
+                void load();
+              }}
+            >
               重试
             </Button>
           </div>
@@ -202,8 +224,23 @@ export function PlanDetail({
               刷新失败：{loadError.replace(/。$/, "")}。下面是上次读取的内容。
             </p>
           )}
+          {rulesNotice && (
+            <p
+              ref={rulesTip}
+              role="status"
+              tabIndex={-1}
+              className="outline-none"
+            >
+              {rulesNotice}
+            </p>
+          )}
           {detail.missing.length > 0 ? (
-            <Missing detail={detail} onLoaded={load} />
+            <Missing
+              detail={detail}
+              canLoad={detail.canLoadRules && !rulesNotice}
+              onMessage={setRulesNotice}
+              onLoaded={load}
+            />
           ) : (
             <>
               {manual.length > 0 && (
@@ -290,9 +327,13 @@ export function PlanDetail({
 
 function Missing({
   detail,
+  canLoad,
+  onMessage,
   onLoaded,
 }: {
   detail: FirstBatchDetail;
+  canLoad: boolean;
+  onMessage: (message: string) => void;
   onLoaded: () => Promise<boolean>;
 }) {
   return (
@@ -308,8 +349,12 @@ function Missing({
         在「任务看板」的选品任务里提交证据；渠道报价和 FBA
         费率在「物流费率库」录入并确认；装箱、渠道方案和补货参数由负责人在参数表维护，应用内暂无编辑页面。补齐后点「刷新」。
       </p>
-      {detail.canLoadRules && (
-        <DefaultRulesButton label="载入默认参数" onLoaded={onLoaded} />
+      {canLoad && (
+        <DefaultRulesButton
+          label="载入默认参数"
+          onMessage={onMessage}
+          onLoaded={onLoaded}
+        />
       )}
     </div>
   );

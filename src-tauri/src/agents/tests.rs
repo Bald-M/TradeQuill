@@ -339,6 +339,67 @@ fn name_validation() {
     registry::create(&conn, &keys, &index, input(&ok, Client::Codex)).unwrap();
 }
 
+#[test]
+fn builtin_identity_is_registered_once_and_cannot_be_created_or_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store::open(dir.path()).unwrap();
+    let keys = MemoryStore::default();
+    let index = TokenIndex::default();
+    // 升级和打开都不登记身份，第一次用到时才登记。
+    assert!(store::list_agents(&conn).unwrap().is_empty());
+    let barrier = std::sync::Barrier::new(2);
+    let ids: Vec<String> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let conn = store::open(dir.path()).unwrap();
+                    barrier.wait();
+                    registry::builtin(&conn).unwrap().id
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(ids[0], ids[1]);
+    let agents = store::list_agents(&conn).unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].id, ids[0]);
+    assert_eq!(agents[0].name, "内置 Agent");
+    assert_eq!(agents[0].client, Client::Builtin);
+    assert_eq!(agents[0].permission, Permission::ReadSubmit);
+    assert_eq!(agents[0].status, AgentStatus::Active);
+    let second = NewAgentRow {
+        client: Client::Builtin,
+        ..row("second")
+    };
+    assert!(store::insert_agent(&conn, &second).is_err());
+
+    let (_, hash) = store::agent_auth(&conn, &ids[0]).unwrap().unwrap();
+    assert_eq!(hash.len(), 64);
+    let error = registry::create(&conn, &keys, &index, input("另一个", Client::Builtin));
+    assert!(error.unwrap_err().contains("内置 Agent"));
+    let error = registry::reset_token(&conn, &keys, &index, &ids[0]);
+    assert!(error.unwrap_err().contains("内置 Agent"));
+    assert_eq!(store::list_agents(&conn).unwrap().len(), 1);
+    assert_eq!(
+        store::agent_auth(&conn, &ids[0]).unwrap(),
+        Some((AgentStatus::Active, hash))
+    );
+    // 没有令牌可看，也没有写入钥匙串。
+    assert!(keys.0.lock().unwrap().is_empty());
+    assert_eq!(registry::get_token(&keys, &ids[0]).unwrap(), None);
+
+    // 停用后保留同一行，外部 Agent 不受影响。
+    registry::create(&conn, &keys, &index, input("外部", Client::Codex)).unwrap();
+    registry::set_status(&conn, &index, &ids[0], AgentStatus::Disabled).unwrap();
+    assert_eq!(
+        registry::builtin(&conn).unwrap().status,
+        AgentStatus::Disabled
+    );
+    registry::set_status(&conn, &index, &ids[0], AgentStatus::Active).unwrap();
+    assert_eq!(store::list_agents(&conn).unwrap().len(), 2);
+}
+
 // ---- server ----
 
 use super::server::{self, AgentRuntime, AgentSettings, ServiceState};
@@ -1015,4 +1076,73 @@ async fn unknown_tools_and_unexpected_identity_arguments_do_not_echo_or_log_secr
     assert_eq!(bad["error"]["code"], "invalid_arguments");
     assert!(!format!("{:?}", latest_audit(dir.path(), 5)).contains(secret));
     runtime.stop().await;
+}
+
+#[tokio::test]
+async fn builtin_identity_cannot_be_used_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let conn = store::open(dir.path()).unwrap();
+    let id = registry::builtin(&conn).unwrap().id;
+    // 即使有人知道哈希对应的原文，也不能从 HTTP 使用这个身份。
+    let known = "tq_known";
+    store::set_token_hash(&conn, &id, &sha256_hex(known)).unwrap();
+    for status in [AgentStatus::Active, AgentStatus::Disabled] {
+        registry::set_status(&conn, runtime.index(), &id, status).unwrap();
+        for token in [known, "builtin", id.as_str(), sha256_hex(known).as_str()] {
+            assert_eq!(
+                runtime.index().identify(token),
+                registry::TokenMatch::Unknown
+            );
+            assert_eq!(tools_list_status(port, token).await, 401);
+        }
+    }
+    let audit = latest_audit(dir.path(), 1);
+    assert_eq!(audit[0].result, AuditResult::Denied);
+    assert_eq!(audit[0].reason.as_deref(), Some("令牌无效"));
+    assert_eq!(audit[0].agent_name, None);
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn builtin_identity_is_checked_and_audited_by_the_shared_dispatch() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store::open(dir.path()).unwrap();
+    let agent = registry::builtin(&conn).unwrap();
+    let (_, token_hash) = store::agent_auth(&conn, &agent.id).unwrap().unwrap();
+    let data = std::sync::Arc::new(dir.path().to_path_buf());
+    let call = async |can_submit, name: &str| {
+        let identity = dispatch::Identity {
+            ops: amazon_ops::tools::Caller {
+                id: agent.id.clone(),
+                unique_name: Some(agent.name.clone()),
+                can_submit,
+            },
+            token_hash: token_hash.clone(),
+        };
+        dispatch::call(data.clone(), &identity, name, serde_json::Map::new()).await
+    };
+    let rules = call(false, "rules_get").await.unwrap();
+    assert!(rules["reportTemplate"]["sections"].is_array());
+    let denied = call(false, "task_fail").await.unwrap_err();
+    assert_eq!(denied.code, "permission_denied");
+    let audit = latest_audit(dir.path(), 2);
+    assert!(audit
+        .iter()
+        .all(|a| a.agent_name.as_deref() == Some("内置 Agent")));
+    assert_eq!(audit[0].tool, "task_fail");
+    assert_eq!(audit[0].result, AuditResult::Denied);
+    assert_eq!(audit[1].tool, "rules_get");
+    assert_eq!(audit[1].result, AuditResult::Ok);
+    // 有提交权限时进到工具本身，由它拒绝不完整的参数。
+    let can_submit = agent.permission == Permission::ReadSubmit;
+    let invalid = call(can_submit, "task_fail").await.unwrap_err();
+    assert_eq!(invalid.code, "invalid_arguments");
+
+    // 联网授权复核的是同一行，停用后立即失效。
+    let authorize = || crate::sources::budget::authorize(&conn, &agent.id, &token_hash);
+    authorize().unwrap();
+    store::set_status(&conn, &agent.id, AgentStatus::Disabled).unwrap();
+    assert_eq!(authorize().unwrap_err().code, "permission_denied");
 }

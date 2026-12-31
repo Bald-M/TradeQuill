@@ -23,6 +23,7 @@ use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
 
+#[derive(Clone)]
 pub struct Caller {
     pub id: String,
     /// 看板允许手填名称。接入层只传入本机可以唯一识别的名称。

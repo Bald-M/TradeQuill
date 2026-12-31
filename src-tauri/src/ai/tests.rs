@@ -30,6 +30,7 @@ fn plan(provider: Provider, endpoint: &str) -> TestPlan {
         endpoint: endpoint.into(),
         model: "test-model".into(),
         key: "sk-test-secret".into(),
+        ledger: Ledger::untracked(),
     }
 }
 

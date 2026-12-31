@@ -26,6 +26,11 @@ export interface ChatMessage {
   reportedModel: string | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  /**
+   * Estimate in USD from this device's ledger. Null: no price was entered.
+   * Absent: the ledger has no entry, or the vendor returned no usage.
+   */
+  costUsd?: string | null;
   createdAt: string;
 }
 
