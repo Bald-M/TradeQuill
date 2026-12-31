@@ -273,6 +273,18 @@ fn snapshot_directory(data_dir: &Path) -> AnyResult<StagingDir> {
     Ok(StagingDir(path))
 }
 
+/// 写到一半被强制结束时，SQLite 会留下首字节为 0 的日志。这种日志还没有同步，数据库本身没有改动，
+/// SQLite 读取时忽略它，到下一次写入才清掉，所以不能只看文件是否存在。读不到日志时按未完成处理。
+pub(super) fn unfinished_write(data_dir: &Path) -> bool {
+    let mut first = [0];
+    match File::open(data_dir.join(format!("{DATABASE}-journal")))
+        .and_then(|mut journal| journal.read(&mut first))
+    {
+        Ok(_) => first[0] != 0,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// Consistent copy of the database and attachments into `staging` (section 3.1).
 fn snapshot(data_dir: &Path, staging: &Path) -> AnyResult<Manifest> {
     fs::create_dir_all(staging.join("data"))?;
@@ -280,7 +292,7 @@ fn snapshot(data_dir: &Path, staging: &Path) -> AnyResult<Manifest> {
     let live = configured_connection(&data_dir.join(DATABASE))?;
     // The first read lets SQLite roll back any hot journal before the copy is taken.
     live.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
-    if data_dir.join(format!("{DATABASE}-journal")).exists() {
+    if unfinished_write(data_dir) {
         return Err("数据库有未完成的写入记录，请重启应用后重试。".into());
     }
     live.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;

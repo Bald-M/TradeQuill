@@ -1,10 +1,10 @@
 # 亚马逊运营本机存储
 
-需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表和商品档案通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
+需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表和商品档案通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
-当前业务库有 22 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，商品档案增加 6 张，见下文。
+当前业务库有 24 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，事件与流程任务增加 2 张，商品档案增加 6 张，见下文。
 
 | 表                              | 内容                                                                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------ |
@@ -28,7 +28,7 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
 - 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
 - 运营表不引用客户、询盘、报价、样品、订单等个人业务表。
-- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、维护商品档案。证据、指标、计算记录、用量和审计只由 Rust 端写入。
+- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、完成流程任务或报告失败、继续未处理完的事件、回放合成样例和维护商品档案。事件、流程任务的生成、证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
 ## 选品任务看板（schema 16，#66）
 
@@ -86,7 +86,50 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - `override_ops_rule(input, asOf, options)` 依据同一组试算参数核验后放行。`revoke_ops_override(input)` 按放行编号和版本撤销。以上写操作均以本机用户身份执行。简化表 IPC 失败时返回 `{ code, message }`，保留上次可读结果，恢复后再允许提交。
 - 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
 
-## 商品档案（schema 22，#170）
+## 事件与流程任务（schema 22，#168）
+
+[schema 22](../src-tauri/amazon-ops/src/workflow/schema.sql) 在一个迁移事务里重建 `ops_tasks`，只为 `module` 增加 `workflow`，原有各列的值和已发出的最大编号不变，再新增两张表。写入时在事务内校验关联并记审计，备份与恢复从版本 22 开始检查三处新关联。界面操作见[事件与流程任务](workflow-events.md)。
+
+| 表                 | 保存内容                                                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `ops_events`       | 每个事件一行：团队、归属、来源、来源键、事件类型、对象及版本、规则版本、内容、触发与接收时间、上游任务，以及处理状态和结果 |
+| `ops_task_origins` | 每个由事件生成的任务一行：任务、生成它的事件、步骤，以及与事件相同的团队、归属、对象及版本、规则版本                       |
+
+- 事件来源（`source_kind`）：`schedule` 定时、`externalMessage` 外部消息、`manual` 人工操作、`upstreamCompleted` 上游完成。只有上游完成的事件带 `cause_task_id`，指向完成的任务。归属（`scope_kind`）：`store` 店铺、`launchPool` 上新池，`scope_id` 是不透明文本，不关联其他表。`team_id` 在 #71 之前固定为 `local`。
+- 事件状态（`status`）：`pending` 已保存、任务还没有生成；`processed` 已处理，`outcome` 记录生成（`created`）和沿用（`existing`）的任务。
+- 任务状态、挂起、版本和运行记录沿用 `ops_tasks` 与 `ops_task_runs`。流程任务的状态只有 `pending` 待处理和 `done` 已完成，完成后不能再修改。报告失败会结束一次运行并挂起为 `exception`，人处理后回到待处理。流程任务只能由事件生成，不出现在选品看板，也不能经 MCP 领取。
+
+### 去重与规则
+
+- 投递去重：团队、归属、对象及版本、来源、来源键和事件类型相同，就是同一事件（`ops_events` 的唯一键），不看规则版本和触发时间。重复投递返回原事件，不写入；内容不同则拒绝，返回 `OPS_EVENT_CONFLICT`。来源键取计划时点、消息编号或一次人工操作的编号，不取接收时间。
+- 任务去重：团队、归属、对象及版本、规则版本和步骤相同，只有一个任务（`ops_task_origins` 的唯一键）。定时和外部消息指向同一批次时保留两个事件、一个任务。
+- 哪类事件生成哪些步骤、哪些步骤完成后汇总，写在带生效时间的[规则表](../src-tauri/amazon-ops/src/workflow/rules.rs)里。新事件按触发时间取版本。已保存的事件沿用保存时的版本，升级应用后重投也不变。已发布的版本不修改，变化时追加新版本。上游完成的事件沿用任务链原来的规则版本。
+- 汇总任务在所需步骤全部完成后生成一次，`input.upstream` 固定所依据的任务和版本。阻塞原因在读取时计算，不存库：缺少任务、尚未完成、已暂停、已取消、失败及其原因。
+
+### 中断与恢复
+
+- 事件先提交为 `pending`，再在下一个事务里生成任务并标为 `processed`。任务完成和它的事件在同一事务提交。任一步中断，要么没有保存，要么留下 `pending` 事件，不会出现已完成却没有事件的任务，也不会只生成一部分任务。
+- `workspace_status` 在启动、恢复备份和加载数据库后调用，会按保存顺序继续处理 `pending` 事件。单个事件失败不影响其余。应用没有对应的规则版本时，事件保留到升级后处理。
+- 任务已保存为完成、后续任务还没生成时，接口返回 `pending: true` 而不是错误，界面据此提示继续处理。
+- 两台电脑离线时可能为同一事件和步骤各建一行，`uid` 不同而唯一键相同。#71 合并时须保留其中一行，并改写另一行 `uid` 的引用。上游完成事件的来源键就是任务的 `uid`，也要一并改写后再去重。
+
+### 接口
+
+| 命令                      | 参数                                 | 返回                                                                            |
+| ------------------------- | ------------------------------------ | ------------------------------------------------------------------------------- |
+| `list_ops_flows`          | `page`，从 1 开始                    | `entries`、`total`、`pendingEvents`、`page`、`pageSize`，每页固定 30 条任务链   |
+| `complete_ops_flow_task`  | `id`、`version`                      | `eventId`、`duplicate`、`pending`、`created`、`existing`                        |
+| `fail_ops_flow_task`      | `id`、`version`、`reason`、`note`    | 更新后的任务                                                                    |
+| `resume_ops_events`       | 无                                   | `processed`、`remaining`                                                        |
+| `replay_ops_event_sample` | `sample`、`storeId`、`objectVersion` | 同 `complete_ops_flow_task`。上游完成样例合并多次操作的结果，编号取最后一个事件 |
+
+有 `pending` 事件的任务链排在最前，其余按最近的事件倒序。`pendingEvents` 是全部 `pending` 事件数，不限于当前页。失败返回 `{ code, message }`：`OPS_INVALID_ID` 编号无效，`OPS_EVENT_INVALID` 样例参数无效，`OPS_WORKFLOW_FAILED` 其余失败，包括任务版本已变化。指派、暂停、继续、取消、重跑和处理异常沿用 `update_ops_task`。
+
+没有提交任意事件的接口。后续来源在 Rust 端调用 `workflow::submit`，规则不处理的事件类型返回 `OPS_EVENT_UNSUPPORTED`。
+
+四条[合成样例](../src-tauri/amazon-ops/src/workflow/samples.rs)的编号和触发时间固定，内容带 `synthetic: true`，重复回放不写入任何内容。
+
+## 商品档案（schema 23，#170）
 
 款式下分子款，子款关联厂家款号和店铺 SKU。款式和子款用团队自定的编号识别，没有 SKU 或 ASIN 时也能建档。[迁移](../src-tauri/amazon-ops/src/products/schema.sql)在一个事务中新建六张表，不改动已有的表。
 
@@ -98,7 +141,7 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 | `ops_factory_codes`           | 厂家款号对应的子款。一个款号含多种规格时，用 `spec` 区分。                                                                                                |
 | `ops_store_skus`              | 店铺 SKU 对应的子款，`asin` 和 `fnsku` 可空。                                                                                                             |
 
-店铺和厂家名称、款式和子款编号各自唯一，忽略英文大小写。写入时在同一事务内检查店铺、厂家、款式和子款存在，七处关联从版本 22 起由备份和恢复检查。
+店铺和厂家名称、款式和子款编号各自唯一，忽略英文大小写。写入时在同一事务内检查店铺、厂家、款式和子款存在，七处关联从版本 23 起由备份和恢复检查。
 
 ### 映射与历史
 

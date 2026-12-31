@@ -6,6 +6,8 @@
 
 [#48](https://github.com/Bald-M/TradeQuill/issues/48) 仍需在售商品和实测通过的连接，[#49](https://github.com/Bald-M/TradeQuill/issues/49) 和 [#50](https://github.com/Bald-M/TradeQuill/issues/50) 各自还需订单、报表证据。三单保留 `needs-info`。[#73](https://github.com/Bald-M/TradeQuill/issues/73) 复用同一连接，不额外接入。竞品价格归 [#72](https://github.com/Bald-M/TradeQuill/issues/72)。
 
+首款商品的写入、回读和分段开售另见[首款刊登与开售核验](amazon-us-first-listing.md)（[#169](https://github.com/Bald-M/TradeQuill/issues/169)）。
+
 **当前不启动同步。** 没有获准的生产查询窗口、同步频率或本地保留期限。下文的 7 天窗口和 15 或 60 分钟间隔仅为抽样与测算假设。即使调研单关闭，也要等主用户完成私有应用自授权，按[连接步骤](#获授权后怎样验收)验证本机授权，再逐项核对真实样本。
 
 ## 准入与请求范围

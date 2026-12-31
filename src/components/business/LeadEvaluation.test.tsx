@@ -415,6 +415,47 @@ describe("LeadEvaluation", { timeout: 15_000 }, () => {
     );
     expect(screen.getByLabelText("公司名称")).toHaveValue("Alpha GmbH");
   });
+
+  it("follows a renamed lead in an open preview but keeps a company the user edited", async () => {
+    const lead = (name: string): leads.LeadCandidate => ({
+      ...candidate,
+      name,
+      customerMatches: [
+        {
+          customerId: 5,
+          customerName: `${name}（Eva）`,
+          reasons: [`公司「${name}」出现在搜索结果标题或线索名称中`],
+        },
+      ],
+    });
+    const panel = (current: leads.LeadCandidate) => (
+      <LeadEvaluation
+        candidate={current}
+        review={null}
+        countries={[["DE", "Germany"]]}
+        onCandidate={vi.fn()}
+        onChanged={vi.fn()}
+      />
+    );
+    const { rerender } = render(panel(candidate));
+    await userEvent.click(
+      await screen.findByRole("button", { name: "预览转为客户" }),
+    );
+    const company = await screen.findByLabelText("公司名称");
+    await userEvent.type(screen.getByLabelText("联系电话"), "123");
+    rerender(panel(lead("Alpha Handels")));
+    expect(company).toHaveValue("Alpha Handels");
+    expect(screen.getByLabelText("联系电话")).toHaveValue("123");
+    expect(screen.getByRole("note")).toHaveTextContent("Alpha Handels（Eva）");
+    expect(screen.getByRole("note")).not.toHaveTextContent("Hans");
+
+    await userEvent.type(company, " GmbH");
+    rerender(panel(lead("Alpha AG")));
+    expect(company).toHaveValue("Alpha Handels GmbH");
+    expect(screen.getByRole("note")).toHaveTextContent("Alpha AG（Eva）");
+    expect(leads.previewLeadConversion).toHaveBeenCalledOnce();
+  });
+
   it("flags an edited profile and shows no match score without evidence", async () => {
     vi.mocked(leads.evaluateLead).mockResolvedValue({
       ...evaluated,

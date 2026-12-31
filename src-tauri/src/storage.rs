@@ -23,7 +23,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 22;
+pub(crate) const SCHEMA_VERSION: i64 = 23;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -559,11 +559,16 @@ fn initialize_database(
             relations::check(&transaction, 21)?;
             transaction.pragma_update(None, "user_version", 21)?;
         }
-        // 从 22 起用 < 判断，依次补做缺少的各级，不再更新 version。
+        // 从这里起各级依次追加，已执行过的版本跳过。
         if version < 22 {
-            amazon_ops::migrate_products(&transaction).map_err(rebuild_error)?;
+            amazon_ops::migrate_workflow(&transaction).map_err(rebuild_error)?;
             relations::check(&transaction, 22)?;
             transaction.pragma_update(None, "user_version", 22)?;
+        }
+        if version < 23 {
+            amazon_ops::migrate_products(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 23)?;
+            transaction.pragma_update(None, "user_version", 23)?;
         }
         transaction.commit()?;
         connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
