@@ -297,7 +297,6 @@ async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String
     let data_dir = app_data_dir(&app)?;
     // A reply in flight belongs to the database being replaced.
     app.state::<ChatRuntime>().0.cancel();
-    app.state::<ai::job::JobRuntime>().cancel();
     tauri::async_runtime::spawn_blocking(move || {
         // Parent both dialogs to the main window so it stays blocked while they are open.
         let window = app.get_webview_window("main");
@@ -328,6 +327,8 @@ async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String
         if !confirm.blocking_show() {
             return Ok(None);
         }
+        // 确认之后才停后台任务，选文件时取消加载不会打断它。
+        app.state::<ai::job::JobRuntime>().cancel();
         storage::import_database(data_dir, &path).map(Some)
     })
     .await
