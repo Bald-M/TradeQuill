@@ -29,7 +29,7 @@ use amazon_core::{
     Breakdown, Calculation, CoreError, Currency, Money, ParamRecord, ParamRef, ParamSnapshot,
     ParamSource, ParamStatus,
 };
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,8 @@ use crate::candidates::{self, Metric};
 use crate::suggestions::{self, Basis, Decision, DecisionInput, NewSuggestion};
 use crate::tasks::P2_REVIEW_KIND;
 use crate::{
-    audit, db_error, expect_current, new_id, now, params as param_store, required, write, Actor,
+    audit, db_error, expect_current, new_id, now, params as param_store, replenish, required,
+    write, Actor,
 };
 
 /// 手册六项（需求-01 F2），由 Agent 判断并给一句理由。
@@ -946,6 +947,8 @@ pub struct ShortlistRow {
     pub risks: Vec<RiskView>,
     pub rules: Rules,
     pub conclusion: Conclusion,
+    /// 最近一次由人保存的首批方案（#61），没有时为空。
+    pub first_batch: Option<replenish::Brief>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1378,6 +1381,8 @@ pub fn view_with_options(
     let unavailable = rules_unavailable(&params, as_of);
     let can_load_defaults = !missing_defaults(&records, as_of).is_empty();
 
+    // 方案是否过期看当天的参数，和计划发货日期无关。
+    let today = Local::now().date_naive();
     let candidates = candidates::list(conn, task_id)?;
     let mut checks = by_candidate(
         conn,
@@ -1558,7 +1563,9 @@ pub fn view_with_options(
             }
             legacy::apply(&legacy_p2, &candidate.id, &mut rules.risk);
             let conclusion = conclude(&rules);
-            ShortlistRow {
+            let first_batch = replenish::brief(conn, task_id, &candidate.id, &records, today)
+                .map_err(|error| error.message)?;
+            Ok(ShortlistRow {
                 id: candidate.id,
                 asin: candidate.asin,
                 marketplace: candidate.marketplace,
@@ -1570,9 +1577,10 @@ pub fn view_with_options(
                 risks: risks.into_iter().map(|(risk, _)| risk).collect(),
                 rules,
                 conclusion,
-            }
+                first_batch,
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok(ShortlistView {
         task_id: task_id.into(),
         as_of: as_of.to_string(),

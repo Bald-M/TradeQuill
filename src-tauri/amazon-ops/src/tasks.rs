@@ -689,7 +689,7 @@ pub(crate) fn advance_in(
         if !task.status.next().contains(&to) {
             return Err("任务不能从当前状态直接进入该状态。".into());
         }
-        // 资金或销期超限、数据已变的方案不能定款（需求-04 第 4.5 节）。
+        // 资金或销期超限、数据已变的方案不能定款（需求-01 F8）。
         if to == Stage::Finalized && task.module == Module::Selection {
             let today = Local::now().date_naive();
             crate::replenish::require_any_finalizable(tx, id, today)?;

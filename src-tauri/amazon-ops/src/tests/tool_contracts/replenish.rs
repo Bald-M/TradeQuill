@@ -529,6 +529,28 @@ fn only_plans_saved_by_a_person_count_as_the_latest() {
 }
 
 #[test]
+fn the_shortlist_shows_the_saved_plan_and_keeps_its_own_results_unchanged() {
+    let mut case = ready();
+    let row = |case: &Case, ship_on: &str| {
+        let view = shortlist::view(&case.db, &case.task, date(ship_on)).unwrap();
+        json!(view)["rows"][0].clone()
+    };
+    let before = row(&case, TODAY);
+    assert_eq!(before["firstBatch"], Value::Null);
+    case.save(&agent());
+    assert_eq!(row(&case, TODAY), before, "Agent 的试算不算");
+    case.save(&human());
+    let mut after = row(&case, TODAY);
+    let brief = json!(case.detail().entry.latest);
+    assert_eq!(after["firstBatch"].take(), brief);
+    assert_eq!(after, before, "成本试算、门槛和结论不受影响");
+    // 计划发货日期只影响成本试算；方案是否过期按当天判断。
+    assert_eq!(row(&case, "2026-10-08")["firstBatch"], brief);
+    set(&mut case.db, "replenish_rule", "safety_days", number("8"));
+    assert_eq!(row(&case, TODAY)["firstBatch"]["stale"], true);
+}
+
+#[test]
 fn a_plan_goes_stale_when_any_parameter_season_or_evidence_it_used_changes() {
     let reason = |change: &dyn Fn(&mut Case)| {
         let mut case = ready();
