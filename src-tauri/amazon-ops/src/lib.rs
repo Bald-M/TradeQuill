@@ -9,6 +9,7 @@
 pub mod audit;
 pub mod candidates;
 pub mod evidence;
+pub mod model_prices;
 pub mod params;
 pub mod products;
 pub mod rates;

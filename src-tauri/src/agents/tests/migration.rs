@@ -36,7 +36,7 @@ async fn old_registration_authenticates_over_mcp_and_can_be_reset_and_disabled()
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     let audit = store::recent_audit(&db, 1).unwrap();
     assert_eq!(audit[0].agent_name.as_deref(), Some("Legacy"));
@@ -218,4 +218,148 @@ fn interrupted_source_upgrade_preserves_v2_and_reopens_with_paid_access_off() {
     assert_eq!(store::list_agents(&db).unwrap()[0].id, "test");
     drop(db);
     assert!(store::open(dir.path()).is_ok());
+}
+
+/// schema 3 的本机记录：一个停用的外部 Agent、一条审计、已启用的来源授权和一笔来源预留。
+fn v3(dir: &Path) -> Connection {
+    let db = Connection::open(dir.join("agent-access.sqlite3")).unwrap();
+    for sql in [
+        include_str!("../schema_v1.sql"),
+        include_str!("../schema_v2.sql"),
+        include_str!("../schema_v3.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(&format!(
+        "INSERT INTO ops_agents
+           VALUES (7,'{UID}','Legacy','codex','windows','read-submit','disabled','agent-{UID}','fixture-hash',
+                   '2026-12-01T00:00:00Z',4,'local-user','2026-12-02T00:00:00Z','2026-09-01T00:00:00Z',0);
+         INSERT INTO ops_audit_log VALUES (3,'{LOG}','2026-12-01T00:00:00Z','{UID}','rules_get','ok',NULL,27);
+         INSERT INTO source_policy(device_uid,enabled,daily_limit,monthly_limit,last_remaining,last_receipt_at,revision,updated_at)
+           VALUES ('device',1,4,20,900,'2026-12-01T00:00:00Z',5,'2026-12-01T00:00:00Z');
+         INSERT INTO source_requests(agent_id,usage_hash,task_hash,query_hash,tool,started_at,local_date,estimated_units)
+           VALUES ('{UID}','usage','task','query','asin_detail','2026-12-01T00:00:00Z','2026-12-01',2);
+         PRAGMA user_version = 3;"
+    ))
+    .unwrap();
+    db
+}
+
+/// 逐列导出，用来核对升级前后的每个值。
+fn rows(db: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = db
+        .prepare(&format!("SELECT * FROM {table} ORDER BY id"))
+        .unwrap();
+    let columns = stmt.column_count();
+    let rows = stmt
+        .query_map([], |r| {
+            (0..columns)
+                .map(|i| Ok(format!("{:?}", r.get_ref(i)?)))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    rows.map(|row| row.unwrap().join("|")).collect()
+}
+
+const V3_TABLES: [&str; 4] = [
+    "ops_agents",
+    "ops_audit_log",
+    "source_policy",
+    "source_requests",
+];
+
+fn snapshot(db: &Connection) -> Vec<Vec<String>> {
+    V3_TABLES.iter().map(|table| rows(db, table)).collect()
+}
+
+fn user_version(db: &Connection) -> i64 {
+    db.pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn v3_upgrade_keeps_agents_audit_and_source_ledger_and_can_be_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-access.sqlite3");
+    let backups = dir.path().join("agent-access-backups");
+    let before = snapshot(&v3(dir.path()));
+    let db = store::open(dir.path()).unwrap();
+    assert_eq!(user_version(&db), 4);
+    assert_eq!(snapshot(&db), before);
+    // 升级只建表，不替用户设上限，也不登记任何请求。
+    let policy: (Option<i64>, i64) = db
+        .query_row(
+            "SELECT monthly_cap_micros,revision FROM model_policy WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(policy, (None, 1));
+    assert!(rows(&db, "model_requests").is_empty());
+    for sql in [
+        "UPDATE ops_audit_log SET tool='x'",
+        "DELETE FROM ops_audit_log",
+        "INSERT OR REPLACE INTO ops_audit_log SELECT * FROM ops_audit_log",
+    ] {
+        assert!(db.execute(sql, []).is_err(), "{sql}");
+    }
+    // 重建后的自增主键不复用旧编号。
+    store::insert_agent(&db, &row("next")).unwrap();
+    assert_eq!(rows(&db, "ops_agents").len(), 2);
+    assert!(rows(&db, "ops_agents")[1].starts_with("Integer(8)|"));
+    drop(db);
+    assert_eq!(snapshot(&store::open(dir.path()).unwrap())[0].len(), 2);
+
+    // 换回升级前的快照即可用旧版本打开，再升级一次结果相同。
+    let copies = fs::read_dir(&backups)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(copies.len(), 1);
+    assert!(copies[0]
+        .file_name()
+        .to_str()
+        .unwrap()
+        .starts_with("agent-access-v3-"));
+    let copy = Connection::open(copies[0].path()).unwrap();
+    assert_eq!(user_version(&copy), 3);
+    assert_eq!(snapshot(&copy), before);
+    drop(copy);
+    fs::copy(copies[0].path(), &path).unwrap();
+    let db = store::open(dir.path()).unwrap();
+    assert_eq!(user_version(&db), 4);
+    assert_eq!(snapshot(&db), before);
+}
+
+#[test]
+fn failed_v4_upgrade_keeps_the_original_v3_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-access.sqlite3");
+    let db = v3(dir.path());
+    let before = snapshot(&db);
+    // 重建 ops_agents 之后才失败，确认前面的改动一并回滚。
+    db.execute("CREATE TABLE model_requests(blocker TEXT)", [])
+        .unwrap();
+    drop(db);
+    let bytes = fs::read(&path).unwrap();
+    for _ in 0..2 {
+        let error = store::open(dir.path()).unwrap_err();
+        assert!(!error.contains("model_") && !error.contains("CREATE TABLE"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    assert_eq!(
+        fs::read_dir(dir.path().join("agent-access-backups"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(user_version(&db), 3);
+    assert_eq!(snapshot(&db), before);
+    assert!(db.prepare("SELECT 1 FROM model_policy").is_err());
+    db.execute("DROP TABLE model_requests", []).unwrap();
+    drop(db);
+    let db = store::open(dir.path()).unwrap();
+    assert_eq!(user_version(&db), 4);
+    assert_eq!(snapshot(&db), before);
 }

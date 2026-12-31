@@ -20,7 +20,12 @@ fn store_with_key(provider: Provider) -> MemoryStore {
 
 /// A plan for `provider` that talks to a loopback test server instead of the vendor.
 fn loopback_plan(provider: Provider, endpoint: &str) -> TestPlan {
-    let mut plan = plan_request(settings(provider), &store_with_key(provider)).unwrap();
+    let mut plan = plan_request(
+        settings(provider),
+        &store_with_key(provider),
+        Ledger::untracked(),
+    )
+    .unwrap();
     plan.endpoint = endpoint.into();
     plan
 }
@@ -59,6 +64,7 @@ fn known() -> serde_json::Value {
 
 #[test]
 fn sends_only_bounded_reviewed_excerpts_and_keeps_conflict_warning_and_model_record() {
+    let _serial = crate::storage::TEST_DATA_GATE.blocking_lock();
     let (url, server) = serve_once(http("200 OK", &model_reply(known(), "stop")));
     let dir = tempfile::tempdir().unwrap();
     let saved = save_settings(dir.path(), settings(Provider::Deepseek)).unwrap();
@@ -87,6 +93,16 @@ fn sends_only_bounded_reviewed_excerpts_and_keeps_conflict_warning_and_model_rec
     assert_eq!(preview.generation.model, "local-model");
     assert_eq!(preview.generation.input_tokens, Some(80));
     preview.generation.validate().unwrap();
+    let recorded = &ledger::usage(dir.path()).unwrap().by_model[0];
+    assert_eq!(recorded.model, "local-model");
+    assert_eq!(
+        (
+            recorded.requests,
+            recorded.input_tokens,
+            recorded.output_tokens
+        ),
+        (1, Some(80), Some(20))
+    );
 }
 
 #[test]
