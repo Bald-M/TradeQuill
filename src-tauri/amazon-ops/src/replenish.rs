@@ -189,6 +189,7 @@ impl Draft {
         match read(tx, candidate, &record.options, today) {
             Ok(now) => Ok(now.record == *record
                 && now.snapshot == self.inputs.snapshot
+                && now.core.seasons == self.inputs.core.seasons
                 && now.core.quotes == self.inputs.core.quotes),
             Err(error) if error.code == storage().code => Err(error),
             Err(_) => Ok(false),

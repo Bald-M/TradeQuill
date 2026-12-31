@@ -157,6 +157,18 @@ fn peak_from(db: &mut Connection, day: &str) {
     params::save(db, &human(), input).unwrap();
 }
 
+/// 某渠道现在的报价到 `from` 为止，之后换成每公斤 `rate` 元的下一段。
+fn next_quote(db: &mut Connection, key: &str, from: &str, rate: &str) {
+    let end = "UPDATE ops_params SET effective_to=?1 WHERE param_key=?2 AND effective_to IS NULL";
+    assert_eq!(db.execute(end, [from, key]).unwrap(), 1);
+    let mut quote = cost::sample_parameters()["freight_quote"][key].clone();
+    quote["bands"][0]["rate"] = json!(rate);
+    let mut input = param(None, 1, "0", Status::Active);
+    (input.table, input.key) = ("freight_quote".into(), key.into());
+    (input.content, input.effective_from) = (Content::Json(quote), from.into());
+    params::save(db, &human(), input).unwrap();
+}
+
 /// 微小市场的财务假设，首批优先用里面的单件广告费。
 fn micro_plan(ad_cost: &str) -> Content {
     Content::Json(
@@ -650,6 +662,17 @@ fn nothing_is_saved_when_the_inputs_change_while_the_plan_is_being_computed() {
         .unwrap();
     };
     assert_eq!(attempt(&price), Err("first_batch_changed"));
+    // 早已失效的报价不在当天的快照里，但倒推到今天之前的日期会用到。
+    let lapsed = |db: &mut Connection| {
+        let (table, key) = ("freight_quote", "sea/off_peak");
+        let mut quote = param(None, 1, "0", Status::Active);
+        quote.content = Content::Json(cost::sample_parameters()[table][key].clone());
+        (quote.table, quote.key) = (table.into(), key.into());
+        (quote.effective_from, quote.effective_to) =
+            ("2025-01-01".into(), Some("2025-06-01".into()));
+        params::save(db, &human(), quote).unwrap();
+    };
+    assert_eq!(attempt(&lapsed), Err("first_batch_changed"));
     let evidence = |db: &mut Connection| {
         db.execute("UPDATE ops_evidence SET deleted=1 WHERE source='1688'", [])
             .unwrap();
@@ -840,6 +863,118 @@ fn a_plan_goes_stale_when_a_new_source_would_change_it() {
     assumptions(&mut case);
     assert_eq!(case.preview(&manual).unwrap().outcome, saved);
     assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+}
+
+/// 每批按发出那天的报价算，下单时还没生效的报价也会用到，要能保存，也要盯着它变没变。
+#[test]
+fn a_quote_that_starts_after_the_order_is_used_cited_and_watched() {
+    let sea = "sea/off_peak";
+    let next = |db: &mut Connection| next_quote(db, sea, "2026-03-20", "5");
+    let mut case = ready();
+    next(&mut case.db);
+    let saved = case.save(&human());
+    // 首批 03-23 发出。海运每件从 0.8 元变成 1 元：20933.8 + 1570 × (0.7 + 1)。
+    assert_eq!(saved.outcome.plan.batches[0].ship_on, "2026-03-23");
+    assert_eq!(saved.outcome.plan.peak.amount, "23602.8");
+    let id = saved.calculation_id.unwrap();
+    let calc = params::get_calculation(&case.db, &id).unwrap();
+    let refs = calc.param_refs.as_array().unwrap().iter();
+    let mut cited: Vec<_> = refs
+        .filter(|r| r["key"] == sea)
+        .map(|r| r["effectiveFrom"].as_str().unwrap())
+        .collect();
+    cited.sort_unstable();
+    assert_eq!(cited, ["2026-01-01", "2026-03-20"]);
+
+    for day in [TODAY, "2026-03-19"] {
+        case.today = date(day);
+        assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    }
+    // 下单时那份到期，和其他参数到期一样要重新测算。
+    case.today = date("2026-03-20");
+    let reason = "所用参数已更新或失效：freight_quote/sea/off_peak。";
+    assert_eq!(case.stale_reason().as_deref(), Some(reason));
+
+    type Change<'a> = &'a dyn Fn(&mut Connection);
+    let void = |db: &mut Connection| {
+        let sql = "UPDATE ops_params SET status='voided' WHERE effective_from='2026-03-20'";
+        assert_eq!(db.execute(sql, []).unwrap(), 1);
+    };
+    let another = |db: &mut Connection| next_quote(db, sea, "2026-06-01", "6");
+    for (change, reason) in [
+        (
+            &void as Change,
+            "所用参数已更新或失效：freight_quote/sea/off_peak（2026-03-20 起）。",
+        ),
+        (
+            &another,
+            "保存后有了新的来源：freight_quote/sea/off_peak（2026-06-01 起）。",
+        ),
+    ] {
+        let mut case = ready();
+        next(&mut case.db);
+        case.save(&human());
+        assert_eq!(case.stale_reason(), None);
+        change(&mut case.db);
+        assert_eq!(case.stale_reason().as_deref(), Some(reason));
+    }
+}
+
+/// 下单时没有报价，但首批发出前就会生效，不算缺报价。
+#[test]
+fn a_quote_only_has_to_be_in_force_when_the_batch_ships() {
+    let mut case = ready();
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    let starts = |case: &Case, day: &str| {
+        let sql = "UPDATE ops_params SET effective_from=?1 WHERE param_key='sea/off_peak'";
+        assert_eq!(case.db.execute(sql, [day]).unwrap(), 1);
+    };
+    starts(&case, "2026-03-23");
+    let saved = case.save(&human()).outcome.plan;
+    assert_eq!(saved.batches[0].channel, "sea");
+    assert_eq!(saved.batches[0].ship_on, "2026-03-23");
+    // 生效当天它成了现在的报价，还是同一份。
+    for day in [TODAY, "2026-03-22", "2026-03-23"] {
+        case.today = date(day);
+        assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    }
+    // 晚一天生效，只能换成首批更多、03-24 才贴完标的拆法。每种拆法都来不及时写明缺哪份报价。
+    case.today = today();
+    starts(&case, "2026-03-24");
+    let later = case.preview(&Options::default()).unwrap().outcome.plan;
+    assert_eq!(later.batches[0].ship_on, "2026-03-24");
+    assert!(later.batches[0].units > saved.batches[0].units);
+    starts(&case, "2026-05-01");
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert!(error.message.contains("freight_quote/sea/off_peak"));
+}
+
+/// 只有头程报价按发货日选，其他参数要在计算日期生效；已经失效的都不能引用。
+#[test]
+fn only_freight_quotes_may_start_after_the_calculation() {
+    let mut db = db();
+    rates(&mut db);
+    let mut cited = |key: &str, from: &str, to: Option<&str>| {
+        let sql = "UPDATE ops_params SET effective_from=?1, effective_to=?2 WHERE param_key=?3";
+        assert_eq!(db.execute(sql, (from, to, key)).unwrap(), 1);
+        let found = params::list(&db).unwrap();
+        let found = found.into_iter().find(|p| p.key == key).unwrap();
+        let source = ParamRef {
+            id: found.id,
+            version: found.version,
+            key: ParamKey::new(found.table, found.key),
+            effective_from: date(from),
+            effective_to: to.map(date),
+        };
+        // 计算日期是 2026-06-01。
+        let calc = calculation(vec![source]);
+        let by = Actor::Platform;
+        params::record_calculation(&mut db, &by, None, "screen", &json!({}), &calc).is_ok()
+    };
+    assert!(cited("sea/off_peak", "2026-06-02", None));
+    assert!(!cited("sea/off_peak", "2026-01-01", Some("2026-06-01")));
+    assert!(!cited("USD_CNY", "2026-06-02", None));
+    assert!(cited("USD_CNY", "2026-06-01", None));
 }
 
 /// 参数和证据一个字都没改，只是日子过去了。

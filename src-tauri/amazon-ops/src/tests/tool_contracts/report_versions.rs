@@ -900,7 +900,7 @@ fn identical_content_is_not_saved_twice_and_saved_reports_cannot_change() {
         ship_on: date(SHIP),
         channel: Some("sea".into()),
         daily_sales: Some("3".into()),
-        peak_start_on: Some(date("2026-06-30")),
+        peak_start_on: Some(date("2026-07-07")),
     };
     let second = reports::generate(&mut case.db, &human(), &candidate, &chosen).unwrap();
     assert_eq!((second.report_no, second.created), (2, true));

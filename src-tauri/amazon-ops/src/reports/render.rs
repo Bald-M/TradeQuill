@@ -1095,10 +1095,14 @@ impl<'a> Draft<'a> {
             Ok(trial) => trial,
             Err(reason) => {
                 // 与成本表同一原因，写法也一致。
-                figures.push(Figure {
+                let unusable = |key: &str, label: &str| Figure {
                     state: "unavailable",
-                    ..Figure::missing("lifecycle.transitDays", "渠道时效", *reason)
-                });
+                    ..Figure::missing(key, label, *reason)
+                };
+                figures.push(unusable("lifecycle.transitDays", "渠道时效"));
+                if self.options.peak_start_on.is_some() {
+                    figures.push(unusable("lifecycle.latestShipOn", "最晚发货日"));
+                }
                 return figures;
             }
         };

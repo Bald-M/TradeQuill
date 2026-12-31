@@ -360,12 +360,20 @@ impl ShipCalendar {
             let refs = [vec![source], season_refs, received(later.arrive_on)].concat();
             lines.push(line(item, later.transit_days.into(), "天", refs));
         }
-        // 相连又同属一个时段的合成一段写，中途变的只是另一个时段的报价。
-        for gaps in gaps.chunk_by(|later, earlier| {
-            later.span.season == earlier.span.season && earlier.to.succ_opt() == Some(later.from)
-        }) {
+        // 相连又同属一个时段的合成一段写，中途变的是另一个时段的报价，或换了一条淡旺季记录。
+        let adjoining = |later: &Gap, earlier: &Gap| {
+            let [later_in, earlier_in] = [later, earlier].map(|gap| match &gap.span.season {
+                Ok((season, _)) => Some(*season),
+                Err(_) => None,
+            });
+            later_in == earlier_in && earlier.to.succ_opt() == Some(later.from)
+        };
+        for gaps in gaps.chunk_by(adjoining) {
             let (from, to) = (gaps[gaps.len() - 1].from, gaps[0].to);
-            let (season, season_refs) = season(to)?;
+            let (season, _) = season(to)?;
+            let known = gaps.iter().rev().flat_map(|gap| &gap.span.season);
+            let mut season_refs: Vec<_> = known.flat_map(|(_, source)| source.clone()).collect();
+            season_refs.dedup();
             let days = if from == to {
                 to.to_string()
             } else {

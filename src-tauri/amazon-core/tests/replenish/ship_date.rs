@@ -214,6 +214,22 @@ fn an_unquoted_period_is_skipped_and_named() {
         out.skipped,
         ["渠道 sea：2026-07-10 没有已生效的参数 freight_quote/sea/peak"]
     );
+
+    // 旺季参数从 09-04 起换了一条记录，仍是同一段旺季，不拆开写。
+    let mut renewed = case(Some("2026-09-01"), &quotes);
+    let first = renewed.params.iter_mut().find(|r| r.id == "peak").unwrap();
+    let mut second = first.clone();
+    first.effective_to = Some(date("2026-09-04"));
+    (second.id, second.effective_from) = ("peak again".into(), date("2026-09-04"));
+    renewed.params.push(second);
+    renewed.input.seasons.push(SeasonFrom {
+        from: date("2026-09-04"),
+        season: Season::Peak,
+    });
+    let (_, found) = both(&renewed);
+    assert_eq!(found.notes, [skipped]);
+    let cited = found.lines[3].params.iter().map(|r| r.id.as_str());
+    assert_eq!(cited.collect::<Vec<_>>(), ["peak", "peak again"]);
 }
 
 #[test]
@@ -260,6 +276,40 @@ fn a_season_the_parameters_do_not_cover_is_not_guessed() {
     // 赶不上的日子不影响结论。
     change(&mut case.params, "cost_rule", "season").effective_to = Some(date("2026-09-07"));
     assert_eq!(report(&case).unwrap().ship_on, date("2026-09-06"));
+}
+
+/// 计算记录只能引用下单日还没有失效的参数，否则方案存不进去。
+#[test]
+fn a_late_batch_does_not_cite_a_quote_that_ended_before_the_order() {
+    // 03-02 下单 100 件分两批。首批 50 件 03-22 空运，04-08 上架，按乐观 5 天卖完，第二批最晚
+    // 04-06 上架、03-30 签收。海运要 02-28 发，淡季报价 02-25 已失效，退到 02-24。
+    let sea = off_peak("2026-01-01", Some("2026-02-25"), quote("7", 30));
+    let mut params = split_records(json!([["0.5", "0.5"]]));
+    // 空运没有旺季报价，03-23 换季后只能改走海运，而那时已经来不及。
+    let unused = ["air/peak", "sea/off_peak"];
+    params.retain(|r| !unused.contains(&r.key.key.as_str()));
+    params.push(sea.clone());
+    set(&mut params, "labeling_units_per_day", json!("50"));
+    let mut input = order_on("2026-03-02", 100);
+    channels(&mut input, &["air", "sea"]);
+    input.seasons.push(SeasonFrom {
+        from: date("2026-03-23"),
+        season: Season::Peak,
+    });
+    let quotes = params.iter().filter(|r| r.key.table == "freight_quote");
+    input.quotes = quotes.cloned().collect();
+    let calc = first_batch(&input, &snapshot(&params, input.cost.ship_on)).unwrap();
+    let plan = &calc.result.plan;
+    assert_eq!(route(plan), ["air", "sea"]);
+    assert_eq!(plan.batches[1].latest_ship_on, Some(date("2026-02-24")));
+    assert_eq!(plan.batches[1].ship_on, date("2026-03-23"));
+    let mut lines = calc.breakdown.lines.iter();
+    let latest = "第 2 批/最晚发货日 2026-02-24 属于淡季";
+    assert!(lines.any(|line| line.item.starts_with(latest)));
+    let cited = calc.breakdown.lines.iter().flat_map(|line| &line.params);
+    let ended =
+        |r: &&amazon_core::ParamRef| r.effective_to.is_some_and(|end| end <= input.cost.ship_on);
+    assert_eq!(cited.filter(ended).count(), 0);
 }
 
 /// 逐日往回试，与按段查找的结果一致。
