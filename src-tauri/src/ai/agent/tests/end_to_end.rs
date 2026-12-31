@@ -839,6 +839,37 @@ fn replacing_the_workspace_during_key_lookup_does_not_save_the_question() {
 }
 
 #[test]
+fn replacing_the_workspace_in_another_process_invalidates_the_pending_request() {
+    const CHILD: &str = "TQ_CHAT_RESTORE_TEST";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        assert!(dir.join("chat-restore-test").is_file());
+        load_copy(dir);
+        return;
+    }
+    let mut desk = Desk::new(Provider::Deepseek);
+    desk.platform.db = rusqlite::Connection::open_in_memory().unwrap();
+    let replace = |dir: &Path| {
+        std::fs::write(dir.join("chat-restore-test"), []).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("replacing_the_workspace_in_another_process_invalidates_the_pending_request")
+            .env(CHILD, dir)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+    };
+    let sent = desk.exchange(Some(QUESTION), Vec::new(), replace, |_| {});
+    assert_eq!(sent.result.unwrap_err().code, "CHAT_WORKSPACE_CHANGED");
+    assert!(sent.requests.is_empty());
+    desk.platform.db = storage::open(desk.dir().into()).unwrap();
+    assert!(desk.messages().is_empty());
+}
+
+#[test]
 fn replacing_the_workspace_while_streaming_keeps_the_original_reply() {
     let mut desk = Desk::new(Provider::Deepseek);
     desk.send(QUESTION, vec![round("原回复", &[])]).saved();
