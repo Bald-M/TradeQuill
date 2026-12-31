@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -162,7 +163,9 @@ export function FigureValue({
         {text}
       </NumberButton>
       {figure.estimated && (
-        <span className="text-xs text-muted-foreground">估算</span>
+        <span className="text-xs whitespace-nowrap text-muted-foreground">
+          估算
+        </span>
       )}
     </span>
   );
@@ -247,6 +250,30 @@ export function Block({
     </section>
   );
 }
+
+/** 表格是否比可视区宽。系统可能不显示滚动条，放不下时要写明可以左右滚动。 */
+export function useOverflow() {
+  const [overflows, setOverflows] = useState(false);
+  const area = useCallback((box: HTMLDivElement) => {
+    const observer = new ResizeObserver(() =>
+      setOverflows(box.scrollWidth > box.clientWidth),
+    );
+    // 内容变宽时可视区不变，所以里面的表格也要看。
+    observer.observe(box);
+    observer.observe(box.firstElementChild!);
+    return () => {
+      observer.disconnect();
+      setOverflows(false);
+    };
+  }, []);
+  return [area, overflows] as const;
+}
+
+export const scrollHint = (
+  <span className="font-normal text-muted-foreground">
+    （窗口较窄时可左右滚动）
+  </span>
+);
 
 /** 整页同一时间只开一个表单。 */
 export interface Editor {

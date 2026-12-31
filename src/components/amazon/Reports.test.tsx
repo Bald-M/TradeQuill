@@ -40,6 +40,34 @@ vi.mock("@/lib/amazon-reports", async (original) => ({
   finalizeCandidate: vi.fn(),
 }));
 
+/** jsdom 不排版，也没有 ResizeObserver：记下各滚动区的回调，宽度由测试给出。 */
+const watched = new Map<Element, () => void>();
+vi.stubGlobal(
+  "ResizeObserver",
+  class {
+    seen: Element[] = [];
+    changed: () => void;
+    constructor(changed: () => void) {
+      this.changed = changed;
+    }
+    observe(target: Element) {
+      this.seen.push(target);
+      watched.set(target, this.changed);
+    }
+    disconnect() {
+      for (const target of this.seen) watched.delete(target);
+    }
+  },
+);
+function layOut(area: HTMLElement, content: number, visible: number) {
+  for (const [name, value] of [
+    ["scrollWidth", content],
+    ["clientWidth", visible],
+  ] as const)
+    Object.defineProperty(area, name, { configurable: true, value });
+  act(() => watched.get(area)!());
+}
+
 const openShortlist = vi.fn();
 const openFirstBatch = vi.fn();
 
@@ -904,6 +932,28 @@ it("never calls two versions the same while their basis differs", async () => {
   expect(
     await within(panel).findByText("两版的数字、门禁和文字都相同。"),
   ).toBeVisible();
+});
+
+it("says a table scrolls only while it is wider than its box", async () => {
+  twoVersions();
+  const user = await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  vi.mocked(api.compareReports).mockResolvedValue(sample.diff());
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  await screen.findByRole("region", { name: "有变化的数字" });
+  // 只有两个渠道，放不下时也要提示。
+  for (const name of [
+    "各渠道淡旺季成本与利润",
+    "三档销售情景",
+    "有变化的数字",
+  ]) {
+    expect(screen.queryByText(/可左右滚动/)).not.toBeInTheDocument();
+    layOut(region(name), 564, 561);
+    expect(screen.getByText(/可左右滚动/)).toBeVisible();
+    layOut(region(name), 561, 561);
+  }
+  expect(screen.queryByText(/可左右滚动/)).not.toBeInTheDocument();
 });
 
 it("reads the comparison again once the open report changed", async () => {
