@@ -22,8 +22,10 @@ export function GenerateForm({
 }) {
   const id = useId();
   // 本版的发货日已过时，按原日期只会得到同一版，改填今天。
+  // 旧版的 shipPassed 恒为 false，所以直接比较日期。
+  const today = localDateValue();
   const [shipOn, setShipOn] = useState(
-    report && !report.shipPassed ? report.version.shipOn : localDateValue(),
+    report && report.version.shipOn > today ? report.version.shipOn : today,
   );
   const [channel, setChannel] = useState(report?.version.channel ?? "");
   const [daily, setDaily] = useState(report?.version.dailySales ?? "");

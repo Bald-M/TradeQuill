@@ -13,7 +13,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as ops from "@/lib/amazon-ops";
 import * as api from "@/lib/amazon-reports";
 import type { Figure, ReportView } from "@/lib/amazon-reports";
-import { localDateValue } from "@/lib/business";
 import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
 import * as sample from "@/test/report-fixtures";
 import { chooseSelectOption } from "@/test/select";
@@ -94,7 +93,14 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  vi.useRealTimers();
 });
+
+/** 固定今天，只替换 Date，不影响异步等待。 */
+function setToday(day: string) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(`${day}T10:00:00`));
+}
 
 it("shows loading, a failure with retry, then the empty state", async () => {
   const user = userEvent.setup({ delay: null });
@@ -790,6 +796,7 @@ it("reads the comparison again once the open report changed", async () => {
 });
 
 it("generates a version for another plan and says when nothing changed", async () => {
+  setToday("2026-12-14");
   const user = await show();
   await user.click(press("生成新版本", "硅胶烘焙垫"));
   expect(region("硅胶烘焙垫")).toHaveTextContent("计划发货日生效的参数");
@@ -816,6 +823,45 @@ it("generates a version for another plan and says when nothing changed", async (
   ).toBeVisible();
   expect(press("生成新版本", "硅胶烘焙垫")).toHaveFocus();
 });
+
+it.each([
+  ["2026-12-14", "2026-12-20"],
+  ["2026-12-21", "2026-12-21"],
+])(
+  "plans from an old version on %s with the ship date %s",
+  async (today, shipOn) => {
+    setToday(today);
+    twoVersions();
+    // 平台只给还在评审的最新版核对发货日，旧版的 shipPassed 恒为 false。
+    const reason = "这不是最新版，请在最新版上操作。";
+    const old = sample.report({ latest: false, lockedReason: reason });
+    const latest = sample.report({
+      version: sample.version({ id: "report-2", reportNo: 2 }),
+    });
+    vi.mocked(api.getReport).mockImplementation(async (id) =>
+      id === "report-1" ? old : latest,
+    );
+    vi.mocked(api.generateReport).mockResolvedValue({
+      id: "report-1",
+      reportNo: 1,
+      created: false,
+    });
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+    await screen.findByRole("heading", { name: "综合评分" });
+    await chooseSelectOption("版本", "第 1 版 · 2026-12-20 发货");
+    await screen.findByText(/正在看第 1 版，最新是第 2 版/);
+    await user.click(press("生成新版本", "硅胶烘焙垫"));
+    expect(screen.getByRole("textbox", { name: "计划发货日期" })).toHaveValue(
+      shipOn,
+    );
+    await user.click(press("生成", "硅胶烘焙垫"));
+    expect(api.generateReport).toHaveBeenCalledWith(
+      "c1",
+      expect.objectContaining({ shipOn }),
+    );
+  },
+);
 
 it("flags stale and superseded versions and opens the shortlist with the same plan", async () => {
   twoVersions();
@@ -981,6 +1027,7 @@ it("keeps calling a finalized product finalized after it was excluded", async ()
 });
 
 it("separates a ship date that has passed from changed data", async () => {
+  setToday("2026-12-21");
   const passed = "计划发货日已过，请按新的发货日生成新版本。";
   const user = await show(
     sample.kept({
@@ -1002,7 +1049,7 @@ it("separates a ship date that has passed from changed data", async () => {
   // 带入已过的日期只会得到同一版，所以先填今天。
   await user.click(press("生成新版本", "硅胶烘焙垫"));
   expect(screen.getByRole("textbox", { name: "计划发货日期" })).toHaveValue(
-    localDateValue(),
+    "2026-12-21",
   );
 });
 
