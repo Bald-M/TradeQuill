@@ -943,10 +943,12 @@ async function behindDialog() {
   const before = [columns(), height()];
   await press(figure("产品基本情况 售价"));
   await wait(() => visible("取数时间", dialog()), "behind-dialog");
-  const behind = [columns(), height()];
+  // 滚动条消失后要过一帧才按新宽度排版，截完图再量。
   await snap("behind-dialog");
+  const behind = [columns(), height()];
   await escapeKey();
   await wait(() => !dialog(), "behind-dialog-closed");
+  await pause(300);
   const note = `门禁列数和页面高度：关着 ${before}，开着 ${behind}，再关上 ${[columns(), height()]}`;
   await mark("behind-dialog-layout", note);
   await defect(before[0] !== behind[0], "layout-changes-behind-a-dialog", note);
