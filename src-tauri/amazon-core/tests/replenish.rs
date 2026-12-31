@@ -4,6 +4,8 @@
 //! 头程 air 14 元 = 2 美元、sea 7 元 = 1 美元、boat 3.5 元 = 0.5 美元；
 //! 佣金 20 × 0.15 = 3、配送费 5、入库配置费 0.5、广告 20 × 0.2 = 4 美元。
 //! 每件恰好 1 ft³，月仓储费按当月天数 ÷ 100 定价，所以仓储费 = 在库件数 × 天数 × 0.01 美元。
+use std::collections::BTreeSet;
+
 use amazon_core::cost::*;
 use amazon_core::replenish::*;
 use amazon_core::{
@@ -1605,4 +1607,50 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
     assert!(!lines.iter().any(|l| l.item.contains("压款")));
     // 没被推荐的空派第 2 批只出现在搜索里，不写逐项明细。
     assert!(!lines.iter().any(|l| l.item.contains("air→air")));
+}
+
+#[test]
+fn everything_compared_is_cited_even_when_it_was_not_chosen() {
+    // 只比较一次发出，海运便宜所以推荐海运。空派报价和安全天数没用上，但它们变了推荐就可能不同。
+    let (mut i, mut p) = two_channels();
+    i.order_units = Some(800);
+    set(&mut p, "split_options", json!([["1"]]));
+    let cited = |i: &FirstBatchInput| -> (Vec<String>, BTreeSet<String>) {
+        let calc = first_batch(i, &snapshot(&p, i.cost.ship_on)).unwrap();
+        let channels = route(&calc.result.plan);
+        let lines = calc.breakdown.lines.iter();
+        let keys = lines
+            .flat_map(|line| &line.params)
+            .map(|r| r.key.to_string())
+            .collect();
+        (channels.into_iter().map(Into::into).collect(), keys)
+    };
+    let (channels, keys) = cited(&i);
+    assert_eq!(channels, ["sea"]);
+    for key in [
+        "freight_quote/air/off_peak",
+        "freight_quote/sea/off_peak",
+        "replenish_rule/safety_days",
+        "replenish_rule/receive_days",
+        "replenish_rule/receive_days_peak",
+    ] {
+        assert!(keys.contains(key), "缺少 {key}");
+    }
+    // 旺季的报价和配送费只在排期够得着旺季时才算参与比较：全部货在 07-20 卖完。
+    let peak = |from: &str| {
+        let mut i = i.clone();
+        i.seasons.push(SeasonFrom {
+            from: date(from),
+            season: Season::Peak,
+        });
+        let (_, keys) = cited(&i);
+        [
+            "freight_quote/air/peak",
+            "freight_quote/sea/peak",
+            "fba_fulfillment_fee/general/box/peak_usd",
+        ]
+        .map(|key| keys.contains(key))
+    };
+    assert_eq!(peak("2026-10-01"), [false; 3]);
+    assert_eq!(peak("2026-04-20"), [true; 3]);
 }

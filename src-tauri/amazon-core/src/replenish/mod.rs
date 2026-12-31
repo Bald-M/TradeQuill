@@ -467,7 +467,10 @@ pub fn first_batch(
         },
         skipped: skipped.into_iter().collect(),
     };
-    let lines = planner.explain(&result, best, &alternatives, &baseline)?;
+    let sold_out = found.iter().flat_map(|c| &c.plan.batches);
+    let until = sold_out.map(|batch| batch.sold_out_on).max();
+    let until = until.unwrap_or(result.order_on);
+    let lines = planner.explain(&result, best, &alternatives, &baseline, until)?;
     Ok(Calculation {
         result,
         breakdown: Breakdown {

@@ -225,7 +225,7 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn packed(&self, count: u32) -> Carton {
+    pub fn packed(&self, count: u32) -> Carton {
         Carton {
             count,
             ..self.carton

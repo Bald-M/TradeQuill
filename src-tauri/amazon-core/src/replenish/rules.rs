@@ -135,8 +135,8 @@ fn whole(params: &ParamSnapshot, key: &str, min: u32, max: u32) -> Result<Whole>
 pub(super) struct Rules {
     pub funding_cap: Figure,
     pub safety_days: Whole,
-    receive_days: Whole,
-    receive_days_peak: Whole,
+    pub receive_days: Whole,
+    pub receive_days_peak: Whole,
     pub peak_months: Vec<u32>,
     pub peak_months_ref: ParamRef,
     pub production_days: Whole,

@@ -1,11 +1,14 @@
-//! 计算明细：汇总和资金进出在前，再列对比方案的汇总，最后逐批写推荐方案的排期、资金和成本。
+//! 计算明细：汇总和资金进出在前，再列对比方案的汇总和各渠道的单价，
+//! 最后逐批写推荐方案的排期、资金和成本。
 use std::rc::Rc;
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use super::schedule::{Planner, Step, CONSERVATIVE, EXPECTED};
 use super::{Batch, Candidate, CashEvent, FirstBatch};
 use crate::cost::detail::{Detail, Figure, Result};
+use crate::cost::{price_batch, Inventory, Season};
 use crate::{BreakdownLine, Currency, ParamRef};
 
 /// 一批货的成本明细，费用的参数出处按行名查。
@@ -21,12 +24,14 @@ fn refs(lines: &[BreakdownLine], item: &str) -> Vec<Rc<ParamRef>> {
 }
 
 impl Planner<'_> {
+    /// `until` 是比较过的方案里最晚的卖完日。
     pub fn explain(
         &self,
         result: &FirstBatch,
         best: &Candidate,
         alternatives: &[&Candidate],
         baseline: &Candidate,
+        until: NaiveDate,
     ) -> Result<Vec<BreakdownLine>> {
         let (input, rules) = (self.input, &self.rules);
         let mut detail = Detail::new(self.params)?;
@@ -64,6 +69,9 @@ impl Planner<'_> {
             ("上架当天供货天数下限", &rules.cover_min_days),
             ("上架当天供货天数上限", &rules.cover_max_days),
             ("旺季月份供货天数上限", &rules.cover_max_days_peak),
+            ("后续批次提前上架的安全天数", &rules.safety_days),
+            ("签收到上架天数", &rules.receive_days),
+            ("旺季月份签收到上架天数", &rules.receive_days_peak),
         ] {
             detail.line(label, &limit.figure(), "天");
         }
@@ -91,6 +99,7 @@ impl Planner<'_> {
             baseline.plan.units, baseline.plan.batches[0].channel
         );
         self.summary(&prefix, baseline, &self.cost_lines(baseline)?, &mut detail)?;
+        self.compared(until, &mut detail)?;
 
         // 后一批的排期由前面各批何时卖完决定，参数出处逐批累加。
         let mut known = ready;
@@ -98,6 +107,39 @@ impl Planner<'_> {
             known = self.batch_lines(batch, step, known, lines, &mut detail)?;
         }
         Ok(detail.lines)
+    }
+
+    /// 各渠道在排期够得着的时段各列一次单价。没选上的也写出处：它们变了，推荐就可能不同。
+    fn compared(&self, until: NaiveDate, detail: &mut Detail) -> Result<()> {
+        let reached = |season| {
+            let mut seasons = self.input.seasons.iter();
+            seasons.any(|s| s.season == season && s.from <= until)
+        };
+        let mut cost = self.input.cost.clone();
+        cost.cartons = vec![self.packed(self.cartons)];
+        cost.inventory = Inventory::HoldDays(0);
+        let mut channels: Vec<_> = cost.channels.iter().collect();
+        channels.sort();
+        for channel in channels {
+            for season in [Season::OffPeak, Season::Peak] {
+                let mut lines = Detail::new(self.params)?;
+                // 算不了的渠道已经写进跳过原因。
+                let priced = reached(season)
+                    .then(|| price_batch(&cost, channel, season, season, self.params, &mut lines));
+                if let Some(Ok(priced)) = priced {
+                    let price = Figure::input(priced.break_even.amount);
+                    detail.line(
+                        format!(
+                            "对比/{channel}/{}/盈亏平衡点 = 到岸成本 + FBA 配送费 + 佣金",
+                            season.key()
+                        ),
+                        &price.with(&refs(&lines.lines, "盈亏平衡点")),
+                        "USD",
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 下单到可发货的天数。

@@ -200,7 +200,7 @@ pub struct StorageMonth {
 }
 
 impl Season {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::OffPeak => "off_peak",
             Self::Peak => "peak",
