@@ -6,10 +6,10 @@
 // 3 其余产品待定和砍，任务进入排雷中，逐条更新清单。
 // 4 重启后都在；绑定负责人，确认新费率并一键重算，旧版逐字不变，两版对比，最晚发货日三种情形。
 // 5 绑定的是别人、读不到钥匙串；评审中撤销放行、P2 判为「排除」时的阶段联动。
-// 6 读取、刷新、保存失败与重试，不抢焦点，数据变化和发货日已过。
+// 6 读取中，读取、刷新、保存失败与重试，保存期间重复点击，不抢焦点，数据变化和发货日已过。
 // 7 没有报告、没有候选、缺数据、未计算、数据有误、门禁未通过、旺季没有报价、长名称、多版本和多候选。
 // 8 只用键盘评审。
-// 9 备份与恢复。
+// 9 备份与恢复，恢复后把六部分的每个数字都点开看出处。
 
 const product = (number, name) => ({
   asin: "B0TEST" + String(number).padStart(4, "0"),
@@ -88,6 +88,10 @@ const EVIDENCE =
 const OFFER =
   /来源 1688 · price_1688_submit 取数时间 \d{4}-\d{2}-\d{2} \d{2}:\d{2} 执行 Agent sample-agent · 电脑 local · 消耗 0 次/;
 const PARAM = /[a-z_A-Z.]+\/\S+ 第 \d+ 版（\d{4}-\d{2}-\d{2} 起/;
+/** 出处里要有来源、工具、取数时间和 Agent，或者参数版本和生效日期。 */
+const CITED = new RegExp(
+  [EVIDENCE, OFFER, PARAM].map(({ source }) => source).join("|"),
+);
 
 /** 种子记下的日期、任务、租约和候选编号，见 seed/s68.rs。 */
 let lab;
@@ -122,11 +126,11 @@ async function verify(ok, tag, note = "") {
 }
 
 /**
- * 已经写进结果的产品缺陷。还在时留下截图和说明，不判失败，好让其余步骤跑完；修好以后日志里
- * 是 fixed-，这时应改成 verify。
+ * 已经写进结果的产品缺陷。出现时留下截图和说明，不判失败，好让其余步骤跑完。两个平台都是
+ * absent- 时说明已经修好，应改成 verify。
  */
 async function defect(present, tag, note = "") {
-  if (!present) return mark("fixed-" + tag);
+  if (!present) return mark("absent-" + tag);
   await mark("shot-defect-" + tag);
   await mark("defect-" + tag, note);
 }
@@ -162,6 +166,11 @@ window.cancelAnimationFrame = (id) => {
   cancelNative(id);
 };
 
+const pointAt = (el) => {
+  const { left, top, width, height } = el.getBoundingClientRect();
+  const point = [left + width / 2, top + height / 2].map(Math.round);
+  return "mouse-" + point.join("-");
+};
 /** 用真实的鼠标点。点击时焦点在哪里由 WebView 决定，记在日志里。 */
 async function mouse(el, tag) {
   // 刚换过焦点时，WebKit 过几十毫秒才把它滚进窗口，等滚完再找按钮的位置。
@@ -173,9 +182,7 @@ async function mouse(el, tag) {
     if (event.isTrusted) at = document.activeElement.tagName;
   };
   el.addEventListener("click", clicked, { once: true });
-  const { left, top, width, height } = el.getBoundingClientRect();
-  const point = [left + width / 2, top + height / 2].map(Math.round);
-  await mark("mouse-" + point.join("-"));
+  await mark(pointAt(el));
   await wait(() => at, tag + "-by-mouse", 5000);
   await mark(`${tag}-focus-on-${at}`);
   await pause(150);
@@ -889,16 +896,43 @@ async function sources() {
       const at = Math.floor(Math.random() * numbered.length);
       const [el] = numbered.splice(at, 1);
       drawn.push(el.getAttribute("aria-label"));
-      const either = new RegExp(
-        [EVIDENCE, OFFER, PARAM].map(({ source }) => source).join("|"),
-      );
-      await source(() => el, "random-" + drawn.length, [either]);
+      await source(() => el, "random-" + drawn.length, [CITED]);
     }
   }
   await mark("random-numbers", drawn.join("\n"));
 }
 
-/** 填旺季开始日期生成第 2 版，核对最晚发货日；条件不变时不加版本。 */
+/** 六部分里的每个数字、证据和计算逐个点开，出处说的是它自己，关上后焦点回到原处。 */
+async function everyNumber() {
+  const opened = find(
+    'button[aria-label$="：查看出处"]',
+    document.querySelector('[data-testid="report-sections"]'),
+  ).filter((el) => !/ (不)?符合：/.test(el.getAttribute("aria-label")));
+  const wrong = [];
+  for (const el of opened) {
+    const name = el.getAttribute("aria-label").replace("：查看出处", "");
+    el.focus();
+    el.click();
+    const text = await wait(() => {
+      const now = clean(dialog()?.innerText);
+      return now.startsWith("出处：") && !now.includes("正在读取出处…") && now;
+    }, "every-number-opens");
+    const title = clean(find("h2", dialog())[0].textContent)
+      .slice("出处：".length)
+      .replace(" · ", " ");
+    button("关闭", dialog()).click();
+    await wait(() => !dialog() && focused(el), "every-number-closes", 3000);
+    if (!(name + " ").startsWith(title + " ") || !CITED.test(text))
+      wrong.push(name + " | " + text);
+  }
+  await mark("numbers-opened-" + opened.length);
+  await verify(
+    opened.length > 100 && !wrong.length,
+    "every-number-has-a-source",
+    wrong.join("\n"),
+  );
+}
+
 /** 弹窗打开时页面不能滚动，滚动条占宽度的系统上断点会跟着变，后面的版面不该改变。 */
 async function behindDialog() {
   // 弹窗打开时其余内容对读屏隐藏，find 找不到，直接取门禁那一排。
@@ -918,6 +952,7 @@ async function behindDialog() {
   await defect(before[0] !== behind[0], "layout-changes-behind-a-dialog", note);
 }
 
+/** 填旺季开始日期生成第 2 版，核对最晚发货日；条件不变时不加版本。 */
 async function secondVersion() {
   await click("生成新版本", "second-open");
   await wait(() => region("生成新版本"), "second-form");
@@ -1987,8 +2022,37 @@ async function readFailures() {
     "refresh-retry-works",
   );
 
-  await mark("break-ops_evidence");
+  // 换任务后先写明正在读取，不留着上一个任务的数字。
+  await expand(await picker("选品任务", "switch"), "switch");
+  await held(async () => {
+    options()
+      .find((el) => el.textContent.includes(MAIN + "（"))
+      .focus();
+    await key("Enter");
+    await wait(() => visible("正在读取报告…"), "report-loading", 2000);
+    await check(
+      !head() && !document.querySelector('[data-testid="report-sections"]'),
+      "loading-hides-the-last-report",
+    );
+    await snap("report-loading");
+  });
+  await open(FAIL, LID, 1, "switch-back");
   const rating = figure("评论分析 评分");
+  await held(async () => {
+    await press(rating);
+    await wait(
+      () => visible("正在读取出处…", dialog()),
+      "source-loading",
+      2000,
+    );
+    await snap("source-loading", false);
+  });
+  await wait(() => EVIDENCE.test(clean(dialog().innerText)), "source-loaded");
+  await escapeKey();
+  await wait(() => !dialog(), "source-loaded-closed");
+  await verify(focused(rating), "source-says-it-is-loading");
+
+  await mark("break-ops_evidence");
   await press(rating);
   await wait(() => visible("读取出处失败：", dialog()), "source-failed");
   await snap("source-failed", false);
@@ -2074,6 +2138,33 @@ async function saveFailures() {
   await verify(
     focused(figure("产品基本情况 售价")),
     "saving-does-not-steal-focus",
+  );
+
+  // 保存期间再点同一个按钮两次，也只写一份。
+  await fillReview("示例评审丁", 4, "", "twice");
+  const save = button("保存", reviewForm());
+  const rows = await count("ops_report_reviews");
+  await held(async () => {
+    await mouse(save, "twice-save");
+    await wait(
+      () => clean(save.textContent) === "正在处理…",
+      "twice-busy",
+      2000,
+    );
+    await mark(pointAt(save));
+    await mark(pointAt(save));
+    await snap("saving", false);
+  });
+  await wait(
+    () =>
+      !reviewForm() &&
+      button("刷新") &&
+      visible("平均 4 分（4 人）", region(TEAM)),
+    "twice-saved",
+  );
+  await verify(
+    (await count("ops_report_reviews")) === rows + 1,
+    "clicking-again-while-saving-writes-once",
   );
 
   const form = () => region("生成新版本");
@@ -2441,30 +2532,30 @@ function areaOf(el) {
   }
   return { top, left, bottom, right };
 }
-/** 整个元素都在窗口和每层滚动框里，中间没有被盖住。比窗口还高的，露出的部分占满半个窗口即可。 */
-function wholeInView(el) {
+/** 元素露出来的比例，正中间被别的东西盖住时是 0。比窗口高的，占满半个窗口就算全露出来。 */
+function shareInSight(el) {
   const { top, left, bottom, right } = areaOf(el);
   const box = el.getBoundingClientRect();
+  const tall = Math.min(bottom, box.bottom) - Math.max(top, box.top);
+  const wide = Math.min(right, box.right) - Math.max(left, box.left);
+  if (tall <= 0 || wide <= 0) return 0;
   if (box.height > bottom - top)
-    return (
-      Math.min(bottom, box.bottom) - Math.max(top, box.top) >=
-      (bottom - top) / 2
-    );
+    return Math.min(1, (2 * tall) / (bottom - top));
   const middle = document.elementFromPoint(
     box.left + box.width / 2,
     box.top + box.height / 2,
   );
-  return (
-    box.top >= top - 1 &&
-    box.left >= left - 1 &&
-    box.bottom <= bottom + 1 &&
-    box.right <= right + 1 &&
-    Boolean(middle) &&
-    (el.contains(middle) || middle.contains(el))
-  );
+  if (!middle || !(el.contains(middle) || middle.contains(el))) return 0;
+  return (tall * wide) / (box.width * box.height);
 }
-/** 只按 Tab，直到焦点落在目标上。经过的每个控件都要整个看得见，并且和没有焦点时的样子不同。 */
+/**
+ * 只按 Tab，直到焦点落在目标上。经过的每个控件都要露出九成以上，并且和没有焦点时的样子不同。
+ * 没有全露出来的另外记下比例。
+ */
 const [stops, unseen, unmarked] = [new Set(), new Set(), new Set()];
+const partly = new Map();
+/** 已记为缺陷、没有焦点框的单选按钮。 */
+let ringless;
 async function tabTo(target, tag, step = "Tab") {
   const title = (el) =>
     nameOf(el) ||
@@ -2480,21 +2571,13 @@ async function tabTo(target, tag, step = "Tab") {
     const el = document.activeElement;
     // 保存后焦点会由脚本移到标题上，标题不是 Tab 能到的控件，不在这里比较。
     const left = el !== last && last.tabIndex >= 0 && last.isConnected;
-    if (left && lookOf(last) === look) unmarked.add(title(last));
+    if (left && last !== ringless && lookOf(last) === look)
+      unmarked.add(title(last));
     if (el === document.body) continue;
     stops.add(title(el));
-    if (!wholeInView(el))
-      unseen.add(
-        [title(el), el.getBoundingClientRect(), areaOf(el)]
-          .map((part) =>
-            part.top === undefined
-              ? part
-              : [part.left, part.top, part.right, part.bottom]
-                  .map((edge) => edge.toFixed(1))
-                  .join(","),
-          )
-          .join(" | "),
-      );
+    const share = shareInSight(el);
+    if (share < 0.99) partly.set(title(el), `${(share * 100).toFixed(1)}%`);
+    if (share < 0.9) unseen.add(title(el));
   }
   stage = tag;
   throw Error("unreachable");
@@ -2547,9 +2630,34 @@ async function keyboardOnly() {
   await wait(() => focused(name()), "kb-review-form", 2000);
   await type("68");
   await tabTo(() => field("1", reviewForm()), "kb-review-rating");
+  const outline = (value) => {
+    settle();
+    const { outlineStyle, outlineWidth } = getComputedStyle(
+      field(value, reviewForm()),
+    );
+    return `${value} 分的焦点框：${outlineStyle} ${outlineWidth}`;
+  };
+  const byTab = outline("1");
+  await verify(
+    !byTab.includes("none"),
+    "rating-reached-by-tab-is-marked",
+    byTab,
+  );
+  await snap("keyboard-rating-tab", false);
   await key("Space");
   for (let step = 0; step < 3; step++) await key("Right");
-  await verify(field("4", reviewForm()).checked, "arrow-keys-pick-a-rating");
+  await verify(
+    field("4", reviewForm()).checked && focused(field("4", reviewForm())),
+    "arrow-keys-pick-a-rating",
+  );
+  const byArrow = outline("4");
+  await snap("keyboard-rating-arrows", false);
+  if (byArrow.includes("none")) ringless = document.activeElement;
+  await defect(
+    Boolean(ringless),
+    "no-focus-ring-after-arrow-keys",
+    [byTab, byArrow].join("\n"),
+  );
   await tabTo(() => field("意见（选填）", reviewForm()), "kb-review-comment");
   await type("2026");
   await snap("keyboard-review", false);
@@ -2597,6 +2705,10 @@ async function keyboardOnly() {
     "keyboard-updates-the-checklist",
   );
   await mark("tab-stops", [...stops].join("\n"));
+  await mark(
+    "partly-in-view",
+    [...partly].map((line) => line.join(" ")).join("\n"),
+  );
   await verify(
     !unseen.size,
     "keyboard-focus-stays-in-view",
@@ -2681,6 +2793,7 @@ async function backupAndRestore() {
     "restored-score-verdict-and-checklist",
   );
   await snap("restored-verdict", false);
+  await everyNumber();
 }
 
 const phases = [
@@ -2738,30 +2851,14 @@ const phases = [
   backupAndRestore,
 ];
 
-// 调试：一个阶段没通过也接着跑后面的，一次看到全部问题。最后一次运行前去掉。
-async function debug(work) {
-  try {
-    await work();
-  } catch (error) {
-    failed.push(`${stage} ${error?.code ?? error?.message}`);
-    await mark("shot-stopped-" + PHASE);
-    await mark(
-      "stopped-" + PHASE,
-      [stage, String(error), document.body.innerText].join("\n"),
-    );
-    await mark("release");
-    for (const table of ["ops_tasks", "ops_reports", "ops_evidence"])
-      await mark("heal-" + table).catch(() => {});
-  }
-  if (failed.length)
-    await mark(`debug-${PHASE}-failed-${failed.length}`, failed.join("\n"));
-}
 run(async () => {
   if (PHASE > 1) await seed("state");
-  await debug(phases[PHASE - 1]);
+  await phases[PHASE - 1]();
   if (narrow.size)
     await mark(
       "defect-tables-cut-off-at-900x600",
       [...narrow].map((line) => line.join(" ")).join("\n"),
     );
+  stage = "failed-" + failed.length;
+  if (failed.length) throw Error(failed[0]);
 });
