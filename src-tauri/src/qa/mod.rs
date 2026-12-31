@@ -263,6 +263,15 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             .map_err(logged("QA_WINDOW", "无法显示窗口。"))?,
         "shot" => native::capture(&window, &unused(dir, step))?,
         "key" => native::press(&window, rest)?,
+        // 只在 macOS 上有：WebKit 里用鼠标点按钮，按钮不会获得焦点，脚本触发的点击测不出来。
+        #[cfg(target_os = "macos")]
+        "mouse" => {
+            let point = rest
+                .split_once('-')
+                .and_then(|(x, y)| Some((x.parse::<u16>().ok()?, y.parse::<u16>().ok()?)));
+            let (x, y) = point.ok_or(fault("QA_MOUSE", "点击位置不合法。"))?;
+            native::click(&window, x.into(), y.into())?;
+        }
         "hold" => {
             let db = connect(dir, DATABASES[0])?;
             db.execute_batch("BEGIN EXCLUSIVE")?;
@@ -526,6 +535,48 @@ mod native {
                             charactersIgnoringModifiers: &*text,
                             isARepeat: false,
                             keyCode: code
+                        ];
+                        let _: () = msg_send![host, sendEvent: event];
+                    }
+                }
+                let _ = done.send(());
+            })
+            .map_err(logged("QA_VIEW", "无法访问页面。"))?;
+        reply(ready)
+    }
+
+    /// 在页面坐标 (x, y) 处投递一次真实的左键单击，和按键一样只发给自己的窗口。
+    pub(super) fn click(window: &tauri::WebviewWindow, x: f64, y: f64) -> Result<(), StepError> {
+        if !window.is_focused().unwrap_or(false) {
+            window
+                .set_focus()
+                .map_err(logged("QA_MOUSE", "无法激活窗口。"))?;
+        }
+        let (done, ready) = mpsc::channel();
+        window
+            .with_webview(move |webview| {
+                let host = webview.ns_window().cast::<AnyObject>();
+                // SAFETY: 主线程；指针来自仍打开的主窗口。
+                unsafe {
+                    let layout: NSRect = msg_send![host, contentLayoutRect];
+                    // 窗口坐标从左下角算起，页面从标题栏下面开始。
+                    let point = NSPoint::new(x, layout.origin.y + layout.size.height - y);
+                    let number: isize = msg_send![host, windowNumber];
+                    let process: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                    // 1 是按下，2 是抬起。
+                    for kind in [1usize, 2] {
+                        let time: f64 = msg_send![process, systemUptime];
+                        let event: *mut AnyObject = msg_send![
+                            class!(NSEvent),
+                            mouseEventWithType: kind,
+                            location: point,
+                            modifierFlags: 0usize,
+                            timestamp: time,
+                            windowNumber: number,
+                            context: null_mut::<AnyObject>(),
+                            eventNumber: 0isize,
+                            clickCount: 1isize,
+                            pressure: 1f32
                         ];
                         let _: () = msg_send![host, sendEvent: event];
                     }
