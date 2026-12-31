@@ -197,6 +197,20 @@ export function focusOn(target: HTMLElement | null | undefined) {
 }
 
 /**
+ * 保存或读取完成后能不能移动焦点。焦点已经丢失、停在外层容器上或还在 area 里时才移动；
+ * 在别处说明用户已经开始下一步，不打断。正在关闭的对话框马上卸载，里面的焦点算已经丢失。
+ */
+export function canMoveFocus(area: HTMLElement | null) {
+  const active = document.activeElement;
+  return (
+    !active ||
+    active.contains(area) ||
+    !!area?.contains(active) ||
+    !!active.closest('[role="dialog"][data-state="closed"]')
+  );
+}
+
+/**
  * 错误显示出来、表单恢复可用之后，把焦点移到出错的字段；没有对应字段时移到错误说明。
  * 由错误本身触发，不能只等一帧：平台返回得快时，那一帧常早于错误的渲染。
  */
