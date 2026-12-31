@@ -206,6 +206,13 @@ impl Season {
             Self::Peak => "peak",
         }
     }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OffPeak => "淡季",
+            Self::Peak => "旺季",
+        }
+    }
 }
 
 pub(crate) fn validate(input: &CostInput) -> Result<(), CoreError> {
@@ -319,17 +326,26 @@ impl<'a> Plan<'a> {
         Ok((plan, warnings))
     }
 
-    /// 头程按发货日所在时段，FBA 配送费按上架日所在时段。
+    /// 头程按发货日所在时段，FBA 配送费按上架日所在时段。报价取自 `quotes`。
     fn calculate(
         &self,
         channel: &str,
         freight: Season,
         sale: Season,
+        quotes: &ParamSnapshot,
         detail: &mut Detail,
     ) -> Result<Cost, CoreError> {
         let input = self.input;
         let product = &input.product;
-        let shipment = freight::ship(input, self.units, channel, freight, self.params, detail)?;
+        let shipment = freight::ship(
+            input,
+            self.units,
+            channel,
+            freight,
+            quotes,
+            self.params,
+            detail,
+        )?;
         let fees = fba::fees(product, &self.package, sale, self.params, detail)?;
         let low_inventory = fba::low_inventory(
             input,
@@ -476,7 +492,7 @@ impl<'a> Plan<'a> {
 
     fn cell(&self, channel: &str, season: Season, detail: &mut Detail) -> Result<Cost, CoreError> {
         let start = detail.lines.len();
-        let calc = self.calculate(channel, season, season, detail);
+        let calc = self.calculate(channel, season, season, self.params, detail);
         if let Err(error) = &calc {
             // 不保留半算出的数字；无效报价不能被当成有效参数写入计算记录。
             detail.lines.truncate(start);
@@ -542,7 +558,7 @@ pub fn batch_cost(
     params: &ParamSnapshot,
 ) -> Result<Calculation<Cost>, CoreError> {
     let mut detail = Detail::new(params)?;
-    let result = price_batch(input, channel, freight, sale, params, &mut detail)?;
+    let result = price_batch(input, channel, freight, sale, params, params, &mut detail)?;
     Ok(Calculation {
         result,
         breakdown: Breakdown {
@@ -552,11 +568,13 @@ pub fn batch_cost(
     })
 }
 
+/// 报价取自 `quotes`，可以是发货日有效的另一段；其余参数取自 `params`。
 pub(crate) fn price_batch(
     input: &CostInput,
     channel: &str,
     freight: Season,
     sale: Season,
+    quotes: &ParamSnapshot,
     params: &ParamSnapshot,
     detail: &mut Detail,
 ) -> Result<Cost, CoreError> {
@@ -565,7 +583,7 @@ pub(crate) fn price_batch(
     }
     validate(input)?;
     let (plan, _) = Plan::new(input, params, detail)?;
-    plan.calculate(channel, freight, sale, detail)
+    plan.calculate(channel, freight, sale, quotes, detail)
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -4,11 +4,13 @@
 //! 算出单件完整成本和资金占用曲线，再按检查项和成本选出推荐方案。
 //! 只给结论，定款和下单由人确认；上架后的动态补货不在这里。
 
+mod calendar;
 mod explain;
 mod plan;
 mod rules;
 mod schedule;
 
+pub use calendar::{LatestShip, SeasonSpan, ShipCalendar};
 pub use rules::{default_replenish_rules, ramp_sales, REPLENISH_RULE_TABLE};
 
 use std::cell::RefCell;
@@ -21,7 +23,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::cost::detail::invalid;
 use crate::cost::{Billed, CostInput, Season};
-use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamSnapshot};
+use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamRecord, ParamSnapshot};
 use plan::yuan;
 use schedule::{Planner, Rough, Step};
 
@@ -49,8 +51,10 @@ pub struct FirstBatchInput {
     /// 乐观线、保守线相对正常线的倍数。
     pub optimistic: Decimal,
     pub conservative: Decimal,
-    /// 从下单日起的淡旺季分段。
+    /// 淡旺季分段，第一段不晚于下单日。更早的日子按第一段算。
     pub seasons: Vec<SeasonFrom>,
+    /// 头程报价的全部记录。各批用发出日有效的那份，没有时用下单日有效的同时段报价估算。
+    pub quotes: Vec<ParamRecord>,
     /// 人指定的下单件数，留空则按 `first_order_cover_days` 天的销量。
     pub order_units: Option<u32>,
     /// 起订量，留空表示没有限制。

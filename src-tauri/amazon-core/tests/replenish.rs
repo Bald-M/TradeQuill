@@ -514,6 +514,7 @@ fn input() -> FirstBatchInput {
             from: date("2026-03-02"),
             season: Season::OffPeak,
         }],
+        quotes: Vec::new(),
         order_units: Some(900),
         production_days: None,
         minimum_order: None,
@@ -1902,3 +1903,6 @@ fn everything_compared_is_cited_even_when_it_was_not_chosen() {
     assert_eq!(peak("2026-10-01"), [false; 3]);
     assert_eq!(peak("2026-04-20"), [true; 3]);
 }
+
+#[path = "replenish/ship_date.rs"]
+mod ship_date;

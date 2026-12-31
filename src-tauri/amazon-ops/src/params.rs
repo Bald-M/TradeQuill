@@ -405,6 +405,7 @@ pub(crate) fn lines(breakdown: &amazon_core::Breakdown) -> Vec<Value> {
 }
 
 /// 保存平台计算的输入、参数版本、输出和明细。引用的参数版本必须是该参数的最新版本、已生效且覆盖计算日期。
+/// 头程报价按发货那天选，可以在计算日期之后才生效。
 pub fn record_calculation<T: Serialize>(
     conn: &mut Connection,
     actor: &Actor,
@@ -441,7 +442,8 @@ pub(crate) fn record_calculation_in<T: Serialize>(
                 // 替换的旧版本仍标为 active，不能再进入新的计算记录。
                 "SELECT EXISTS (SELECT 1 FROM ops_params p
                         WHERE uid = ?1 AND version = ?2 AND deleted = 0 AND status = 'active'
-                          AND effective_from <= ?3 AND (effective_to IS NULL OR ?3 < effective_to)
+                          AND (effective_from <= ?3 OR table_name = 'freight_quote')
+                          AND (effective_to IS NULL OR ?3 < effective_to)
                           AND version = (SELECT max(version) FROM ops_params
                                          WHERE uid = p.uid AND deleted = 0))",
                 params![param_id, version, breakdown.as_of.to_string()],

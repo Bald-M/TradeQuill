@@ -187,7 +187,9 @@ impl Draft {
     ) -> Result<bool> {
         let record = &self.inputs.record;
         match read(tx, candidate, &record.options, today) {
-            Ok(now) => Ok(now.record == *record && now.snapshot == self.inputs.snapshot),
+            Ok(now) => Ok(now.record == *record
+                && now.snapshot == self.inputs.snapshot
+                && now.core.quotes == self.inputs.core.quotes),
             Err(error) if error.code == storage().code => Err(error),
             Err(_) => Ok(false),
         }
@@ -342,11 +344,16 @@ impl Saved {
         let metrics = std::mem::take(&mut now.metrics);
         let current = ParamSnapshot::resolve(records, today);
         let valid = |r: &ParamRefView| {
-            let found = current.get(&ParamKey::new(&r.table, &r.key));
+            // 今天还没生效的报价，按它生效那天核对。
+            let later = r.effective_from.parse().ok().filter(|from| *from > today);
+            let later = later.map(|from| ParamSnapshot::resolve(records, from));
+            let on = later.as_ref().unwrap_or(&current);
+            let found = on.get(&ParamKey::new(&r.table, &r.key));
             found.is_ok_and(|now| now.id == r.id && now.version == r.version)
         };
+        let name = |r: &ParamRefView| param_name(r, &self.record.order_on);
         let used = self.refs.iter().chain(&self.record.quotes);
-        let changed: BTreeSet<_> = used.filter(|r| !valid(r)).map(param_name).collect();
+        let changed: BTreeSet<_> = used.filter(|r| !valid(r)).map(name).collect();
         if !changed.is_empty() {
             reasons.push(format!("所用参数已更新或失效：{}", shorten(changed)));
         }
@@ -385,9 +392,11 @@ impl Saved {
         }
         match now.ready() {
             Ok(now) => {
-                let mut known = self.record.sources();
-                known.extend(self.refs.iter().map(param_name));
-                let added: Vec<_> = now.record.sources().difference(&known).cloned().collect();
+                let ordered = &self.record.order_on;
+                let mut known = self.record.sources(ordered);
+                known.extend(self.refs.iter().map(name));
+                let now = now.record.sources(ordered);
+                let added: Vec<_> = now.difference(&known).cloned().collect();
                 if !added.is_empty() {
                     reasons.push(format!("保存后有了新的来源：{}", shorten(added)));
                 }
