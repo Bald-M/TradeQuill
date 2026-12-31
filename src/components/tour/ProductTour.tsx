@@ -41,7 +41,7 @@ export const tourSteps: TourStep[] = [
   {
     target: "nav-chat",
     title: "AI 对话",
-    body: "在设置页配置模型服务后，可在这里多轮提问，并在 DeepSeek、ChatGPT 和 Claude 之间切换。只发送你输入的内容，记录只存本机。",
+    body: "在设置页配置模型服务后，可在这里多轮提问，并在 DeepSeek、ChatGPT 和 Claude 之间切换。默认只发送你输入的内容，记录只存本机。",
   },
   {
     target: "nav-amazon",
