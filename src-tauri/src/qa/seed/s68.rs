@@ -199,6 +199,14 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             lab.db.execute(sql, [task])?;
         }
         "wide" => lab.wide()?,
+        // 未保存保护和各个评分档位用的两个产品。
+        "draft" => {
+            let pair = [
+                item("B0TEST0045", "示例隔热手套", "Sample oven mitt"),
+                item("B0TEST0046", "示例量勺", "Sample measuring spoon"),
+            ];
+            lab.build("draft", "450:451", 30, &pair, Stage::Reviewing)?;
+        }
         "keys" => {
             let only = [item("B0TEST0081", "示例吸管刷", "Sample straw brush")];
             lab.build("keys", "800:801", 30, &only, Stage::Reviewing)?;

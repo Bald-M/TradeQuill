@@ -48,6 +48,8 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
         "unblock" => execute(&path, &format!("DROP TABLE {BLOCKER};"))?,
         // 比当前应用高一级的库。
         "newer" => {
+            // 应用启动之前有几份安全备份，启动后不能多出来。
+            fs::write(dir.join("s68up-kept"), archives(dir)?.len().to_string())?;
             let version = SCHEMA_VERSION + 1;
             execute(&path, &format!("PRAGMA user_version = {version};"))?;
             keep("newer")?;
@@ -58,6 +60,7 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
             let archives = archives(dir)?;
             fs::copy(archives.first().ok_or("没有升级前备份。")?, target)?;
         }
+        "kept" => return Ok(Some(fs::read_to_string(dir.join("s68up-kept"))?)),
         "backups" => return backups(dir).map(Some),
         "missing" => return missing(dir).map(Some),
         "schema" => return Ok(Some(SCHEMA_VERSION.to_string())),

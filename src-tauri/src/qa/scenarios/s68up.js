@@ -214,8 +214,13 @@ async function restoreUpgradeBackup() {
 
 async function newerLibrary() {
   const refused = () => visible(REFUSED + NEWER);
-  const kept = (await backups()).length;
+  // 应用启动之前记下的份数，见 seed/s68up.rs。
+  const kept = Number(await mark("seed-s68up-kept"));
   await wait(refused, "newer-refused");
+  await check(
+    kept > 0 && (await backups()).length === kept,
+    "newer-makes-no-backup-on-start",
+  );
   for (const id of ["ops-reports", "ops-board", "customers", "business"]) {
     await nav(id);
     await check(

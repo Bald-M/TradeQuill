@@ -1,15 +1,16 @@
-// phases: 9
+// phases: 10
 // 选品报告、综合评分与团队评审（#68）。种子只准备任务、候选、证据、参数和已确认的费率，
 // 报告由任务进入待评审时自动生成，或在页面点「生成新版本」。
 // 1 加载与空状态，自动生成报告，从看板打开，六部分、出处和另算的数字，内容相同不加版本。
 // 2 评分填错和结论被拒时的焦点，六项评分、门禁、多人评分，没有绑定负责人时选「留」。
 // 3 其余产品待定和砍，任务进入排雷中，逐条更新清单。
 // 4 重启后都在；绑定负责人，确认新费率并一键重算，旧版逐字不变，两版对比，最晚发货日三种情形。
-// 5 绑定的是别人、读不到钥匙串；评审中撤销放行、P2 判为「排除」时的阶段联动。
-// 6 读取中，读取、刷新、保存失败与重试，保存期间重复点击，不抢焦点，数据变化和发货日已过。
-// 7 没有报告、没有候选、缺数据、未计算、数据有误、门禁未通过、旺季没有报价、长名称、多版本和多候选。
-// 8 只用键盘评审。
-// 9 备份与恢复，恢复后把六部分的每个数字都点开看出处。
+// 5 绑定的是别人、读不到钥匙串；评审中撤销放行、P2 判为「排除」时的阶段联动，排除着直接选「砍」。
+// 6 离开没保存的表单：继续编辑、放弃并离开、保存后离开；评分的边界和四个档位。
+// 7 读取中，读取、刷新、对比、保存失败与重试，重复点击，不抢焦点，数据变化和发货日已过。
+// 8 没有报告、没有候选、缺数据、未计算、数据有误、门禁未通过、旺季没有报价、长名称、多版本和多候选。
+// 9 只用键盘评审、跳转、看依据、对比和「砍」。
+// 10 备份与恢复，恢复后把两份报告的每个数字都点开，核对出处里的数和页面上的一致。
 
 const product = (number, name) => ({
   asin: "B0TEST" + String(number).padStart(4, "0"),
@@ -23,6 +24,8 @@ const BOX = product(12, "示例桌面收纳盒");
 const BRUSH = product(21, "示例杯刷");
 const TRAY = product(22, "示例冰格");
 const LAMP = product(31, "示例台面灯座");
+const OVEN = product(45, "示例隔热手套");
+const SPOON = product(46, "示例量勺");
 const SPARSE = product(41, "示例缺数据样品");
 const WAITING = product(42, "示例未放行样品");
 const HUGE = product(43, "示例大市场样品");
@@ -38,6 +41,7 @@ const MAIN = node("123:456");
 const RELEASE = node("200:201");
 const JUDGE = node("300:301");
 const ONLY = node("400:401");
+const DRAFT = node("450:451");
 const EARLY = node("500:501");
 const EMPTY = node("510:511");
 const STATES = node("600:601");
@@ -81,7 +85,7 @@ const SAVE_ERROR = "关联的记录不存在，或内容不符合要求。";
 const MEMBER = "本机不是绑定的负责人，不能给结论和定款。";
 const LOCKED = "读不到负责人身份，请检查系统钥匙串后刷新。";
 const NOT_LATEST = "这不是最新版，请在最新版上操作。";
-const NO_BATCH = "尚未保存首批备货方案。";
+const NO_BATCH = "还没有人保存过首批方案。";
 const OLD_CONTENT = "下面是上次读取的内容。";
 const EVIDENCE =
   /来源 sellersprite · asin_list 取数时间 \d{4}-\d{2}-\d{2} \d{2}:\d{2} 执行 Agent sample-agent · 电脑 sample-device · 消耗 1 次/;
@@ -126,8 +130,8 @@ async function verify(ok, tag, note = "") {
 }
 
 /**
- * 已经写进结果的产品缺陷。出现时留下截图和说明，不判失败，好让其余步骤跑完。两个平台都是
- * absent- 时说明已经修好，应改成 verify。
+ * 本次才发现、已经写进结果的产品缺陷。出现时留下截图和说明，不判失败，好让其余步骤跑完。
+ * 两个平台都是 absent- 时说明已经修好，应改成 verify。
  */
 async function defect(present, tag, note = "") {
   if (!present) return mark("absent-" + tag);
@@ -171,7 +175,7 @@ const pointAt = (el) => {
   const point = [left + width / 2, top + height / 2].map(Math.round);
   return "mouse-" + point.join("-");
 };
-/** 用真实的鼠标点。点击时焦点在哪里由 WebView 决定，记在日志里。 */
+/** 用真实的鼠标点。点击时焦点在哪里由 WebView 决定，记在日志里，也返回给调用的人。 */
 async function mouse(el, tag) {
   // 刚换过焦点时，WebKit 过几十毫秒才把它滚进窗口，等滚完再找按钮的位置。
   await pause(100);
@@ -186,11 +190,44 @@ async function mouse(el, tag) {
   await wait(() => at, tag + "-by-mouse", 5000);
   await mark(`${tag}-focus-on-${at}`);
   await pause(150);
+  return at;
 }
 const inView = (el) => {
   const { top, bottom } = el.getBoundingClientRect();
   return top >= 0 && bottom <= innerHeight;
 };
+/** 标为填错，而且说明里写着原因。单选按钮的标记可能在整组上，日期框另有格式提示。 */
+const blamed = (el, message) =>
+  [el, el?.closest("fieldset, [role='radiogroup']")].some(
+    (owner) =>
+      owner?.getAttribute("aria-invalid") === "true" &&
+      (owner.getAttribute("aria-describedby") ?? "")
+        .split(" ")
+        .some(
+          (id) => clean(document.getElementById(id)?.innerText) === message,
+        ),
+  );
+/** 最多等两秒。到时还不成立也往下走，由断言判断。 */
+async function soon(ok) {
+  for (let tries = 0; tries < 20 && !ok(); tries++) await pause(100);
+  return Boolean(ok());
+}
+/** 提交之后两秒内，焦点要移到出错的输入框，整个看得见，原因写在它下面。 */
+async function blames(at, message, tag) {
+  const right = await soon(
+    () => blamed(at(), message) && focused(at()) && inView(at()),
+  );
+  const { activeElement: el } = document;
+  const now = ["aria-invalid", "aria-describedby"].map((name) =>
+    el.getAttribute(name),
+  );
+  const reasons = find('[role="alert"]').map((line) => clean(line.innerText));
+  await verify(
+    right,
+    tag,
+    [message, el.tagName, nameOf(el), ...now, ...reasons].join("\n"),
+  );
+}
 /**
  * 同一份填错的表单连续提交多次，真实鼠标和回车各一半。每次提交前焦点都在别处，提交后一秒内
  * 都要回到 wrong，而且整个看得见。只看一次会漏掉时有时无的情况。from 是按回车的位置。
@@ -212,7 +249,14 @@ async function errorFocus(name, form, submit, from, wrong) {
 }
 
 const MATRIX = "各渠道淡旺季成本与利润";
-const SCROLLS = "（窗口较窄时可左右滚动）";
+const CHANGES = "有变化的数字";
+/** 放不下的表格要写明可以左右滚动，系统可能不显示滚动条。 */
+const scrolls = (name) =>
+  visible(
+    name === CHANGES
+      ? "下面的表格可左右滚动。"
+      : name + "（窗口较窄时可左右滚动）",
+  );
 /** 超出视口，或内容比自己的框还宽的元素。sr-only 只给读屏用，表格另外核对。 */
 const overflowing = () =>
   find("*", dialog() ?? document.querySelector("main")).filter((el) => {
@@ -228,15 +272,15 @@ const overflowing = () =>
         el.scrollWidth > el.clientWidth + 1)
     );
   });
-/** 要左右滚动才能看全的表格。渠道多于两个时，成本表写明了可以左右滚动，不算。 */
+/** 右边被截掉又没有说明的表格，和放得下却写着可以滚动的表格。 */
 const cutOff = () =>
-  find("main .overflow-x-auto").filter(
-    (el) =>
-      el.scrollWidth > el.clientWidth + 1 &&
-      !(nameOf(el) === MATRIX && visible(SCROLLS)),
+  find("main .overflow-x-auto").filter((el) =>
+    scrolls(nameOf(el))
+      ? el.scrollWidth <= el.clientWidth
+      : el.scrollWidth > el.clientWidth + 1,
   );
-/** 小窗口里被截掉右边的表格，记下最多差多少像素。 */
-const narrow = new Map();
+/** 写明了可以左右滚动的表格，记下差多少像素。 */
+const wider = new Map();
 /** 文字高出自己边框的按钮和选择框，会压到上下的内容。 */
 const spilling = () =>
   find("button", dialog() ?? document.querySelector("main")).filter((el) => {
@@ -248,7 +292,7 @@ const spilling = () =>
   });
 /**
  * 大窗口浅色和小窗口深色各一张，full 为真时两种窗口、两种主题四张。两种尺寸都核对整页没有
- * 横向溢出，按钮里的文字没有高出边框，大窗口里表格不用左右滚动。target 是要滚到的位置。
+ * 横向溢出，按钮里的文字没有高出边框，表格放得下或写明了可以滚动。target 是要滚到的位置。
  */
 async function views(name, target, full = false) {
   const found = new Set();
@@ -266,10 +310,10 @@ async function views(name, target, full = false) {
           found.add(
             `${innerWidth} ${kind} ${el.tagName} ${clean(el.innerText).slice(0, 80)}`,
           );
-      for (const el of cutOff()) {
-        const line = `${el.scrollWidth} > ${el.clientWidth}`;
-        if (small) narrow.set(nameOf(el), line);
-        else found.add(`${innerWidth} 表格 ${nameOf(el)} ${line}`);
+      for (const el of find("main .overflow-x-auto")) {
+        const line = `${innerWidth} 表格 ${nameOf(el)} ${el.scrollWidth} : ${el.clientWidth}`;
+        if (cutOff().includes(el)) found.add(line);
+        else if (scrolls(nameOf(el))) wider.set(line, name);
       }
       const look = `${small ? "small" : "large"}-${dark ? "dark" : "light"}`;
       await snap(`${name}-${look}`, !target);
@@ -278,6 +322,71 @@ async function views(name, target, full = false) {
   await theme(false);
   await size(false);
   await verify(!found.size, "fits-" + name, [...found].join("\n"));
+}
+
+/** 过渡动画没有结束时读到的样式不准，先结束它们。 */
+function settle() {
+  for (const animation of document.getAnimations())
+    if (animation.effect?.getComputedTiming().endTime !== Infinity)
+      animation.finish();
+}
+let canvas;
+/** 在 1×1 的画布上叠一层颜色，返回叠加后的 [r, g, b]。 */
+function paint(color, alpha = 1) {
+  canvas ??= document
+    .createElement("canvas")
+    .getContext("2d", { willReadFrequently: true });
+  // 浏览器不认识的颜色会被忽略，仍是前一个颜色，这里要能发现。
+  canvas.fillStyle = "#010203";
+  canvas.fillStyle = color;
+  if (canvas.fillStyle === "#010203") throw Error("unknown-color");
+  canvas.globalAlpha = alpha;
+  canvas.fillRect(0, 0, 1, 1);
+  return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
+}
+/** WCAG 2 的对比度，从 1 到 21。 */
+function contrast(...colors) {
+  const [low, high] = colors
+    .map((rgb) => {
+      const [r, g, b] = rgb.map((value) => {
+        const part = value / 255;
+        return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    })
+    .sort((a, b) => a - b);
+  return (high + 0.05) / (low + 0.05);
+}
+/** 门禁条每段文字与背景的对比度，两种主题都不低于 4.5。背景按层叠加，包括半透明的。 */
+async function gateContrast(tag) {
+  const rows = [];
+  for (const dark of [false, true]) {
+    await theme(dark);
+    settle();
+    for (const el of find("li button *", region(GATES))) {
+      const text = clean(
+        [...el.childNodes].map((node) => node.data ?? "").join(""),
+      );
+      if (!text) continue;
+      const layers = [];
+      for (let node = el; node; node = node.parentElement) layers.unshift(node);
+      let back = paint("#fff");
+      for (const layer of layers)
+        back = paint(getComputedStyle(layer).backgroundColor);
+      const front = paint(getComputedStyle(el).color);
+      const line = `${dark ? "深色" : "浅色"} ${text} 文字 ${front} 背景 ${back}`;
+      rows.push([contrast(front, back), line]);
+    }
+  }
+  await theme(false);
+  rows.sort(([left], [right]) => left - right);
+  const lines = rows.map(([ratio, line]) => `${ratio.toFixed(2)} ${line}`);
+  await mark("contrast-" + tag, [...new Set(lines)].join("\n"));
+  await verify(
+    rows.length >= 54 && rows[0][0] >= 4.5,
+    "gate-text-contrast-" + tag,
+    lines.slice(0, 5).join("\n"),
+  );
 }
 
 const options = () => find('[role="option"]');
@@ -381,8 +490,11 @@ const gates = () =>
   find("li button", region(GATES)).map((el) =>
     el.getAttribute("aria-label").replace("：查看依据", ""),
   );
+/** 点开第 no 项门禁，核对结论和依据。 */
+const gateSource = (no, tag, parts, picture) =>
+  source(() => find("li button", region(GATES))[no - 1], tag, parts, picture);
 const alertIn = (scope) => find('[role="alert"]', scope)[0];
-/** 表单里的原因是这一句，而且焦点就在它上面，看得见。 */
+/** 平台没有接受：原因写在表单底部，焦点就在它上面，看得见。填错时见 blames。 */
 const refused = (form, message) =>
   clean(alertIn(form)?.textContent) === message &&
   focused(alertIn(form)) &&
@@ -546,7 +658,9 @@ function unit({ rate, fee, price = 12.39, buy = 8.69, fx = 7 }) {
   const gross = price - breakEven;
   return { freight, landed, breakEven, gross, margin: gross / price, price };
 }
-/** 到仓后在库 10 天的仓储费和资金占用。月费 1–9 月 0.78、10–12 月 2.40 USD/ft³。 */
+/**
+ * 到仓后在库 10 天的单件仓储费和资金占用。月费 1–9 月 0.78、10–12 月 2.40 USD/ft³，月利率 2%。
+ */
 function holding(arrival, landed) {
   const volume = (18 * 12 * 2) / (2.54 ** 3 * 1728);
   let [months, storage] = [0, 0];
@@ -556,12 +670,13 @@ function holding(arrival, landed) {
     months += share;
     storage += share * (month < 10 ? 0.78 : 2.4);
   }
-  return volume * storage + landed * 0.02 * months;
+  return { storage: volume * storage, capital: landed * 0.02 * months };
 }
 /** 三档情景：进入 Top5 的目标月销量乘 0.7、1.05、1.3，基准和七项同时冲击。 */
 function scenarios(ship, rate, fee) {
   const base = unit({ rate, fee });
-  const extra = holding(ship + 2, base.landed);
+  const { storage, capital } = holding(ship + 2, base.landed);
+  const extra = storage + capital;
   const hit = unit({
     rate: rate * 1.2,
     fee,
@@ -582,28 +697,37 @@ function scenarios(ship, rate, fee) {
   ].flatMap(([tier, factor]) => {
     const units = fifth * factor;
     return [
-      [`${tier} 月销量`, units, 1],
+      [`${tier} 月销量`, units, 1, "件"],
       ...rows.flatMap(([name, { price }, profit, kept]) => [
-        [`${tier} ${name} 单件利润`, profit, 4],
-        [`${tier} ${name} 净利率`, (profit / price) * 100, 1],
-        [`${tier} ${name} 月利润`, profit * units * kept, 4],
+        [`${tier} ${name} 单件利润`, profit, 4, "USD"],
+        [`${tier} ${name} 净利率`, (profit / price) * 100, 1, "%"],
+        [`${tier} ${name} 月利润`, profit * units * kept, 4, "USD"],
       ]),
     ];
   });
 }
-/** 从旺季开始日往前逐日找。海运淡季报价到 T+60，T+90 起是旺季；ship 是计划发货日。 */
+/** 到仓后几天上架：平时 7 天，10–12 月到仓 14 天。 */
+const receive = (arrival) => (Number(day(arrival).slice(5, 7)) >= 10 ? 14 : 7);
+/**
+ * 从旺季开始日往前逐日找，取能在这天或之前上架的最晚一天。T+90 起是旺季。海运淡季报价到
+ * T+60，之后用计划发货日 ship 那天有效的报价估算；铁路没有旺季报价。
+ */
 function latestShip(channel, ship, start) {
   for (let offset = start; offset > start - 200; offset--) {
     const peak = offset >= 90;
-    const quoted = (on) => peak || channel === "air" || on < 60;
+    const quoted = (on) =>
+      channel === "rail" ? !peak : peak || channel === "air" || on < 60;
     if (!quoted(offset) && !quoted(ship)) continue;
-    const transit = channel === "air" ? 2 : peak ? 30 : 23;
-    if (offset + transit <= start) return day(offset);
+    const arrival =
+      offset + ({ air: 2, rail: 18 }[channel] ?? (peak ? 30 : 23));
+    if (arrival + receive(arrival) <= start) return day(offset);
   }
 }
+/** expected 每项是名称、另算的数、显示几位小数和单位。 */
 async function numbersMatch(expected, tag) {
   const wrong = expected.filter(
-    ([name, value, digits]) => !near(shown(name), value, digits),
+    ([name, value, digits, suffix]) =>
+      !near(shown(name), value, digits) || !shown(name).endsWith(suffix),
   );
   await verify(
     expected.length && !wrong.length,
@@ -611,26 +735,38 @@ async function numbersMatch(expected, tag) {
     wrong.map(([name, value]) => `${name} ${shown(name)} ${value}`).join("\n"),
   );
 }
-/** 四格成本，费率是头程每公斤单价和配送费。 */
-const matrix = (offPeakFee) =>
-  [
-    ["air 淡季", 9, offPeakFee],
-    ["air 旺季", 12, 4.4],
-    ["sea 淡季", 4, offPeakFee],
-    ["sea 旺季", 7, 4.4],
-  ].flatMap(([column, rate, fee]) => {
-    const cell = unit({ rate, fee });
-    return [
-      [column + " 单件头程", cell.freight, 4],
-      [column + " 到岸成本", cell.landed, 4],
-      [column + " FBA 配送费", fee, 4],
-      [column + " 佣金", 12.39 * 0.15, 4],
-      [column + " 盈亏平衡点", cell.breakEven, 4],
-      [column + " 毛利", cell.gross, 4],
-      [column + " 毛利率", cell.margin * 100, 1],
-      [column + " ROI", (cell.gross / cell.landed) * 100, 1],
-    ];
-  });
+/** 一格成本的全部费用项。ship 是发货日，rate 是头程每公斤单价，fee 是配送费。 */
+function costCell(column, ship, transit, rate, fee) {
+  const cell = unit({ rate, fee });
+  const { storage, capital } = holding(ship + transit, cell.landed);
+  return [
+    ["单件头程", cell.freight, 4, "CNY"],
+    ["时效", transit, 0, "天"],
+    ["关税", 0, 4, "USD"],
+    ["到岸成本", cell.landed, 4, "USD"],
+    ["FBA 配送费", fee, 4, "USD"],
+    ["佣金", 12.39 * 0.15, 4, "USD"],
+    ["盈亏平衡点", cell.breakEven, 4, "USD"],
+    ["毛利", cell.gross, 4, "USD"],
+    ["毛利率", cell.margin * 100, 1, "%"],
+    ["ROI", (cell.gross / cell.landed) * 100, 1, "%"],
+    ["单件在库仓储费", storage, 4, "USD"],
+    ["入库配置费", 0, 4, "USD"],
+    ["资金占用成本", capital, 4, "USD"],
+    ["单件完整成本", cell.breakEven + storage + capital, 4, "USD"],
+    // 每天卖 2 件，周转 40 天。
+    ["压款", cell.landed * 7 * 2 * 40, 4, "CNY"],
+    // 售价的 55% 扣掉配送费和头程，折成人民币。
+    ["采购价上限", (12.39 * 0.55 - fee) * 7 - cell.freight, 4, "CNY"],
+  ].map(([name, ...rest]) => [`${column} ${name}`, ...rest]);
+}
+/** 两个渠道淡旺季的四格。 */
+const matrix = (ship, offPeakFee) => [
+  ...costCell("air 淡季", ship, 2, 9, offPeakFee),
+  ...costCell("air 旺季", ship, 2, 12, 4.4),
+  ...costCell("sea 淡季", ship, 23, 4, offPeakFee),
+  ...costCell("sea 旺季", ship, 30, 7, 4.4),
+];
 
 const params = (key, from, to) =>
   `${key} 第 1 版（${day(from)} 起${to === undefined ? "" : `，至 ${day(to)} 前`}）`;
@@ -800,7 +936,7 @@ async function sixSections() {
 }
 
 async function numbers() {
-  await numbersMatch(matrix(4.2), "unit-costs-recalculated");
+  await numbersMatch(matrix(30, 4.2), "unit-costs-recalculated");
   await numbersMatch(scenarios(30, 9, 4.2), "scenarios-recalculated");
 }
 
@@ -844,17 +980,29 @@ async function sources() {
     params("freight_quote/sea/peak", -400),
     params("exchange_rate/USD_CNY", -400),
   ]);
-  const profit = await source(number("目标 基准 单件利润"), "scenario-profit", [
+  // 单件成本取自哪次试算，配送费、头程、佣金率用的是哪一版，都要写在这里。
+  const rates = [
     /平台计算（selection\.scenarios，\d{4}-\d{2}-\d{2}）/,
-    "目标/基准单件成本：8.58",
+    /单件成本取自成本试算 \S+/,
+    params(FEE, -400, 45),
+    params("freight_quote/air/off_peak", -400),
+    params("referral_rate/sample", -400),
     params("exchange_rate/USD_CNY", -400),
+    params("selection.costPlan/US/B0TEST0001", -400),
     params("selection.microPlan/US/B0TEST0001", -400),
-  ]);
-  await defect(
-    !profit.includes(FEE) || !profit.includes("freight_quote/air/off_peak"),
-    "scenario-profit-hides-its-rates",
-    profit,
+  ];
+  await source(
+    number("目标 基准 单件利润"),
+    "scenario-profit",
+    ["目标/基准单件成本：8.58", ...rates],
+    true,
   );
+  await source(number("目标 七项同时冲击 月利润"), "stressed-monthly-profit", [
+    ...rates,
+    params("screen_rule/top5_target_factor", -400),
+    params("screen_rule/sensitivity_first_leg_change", -400),
+    params("screen_rule/sensitivity_volume_change", -400),
+  ]);
   await source(number("需求与竞争 垄断系数（Listing）"), "concentration", [
     PARAM,
     EVIDENCE,
@@ -902,34 +1050,86 @@ async function sources() {
   await mark("random-numbers", drawn.join("\n"));
 }
 
-/** 六部分里的每个数字、证据和计算逐个点开，出处说的是它自己，关上后焦点回到原处。 */
-async function everyNumber() {
+/**
+ * 出处里有没有页面上的这个数：相差不超过页面显示精度的一半，百分数对应原始比率，日期逐字相同。
+ */
+function sameNumber(page, origin) {
+  const date = page.match(/\d{4}-\d{2}-\d{2}/);
+  if (date) return origin.includes(date[0]);
+  const [, sign, digits, percent] = page.match(
+    /([-+]?)(\d[\d,]*(?:\.\d+)?)(%)?/,
+  );
+  const wanted = Number(sign.replace("+", "") + digits.replace(/,/g, ""));
+  const half = 0.5 * 10 ** -(digits.split(".")[1] ?? "").length + 1e-9;
+  return (origin.match(/-?\d+(\.\d+)?/g) ?? []).some(
+    (value) => Math.abs(value * (percent ? 100 : 1) - wanted) <= half,
+  );
+}
+/**
+ * 六部分里的每个数字、六项判断、证据和计算逐个点开：出处说的是它自己，写着的数和页面上的
+ * 一致，关上后焦点回到原处。
+ */
+async function everyNumber(tag, least) {
   const opened = find(
     'button[aria-label$="：查看出处"]',
     document.querySelector('[data-testid="report-sections"]'),
-  ).filter((el) => !/ (不)?符合：/.test(el.getAttribute("aria-label")));
-  const wrong = [];
+  );
+  const [wrong, evidenceOnly, words] = [[], [], []];
+  let [compared, checks] = [0, 0];
   for (const el of opened) {
     const name = el.getAttribute("aria-label").replace("：查看出处", "");
+    const page = clean(el.textContent);
     el.focus();
     el.click();
     const text = await wait(() => {
       const now = clean(dialog()?.innerText);
       return now.startsWith("出处：") && !now.includes("正在读取出处…") && now;
     }, "every-number-opens");
-    const title = clean(find("h2", dialog())[0].textContent)
-      .slice("出处：".length)
-      .replace(" · ", " ");
+    const heading = clean(find("h2", dialog())[0].textContent);
+    const title = heading.slice("出处：".length).replace(" · ", " ");
+    // 指标写在「数值」一行，算出来的单独一行，门槛里的数写在明细里。
+    const own = text.match(/数值：(\S+)/)?.[1];
+    const bold = clean(
+      find("p.font-medium.tabular-nums", dialog())[0]?.innerText,
+    );
+    // 明细多于 12 项时是折叠的，所以不用只找看得见的元素的 find。
+    const listed = [...dialog().querySelectorAll("details li")].map((line) =>
+      clean(line.textContent).split("：").at(-1),
+    );
     button("关闭", dialog()).click();
     await wait(() => !dialog() && focused(el), "every-number-closes", 3000);
-    if (!(name + " ").startsWith(title + " ") || !CITED.test(text))
-      wrong.push(name + " | " + text);
+    let right = (name + " ").startsWith(title + " ");
+    if (/ 不?符合$/.test(name)) {
+      checks++;
+      right &&=
+        page === `${name.endsWith(" 不符合") ? "✗" : "✓"} ${title}` &&
+        text.includes(page.startsWith("✓") ? "✓ 符合：" : "✗ 不符合：") &&
+        /判断：\S.* · \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(text);
+    } else {
+      right &&= CITED.test(text);
+      const origin = own ?? (bold || listed.join(" "));
+      if (/ (证据|计算) \d+$/.test(name)) {
+        // 只是证据或计算的入口，页面上没有数。
+      } else if (!origin) evidenceOnly.push(name);
+      else if (!/\d/.test(page)) words.push(`${name} | ${page} | ${origin}`);
+      else {
+        compared++;
+        right &&= sameNumber(page, origin);
+      }
+    }
+    if (!right) wrong.push([name, page, text].join(" | "));
   }
-  await mark("numbers-opened-" + opened.length);
+  await mark(`numbers-in-${tag}-${opened.length}-compared-${compared}`);
+  // 市场样本只引用原始记录，出处里没有单独的数；抽样表和价格段另外逐个核对过。
+  await mark("without-own-number-" + tag, evidenceOnly.join("\n"));
+  if (words.length) await mark("words-in-" + tag, words.join("\n"));
   await verify(
-    opened.length > 100 && !wrong.length,
-    "every-number-has-a-source",
-    wrong.join("\n"),
+    compared >= least &&
+      checks === 6 &&
+      !wrong.length &&
+      evidenceOnly.every((name) => /^B0TEST\d{4} |售价/.test(name)),
+    "every-number-has-a-source-" + tag,
+    [...wrong, ...evidenceOnly].join("\n"),
   );
 }
 
@@ -951,7 +1151,7 @@ async function behindDialog() {
   await pause(300);
   const note = `门禁列数和页面高度：关着 ${before}，开着 ${behind}，再关上 ${[columns(), height()]}`;
   await mark("behind-dialog-layout", note);
-  await defect(before[0] !== behind[0], "layout-changes-behind-a-dialog", note);
+  await verify(before[0] === behind[0], "layout-stays-behind-a-dialog", note);
 }
 
 /** 填旺季开始日期生成第 2 版，核对最晚发货日；条件不变时不加版本。 */
@@ -975,15 +1175,16 @@ async function secondVersion() {
   await verify(
     shown("生命周期 sea 最晚发货日") === latestShip("sea", 30, 80) &&
       shown("生命周期 air 最晚发货日") === latestShip("air", 30, 80) &&
-      latestShip("sea", 30, 80) === day(57) &&
-      latestShip("air", 30, 80) === day(78),
+      latestShip("sea", 30, 80) === day(50) &&
+      latestShip("air", 30, 80) === day(71),
     "latest-ship-date-recalculated",
   );
   await source(() => figure("生命周期 sea 最晚发货日"), "latest-ship", [
-    `最晚发货日 ${day(57)} 属于淡季，按淡季报价时效 ${day(80)} 到仓：23 天`,
-    `${day(57)} 是否为旺季：0 是=1`,
+    `最晚发货日 ${day(50)} 属于淡季，按淡季报价时效 ${day(73)} 到仓：23 天`,
+    `${day(73)} 到仓，收货后 ${day(80)} 上架：7 天`,
     params("freight_quote/sea/off_peak", -400, 60),
     params("cost_rule/season", -400, 90),
+    params("replenish_rule/receive_days", -400),
   ]);
 
   const form = await generateForm({}, "same");
@@ -1029,11 +1230,6 @@ async function scoring() {
     () => scoreField(3),
     () => scoreField(0),
   );
-  const blamed = (el, message) =>
-    el.getAttribute("aria-invalid") === "true" &&
-    clean(
-      document.getElementById(el.getAttribute("aria-describedby"))?.innerText,
-    ) === message;
   await verify(
     blamed(
       scoreField(0),
@@ -1112,21 +1308,26 @@ async function gateStrip() {
     "nine-gates",
     gates().join("\n"),
   );
+  // 有风险、没有判断、低于最低分时的依据，见后面几个阶段的 gateSource。
   const parts = [
     ["结论：通过", "市场分层", "Top100 月销量：55450 件", PARAM, EVIDENCE],
     ["结论：通过", "风险分级"],
-    ["结论：通过", "CPC", PARAM, EVIDENCE],
+    ["结论：通过", "CPC", "建议 CPC：0.61 USD", PARAM, EVIDENCE],
     ["结论：通过", "垄断系数", "Amazon 自营", PARAM, EVIDENCE],
     ["结论：通过", "未记录首发 SKU 方案，须人工核对。"],
     ["结论：通过", "风险分级"],
-    ["结论：通过", "微小市场财务"],
+    ["微小市场财务", "结论：通过；非微小市场，不套用微小市场财务门槛"],
     ["结论：通过"],
-    ["结论：未开始"],
+    ["结论：未开始", "定款并采购后才开始测品，不影响定款。"],
   ];
-  for (const [index, expected] of parts.entries()) {
-    const el = () => find("li button", region(GATES))[index];
-    await source(el, "gate-" + (index + 1), expected, index === 3);
-  }
+  for (const [index, expected] of parts.entries())
+    await gateSource(
+      index + 1,
+      "gate-" + (index + 1),
+      expected,
+      [3, 6, 8].includes(index),
+    );
+  await gateContrast("all-passed");
 }
 
 async function teamReviews() {
@@ -1138,14 +1339,20 @@ async function teamReviews() {
     focused(field("评审人姓名（自填）", reviewForm())),
     "review-form-takes-focus",
   );
-  const rejected = async (message, tag) => {
+  const name = () => field(NAME, reviewForm());
+  const rejected = async (at, message, tag) => {
     await mouse(button("保存", reviewForm()), tag);
-    await wait(() => refused(reviewForm(), message), tag, 1000);
-    await verify(true, tag);
+    await blames(at, message, tag);
   };
-  await rejected("请填写评审人姓名。", "review-needs-a-name");
-  fill(field("评审人姓名（自填）", reviewForm()), "示例评审甲");
-  await rejected("请选择 1 到 5 分。", "review-needs-a-rating");
+  await rejected(name, "请填写评审人姓名。", "review-needs-a-name");
+  await snap("review-without-a-name", false);
+  fill(name(), "示例评审甲");
+  await rejected(
+    () => field("1", reviewForm()),
+    "请选择 1 到 5 分。",
+    "review-needs-a-rating",
+  );
+  await snap("review-without-a-rating", false);
   await press(field("4", reviewForm()));
   fill(field("意见（选填）", reviewForm()), "包装要加厚，先打样再定。");
   await click("保存", "review-first", reviewForm());
@@ -1167,6 +1374,7 @@ async function teamReviews() {
   );
   await fillReview("示例评审甲", 2, "", "review-again");
   await rejected(
+    name,
     "「示例评审甲」在本版已有评分，请在列表里修改。",
     "one-review-per-name",
   );
@@ -1200,15 +1408,20 @@ async function keepWithoutOwner() {
   await wait(form, "verdict-opened");
   await verify(focused(field("留", form())), "verdict-form-takes-focus");
   await mouse(button("保存结论", form()), "verdict-empty");
-  await wait(
-    () => refused(form(), "请选择留、待定或砍。"),
-    "verdict-choice",
-    1000,
+  await blames(
+    () => field("留", form()),
+    "请选择留、待定或砍。",
+    "verdict-needs-a-choice",
   );
+  await snap("verdict-without-a-choice", false);
   await mouse(field("留", form()), "verdict-keep");
   await mouse(button("保存结论", form()), "verdict-bare");
-  await wait(() => refused(form(), "请填写理由。"), "verdict-reason", 1000);
-  await verify(true, "incomplete-verdict-rejected");
+  await blames(
+    () => field("理由（必填）", form()),
+    "请填写理由。",
+    "verdict-needs-a-reason",
+  );
+  await snap("verdict-without-a-reason", false);
   fill(field("理由（必填）", form()), reason);
   await size(true);
   await errorFocus(
@@ -1216,10 +1429,10 @@ async function keepWithoutOwner() {
     form,
     "保存结论",
     () => button("保存结论", form()),
-    () => alertIn(form()),
+    () => field(OWNER, form()),
   );
   await verify(
-    refused(form(), "请确认你是负责人，再保存结论。") &&
+    blamed(field(OWNER, form()), "请确认你是负责人，再保存结论。") &&
       field("留", form()).checked &&
       field("理由（必填）", form()).value === reason &&
       (await count("ops_report_decisions")) === 0,
@@ -1318,10 +1531,10 @@ async function checklist() {
   await verify(focused(field("已完成", form)), "checklist-form-takes-focus");
   await mouse(field("已完成", form), "vet-recalculate-done");
   await mouse(button("保存", form), "vet-recalculate-save");
-  await wait(
-    () => refused(form, "请填写备注，写明按哪一版报告核对了利润。"),
-    "vet-recalculate-refused",
-    1000,
+  await blames(
+    () => field("备注", form),
+    "请填写备注，写明按哪一版报告核对了利润。",
+    "profit-check-needs-a-note",
   );
   await verify(listed(recalculate, false), "profit-check-needs-a-version");
   await snap("checklist-rejected", false);
@@ -1448,7 +1661,7 @@ async function newRate() {
 }
 
 const differences = () =>
-  find("tbody tr", region("有变化的数字")).map((row) =>
+  find("tbody tr", region(CHANGES)).map((row) =>
     [...row.children].map((cell) => clean(cell.innerText)),
   );
 async function compareWith(no, latest, tag) {
@@ -1485,7 +1698,7 @@ async function versionsAfterRate(before, texts) {
       visible("本版还没有人评分。", region(TEAM)),
     "third-version-after-the-new-rate",
   );
-  await numbersMatch(matrix(5.2), "unit-costs-with-the-new-fee");
+  await numbersMatch(matrix(45, 5.2), "unit-costs-with-the-new-fee");
   await numbersMatch(scenarios(45, 9, 5.2), "scenarios-with-the-new-fee");
   await source(() => figure("air 淡季 FBA 配送费"), "new-fee", [
     "5.2",
@@ -1518,12 +1731,17 @@ async function versionsAfterRate(before, texts) {
   );
   await views("comparison", () => region("版本对比"), true);
   const profits = rows.filter(([name]) => name.includes(" 三档情景 · "));
-  find("tbody tr", region("有变化的数字"))
+  find("tbody tr", region(CHANGES))
     .find((row) => row.innerText.includes("三档情景"))
     .scrollIntoView({ block: "center" });
-  await defect(
-    profits.some(([, , , param]) => param === "参数版本没有变化"),
-    "comparison-says-the-rates-did-not-change",
+  await snap("comparison-scenarios", false);
+  await verify(
+    profits.length === 18 &&
+      profits.every(
+        ([, , , param]) =>
+          param.includes(FEE) && dated.every((part) => param.includes(part)),
+      ),
+    "comparison-names-the-rate-behind-every-scenario",
     profits.map((row) => row.join(" | ")).join("\n"),
   );
   const side = (no) => () =>
@@ -1620,16 +1838,16 @@ async function latestShipDates() {
     const text = clean(region(LIFECYCLE).innerText);
     return parts.filter((part) => !text.includes(part));
   };
-  await generate(MAT, 5, { [SHIP]: day(45), [PEAK]: day(118) }, "requote");
+  await generate(MAT, 5, { [SHIP]: day(45), [PEAK]: day(122) }, "requote");
   let missing = says([
     `sea 最晚发货日：${day(89)} 按淡季报价估算；该报价 ${day(60)} 失效，发货前要重新询价。`,
   ]);
   await verify(
     !missing.length &&
-      shown("生命周期 sea 最晚发货日") === latestShip("sea", 45, 118) &&
-      shown("生命周期 air 最晚发货日") === latestShip("air", 45, 118) &&
-      latestShip("sea", 45, 118) === day(89) &&
-      latestShip("air", 45, 118) === day(116),
+      shown("生命周期 sea 最晚发货日") === latestShip("sea", 45, 122) &&
+      shown("生命周期 air 最晚发货日") === latestShip("air", 45, 122) &&
+      latestShip("sea", 45, 122) === day(89) &&
+      latestShip("air", 45, 122) === day(113),
     "latest-ship-date-on-an-expiring-quote",
     missing.join("\n"),
   );
@@ -1639,20 +1857,22 @@ async function latestShipDates() {
     [
       `最晚发货日 ${day(89)} 属于淡季，按淡季报价时效 ${day(112)} 到仓；该报价 ${day(60)} 失效，发货前要重新询价：23 天`,
       params("freight_quote/sea/off_peak", -400, 60),
-      `再晚一天（${day(90)}）属于旺季，按旺季报价时效赶不上旺季开始日 ${day(118)}：30 天`,
+      `${day(112)} 到仓，收货后 ${day(119)} 上架：7 天`,
+      `再晚一天（${day(90)}）属于旺季，按旺季报价时效 ${day(120)} 到仓、${day(127)} 上架，晚于 ${day(122)}：30 天`,
+      params("freight_quote/sea/peak", -400),
     ],
     true,
   );
   await views("latest-ship", () => region(LIFECYCLE));
 
-  await generate(MAT, 6, { [SHIP]: day(70), [PEAK]: day(118) }, "gap");
+  await generate(MAT, 6, { [SHIP]: day(70), [PEAK]: day(122) }, "gap");
   missing = says([
     `sea 最晚发货日：${day(60)} 至 ${day(89)} 属于淡季，没有可用报价，没有考虑在这段时间发货，实际可能可以更晚。`,
   ]);
   await verify(
     !missing.length &&
-      shown("生命周期 sea 最晚发货日") === latestShip("sea", 70, 118) &&
-      latestShip("sea", 70, 118) === day(59),
+      shown("生命周期 sea 最晚发货日") === latestShip("sea", 70, 122) &&
+      latestShip("sea", 70, 122) === day(59),
     "latest-ship-date-skips-days-without-a-quote",
     missing.join("\n"),
   );
@@ -1750,6 +1970,9 @@ const inRow = (item, name) =>
     .find(Boolean);
 async function revoke(item, tag) {
   await openShortlist(tag);
+  await revokeHere(item, tag);
+}
+async function revokeHere(item, tag) {
   const undo = "撤销放行" + RELEASED_RISK;
   await press(await wait(() => inRow(item, undo), tag + "-revoke"));
   await wait(() => inRow(item, "放行") && button("刷新"), tag + "-revoked");
@@ -1779,6 +2002,12 @@ async function revokeAndRelease() {
   await conclude(PAD, 1, "留", "数字都达标。", "pad");
   await verify(head().includes("待评审"), "waits-for-the-other-product");
   await open(RELEASE, BOX, 1, "box");
+  await gateSource(2, "released-gate", [
+    "结论：通过",
+    "风险分级：已放行，已核实不含充电底座，只是普通配件",
+    "风险 electronics（P1）：1 项",
+    params("screen_rule/risk_levels", -400),
+  ]);
   await source(() => figure("风险 P1"), "released-risk", [
     "P1 · electronics；备注：说明里提到配套充电底座",
     EVIDENCE,
@@ -1844,6 +2073,23 @@ async function excludeByP2() {
     head().includes("待评审") && !head().includes("已被风险规则排除"),
     "pending-p2-does-not-exclude",
   );
+  // 带着待判定的风险生成一版，G6 写明是哪一项。
+  await generate(TRAY, 2, {}, "tray-second");
+  await verify(
+    gates()[5] === "G6 准入与实现 待处理",
+    "pending-p2-keeps-its-gate-open",
+    gates().join("\n"),
+  );
+  await gateSource(
+    6,
+    "pending-p2-gate",
+    [
+      /结论：待处理 P2 \S+/,
+      "风险 liquid_paste_powder（P2）：1 项",
+      params("screen_rule/risk_levels", -400),
+    ],
+    true,
+  );
   await openShortlist("judge");
   await press(
     await wait(
@@ -1867,7 +2113,7 @@ async function excludeByP2() {
     "judge-saved",
   );
   await boardShows(JUDGE, "待定", "p2-exclusion-moves-the-task-on");
-  await open(JUDGE, TRAY, 1, "tray-out");
+  await open(JUDGE, TRAY, 2, "tray-out");
   await verify(
     head().includes("待定") &&
       head().includes("这个产品已被风险规则排除，不能选「留」") &&
@@ -1897,14 +2143,362 @@ async function onlyProduct() {
     !head().includes("已被风险规则排除") && Boolean(button("给出结论")),
     "only-product-can-be-reviewed-again",
   );
-  await conclude(LAMP, 1, "砍", "还是不做。", "lamp");
+  // 再撤销一次，仍被排除时直接选「砍」。
+  await openShortlist("lamp-twice");
+  await revokeHere(LAMP, "lamp-twice");
+  await open(ONLY, LAMP, 1, "lamp-still-out");
+  await verify(
+    !button("生成新版本") && Boolean(button("给出结论")),
+    "excluded-product-can-still-be-concluded",
+  );
+  await conclude(LAMP, 1, "砍", "放行依据不够，不做了。", "lamp");
   await verify(
     head().includes("已砍") &&
       head().includes("现在不能评分、评审和给结论：任务已砍，结论不能再改。") &&
-      !button("修改结论"),
-    "dropping-every-product-ends-the-task",
+      !["生成新版本", "评分", "添加评分", "修改结论"].some((name) =>
+        button(name),
+      ),
+    "dropping-while-excluded-ends-the-task",
   );
+  await views("dropped-while-excluded");
   await boardShows(ONLY, "已砍", "board-shows-dropped");
+}
+
+const UNSAVED = "有未保存的内容";
+const NAME = "评审人姓名（自填）";
+const REASON = "理由（必填）";
+/** 整页的表单数。弹窗打开时后面的页面对读屏隐藏，find 找不到，直接数。 */
+const forms = () => document.querySelectorAll("main form").length;
+const onPage = (id) => navButton(id)?.getAttribute("aria-current") === "page";
+/** 离开没保存的表单时先问，默认焦点在「继续编辑」，后面仍只有原来那一张表单。 */
+async function asks(tag) {
+  await wait(() => visible(UNSAVED, dialog()), tag + "-asks");
+  await verify(
+    (await soon(() => focused(button("继续编辑", dialog())))) &&
+      forms() === 1 &&
+      visible(
+        "当前表单中的输入尚未保存。离开页面前，请选择保存、放弃，或留下继续编辑。",
+        dialog(),
+      ),
+    "asks-before-" + tag,
+  );
+}
+async function answer(choice, tag) {
+  await click(choice, tag + "-answer", dialog());
+}
+
+/** 换表单、换产品、刷新和离开页面都先问：继续编辑、放弃并离开、保存后离开各走一遍。 */
+async function unsavedChanges() {
+  await seed("draft");
+  await open(DRAFT, OVEN, 1, "draft");
+  const rows = async () => [
+    await count("ops_calculations"),
+    await count("ops_report_reviews"),
+    await count("ops_report_decisions"),
+  ];
+  const before = await rows();
+  await click("评分", "clean-form");
+  await wait(scoreForm, "clean-form-opened");
+  await click("添加评分", "clean-switch", region(TEAM));
+  await wait(() => reviewForm() && !scoreForm(), "clean-switched");
+  await verify(!dialog() && forms() === 1, "clean-form-switches-at-once");
+
+  // 真实鼠标点另一张表单的按钮，选「继续编辑」。
+  await click("评分", "draft-score");
+  await wait(scoreForm, "draft-score-opened");
+  await fillScores([18, 13], "没写完");
+  const typed = () =>
+    forms() === 1 &&
+    scoreField(0)?.value === "18" &&
+    reasonField(1)?.value === "没写完：需求与关键词";
+  const other = button("添加评分", region(TEAM));
+  const at = await mouse(other, "leave-score");
+  await asks("another-form");
+  await views("unsaved");
+  await answer("继续编辑", "another-form");
+  await wait(() => !dialog(), "another-form-stayed");
+  // WebKit 点按钮不移动焦点，这时回到刚才填的输入框；其余情况回到点过的按钮。
+  await verify(
+    await soon(
+      () => typed() && focused(at === "BODY" ? reasonField(1) : other),
+    ),
+    "continue-editing-keeps-input-and-focus",
+    `${at} ${nameOf(document.activeElement)}`,
+  );
+  await snap("unsaved-continued", false);
+  other.focus();
+  await key("Enter");
+  await asks("another-form-by-key");
+  await escapeKey();
+  await wait(() => !dialog(), "another-form-escaped");
+  await verify(
+    (await soon(() => typed() && focused(other))) && same(await rows(), before),
+    "escape-means-continue-editing",
+  );
+
+  await mouse(other, "discard-score");
+  await asks("discarding");
+  await answer("放弃并离开", "discarding");
+  await wait(reviewForm, "discarded");
+  await verify(
+    (await soon(() => focused(field(NAME, reviewForm())))) &&
+      forms() === 1 &&
+      !scoreForm() &&
+      same(await rows(), before),
+    "discard-opens-the-other-form-and-writes-nothing",
+  );
+
+  // 填完整的评审：保存后离开，只写一条，另一张表单随后打开。
+  fill(field(NAME, reviewForm()), "示例评审甲");
+  await press(field("4", reviewForm()));
+  await mouse(button("给出结论"), "save-review");
+  await asks("saving-a-review");
+  await answer("保存后离开", "saving-a-review");
+  const form = () => verdictForm(OVEN);
+  await wait(() => form() && button("刷新"), "review-saved-then-left");
+  await verify(
+    (await soon(() => focused(field("留", form())))) &&
+      forms() === 1 &&
+      !reviewForm() &&
+      visible("平均 4 分（1 人）", region(TEAM)) &&
+      same(await rows(), [before[0], before[1] + 1, before[2]]),
+    "save-and-leave-writes-once-and-opens-the-other-form",
+  );
+  await snap("unsaved-saved", false);
+
+  // 没填完就选「保存后离开」：留在原页，焦点在出错的输入框。
+  const saved = await rows();
+  await press(field("待定", form()));
+  await press(navButton("ops-board"));
+  await asks("leaving-the-page");
+  await answer("保存后离开", "leaving-the-page");
+  await wait(() => !dialog(), "leaving-the-page-refused");
+  await blames(
+    () => field(REASON, form()),
+    "请填写理由。",
+    "save-and-leave-stops-at-the-missing-reason",
+  );
+  await verify(
+    onPage("ops-reports") &&
+      forms() === 1 &&
+      field("待定", form()).checked &&
+      same(await rows(), saved),
+    "invalid-form-stays-on-the-page",
+  );
+  await snap("unsaved-invalid", false);
+
+  // 「砍」选了保存后离开，仍要再确认一次；不确认就留在原处。
+  await press(field("砍", form()));
+  fill(field(REASON, form()), "同类太多。");
+  await click("刷新", "drop-refresh");
+  await asks("refreshing");
+  await answer("保存后离开", "refreshing");
+  await wait(
+    () => visible(`确认砍掉「${OVEN.name}」？`, dialog()),
+    "drop-asked-again",
+  );
+  await wait(() => focused(button("取消", dialog())), "drop-default", 2000);
+  await snap("unsaved-drop", false);
+  await escapeKey();
+  await wait(() => !dialog(), "drop-not-confirmed");
+  await verify(
+    (await soon(() => focused(button("保存结论", form())))) &&
+      forms() === 1 &&
+      field("砍", form()).checked &&
+      field(REASON, form()).value === "同类太多。" &&
+      same(await rows(), saved),
+    "drop-still-needs-its-own-confirmation",
+  );
+
+  // 换产品：继续编辑时选择不变，放弃后才换。
+  await pick("候选产品", SPOON.asin, "switch-item");
+  await asks("another-product");
+  await answer("继续编辑", "another-product");
+  await wait(() => !dialog(), "another-product-stayed");
+  await pause(300);
+  const left = document.activeElement;
+  await verify(
+    showing(OVEN, 1) &&
+      field("候选产品").textContent.includes(OVEN.asin) &&
+      forms() === 1 &&
+      field(REASON, form()).value === "同类太多。",
+    "continue-editing-keeps-the-product",
+  );
+  await defect(
+    left === document.body,
+    "continue-editing-after-a-select-drops-the-focus",
+  );
+  await pick("候选产品", SPOON.asin, "switch-item-again");
+  await asks("another-product-again");
+  await answer("放弃并离开", "another-product-again");
+  await wait(() => showing(SPOON, 1), "product-switched");
+  await verify(
+    forms() === 0 && same(await rows(), saved),
+    "discard-switches-the-product",
+  );
+
+  // 写入失败时不离开，恢复后再选一次才写入并离开。
+  await fillReview("示例评审乙", 3, "离开前保存。", "leave-fails");
+  await mark("failsave-ops_report_reviews");
+  await press(navButton("ops-board"));
+  await asks("leaving-with-a-failure");
+  await answer("保存后离开", "leaving-with-a-failure");
+  await wait(() => !dialog(), "leaving-with-a-failure-refused");
+  await verify(
+    (await soon(() => refused(reviewForm(), SAVE_ERROR))) &&
+      onPage("ops-reports") &&
+      forms() === 1 &&
+      field("3", reviewForm()).checked &&
+      field("意见（选填）", reviewForm()).value === "离开前保存。" &&
+      same(await rows(), saved),
+    "failed-save-stays-on-the-page",
+    clean(reviewForm()?.innerText),
+  );
+  await snap("unsaved-save-failed", false);
+  await mark("savesok-ops_report_reviews");
+  await press(navButton("ops-board"));
+  await asks("leaving-after-a-failure");
+  await answer("保存后离开", "leaving-after-a-failure");
+  await wait(() => onPage("ops-board"), "left-after-saving");
+  await verify(
+    same(await rows(), [saved[0], saved[1] + 1, saved[2]]),
+    "saving-again-writes-once-and-leaves",
+  );
+}
+
+/** 得分的格式和边界，四个档位的分界，以及低档时 G8 的依据和能不能选「留」。 */
+async function scoreBands() {
+  await open(DRAFT, OVEN, 1, "bands");
+  const panel = () => region(SCORE);
+  const g8 = () => gates()[7];
+  await click("评分", "bands-open");
+  await wait(scoreForm, "bands-form");
+  await verify(
+    DIMENSIONS.every(
+      (_, index) => !scoreField(index).value && !reasonField(index).value,
+    ),
+    "discarded-scores-are-gone",
+  );
+  const calculations = await count("ops_calculations");
+  const passing = [12, 10, 10, 14, 14, 10];
+  await fillScores(passing, "按报告数字判断");
+  for (const [value, tag] of [
+    ["12.345", "three-decimals"],
+    ["20.01", "above-the-maximum"],
+    ["-1", "a-negative"],
+    ["十二", "letters"],
+    ["", "a-blank"],
+  ]) {
+    fill(scoreField(0), value);
+    await press(button("保存评分", scoreForm()));
+    await blames(
+      () => scoreField(0),
+      "「市场与 Top5」的得分须在 0–20 之间，最多两位小数。",
+      "score-refuses-" + tag,
+    );
+  }
+  await verify(
+    (await count("ops_calculations")) === calculations,
+    "refused-scores-write-nothing",
+  );
+  await snap("score-refused-blank", false);
+  await click("取消", "bands-cancel", scoreForm());
+
+  const bands = [
+    [[12, 8, 8, 12, 12, 7.99], "59.99", "淘汰", "未通过"],
+    [[12, 8, 8, 12, 12, 8], "60", "补证或降级", "需人工判断"],
+    [[15, 11, 11, 15, 15, 7.99], "74.99", "补证或降级", "需人工判断"],
+    [[15, 11, 11, 15, 15, 8], "75", "有条件通过", "通过"],
+    [[17, 13, 13, 17, 17, 7.99], "84.99", "有条件通过", "通过"],
+    [[17, 13, 13, 17, 17, 8], "85", "强推荐", "通过"],
+  ];
+  for (const [scores, total, band, state] of bands) {
+    const tag = "band-" + total.replace(".", "-");
+    await score(scores, tag);
+    await verify(
+      clean(find("p.text-2xl", panel())[0]?.innerText) === band &&
+        g8() === "G8 综合评分 " + state &&
+        visible(`G8 ${state} · 本机 · `, panel()),
+      tag,
+      clean(panel().innerText),
+    );
+  }
+
+  // 六项都不低于最低分，总分在 60–74：可以先留，定款前要处理。
+  await score([12.25, 10, 10, 14, 14, 10], "needs-evidence");
+  await verify(
+    find("p.text-2xl", panel())[0].innerText === "补证或降级" &&
+      visible("还没有通过：G8 综合评分", panel()) &&
+      !visible("低于最低分", panel()),
+    "needs-evidence-without-a-low-item",
+    clean(panel().innerText),
+  );
+  await gateSource(8, "g8-needs-evidence", [
+    "结论：需人工判断",
+    "总分 70.25，未到有条件通过线。",
+  ]);
+  await views("needs-evidence", panel);
+  let form = await openVerdict(OVEN, "needs-evidence");
+  await press(field("留", form));
+  await verify(
+    visible("还没有通过：G8 综合评分。可以先留，定款前要处理。", form),
+    "needs-evidence-can-be-kept-for-now",
+    clean(form.innerText),
+  );
+  await click("取消", "needs-evidence-cancel", form);
+
+  await score([10, 8, 8, 10, 10, 5], "eliminated");
+  await verify(
+    find("p.text-2xl", panel())[0].innerText === "淘汰" &&
+      visible("未通过：G8 综合评分。", panel()) &&
+      !visible("硬门槛未通过", panel()) &&
+      g8() === "G8 综合评分 未通过",
+    "below-60-is-eliminated",
+    clean(panel().innerText),
+  );
+  await gateSource(
+    8,
+    "g8-eliminated",
+    [
+      "结论：未通过",
+      "总分 51，落入淘汰档。",
+      "市场与 Top5 10 分，低于最低分 12。",
+      "执行与合规 5 分，低于最低分 7。",
+    ],
+    true,
+  );
+  await views("eliminated", panel);
+  form = await openVerdict(OVEN, "eliminated");
+  await verify(
+    field("留", form).disabled &&
+      !field("待定", form).disabled &&
+      !field("砍", form).disabled &&
+      focused(field("待定", form)) &&
+      visible("门禁未通过，不能选「留」：G8 综合评分。", form) &&
+      !visible("硬门槛可在选品简化表", form),
+    "eliminated-product-cannot-be-kept",
+    clean(form.innerText),
+  );
+  await snap("eliminated-verdict", false);
+  await click("取消", "eliminated-cancel", form);
+  // 绕过页面直接提交，平台同样拒绝。
+  const decisions = await count("ops_report_decisions");
+  const { version, task } = (await versions("draft"))[0];
+  const input = {
+    reportId: version.id,
+    decision: "keep",
+    reason: "合成",
+    taskVersion: task.version,
+    ownerConfirmed: true,
+  };
+  const error = await invoke("conclude_ops_report", { input }).catch((e) => e);
+  await verify(
+    error.code === "OPS_DECISION_REJECTED" &&
+      error.message.includes("G8 综合评分") &&
+      (await count("ops_report_decisions")) === decisions,
+    "platform-refuses-to-keep-an-eliminated-product",
+    JSON.stringify(error),
+  );
 }
 
 /** 命令成功之后、页面收到之前先做一件事，只做一次。 */
@@ -1958,9 +2552,14 @@ async function readFailures() {
   await verify(!head(), "first-report-read-failure-is-shown");
   await snap("report-failed");
   await mark("heal-ops_reports");
-  await click("重试", "report-retry");
+  button("重试").focus();
+  await key("Enter");
   await wait(() => button("刷新") && head(), "report-read");
   await verify(!visible("失败"), "first-read-retry-works");
+  await pause(500);
+  const at = document.activeElement;
+  await mark("focus-after-retry-on-" + at.tagName, nameOf(at) ?? "");
+  await defect(at === document.body, "first-read-retry-drops-the-focus");
   await open(FAIL, LID, 1, "lid");
 
   // 刷新时内容还在，编辑按钮停用，刷新按钮不丢焦点。
@@ -2103,7 +2702,9 @@ async function saveFailures() {
     "unread-notice",
   );
   await verify(
-    visible(OLD_CONTENT) &&
+    (await soon(() => focused(alertIn(document.querySelector("main"))))) &&
+      inView(document.activeElement) &&
+      visible(OLD_CONTENT) &&
       !reviewForm() &&
       !button("添加评分") &&
       visible("平均 4 分（1 人）", region(TEAM)),
@@ -2211,6 +2812,56 @@ async function saveFailures() {
     () => !region(label) && listed(label, true),
     0,
   );
+}
+
+/** 对比读取失败：写明原因，「重新对比」后焦点在标题上，不会丢。 */
+async function comparisonFailure() {
+  const panel = () => region("版本对比");
+  await mark("break-ops_reports");
+  await click("与其他版本对比", "diff-fails");
+  await wait(() => visible("对比失败：" + DB_ERROR, panel()), "diff-failed");
+  await verify(
+    !region(CHANGES) && Boolean(button("重新对比", panel())),
+    "comparison-failure-is-shown",
+  );
+  await views("comparison-failed", panel);
+  await mark("heal-ops_reports");
+  await mouse(button("重新对比", panel()), "diff-retry");
+  await wait(() => visible("第 1 版 → 第 2 版", panel()), "diff-read");
+  await verify(
+    (await soon(() => focused(document.getElementById("report-diff")))) &&
+      !visible("对比失败", panel()),
+    "comparison-retry-works-and-keeps-the-focus",
+  );
+  await click("收起对比", "diff-close");
+}
+
+/** 生成条件填错：焦点到出错的输入框，原因写在它下面，不生成。 */
+async function wrongConditions() {
+  const reports = await count("ops_reports");
+  const form = await generateForm({}, "wrong");
+  const DAILY = "目标日销";
+  const daily = "目标日销应为正数，整数最多 9 位，小数最多 3 位。";
+  const date = "请输入有效的日期（YYYY-MM-DD）。";
+  for (const [label, value, message, tag] of [
+    [SHIP, "", "计划发货日期：请选择日期。", "a-blank-date"],
+    [SHIP, "2027-02-30", "计划发货日期：" + date, "a-wrong-date"],
+    [DAILY, "0", daily, "zero-sales"],
+    [DAILY, "1.2345", daily, "four-decimals"],
+    [PEAK, "2027-13-01", "旺季开始日期：" + date, "a-wrong-peak"],
+  ]) {
+    const { value: old } = field(label, form);
+    fill(field(label, form), value);
+    await press(button("生成", form));
+    await blames(() => field(label, form), message, "generate-refuses-" + tag);
+    if (tag === "a-wrong-date") await views("wrong-date", () => form);
+    fill(field(label, form), old);
+  }
+  await verify(
+    form.isConnected && (await count("ops_reports")) === reports,
+    "refused-conditions-make-no-report",
+  );
+  await click("取消", "wrong-cancel", form);
 }
 
 /** 数据变化和发货日已过：先说明，再要求生成新版本；从旧版生成不带过去的发货日。 */
@@ -2362,6 +3013,11 @@ async function missingStates() {
     "one-dimension-below-minimum",
     gates().join("\n"),
   );
+  await gateSource(8, "low-item-gate", [
+    "结论：需人工判断",
+    "竞争与进入 9 分，低于最低分 10。",
+  ]);
+  await gateContrast("needs-review");
 }
 
 /** 没有放行的产品没有报告；放行后可以在页面生成。 */
@@ -2393,7 +3049,11 @@ async function reportAfterRelease() {
   await views("no-report-yet");
   await click("生成报告", "first-open");
   const first = await wait(() => region("生成报告"), "first-form");
-  await verify(field(SHIP, first).value === day(0), "first-report-from-today");
+  await verify(
+    field(SHIP, first).value === day(0) && !visible("旧版", first),
+    "first-report-from-today",
+    clean(first.innerText),
+  );
   await snap("first-report-form");
   await click("生成", "first-save", first);
   await wait(
@@ -2411,6 +3071,21 @@ async function reportAfterRelease() {
     "report-without-analysis-or-price",
   );
   await snap("report-without-analysis");
+  await verify(
+    gates()[4] === "G5 产品定义 待处理" && gates()[6] === "G7 经济性 待处理",
+    "missing-judgements-and-price-keep-gates-open",
+    gates().join("\n"),
+  );
+  await gateSource(5, "unjudged-gate", [
+    "结论：待处理",
+    ...["刚需", "低价", "偏冷门", "轻小", "功能单一", "有想象空间"].map(
+      (name) => name + "：还没有判断。",
+    ),
+  ]);
+  await gateSource(7, "unpriced-gate", [
+    "结论：待处理",
+    "证据不存在、与任务或候选不符，或不含所需的原始字段。",
+  ]);
 }
 
 /** 硬门槛未通过：满分也是淘汰，不能选「留」。 */
@@ -2425,6 +3100,13 @@ async function failedGate() {
     "failed-gate-beats-a-full-score",
     [...gates(), region(SCORE).innerText].join("\n"),
   );
+  await gateSource(1, "failed-gate-source", [
+    "结论：未通过",
+    "Top100 月销量：100000 件",
+    PARAM,
+    EVIDENCE,
+  ]);
+  await gateContrast("failed");
   const form = await openVerdict(HUGE, "huge");
   await verify(
     field("留", form).disabled &&
@@ -2442,23 +3124,31 @@ async function failedGate() {
 /** 铁路只有淡季报价：旺季那一格写明算不出，最晚发货日跳过没有报价的旺季并提醒。 */
 async function withoutPeakQuote() {
   await generate(HUGE, 2, { [PEAK]: day(118) }, "rail");
-  const skipped = `${day(90)} 至 ${day(100)} 属于旺季，没有可用报价，没有考虑在这段时间发货，实际可能可以更晚`;
+  const skipped = `${day(90)} 至 ${day(93)} 属于旺季，没有可用报价，没有考虑在这段时间发货，实际可能可以更晚`;
   const text = clean(region(LIFECYCLE).innerText);
   await verify(
     shown("生命周期 rail 最晚发货日") === day(89) &&
+      latestShip("rail", 70, 118) === day(89) &&
       text.includes(`rail 最晚发货日：${skipped}。`) &&
       Boolean(figure("rail 淡季 毛利率")) &&
-      !figure("rail 旺季 毛利率") &&
-      visible(MATRIX + SCROLLS),
+      !figure("rail 旺季 毛利率"),
     "latest-ship-date-without-a-peak-quote",
     text,
   );
   await source(() => figure("生命周期 rail 最晚发货日"), "rail", [
     `最晚发货日 ${day(89)} 属于淡季，按淡季报价时效 ${day(107)} 到仓：18 天`,
     params("freight_quote/rail/off_peak", -400),
-    `${skipped}：11 天`,
+    `${day(107)} 到仓，收货后 ${day(114)} 上架：7 天`,
+    `${skipped}：4 天`,
     params("cost_rule/season", 90),
   ]);
+  await numbersMatch(
+    costCell("rail 淡季", 70, 18, 4, 4.2),
+    "rail-costs-recalculated",
+  );
+  await size(true);
+  await verify(scrolls(MATRIX), "three-channels-say-they-scroll");
+  await size(false);
   await views("three-channels", () => region(MATRIX));
   await views("without-peak-quote", () => region(LIFECYCLE));
 }
@@ -2502,12 +3192,6 @@ async function longNames() {
   await click("取消", "long-cancel", form);
 }
 
-/** 过渡动画没有结束时读到的样式不准，先结束它们。 */
-function settle() {
-  for (const animation of document.getAnimations())
-    if (animation.effect?.getComputedTiming().endTime !== Infinity)
-      animation.finish();
-}
 /** 焦点标识会改到的样式。 */
 function lookOf(el) {
   settle();
@@ -2519,6 +3203,12 @@ function lookOf(el) {
     style.borderTopColor,
     style.backgroundColor,
   ].join();
+}
+/** 画出了至少 2 像素的焦点框。 */
+function ringed(el) {
+  settle();
+  const { outlineStyle, outlineWidth } = getComputedStyle(el);
+  return outlineStyle !== "none" && parseFloat(outlineWidth) >= 2;
 }
 /** 元素所在的窗口和每层滚动框一起留给它的区域。 */
 function areaOf(el) {
@@ -2556,8 +3246,6 @@ function shareInSight(el) {
  */
 const [stops, unseen, unmarked] = [new Set(), new Set(), new Set()];
 const partly = new Map();
-/** 已记为缺陷、没有焦点框的单选按钮。 */
-let ringless;
 async function tabTo(target, tag, step = "Tab") {
   const title = (el) =>
     nameOf(el) ||
@@ -2573,8 +3261,7 @@ async function tabTo(target, tag, step = "Tab") {
     const el = document.activeElement;
     // 保存后焦点会由脚本移到标题上，标题不是 Tab 能到的控件，不在这里比较。
     const left = el !== last && last.tabIndex >= 0 && last.isConnected;
-    if (left && last !== ringless && lookOf(last) === look)
-      unmarked.add(title(last));
+    if (left && lookOf(last) === look) unmarked.add(title(last));
     if (el === document.body) continue;
     stops.add(title(el));
     const share = shareInSight(el);
@@ -2632,34 +3319,26 @@ async function keyboardOnly() {
   await wait(() => focused(name()), "kb-review-form", 2000);
   await type("68");
   await tabTo(() => field("1", reviewForm()), "kb-review-rating");
-  const outline = (value) => {
-    settle();
-    const { outlineStyle, outlineWidth } = getComputedStyle(
-      field(value, reviewForm()),
-    );
-    return `${value} 分的焦点框：${outlineStyle} ${outlineWidth}`;
-  };
-  const byTab = outline("1");
+  const rating = (value) => field(value, reviewForm());
+  const plain = lookOf(rating("4"));
   await verify(
-    !byTab.includes("none"),
+    ringed(rating("1")),
     "rating-reached-by-tab-is-marked",
-    byTab,
+    lookOf(rating("1")),
   );
   await snap("keyboard-rating-tab", false);
   await key("Space");
   for (let step = 0; step < 3; step++) await key("Right");
   await verify(
-    field("4", reviewForm()).checked && focused(field("4", reviewForm())),
+    rating("4").checked && focused(rating("4")),
     "arrow-keys-pick-a-rating",
   );
-  const byArrow = outline("4");
-  await snap("keyboard-rating-arrows", false);
-  if (byArrow.includes("none")) ringless = document.activeElement;
-  await defect(
-    Boolean(ringless),
-    "no-focus-ring-after-arrow-keys",
-    [byTab, byArrow].join("\n"),
+  await verify(
+    ringed(rating("4")) && !ringed(rating("1")),
+    "rating-reached-by-arrows-is-marked",
+    [plain, lookOf(rating("4"))].join("\n"),
   );
+  await snap("keyboard-rating-arrows", false);
   await tabTo(() => field("意见（选填）", reviewForm()), "kb-review-comment");
   await type("2026");
   await snap("keyboard-review", false);
@@ -2706,6 +3385,137 @@ async function keyboardOnly() {
     visible("已完成 1 / 5", region(VETTING)),
     "keyboard-updates-the-checklist",
   );
+  await theme(false);
+  await size(false);
+}
+
+/** 弹窗里连按 Tab 和 Shift+Tab，焦点一直在弹窗里，每一站都看得见。 */
+async function trapped(tag) {
+  const box = dialog();
+  const outside = [];
+  for (let step = 0; step < 10; step++) {
+    await mark(step < 6 ? "key-Tab" : "key-ShiftTab");
+    await pause(60);
+    const el = document.activeElement;
+    const title = nameOf(el) || clean(el.textContent).slice(0, 60);
+    if (!box.contains(el)) outside.push(title);
+    else if (shareInSight(el) < 0.9) unseen.add(`${tag} ${title}`);
+  }
+  await verify(
+    !outside.length,
+    "focus-stays-in-the-dialog-" + tag,
+    outside.join("\n"),
+  );
+}
+/** 只用键盘跳到各段、看门禁依据、对比两版、在「砍」的确认框里取消、打开选品简化表。 */
+async function keyboardTour() {
+  await open(FAIL, LID, 2, "tour");
+  await size(true);
+  const jump = () => region("跳转到");
+  const top = () => field("选品任务").focus();
+  for (const [name, id] of [
+    ["门禁", "report-gates"],
+    ["综合评分", "report-score"],
+    ["六部分报告", "report-section-product"],
+    ["团队评审", "report-reviews"],
+    ["结论", "report-verdict"],
+    ["排雷清单", "report-vetting"],
+    ["定款交接", "report-handoff"],
+  ]) {
+    top();
+    await enter(name, "kb-to-" + id, jump);
+    const title = document.getElementById(id);
+    await verify(
+      (await soon(() => focused(title))) && shareInSight(title) > 0.99,
+      "keyboard-jumps-to-" + id,
+    );
+  }
+
+  const loaded = () =>
+    visible("出处：", dialog()) && !visible("正在读取出处…", dialog());
+  const gate = () => find("li button", region(GATES))[0];
+  top();
+  await enter("门禁", "kb-gates", jump);
+  await tabTo(gate, "kb-gate");
+  await key("Enter");
+  await wait(loaded, "kb-gate-opened");
+  await snap("keyboard-gate", false);
+  await trapped("gate");
+  await escapeKey();
+  await verify(
+    await soon(() => !dialog() && focused(gate())),
+    "keyboard-returns-to-the-gate",
+  );
+
+  top();
+  await enter("与其他版本对比", "kb-compare");
+  const panel = () => region("版本对比");
+  await wait(() => visible("第 1 版 → 第 2 版", panel()), "kb-compared");
+  const old = () => find('button[aria-label^="第 1 版 "]', panel())[0];
+  await tabTo(old, "kb-old-side");
+  await snap("keyboard-comparison", false);
+  await key("Enter");
+  await wait(loaded, "kb-old-side-opened");
+  await trapped("comparison");
+  await escapeKey();
+  await verify(
+    await soon(() => !dialog() && focused(old())),
+    "keyboard-returns-to-the-comparison",
+  );
+  top();
+  await enter("收起对比", "kb-compare-close");
+  await verify(
+    await soon(() => !panel() && focused(button("与其他版本对比"))),
+    "keyboard-closes-the-comparison",
+  );
+
+  await enter("修改结论", "kb-drop");
+  const form = () => verdictForm(LID);
+  await wait(() => focused(field("留", form())), "kb-drop-form", 2000);
+  await key("Right");
+  await key("Right");
+  const drop = field("砍", form());
+  await verify(
+    drop.checked && focused(drop) && ringed(drop),
+    "verdict-reached-by-arrows-is-marked",
+    lookOf(drop),
+  );
+  await snap("keyboard-verdict-arrows", false);
+  await tabTo(() => field(REASON, form()), "kb-drop-reason");
+  await type("68");
+  await enter("保存结论", "kb-drop-save", form);
+  await wait(
+    () => visible(`确认砍掉「${LID.name}」？`, dialog()),
+    "kb-drop-question",
+  );
+  await verify(
+    await soon(() => focused(button("取消", dialog()))),
+    "keyboard-drop-defaults-to-cancel",
+  );
+  await snap("keyboard-drop", false);
+  await trapped("drop");
+  await escapeKey();
+  await verify(
+    await soon(() => !dialog() && focused(button("保存结论", form()))),
+    "keyboard-drop-returns-to-the-button",
+  );
+  await enter("取消", "kb-drop-cancel", form);
+  await verify(
+    await soon(() => !form() && focused(button("修改结论"))),
+    "keyboard-cancel-returns-to-the-opener",
+  );
+
+  top();
+  await enter("打开选品简化表", "kb-shortlist");
+  await wait(
+    () => onPage("ops-shortlist") && visible("市场与竞争硬门槛"),
+    "kb-shortlist-opened",
+  );
+  await verify(true, "keyboard-opens-the-shortlist");
+  await size(false);
+}
+/** 两段键盘操作经过的每个控件都看得见，焦点标识都在。 */
+async function keyboardFocus() {
   await mark("tab-stops", [...stops].join("\n"));
   await mark(
     "partly-in-view",
@@ -2721,8 +3531,6 @@ async function keyboardOnly() {
     "keyboard-focus-is-marked",
     [...unmarked].join("\n"),
   );
-  await theme(false);
-  await size(false);
 }
 
 /** 只替换选文件这一步：由驱动固定选数据目录外的同一个文件，其余都走产品代码。 */
@@ -2795,7 +3603,9 @@ async function backupAndRestore() {
     "restored-score-verdict-and-checklist",
   );
   await snap("restored-verdict", false);
-  await everyNumber();
+  await everyNumber("two-channels", 100);
+  await open(STATES, HUGE, 2, "restored-huge");
+  await everyNumber("three-channels", 100);
 }
 
 const phases = [
@@ -2838,8 +3648,14 @@ const phases = [
     await onlyProduct();
   },
   async () => {
+    await unsavedChanges();
+    await scoreBands();
+  },
+  async () => {
     await readFailures();
     await saveFailures();
+    await comparisonFailure();
+    await wrongConditions();
     await outdatedVersions();
   },
   async () => {
@@ -2849,18 +3665,21 @@ const phases = [
     await withoutPeakQuote();
     await longNames();
   },
-  keyboardOnly,
+  async () => {
+    await keyboardOnly();
+    await keyboardTour();
+    await keyboardFocus();
+  },
   backupAndRestore,
 ];
 
 run(async () => {
   if (PHASE > 1) await seed("state");
   await phases[PHASE - 1]();
-  if (narrow.size)
-    await mark(
-      "defect-tables-cut-off-at-900x600",
-      [...narrow].map((line) => line.join(" ")).join("\n"),
-    );
+  await mark(
+    "tables-that-say-they-scroll-" + wider.size,
+    [...wider].map((line) => line.join(" ")).join("\n"),
+  );
   stage = "failed-" + failed.length;
   if (failed.length) throw Error(failed[0]);
 });
