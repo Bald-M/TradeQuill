@@ -755,7 +755,7 @@ fn a_reply_that_took_several_requests_shows_their_total() {
             error: None,
             request: None,
         };
-        let saved = chat::save_outcome(&mut db, target, outcome).unwrap();
+        let saved = chat::save_outcome(&mut db, target, outcome, chat::Trail::default()).unwrap();
         let mut message = saved.message.unwrap();
         link(device.path(), &requests, &message).unwrap();
         attach_costs(device.path(), std::slice::from_mut(&mut message)).unwrap();
