@@ -661,6 +661,76 @@ fn a_written_currency_or_unit_must_agree() {
 }
 
 #[test]
+fn a_different_unit_after_a_space_is_not_the_platform_number() {
+    let facts = [
+        fact("12", "cm"),
+        fact("12.39", "USD"),
+        fact("30", "天"),
+        fact("1050", "件"),
+        fact("88.8", ""),
+        fact("0.12", "m³"),
+        fact("245", "VND"),
+    ];
+    // 认识的单位换了写法照样对得上，不认识的只能对上平台没有记单位的数。
+    for written in ["12 厘米", "30 days", "1,050 pcs", "0.12 CBM", "0.12 m3"] {
+        check(written, &facts, "", &[(written, Sourced)]);
+    }
+    for (reply, written) in [
+        ("88.8 SKU", "88.8"),
+        ("245 VND", "245"),
+        ("12.39 per unit", "12.39"),
+    ] {
+        check(reply, &facts, "", &[(written, Sourced)]);
+    }
+    for written in [
+        "12 in",
+        "12 inch",
+        "12 ft",
+        "12 英尺",
+        "12 m",
+        "12 米",
+        "12.39 MXN",
+        "MXN 12.39",
+        "12.39 yuan",
+        "1050 斤",
+        "30 吨",
+    ] {
+        check(written, &facts, "", &[(written, Unverified)]);
+    }
+    for (reply, written) in [
+        ("12 yd", "12"),
+        ("12 mi", "12"),
+        ("12.39 THB", "12.39"),
+        ("30 hr", "30"),
+    ] {
+        check(reply, &facts, "", &[(written, Unverified)]);
+    }
+    check(
+        "尺寸 12 in x 12 in，或 12 × 12 ft",
+        &facts,
+        "",
+        &[
+            ("12 in", Unverified),
+            ("12 in", Unverified),
+            ("12", Unverified),
+            ("12 ft", Unverified),
+        ],
+    );
+    // “3 in 1”是品名，“12 in total”里的 in 是介词，“18 x 12”的 x 是乘号，“米色”是颜色。
+    check("3 in 1 收纳盒，2 米色款", &facts, "", &[]);
+    check(
+        "12 in total、12 x 12",
+        &[fact("12", "")],
+        "",
+        &[("12", Sourced), ("12", Sourced), ("12", Sourced)],
+    );
+    // 用户写的也一样：单位都写明且不同，就不是同一个数。
+    check("12 cm", &[], "12 in", &[("12 cm", Unverified)]);
+    check("12 cm", &[], "12 yd", &[("12 cm", Unverified)]);
+    check("12 yd，约 12", &[], "12 yd", &[("12", User), ("12", User)]);
+}
+
+#[test]
 fn signs_are_part_of_the_number() {
     let facts = [
         fact("-0.0532", ""),

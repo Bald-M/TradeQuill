@@ -309,20 +309,23 @@ fn decimal(text: &str) -> Option<Decimal> {
 
 /// 单位的各种写法和平台记录里的单位，币种也可以写在数字前面。
 /// “个”“名”“星”不列入：它们多用来计数或排序，跟着的单个数字不必核对。
-const UNITS: [(&str, &str); 57] = [
+const UNITS: [(&str, &str); 87] = [
     ("$", "USD"),
     ("US$", "USD"),
     ("USD", "USD"),
+    ("dollars", "USD"),
     ("美元", "USD"),
     ("美金", "USD"),
     ("¥", "CNY"),
     ("CNY", "CNY"),
     ("RMB", "CNY"),
+    ("yuan", "CNY"),
     ("人民币", "CNY"),
     ("元", "CNY"),
     ("块钱", "CNY"),
     ("€", "EUR"),
     ("EUR", "EUR"),
+    ("euros", "EUR"),
     ("欧元", "EUR"),
     ("£", "GBP"),
     ("GBP", "GBP"),
@@ -336,35 +339,63 @@ const UNITS: [(&str, &str); 57] = [
     ("加元", "CAD"),
     ("AUD", "AUD"),
     ("澳元", "AUD"),
+    // 亚马逊其他站点的币种。
+    ("MXN", "MXN"),
+    ("BRL", "BRL"),
+    ("SEK", "SEK"),
+    ("PLN", "PLN"),
+    ("AED", "AED"),
+    ("SAR", "SAR"),
+    ("INR", "INR"),
+    ("SGD", "SGD"),
     ("g", "g"),
+    ("grams", "g"),
     ("克", "g"),
     ("kg", "kg"),
+    ("kgs", "kg"),
     ("千克", "kg"),
     ("公斤", "kg"),
+    ("斤", "斤"),
+    ("吨", "吨"),
     ("oz", "oz"),
+    ("ounces", "oz"),
     ("盎司", "oz"),
     ("lb", "lb"),
     ("lbs", "lb"),
+    ("pounds", "lb"),
     ("磅", "lb"),
     ("cm", "cm"),
     ("厘米", "cm"),
     ("mm", "mm"),
     ("毫米", "mm"),
+    ("m", "m"),
+    ("米", "m"),
+    ("in", "in"),
+    ("inch", "in"),
     ("inches", "in"),
     ("英寸", "in"),
+    ("ft", "ft"),
+    ("feet", "ft"),
+    ("英尺", "ft"),
     ("m³", "m³"),
+    ("m3", "m³"),
+    ("CBM", "m³"),
     ("立方米", "m³"),
     ("ft³", "ft³"),
     ("立方英尺", "ft³"),
     ("小时", "小时"),
+    ("hours", "小时"),
     ("天", "天"),
     ("日", "天"),
     ("days", "天"),
     ("周", "周"),
+    ("weeks", "周"),
     ("月", "月"),
     ("个月", "月"),
+    ("months", "月"),
     ("件", "件"),
     ("units", "件"),
+    ("pcs", "件"),
     ("倍", "倍"),
     ("个百分点", "百分点"),
 ];
@@ -383,6 +414,11 @@ const RANGE: &str = "-–—~至到";
 const CHINESE_DIGITS: &str = "零一二两三四五六七八九十百千万半";
 const CHINESE_UNITS: &str = "成倍十万千百亿";
 const NOT_QUANTITIES: [&str; 6] = ["成品", "成不", "成本", "成新", "千万不", "千万别"];
+/// 数字后面常见的英文虚词，“x”是乘号。其余三个字母以内的词当作没认出来的单位。
+const PROSE: [&str; 19] = [
+    "a", "an", "and", "are", "as", "at", "but", "by", "for", "if", "is", "of", "on", "or", "per",
+    "to", "vs", "was", "x",
+];
 
 /// 认不出的外币记作“$”，不会与任何平台单位相同。
 fn is_currency(unit: &str) -> bool {
@@ -401,6 +437,8 @@ struct Mention {
     /// 10 的几次方：“万”是 4，“%”是 -2，“成”是 -1。
     exponent: i32,
     unit: Option<&'static str>,
+    /// 隔着空格写的、不在 UNITS 里的缩写，如“12 yd”“12 THB”“12 SKU”，换成小写。
+    unknown: Option<String>,
     one_digit: bool,
     /// 换成半角后的原文。
     written: String,
@@ -410,6 +448,11 @@ impl Mention {
     /// 单个数字，且没有万、% 这样的放大或缩小。
     fn small(&self) -> bool {
         self.one_digit && self.exponent == 0
+    }
+
+    /// 写明的单位，不论认不认识。
+    fn written_unit(&self) -> Option<&str> {
+        self.unit.or(self.unknown.as_deref())
     }
 
     /// 一致的来源里最合适的一个，以及是否完全相等。先认完全相等的，再认有存档的，
@@ -436,6 +479,10 @@ impl Mention {
         let recorded = recorded.map(|unit| platform_unit(unit).unwrap_or(unit));
         // 前一项是单位能否对上，后一项是能否四舍五入：容易碰巧相同的只认完全相等。
         let (same_unit, rounds) = match (self.unit, recorded) {
+            // “12 yd”对不上平台的 12 cm。平台没有记单位时仍可一致，如“12 SKU”。
+            (None, Some(recorded)) if self.unknown.is_some() => {
+                (self.written_unit() == Some(&recorded.to_lowercase()), true)
+            }
             // 如“12 家”
             (None, _) => (true, self.decimals > 0 || self.exponent != 0),
             (Some("%"), recorded) => (matches!(recorded, None | Some("比例")), true),
@@ -456,8 +503,8 @@ impl Mention {
         let (Some(number), Some(entered)) = (self.number, other.number) else {
             return self.written == other.written;
         };
-        let same_unit = self.unit == other.unit
-            || !self.small() && (self.unit.is_none() || other.unit.is_none());
+        let (unit, others) = (self.written_unit(), other.written_unit());
+        let same_unit = unit == others || !self.small() && (unit.is_none() || others.is_none());
         same_unit && scale(number, self.exponent) == scale(entered, other.exponent)
     }
 }
@@ -526,6 +573,7 @@ fn scan(text: &str) -> Vec<Mention> {
                 significant: 0,
                 exponent: 0,
                 unit,
+                unknown: None,
                 one_digit: false,
                 written: chars[i..end].iter().collect(),
             });
@@ -538,7 +586,7 @@ fn scan(text: &str) -> Vec<Mention> {
     for i in (1..found.len()).rev() {
         let (before, after) = found.split_at_mut(i);
         let (left, right) = (&mut before[i - 1], &mut after[0]);
-        let size = matches!(right.unit, Some("cm" | "mm" | "in"));
+        let size = matches!(right.unit, Some("cm" | "mm" | "m" | "in" | "ft"));
         let joins = |c: &char| RANGE.contains(*c) || size && matches!(c, '×' | 'x' | 'X');
         let mut between = chars[left.end..right.start].iter().filter(|c| !gap(**c));
         let joined = between.next().is_some_and(joins);
@@ -587,6 +635,12 @@ fn back_over_gap(chars: &[char], floor: usize, at: usize) -> usize {
 fn digits(chars: &[char], at: usize) -> usize {
     let rest = chars.get(at..).unwrap_or_default();
     rest.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+/// 从这个位置开始的一串字母和数字。
+fn latin(chars: &[char], at: usize) -> String {
+    let rest = chars.get(at..).unwrap_or_default().iter();
+    rest.take_while(|c| c.is_ascii_alphanumeric()).collect()
 }
 
 fn reads(chars: &[char], at: usize, word: &str) -> bool {
@@ -654,6 +708,9 @@ fn read_number(chars: &[char], floor: usize, first: usize) -> Mention {
         // “1.2k”“500mL”：不认识后缀，就不能只拿前面的数去比。
         (number, end) = (None, end + letters);
     }
+    let word = latin(chars, next).to_lowercase();
+    let short = (1..=3).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase());
+    let unknown = unit.is_none() && short && !PROSE.contains(&word.as_str());
 
     let one_digit = plain.len() == 1;
     let significant = plain.replace('.', "").trim_start_matches('0').len();
@@ -665,6 +722,7 @@ fn read_number(chars: &[char], floor: usize, first: usize) -> Mention {
         significant,
         exponent,
         unit,
+        unknown: unknown.then_some(word),
         one_digit,
         written: chars[start..end].iter().collect(),
     }
@@ -713,15 +771,25 @@ fn currency_before(chars: &[char], floor: usize, at: usize) -> Option<(usize, &'
 
 /// 这个位置写的单位有几个字、是哪个单位。
 fn unit_at(chars: &[char], at: usize) -> Option<(usize, &'static str)> {
+    // “3 in 1”“12 in stock”里的 in 是介词，“12 in x 8 in”是尺寸。
+    let preposition = |end: usize| {
+        let after = latin(chars, skip_gap(chars, end));
+        !after.is_empty() && !after.eq_ignore_ascii_case("x")
+    };
     let fits = |alias: &str, length: usize| {
+        if !reads(chars, at, alias) {
+            return false;
+        }
         let next = chars.get(at + length).copied().unwrap_or(' ');
         let last = alias.chars().next_back().unwrap_or(' ');
         // “12 good”里没有克，“12 $5”里的“$”属于后一个数。
         let separate = !last.is_ascii() && last.is_alphabetic() || !next.is_ascii_alphanumeric();
-        // “2 件装”“3 件套”说的是规格，“5G”是网络。
+        // “2 件装”“3 件套”说的是规格，“米色”是颜色，“5G”是网络。
         let other = alias == "件" && matches!(next, '装' | '套')
-            || alias == "g" && chars.get(at) == Some(&'G');
-        separate && !other && reads(chars, at, alias)
+            || alias == "米" && next == '色'
+            || alias == "g" && chars.get(at) == Some(&'G')
+            || alias == "in" && preposition(at + length);
+        separate && !other
     };
     UNITS
         .iter()
