@@ -114,7 +114,7 @@ async function dialogReads() {
   await check(canStart(), "loaded-dialog-can-start");
   await closeDialog("dialog-loaded");
 
-  await mark("break-ops_params");
+  await breakReads("ops_params");
   await openDialog(MAIN, "dialog-failed");
   await wait(
     () => visible("读取模型和额度失败：", dialog()),
@@ -122,7 +122,7 @@ async function dialogReads() {
   );
   await check(!canStart(), "failed-dialog-cannot-start");
   await tight("dialog-read-failed");
-  await mark("heal-ops_params");
+  await healReads("ops_params");
   await click("重试", "dialog-retry", dialog());
   await wait(canStart, "dialog-read-again");
   await closeDialog("dialog-retried");
@@ -203,13 +203,16 @@ async function refusedAtStart() {
     await invoke("save_model_policy", { input });
   };
   const refused = async (tag, message, page) => {
+    fill(notesField(), NOTES);
     await click("开始", tag + "-start", dialog());
     await wait(
       () => visible("没有开始：" + message, dialog()),
       tag + "-refused",
     );
     await check(
-      Boolean(button("去设置", dialog())) === Boolean(page) && !running(),
+      Boolean(button("去设置", dialog())) === Boolean(page) &&
+        notesField().value === NOTES &&
+        !running(),
       tag + "-says-why",
     );
     await tight(tag);
@@ -346,14 +349,12 @@ async function awayAndBack() {
   await open("to-pricing");
   await received(11, "c07-goes-on-while-away");
   await openBoard(MAIN);
-  await wait(
-    () =>
-      shows({
-        阶段: "待补价",
-        最近操作: "更新任务进度",
-        轮数: "已完成 10 轮",
-      }) && columnOf(MAIN) === "待补价",
-    "c07-progress-after-coming-back",
+  await wait(() => shows({ 轮数: "已完成 10 轮" }), "c07-came-back");
+  await check(
+    shows({ 阶段: "待补价", 最近操作: "更新任务进度" }) &&
+      columnOf(MAIN) === "待补价" &&
+      Boolean(stopButton()),
+    "c07-progress-goes-on-after-coming-back",
   );
 }
 
@@ -616,29 +617,6 @@ async function onlyThisTaskIsSent() {
       (names) => names.length === 12 && !names.includes("source_query"),
     ),
     "source-tool-is-not-offered",
-  );
-}
-
-/** 补充资料和模型写的文字只在验收自己的脚本和请求记录里。 */
-async function nothingLeftBehind(tag) {
-  const found = JSON.parse(await mark("seed-s70c-leaks"));
-  await mark("leaks-" + tag, JSON.stringify(found));
-  const mine = [
-    "model-script.json",
-    "model-script-job.json",
-    "model-bodies.jsonl",
-    "qa-secrets.json",
-    "notes.txt",
-  ];
-  const left = Object.values(found)
-    .flat()
-    .filter((file) => !mine.includes(file));
-  await check(
-    !left.length &&
-      found.notes.includes("model-bodies.jsonl") &&
-      found.words.includes("model-bodies.jsonl") &&
-      found.key.includes("qa-secrets.json"),
-    tag + "-notes-and-words-are-not-saved",
   );
 }
 
@@ -1014,13 +992,13 @@ async function readsThatFail() {
   await openBoard(STOP);
   await start(STOP, "reads");
   await received(before + 1, "reads-first-request");
-  await mark("break-agent_jobs");
+  await breakReads("agent_jobs");
   await wait(
     () => visible("正在重试，下面是上次读到的进度。", running()),
     "progress-read-failed",
   );
   await cardShots(STOP, "progress-read-failed", pair);
-  await mark("heal-agent_jobs");
+  await healReads("agent_jobs");
   await wait(
     () => running() && !visible("正在重试", running()),
     "progress-read-again",
@@ -1028,7 +1006,7 @@ async function readsThatFail() {
   await open("reads");
   await ended(STOP, "reads");
 
-  await mark("break-agent_jobs");
+  await breakReads("agent_jobs");
   await nav("overview");
   await openBoard(STOP);
   await wait(
@@ -1036,14 +1014,14 @@ async function readsThatFail() {
     "state-read-failed",
   );
   await tight("state-read-failed");
-  await mark("heal-agent_jobs");
+  await healReads("agent_jobs");
   await click("重试", "state-retry");
   await wait(
     () => result(STOP) && !visible("读取内置 Agent 运行状态失败："),
     "state-read-again",
   );
 
-  await mark("break-ops_tasks");
+  await breakReads("ops_tasks");
   await click("刷新", "board-refresh");
   await wait(
     () => visible("刷新失败：") && visible("下面是上次读取的内容。"),
@@ -1051,7 +1029,7 @@ async function readsThatFail() {
   );
   await check(Boolean(tile(STOP)), "failed-refresh-keeps-the-board");
   await tight("board-refresh-failed");
-  await mark("heal-ops_tasks");
+  await healReads("ops_tasks");
   await click("刷新", "board-refresh-again");
   await wait(() => !visible("刷新失败："), "board-refreshed");
 }

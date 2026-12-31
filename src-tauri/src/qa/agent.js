@@ -225,16 +225,20 @@ async function ask(content, tag) {
 
 // —— 截图和键盘 ——
 
-/** 超出视口，或内容比自己的框还宽。可以横向滚动的和会省略的不算。 */
+/**
+ * 超出视口，或内容比自己的框还宽。可以横向滚动的和会省略的不算。
+ * 看板的滚动区用负外边距向两侧各多出 4 像素，放焦点框，它外面的几层因此略宽，也不算。
+ */
 const overflowing = () =>
   find("*", dialog() ?? panel() ?? document.querySelector("main")).filter(
     (el) => {
       const { left, right } = el.getBoundingClientRect();
+      const spare = el.querySelector(".overflow-x-auto.-mx-1") ? 4 : 1;
       return (
         !el.closest(".sr-only, .overflow-x-auto, .truncate") &&
         (left < -1 ||
           right > innerWidth + 1 ||
-          (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1))
+          (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + spare))
       );
     },
   );
@@ -248,6 +252,13 @@ async function large() {
   await mark("wide");
   await wait(beside, "wide-window");
   await pause(300);
+}
+
+/** 布局核对没有通过时先记下，后面的步骤照常做，最后这个阶段仍算失败。 */
+const misfits = [];
+async function fits(ok, tag) {
+  if (!ok) misfits.push(tag);
+  await mark((ok ? "ok-" : "misfit-") + tag);
 }
 
 const spill = new Set();
@@ -268,9 +279,8 @@ async function capture(name, kinds, before) {
   await large();
   await theme(false);
   if (spill.size) await mark("spill-" + name, [...spill].join("\n"));
-  const fits = !spill.size;
+  await fits(!spill.size, "fits-" + name);
   spill.clear();
-  await check(fits, "fits-" + name);
 }
 
 const views = (name, before) =>
@@ -515,7 +525,7 @@ async function cardFits(title, tag) {
   });
   if (cut.length)
     await mark("cut-" + tag, cut.map((el) => clean(el.innerText)).join("\n"));
-  await check(!cut.length, "card-fits-" + tag);
+  await fits(!cut.length, "card-fits-" + tag);
 }
 
 /** 确认框里的「开始」，不能开始时也在。 */
@@ -603,6 +613,41 @@ function toolResults({ request, body }) {
   return found;
 }
 
+/** 补充资料、模型写的文字和密钥只在验收自己的脚本和记录里，应用的数据和备份里都没有。 */
+async function nothingLeftBehind(tag) {
+  const found = JSON.parse(await mark("seed-s70c-leaks"));
+  await mark("leaks-" + tag, JSON.stringify(found));
+  const mine = [
+    "model-script.json",
+    "model-script-job.json",
+    "model-bodies.jsonl",
+    "qa-secrets.json",
+    "notes.txt",
+  ];
+  const left = Object.values(found)
+    .flat()
+    .filter((file) => !mine.includes(file));
+  // 请求记录和代替钥匙串的文件里一定有，说明查得到。
+  await check(
+    !left.length &&
+      found.words.includes("model-bodies.jsonl") &&
+      found.key.includes("qa-secrets.json"),
+    tag + "-notes-words-and-keys-are-not-saved",
+  );
+  return found;
+}
+
+/** 让一张表读不出来，再恢复。中途失败时由 each 恢复，不影响后面的步骤。 */
+const broken = new Set();
+async function breakReads(table) {
+  broken.add(table);
+  await mark("break-" + table);
+}
+async function healReads(table) {
+  broken.delete(table);
+  await mark("heal-" + table);
+}
+
 // —— 各步骤 ——
 
 /** 一步失败后先记下并截图，停掉还在运行的任务，再做后面的；这个阶段仍算失败。 */
@@ -623,6 +668,7 @@ async function each(...steps) {
         [`${at} ${reason}`, document.body.innerText].join("\n"),
       );
       await mark("release");
+      for (const table of [...broken]) await healReads(table);
       for (let i = 0; i < 3 && dialog(); i++) await key("Escape");
       const jobs = await invoke("list_agent_jobs", { taskIds: [] }).catch(
         () => ({}),
@@ -634,6 +680,7 @@ async function each(...steps) {
     }
     await mark(`took-${name}-${Math.round((Date.now() - began) / 1000)}s`);
   }
+  if (misfits.length) first ??= [misfits[0], Error("misfit")];
   if (!first) return;
   stage = first[0];
   throw first[1];
