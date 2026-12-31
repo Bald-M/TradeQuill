@@ -2,7 +2,7 @@
 
 验证范围为选品报告页、版本对比、门禁与评分、评审、留砍待定、排雷清单和定款交接。规则和步骤见[选品报告](../selection-report.md)。全部使用合成数据。
 
-首批备货方案（[#61](https://github.com/Bald-M/TradeQuill/issues/61)）还没有接入，应用里所有产品都不能定款。下文的定款检查使用合成方案。
+[首批备货方案](../first-batch-plan.md)（[#61](https://github.com/Bald-M/TradeQuill/issues/61)）已经合入，报告还没有接入它，应用里所有产品都不能定款。下文的定款检查使用合成方案。
 
 ## 2026-12-31 前端检查与浏览器预览
 
@@ -106,9 +106,27 @@ macOS Apple Silicon，分支上还没有合入 [#168](https://github.com/Bald-M/
 - 提交 `125cc49` 的[双平台检查](https://github.com/Bald-M/TradeQuill/actions/runs/52942314498)里，macOS 和 Windows 的格式检查、前端构建与测试、Clippy 和 Rust 全量测试都通过。
 - 修改后选品报告页的测试共跑 7 轮，有一轮「结论被拒绝后焦点停在原因上」没有通过，其余 6 轮全部通过。这条用例假定平台的回答在 20 毫秒后到，电脑负载很高时，确认框会在那之后才把焦点还给提交按钮。它不在本次改动范围内，没有修改。
 
+## 2026-12-31 合并 #168、#170、#61 之后
+
+与 [#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170)、[#61](https://github.com/Bald-M/TradeQuill/issues/61) 以及 [#70](https://github.com/Bald-M/TradeQuill/issues/70) 的第一次交付合到一起，受测代码为提交 `6917584`，之后只改了文档。上文各节是合并之前的结果，数量不含这些功能的测试。环境为 macOS 15.2（Apple Silicon）、Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
+
+- 报告的迁移接在商品档案之后，业务库升级至 schema 24，共 29 张 `ops_` 表。测试分别从 v0.2.0 的 schema 21、含流程任务和商品档案的 schema 23 升级，核对最后一张表建不成时整体回滚、重试、重复启动、恢复升级前备份和原有数据不变。从 schema 21、22、23 升级后的表结构与全新安装一致。
+- 「定款」只能在报告页按产品提交。#61 原来在推进任务阶段时做的检查已经去掉。每个候选的首批方案能否定款的检查保留，供报告接入后使用。
+- 合并后发现一处问题并修正。报告的成本段可以同时引用成本试算和首批方案。方案算得更晚时，进入待评审自动生成的报告把方案的下单日当成了计划发货日。现在只取成本试算的发货日。新增的 1 项测试在修改前失败，修改后通过。
+
+| 命令                                                                                                                                                                     | 结果                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops`                                                                                                 | 通过 247 项，失败 0 项                        |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- amazon_ops_commands rate_commands product_commands report_commands storage:: agents:: ai:: sources::` | 主程序通过 302 项，失败 0 项，按设置跳过 3 项 |
+| `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`                | 通过                                          |
+| `pnpm format:check`、`pnpm typecheck`                                                                                                                                    | 通过                                          |
+| `pnpm exec vitest run`，只跑应用导航、新手引导、亚马逊运营、设置、对话和 `src/lib` 的 25 个文件                                                                          | 通过 390 项，失败 0 项                        |
+
+没有在本机重跑全量测试、应用构建和浏览器预览。两个平台的完整检查以 PR 的检查为准。
+
 ## 待协调者实测
 
-- [ ] 与 #168、#170 合并后重跑 Rust 格式、Clippy 和测试，并核对 schema 编号和表数量。
+- [ ] 合并后的全量测试和双平台检查，以 PR 的检查为准。
 - [ ] macOS 桌面应用：Agent 写完六部分并进入待评审后自动生成报告，再评分、评审、选「留」和更新清单，重启后内容仍在。
 - [ ] Windows 桌面应用执行同一流程。
 - [ ] 在物流费率库确认新费率并「一键重算」后生成新版本，旧版数字不变，两版对比列出费率的生效日期。
