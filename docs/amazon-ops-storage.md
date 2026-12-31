@@ -92,7 +92,7 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 
 - 附上（`attach_chat`）只接收会话、任务和消息的编号，以及确认标记，不接收正文。Rust 在同一事务里从会话重新读取所选消息。任务已删除、消息不在该会话，或内容、会话名称里有疑似密钥、令牌的文字时整次拒绝。存入的 JSON 不超过 256 KiB。
 - 撤回（`detach_task_conversation`）是带版本检查的软删除。`list_task_conversations` 只返回未撤回的，新附的在前。附上和撤回只能由人操作，各记一条审计，审计里没有正文。
-- 会话附带的任务和候选存在 `chat_sessions.task_id`、`candidate_id`，由 `set_chat_context` 更换或移除，生成回复期间拒绝。任务或候选之后被删除时，会话仍能打开，`contextMissing` 为 `true`。此时发送返回 `CONTEXT_NOT_FOUND`，消息不保存也不发出，重新选择或移除后才能继续。内置 Agent 停用时返回 `AGENT_DISABLED`，没有附带资料的会话不受影响。
+- 会话附带的任务和候选存在 `chat_sessions.task_id`、`candidate_id`，由 `set_chat_context` 更换或移除，生成回复期间拒绝。任务或候选之后被删除时，会话仍能打开，`contextMissing` 为 `true`。此时发送返回 `CONTEXT_NOT_FOUND`，消息不保存也不发出，重新选择或移除后才能继续。内置 Agent 停用时返回 `AGENT_DISABLED`，读不到接入库时返回 `AGENT_UNAVAILABLE`，没有附带资料的会话不受影响。
 - 回复中数字的核对结果存在 `chat_messages.citations`，工具调用的次序、名称、成败、错误码和时间存在 `chat_tool_calls`，与回复在同一事务里写入。重新生成会一起替换，删除会话会一起删除。升级前的消息读取时为空数组。
 - 以上 IPC 失败时返回 `{ code, message }`。
 
