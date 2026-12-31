@@ -949,6 +949,49 @@ fn a_quote_only_has_to_be_in_force_when_the_batch_ships() {
     assert!(error.message.contains("freight_quote/sea/off_peak"));
 }
 
+/// 来不及的批次最晚发出日早于今天，要按那天的淡旺季和报价倒推，那份报价失效了方案也能保存。
+#[test]
+fn a_latest_ship_date_before_today_uses_the_season_and_quote_of_that_day() {
+    let mut case = ready();
+    let db = &mut case.db;
+    let waits = ["own_warehouse_days", "qc_days", "labeling_margin_days"];
+    for key in waits.into_iter().chain(["handover_days"]) {
+        set(db, "replenish_rule", key, number("0"));
+    }
+    let halves = Content::Json(json!([["0.5", "0.5"]]));
+    set(db, "replenish_rule", "split_options", halves);
+    // 只有海运。02-28 换季，淡季报价同时失效；旺季要 30 天。
+    peak_from(db, "2026-02-28");
+    for sql in [
+        "UPDATE ops_params SET status='voided' WHERE param_key LIKE 'air/%'",
+        "UPDATE ops_params SET effective_to='2026-02-28' WHERE param_key='sea/off_peak'",
+        "UPDATE ops_params SET value=json_set(value,'$.transit_days',30) WHERE param_key='sea/peak'",
+    ] {
+        assert!(db.execute(sql, []).unwrap() > 0);
+    }
+    // 首批 03-03 发、04-09 上架，当天卖完。第二批最晚 04-03 上架，即 03-27 签收：旺季里要 02-25
+    // 发，那时还是淡季；淡季 23 天来得及，最晚是换季前一天。
+    let options = Options {
+        order_units: Some(20),
+        production_days: Some(0),
+        sales: Some(vec![Phase {
+            from_day: 0,
+            daily_units: "1000".into(),
+        }]),
+        ..Options::default()
+    };
+    let saved = case.save_with(&human(), &options);
+    let [_, second] = &saved.outcome.plan.batches[..] else {
+        panic!("应有两批")
+    };
+    assert_eq!(second.latest_ship_on.as_deref(), Some("2026-02-27"));
+    assert_eq!(second.ship_on, "2026-03-03");
+    let mut lines = saved.lines.iter();
+    let latest = "第 2 批/最晚发货日 2026-02-27 属于淡季，按淡季报价时效 2026-03-22 到仓";
+    assert!(lines.any(|line| line.item == latest));
+    assert_eq!(case.stale_reason(), None);
+}
+
 /// 只有头程报价按发货日选，其他参数要在计算日期生效；已经失效的都不能引用。
 #[test]
 fn only_freight_quotes_may_start_after_the_calculation() {

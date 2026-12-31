@@ -97,12 +97,12 @@ pub(super) struct Unquoted {
     pub planned: CoreError,
 }
 
-impl From<CoreError> for Unquoted {
+impl From<CoreError> for Box<Unquoted> {
     fn from(error: CoreError) -> Self {
-        Self {
+        Box::new(Unquoted {
             on: error.clone(),
             planned: error,
-        }
+        })
     }
 }
 
@@ -110,7 +110,7 @@ impl From<CoreError> for Unquoted {
 struct Span {
     from: NaiveDate,
     season: Result<(Season, Option<ParamRef>)>,
-    quote: std::result::Result<Quote, Unquoted>,
+    quote: std::result::Result<Quote, Box<Unquoted>>,
     /// 两个时段的报价里最短的时效。
     fastest: Option<u32>,
 }
@@ -169,10 +169,10 @@ impl ShipCalendar {
                     | CoreError::NotYetEffective { .. }),
                 ) => {
                     let estimate = estimates[season as usize].clone();
-                    estimate.map_err(|planned| Unquoted { on, planned })
+                    estimate.map_err(|planned| Box::new(Unquoted { on, planned }))
                 }
                 // 报价互相冲突或取值有误时，不能悄悄改用计划日的那份。
-                quote => quote.map_err(Unquoted::from),
+                quote => quote.map_err(Box::from),
             });
             let fastest = quotes.iter().flatten().map(|q| q.transit_days).min();
             let started = seasons.partition_point(|span| span.from <= from);

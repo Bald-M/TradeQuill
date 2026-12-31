@@ -549,7 +549,7 @@ pub fn cost_matrix(
     })
 }
 
-/// 一批货的成本。后续批次在下单日之后才发，报价和规则仍取下单日的快照。
+/// 一批货的成本，报价和规则都取 `params` 这份快照。
 pub fn batch_cost(
     input: &CostInput,
     channel: &str,
