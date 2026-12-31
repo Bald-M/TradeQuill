@@ -13,7 +13,7 @@ use amazon_core::{
     ParamSource, ParamStatus, ParamValue, Weight,
 };
 use chrono::{Months, NaiveDate};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{json, Value};
 
 fn d(value: &str) -> Decimal {
@@ -1726,6 +1726,34 @@ fn duty_and_dollar_freight_enter_the_cash_curve_in_cny() {
     let duty = out.events.iter().find(|e| e.kind == "duty").unwrap();
     assert_eq!((duty.on, duty.amount), (date("2026-04-05"), cny("-3780")));
     assert_eq!(out.plan.peak, cny("25830"));
+}
+
+#[test]
+fn duty_declared_in_cny_matches_the_direct_product_to_the_cent() {
+    // 申报货值先折成美元再折回来，正好半分的金额不能因为除以汇率的尾数少一分。
+    let mut i = input();
+    let mut p = split_records(json!([["1"]]));
+    p.push(number("duty_rate", "sample", "1"));
+    let mut air = quote("14", 10);
+    air["tax_included"] = json!(false);
+    change(&mut p, "freight_quote", "air/off_peak").value = ParamValue::Json(air);
+    for fx in ["7", "7.1234", "7.25"] {
+        change(&mut p, "exchange_rate", "USD_CNY").value = ParamValue::Number(d(fx));
+        for (value, rate) in ["1.99", "2.99", "3.99", "4.95"]
+            .into_iter()
+            .flat_map(|value| ["0.075", "0.325", "0.485"].map(|rate| (value, rate)))
+        {
+            i.cost.product.customs = Some(Declaration {
+                hts: "sample".into(),
+                value: cny(value),
+            });
+            change(&mut p, "duty_rate", "sample").value = ParamValue::Number(d(rate));
+            let batch = &run(&i, &p).plan.batches[0];
+            let exact = d(value) * d(rate) * Decimal::from(batch.units);
+            let expected = exact.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+            assert_eq!(batch.duty.amount, expected, "汇率 {fx}，{value} × {rate}");
+        }
+    }
 }
 
 #[test]
