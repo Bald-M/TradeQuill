@@ -110,25 +110,35 @@ impl Figures {
         let run = chars[start..].iter();
         let run: String = run.take_while(|c| digit_or(c, ",")).collect();
         let run = run.trim_end_matches(',');
-        let mut end = start + run.len();
-        // “1,234”是一个数，“21,45,100”是三个。
-        let mut values: Vec<String> = run.split(',').map(Into::into).collect();
-        if values[0].len() <= 3 && values[1..].iter().all(|group| group.len() == 3) {
-            values = vec![values.concat()];
-        }
-        let decimals = digits(chars, end + 1);
-        if chars.get(end) == Some(&'.') && decimals > 0 {
-            let part = &chars[end..=end + decimals];
-            values.last_mut().unwrap().extend(part);
-            end += part.len();
-        }
-
+        let whole = start + run.len();
+        let decimals = digits(chars, whole + 1);
+        let fraction = match chars.get(whole) {
+            Some('.') if decimals > 0 => &chars[whole..=whole + decimals],
+            _ => &[],
+        };
+        let end = whole + fraction.len();
         let next = next(chars, end);
+
+        let mut values: Vec<String> = run.split(',').map(Into::into).collect();
         let before = chars[..start].iter().rev();
         let before = start - before.take_while(|c| c.is_ascii_alphabetic()).count();
         // “ONT8”“CM3”里的数字属于编号。“DDP15天”后面有单位，仍是数。
-        let code = before < start && !labelled(chars, before) && !"天日元%".contains(next);
+        let counted = values.len() == 1 && "天日元%".contains(next);
+        let code = before < start && !labelled(chars, before) && !counted;
+        // “1,234”是一个数，“21,45,100”是三个。
+        let grouped = values[0].len() <= 3 && values[1..].iter().all(|group| group.len() == 3);
+        if grouped && !code {
+            // “43,300KG”“99,100-299”也可能是前后两个数，两种读法都认。
+            let ranged = RANGE.contains(next) || start > 0 && RANGE.contains(chars[start - 1]);
+            if fraction.is_empty() && (ranged || "KkLl公千磅+".contains(next)) {
+                let groups = values.iter();
+                self.numbers
+                    .extend(groups.filter_map(|group| Decimal::from_str_exact(group).ok()));
+            }
+            values = vec![values.concat()];
+        }
         let last = values.len() - 1;
+        values[last].extend(fraction);
         for (index, value) in values.iter().enumerate().skip(usize::from(code)) {
             if let Ok(year @ 2000..=2099) = value.parse() {
                 self.years.insert(year);
@@ -264,27 +274,37 @@ fn labelled(chars: &[char], at: usize) -> bool {
     LABELS.contains(&word.to_ascii_uppercase().as_str())
 }
 
+/// 起止区间后一头的结尾。不是区间时就是这里。
+fn far_end(chars: &[char], end: usize) -> usize {
+    let at = skip(chars, end);
+    if !chars.get(at).is_some_and(|c| RANGE.contains(*c)) {
+        return end;
+    }
+    let at = skip(chars, at + 1);
+    at + chars[at..].iter().take_while(|c| digit_or(c, "./")).count()
+}
+
 /// 后面跟着单位的是单价、重量或天数，区间看后一头的单位。
 fn quantity(chars: &[char], end: usize) -> bool {
-    let mut at = skip(chars, end);
-    if chars.get(at).is_some_and(|c| RANGE.contains(*c)) {
-        at = skip(chars, at + 1);
-        let other = chars[at..].iter().take_while(|c| digit_or(c, "./"));
-        at += other.count();
-    }
-    let at = skip(chars, at);
+    let at = skip(chars, far_end(chars, end));
     labelled(chars, at) || "元天日个工千公磅方立票箱件%¥$/".contains(next(chars, at))
 }
 
-/// 没有写年份的“12/20”“12.20”是不是日期：在起止区间里，或前后有“有效期”“起”“前”这样的字。
+/// 没有写年份的“12/20”“12.20”是不是日期：后面写着“日”“号”，在起止区间里，
+/// 或前后有“有效期”“起”“更新”这样的字。
 fn dated(chars: &[char], start: usize, end: usize) -> bool {
     let gap = |c: &&char| **c == ':' || c.is_whitespace() && **c != '\n';
     let before = chars[..start].iter().rev().find(|c| !gap(c));
     let before = before.copied().unwrap_or('\n');
     let after = next(chars, end);
-    let range = RANGE.contains(before) || RANGE.contains(after);
-    let marked = range || "期自从于止".contains(before) || "起前止截生失".contains(after);
-    marked && !"$¥".contains(before) && !quantity(chars, end)
+    let opened = RANGE.contains(before) || "期自从于止".contains(before);
+    let marked = opened || RANGE.contains(after) || "起前止截生失更执开".contains(after);
+    match next(chars, far_end(chars, end)) {
+        '号' => true,
+        // “12-15日达”多半是时效。
+        '日' => opened || !chars[start..end].contains(&'-'),
+        _ => marked && !"$¥".contains(before) && !quantity(chars, end),
+    }
 }
 
 /// 含数字的词，不分大小写。
@@ -339,7 +359,7 @@ mod tests {
 
     #[test]
     fn only_whole_numbers_written_in_the_text_are_found() {
-        let cases: [(&str, &[&str], &[&str]); 15] = [
+        let cases: [(&str, &[&str], &[&str]); 20] = [
             (
                 "空派 45.50 元/kg",
                 &["45.5", "45.50", "45.500"],
@@ -360,6 +380,24 @@ mod tests {
                 &["2145", "45100300"],
             ),
             ("21，45，100 公斤", &["21", "45", "100"], &["2145100"]),
+            // 后面是重量，或在区间里时，逗号也可能是断句，两种读法都认。
+            (
+                "100KG 43,300KG 41",
+                &["43", "300", "41", "43300"],
+                &["433", "4330"],
+            ),
+            (
+                "21-44,45-99,100-299,300+",
+                &["21", "44", "45", "99", "100", "299", "300"],
+                &["2144", "29"],
+            ),
+            (
+                "美西ONT8,100KG起，LAX9,200元一票",
+                &["100", "200"],
+                &["8", "8100", "9", "9200"],
+            ),
+            // 带小数的只能是千分位。
+            ("整柜 1,234.50KG", &["1234.5"], &["1", "234", "234.5"]),
             // 全角逗号隔开的全角数字按千分位读。
             ("重量 ２１ 至 ４５", &["21", "45"], &["2145"]),
             // 百分数只当比例用。
@@ -383,6 +421,7 @@ mod tests {
                 &["12"],
             ),
             ("美森DDP15天，UPS5日达", &["15", "5"], &["1"]),
+            ("空派DDP45.5元/KG", &["45.5"], &["45", "5"]),
             (
                 "21-44KG 12.5，45-99KG 11.5，时效12-15天",
                 &["21", "44", "45", "99", "12.5", "12", "15"],
@@ -432,6 +471,15 @@ mod tests {
             "12-20 起生效",
             "12/20生效，12/31失效",
             "截止 12/20",
+            "12.20日起",
+            "12/20号",
+            "12-20号开船",
+            "有效期12.20日-12.31日",
+            "有效期 12.20-12.31日",
+            "有效期至12-20日",
+            "12.20更新",
+            "12/20 执行",
+            "12.20开始",
             "Dec 20, 2026",
             "valid from 20 December",
         ] {
@@ -450,6 +498,7 @@ mod tests {
             ("单价 12.20-12.31元/kg", "2026-12-20"),
             ("时效 12-15 天", "2026-12-15"),
             ("时效12-15个工作日", "2026-12-15"),
+            ("时效12-15日达", "2026-12-15"),
             ("从 5-10 KG 起", "2027-05-10"),
             ("时效至 1-10 days", "2027-01-10"),
             ("12月特价", "2026-12-01"),
