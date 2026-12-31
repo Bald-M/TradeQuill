@@ -413,6 +413,8 @@ async function ownerDrafts() {
     kept() && (await count("ops_factories")) === 1,
     "other-card-keeps-input",
   );
+  await wait(() => focused(archive()), "owner-notice", 2000);
+  await check(visible("已添加店铺。"), "add-moves-focus-to-the-notice");
   const form = await enter("添加店铺", { 店铺名称: "示例乙店" });
   await mark("break-ops_styles");
   await click("添加店铺", "owner-not-refreshed", form);
@@ -477,6 +479,9 @@ async function ownerDrafts() {
   );
   await click("取消", "rename-second-cancel", renaming());
   await leave("放弃并离开", "rename-half-discard");
+  const back = () => button("改名 " + STORE);
+  await wait(() => focused(back()) && inView(back()), "rename-given-up", 2000);
+  await check(!renaming(), "rename-discard-returns-focus");
   await size(false);
 }
 
@@ -1554,8 +1559,83 @@ async function factoryHistory() {
   await views("factory-past", () => region("编码查询").querySelector("h2"));
 }
 
-/** 更正表单里查找另一个款式，选定它的子款。 */
-async function moveTo(form, style, option) {
+/** 厂家规格也是编码的一部分：只改规格也算更正，历史按规格分开，规格与查询不同时写明规格。 */
+async function factorySpecs() {
+  const spec = "厂家规格（选填）";
+  const article = (number) => ({ 厂家: FACTORY, 厂家款号: number });
+  const name = (color) => `${FACTORY} F-300 / ${color}`;
+  /** 今天查一种规格，按页面顺序列出每个候选子款的每条依据。 */
+  const reasons = async (number, color) => {
+    await section("编码查询", "specs-lookup");
+    const code = { ...article(number), [spec]: color };
+    const text = await ask({ 编码类型: "厂家款号", ...code });
+    if (!text.includes(TODAY + " 没有映射。")) throw Error("mapped");
+    return find("li li", region("编码查询"))
+      .map((el) =>
+        [el.parentElement.closest("li").querySelector("strong"), el]
+          .map((part) => clean(part.innerText))
+          .join(" "),
+      )
+      .join("\n");
+  };
+  const end = async (color) => {
+    await click("停用 " + name(color), "specs-end");
+    const form = await enter("停用厂家款号", { 停用原因: "合成停用" });
+    await click("确认停用", "specs-end-save", form);
+    await wait(() => visible("已停用映射。") && variant(RED), "specs-ended");
+  };
+  const [red, blue] = [RED, BLUE].map((code) => `${STYLE} / ${code} `);
+  const past = (color, date, how) =>
+    `同厂家的款号${color && `（厂家规格「${color}」）`}曾关联此子款，${date} 起${how}`;
+  await check(
+    (await reasons("F-200", "蓝")) ===
+      [
+        blue + past("红", TODAY, "停用"),
+        red + past("红", day(-3), "已更正"),
+      ].join("\n"),
+    "history-of-another-spec-is-named",
+  );
+
+  // 子款不变，只把规格从「红」改成「大红」。
+  await openStyle();
+  await bind(RED, "厂家款号", { ...article("F-300"), [spec]: "红" }, START);
+  await click("更正 " + name("红"), "specs-fix");
+  const fix = await enter("更正厂家款号", {
+    [spec]: "大红",
+    来源: SOURCE,
+    更正原因: "合成更正",
+  });
+  await pickDay("生效日期", day(-3));
+  await click("保存更正", "specs-fix-save", fix);
+  await wait(() => visible("已保存更正。") && variant(RED), "specs-fixed");
+  await check(
+    (await reasons("F-300", "红")) ===
+      [
+        red + "同厂家同款号，厂家规格是「大红」",
+        red + past("", day(-3), "已更正"),
+      ].join("\n"),
+    "changing-only-the-spec-is-a-correction",
+  );
+
+  // 再用过一种规格，两种都停用后各列一条。
+  await openStyle();
+  await bind(RED, "厂家款号", { ...article("F-300"), [spec]: "蓝" }, START);
+  await end("大红");
+  await end("蓝");
+  await check(
+    (await reasons("F-300", "红")) ===
+      [
+        red + past("", day(-3), "已更正"),
+        red + past("大红", TODAY, "停用"),
+        red + past("蓝", TODAY, "停用"),
+      ].join("\n"),
+    "each-spec-lists-its-own-history",
+  );
+  await views("factory-specs", () => region("编码查询").querySelector("h2"));
+}
+
+/** 更正表单里查找另一个款式，返回结果里的这一项。 */
+async function findStyle(form, style) {
   await click("改到其他款式", "move-open", form);
   fill(await wait(() => field("查找款式", form), "move-search"), style);
   // 回车只查找，不提交更正。
@@ -1564,7 +1644,11 @@ async function moveTo(form, style, option) {
     find("li button", form).find((el) =>
       clean(el.textContent).startsWith(style + " "),
     );
-  await press(await wait(found, "move-found"));
+  return wait(found, "move-found");
+}
+/** 更正表单里改到另一个款式，选定它的子款。 */
+async function moveTo(form, style, option) {
+  await press(await findStyle(form, style));
   const target = () => field("对应子款", form);
   await wait(
     () => visible("正在列出 " + style, form) && focused(target()),
@@ -1628,6 +1712,75 @@ async function otherStyle() {
   );
 }
 
+/** 保存、刷新或读取完成时，用户已经在别处操作的，焦点和输入都留在那里。 */
+async function focusLeftAlone() {
+  // 改名还在保存，就到另一张卡片里输入。
+  await section("店铺与厂家", "away-owners");
+  await click("改名 示例乙店", "away-rename");
+  const rename = await enter("修改店铺 示例乙店", { 店铺名称: "示例乙店新名" });
+  const other = field("厂家名称");
+  await held(async () => {
+    await press(button("保存名称", rename));
+    await wait(() => visible("正在保存…", rename), "away-renaming", 2000);
+    fill(other, "示例厂");
+  });
+  await wait(
+    () => visible("已保存店铺名称。") && button("改名 示例乙店新名"),
+    "away-renamed",
+  );
+  await pause(300);
+  await type("12");
+  await check(
+    focused(other) && other.value === "示例厂12",
+    "rename-leaves-the-other-card-alone",
+  );
+  await snap("focus-other-card", false);
+  await section("商品", "away-leave");
+  await leave("放弃并离开", "away-owners-discard");
+
+  // 子款已保存，还在重新读取款式，焦点先到左侧导航。
+  await click(STYLE, "away-style");
+  await click("编辑子款 " + RED, "away-variant");
+  const edit = await enter("编辑子款 " + RED, { 内容: "大红" });
+  await mark("break-ops_factory_codes");
+  await click("保存子款", "away-variant-save", edit);
+  await wait(
+    () => visible("已保存子款。 刷新失败，请重试读取。" + BROKEN),
+    "away-variant-saved",
+  );
+  await mark("heal-ops_factory_codes");
+  const away = navButton("overview");
+  await held(async () => {
+    await press(button("重试"));
+    away.focus();
+    await pause(300);
+  });
+  await wait(() => variant(RED) && !visible(BROKEN), "away-variant-read");
+  await pause(300);
+  await check(focused(away), "reread-leaves-the-navigation-alone");
+  await snap("focus-navigation", false);
+
+  // 更正时还在读取其他款式，先去填更正原因。
+  const form = await correctForm("SAMPLE-SKU-13");
+  const found = await findStyle(form, "SAMPLE-B");
+  const reason = field("更正原因", form);
+  await held(async () => {
+    await press(found);
+    fill(reason, "先填原因");
+    await pause(300);
+  });
+  await wait(() => visible("正在列出 SAMPLE-B", form), "away-picked");
+  await pause(300);
+  await type("12");
+  await check(
+    focused(reason) && reason.value === "先填原因12",
+    "reading-a-style-leaves-other-input-alone",
+  );
+  await snap("focus-reason", false);
+  await click("返回款式", "away-back", form);
+  await leave("放弃并离开", "away-discard");
+}
+
 /** 改款式和子款的文字，已有的映射和编号都不变。 */
 async function editText() {
   await openStyle();
@@ -1648,6 +1801,10 @@ async function editText() {
     () => visible("已保存子款。") && visible("颜色：暗红", variant(RED)),
     "variant-renamed",
   );
+  await wait(() => focused(variant(RED)), "variant-focused", 2000);
+  // 子款可能比窗口还高，看得见开头就行。
+  const { top } = variant(RED).getBoundingClientRect();
+  await check(top > -1 && top <= innerHeight / 2, "saved-variant-gets-focus");
   await check((await codes()) === before, "editing-text-keeps-mappings");
 }
 
@@ -1977,7 +2134,9 @@ run(async () => {
     await candidateOrder();
     await factoryCodes();
     await factoryHistory();
+    await factorySpecs();
     await otherStyle();
+    await focusLeftAlone();
     await editText();
   } else {
     await keyboardOnly();
