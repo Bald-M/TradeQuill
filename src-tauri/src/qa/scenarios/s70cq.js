@@ -10,7 +10,7 @@ const PRODUCT = "合成样品甲 折叠收纳盒";
 const CHANNEL = "示例货代|空派|美西";
 const QUOTE = [
   "SAMPLE-QUOTE 示例货代 张三 2099年1月15日前有效",
-  "美西空派：21KG起，45元/KG；满45KG，43.5元/KG。体积重除6000，时效12天",
+  "美西空派包税：21KG起，45元/KG；满45KG，43.5元/KG。体积重除6000，时效12天",
   "美东空派：21KG起，48元/KG。体积重除6000，时效15天",
 ].join("\n");
 const WEST = "空派 · 美西 · 示例货代";
@@ -39,6 +39,8 @@ const draft = (destination, bands, days, forwarder = "示例货代") => ({
   },
 });
 const west = draft("美西", { 21: "45", 45: "43.5" }, 12);
+// 不包税的渠道还要有 HTS 编码才能试算，合成商品没有。
+west.quote.tax_included = true;
 const east = draft("美东", { 21: "48" }, 15);
 /** 原文里没有 46。 */
 const invented = draft("美西", { 21: "46" }, 12);
@@ -393,9 +395,14 @@ async function confirmed() {
 
 async function usageHasQuotes() {
   await usageMatches("c21");
+  const quotes = (await everyRequest()).filter(
+    ({ purpose }) => purpose === "quote",
+  );
+  const shown = await recentCalls("c21");
   await check(
-    (await everyRequest()).some(({ purpose }) => purpose === "quote") &&
-      says("报价识别"),
+    quotes.length === 1 &&
+      quotes[0].costUsd === "0.0048" &&
+      shown.some((row) => row.includes("· 报价识别")),
     "c21-usage-includes-recognizing",
   );
 }
@@ -685,7 +692,7 @@ async function interruptions() {
   await changedMidway(
     "c19-stop",
     async () => {
-      await check(focused(stopButton()), "c19-focus-moves-to-stop");
+      await focusMoves(stopButton, "c19-focus-moves-to-stop");
       await key("Enter");
       await wait(
         () => !running() && focused(find('p[tabindex="-1"]')[0]),

@@ -138,9 +138,10 @@ async function version4Content(tag) {
       document.getElementById("model-cap").value === "7.5",
     tag + "-keeps-the-cap-and-the-usage",
   );
+  const shown = (await recentCalls(tag)).join("\n");
   await check(
     calls.length === 2 &&
-      ["对话", "内容生成"].every((purpose) => says(purpose)) &&
+      ["· 对话", "· 内容生成"].every((purpose) => shown.includes(purpose)) &&
       says(`DeepSeek · ${MODEL}`, region("当前单价")),
     tag + "-keeps-recent-calls-and-prices",
   );

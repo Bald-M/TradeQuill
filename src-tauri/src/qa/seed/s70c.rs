@@ -27,6 +27,18 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
     let open = || crate::storage::open(dir.to_path_buf());
     match step.split_once('-').unwrap_or((step, "")) {
         ("base", _) => base(&mut open()?).map(|()| None),
+        // 再加这么多个任务，看板变长。
+        ("crowd", count) => {
+            let mut db = open()?;
+            for number in 0..count.parse::<u32>()? {
+                add_task(
+                    &mut db,
+                    "keyword",
+                    &format!("SAMPLE-CROWD {count}-{number}"),
+                )?;
+            }
+            Ok(None)
+        }
         // 外部 Agent 领取这个任务，马上放回。返回它看到的阶段。
         ("claim", number) => claim(&mut open()?, number).map(Some),
         // 让正在进行的领取超过十五分钟没有续租，用来模拟电脑休眠。返回改了几条。

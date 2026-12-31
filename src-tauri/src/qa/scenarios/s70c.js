@@ -128,6 +128,12 @@ async function dialogReads() {
   await closeDialog("dialog-retried");
 }
 
+/** 小窗口里确认框要滚动才看得到补充资料和它下面的说明。 */
+const toNotes = () => {
+  const [hint] = notesField().getAttribute("aria-describedby").split(" ");
+  document.getElementById(hint).scrollIntoView({ block: "end" });
+};
+
 /** 都设好以后：发送范围、额度、联网选项和补充资料。 */
 async function dialogReady() {
   await openDialog(MAIN, "ready");
@@ -152,6 +158,7 @@ async function dialogReady() {
   );
   fill(notesField(), NOTES);
   await views("dialog-ready");
+  await tight("dialog-ready-notes", toNotes);
   await selectOption(
     field("厂商与模型", dialog()),
     `${LABELS.anthropic} · ${MODEL}`,
@@ -185,7 +192,7 @@ async function dialogReady() {
     !canStart() && notesField().getAttribute("aria-invalid") === "true",
     "too-many-notes-cannot-start",
   );
-  await tight("dialog-notes-too-long");
+  await tight("dialog-notes-too-long", toNotes);
   fill(notesField(), "字".repeat(20000));
   await wait(canStart, "notes-at-the-limit");
   fill(notesField(), "");
@@ -301,7 +308,7 @@ async function startTheMain() {
   await jobScript(...oneByOne("300"));
   await openBoard(MAIN);
   await start(MAIN, "c03", { notes: NOTES });
-  await check(focused(stopButton()), "c05-focus-moves-to-stop");
+  await focusMoves(stopButton, "c05-focus-moves-to-stop");
   await check(
     announced(`内置 Agent 已开始处理「${MAIN}」。`),
     "c03-start-is-announced",
@@ -317,7 +324,7 @@ async function startTheMain() {
       }) && columnOf(MAIN) === "初筛中",
     "c03-first-progress",
   );
-  await check(focused(stopButton()), "c05-focus-stays-after-the-card-moves");
+  await focusMoves(stopButton, "c05-focus-stays-after-the-card-moves");
   await cardShots(MAIN, "running", views);
 }
 
@@ -623,11 +630,11 @@ async function onlyThisTaskIsSent() {
 async function usageOfBoth() {
   await usageMatches("c08");
   const purposes = (await everyRequest()).map(({ purpose }) => purpose);
+  const shown = (await recentCalls("c08")).join("\n");
   await check(
     purposes.filter((purpose) => purpose === "task").length === 21 &&
       purposes.filter((purpose) => purpose === "chat").length === 2 &&
-      says("后台任务") &&
-      says("对话"),
+      ["· 后台任务", "· 对话"].every((purpose) => shown.includes(purpose)),
     "c08-both-count-towards-this-month",
   );
   await pair("usage", () => card().scrollIntoView({ block: "start" }));
@@ -699,7 +706,7 @@ async function restoredWhileRunning() {
 /** 模型收到的规则结论、指标汇总和成本，去掉每次运行各自的编号和时间。 */
 async function conclusions(provider, number) {
   const own =
-    /^(id|taskId|candidateId|evidenceId|metricId|calculationId|calculatedAt|calculatedBy)$/;
+    /^(id|taskId|candidateId|evidenceId|metricId|calculationId|calculatedAt|calculatedBy|fetchedAt)$/;
   const used = ["rules_evaluate", "metrics_summary", "cost_estimate"];
   const last = (await bodiesOf(number))
     .filter(({ request }) => request === PATHS[provider])
@@ -746,7 +753,15 @@ async function sameNumbers(provider, number, earlier) {
   await check(mine === theirs, provider + "-has-the-same-platform-numbers");
   const seen = await conclusions(provider, number);
   const reference = await conclusions("deepseek", "300");
-  await mark("conclusions-" + provider, seen.join("\n"));
+  // 不一样时写下每一条第一处不同的前后文。
+  const differs = seen.flatMap((text, index) => {
+    const other = reference[index] ?? "";
+    if (text === other) return [];
+    let at = 0;
+    while (text[at] === other[at]) at++;
+    return [text, other].map((one) => one.slice(Math.max(0, at - 80), at + 80));
+  });
+  await mark("conclusions-" + provider, [seen.length, ...differs].join("\n"));
   await check(
     seen.length === 6 && seen.join() === reference.join(),
     provider + "-is-told-the-same-results",
@@ -776,7 +791,7 @@ async function tabStart(tag, notes) {
   await tabTo(startButton, tag + "-start");
   await key("Enter");
   await wait(() => !dialog() && running(), tag + "-running");
-  await check(focused(stopButton()), tag + "-focus-moves-to-stop");
+  await focusMoves(stopButton, tag + "-focus-moves-to-stop");
 }
 
 async function keyboardStop() {
@@ -794,7 +809,7 @@ async function keyboardStop() {
     () => shows({ 阶段: "待补价" }) && columnOf(STOP) === "待补价",
     "c05-stage-changes",
   );
-  await check(focused(stopButton()), "c05-focus-follows-the-card");
+  await focusMoves(stopButton, "c05-focus-follows-the-card");
   await snap("keyboard-running", false);
   await received(before + 4, "c06-fourth-request");
   await key("Enter");

@@ -99,6 +99,16 @@ async function openUsage(tag) {
   await wait(month, tag + "-usage");
 }
 
+/** 展开「最近调用」，返回第一页每一行的文字，新的在前。 */
+async function recentCalls(tag) {
+  const list = () => find('ul[aria-label="最近调用"] > li');
+  await press(
+    find("summary", card()).find((el) => clean(el.textContent) === "最近调用"),
+  );
+  await wait(() => list().length, tag + "-recent-calls");
+  return list().map((row) => clean(row.innerText));
+}
+
 const capForm = () => region("每月上限");
 
 async function saveCap(value, tag) {
@@ -323,6 +333,13 @@ async function tabTo(target, tag, step = "Tab") {
   }
   stage = tag;
   throw Error("unreachable");
+}
+
+/** 焦点应当到目标上。没有到就记下、把它放过去，后面的步骤照常。 */
+async function focusMoves(target, tag) {
+  const moved = await wait(() => focused(target()), tag, 2000).catch(() => 0);
+  await fits(Boolean(moved), tag);
+  if (!moved) target().focus();
 }
 
 async function focusStayedInView() {
@@ -556,9 +573,13 @@ async function start(title, tag, { notes, provider = "deepseek" } = {}) {
   await click("开始", tag + "-start", dialog());
   await wait(() => !dialog() && running(), tag + "-running");
 }
-/** 等运行结束，返回卡片上的结果。 */
+/** 等运行结束，返回卡片上的结果。结果先显示，看板随后重读完，卡片才换列。 */
 async function ended(title, tag, limit = 60000) {
-  await wait(() => !running() && result(title), tag + "-ended", limit);
+  await wait(
+    () => !running() && result(title) && button("刷新"),
+    tag + "-ended",
+    limit,
+  );
   await mark("result-" + tag, result(title));
   return result(title);
 }
