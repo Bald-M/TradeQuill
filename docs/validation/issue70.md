@@ -84,6 +84,7 @@ Rust 测试覆盖：
 ### 第三次交付的自动检查
 
 - 本机：`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 和 `pnpm format:check` 通过。`cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked -- -D warnings` 通过。`cargo test --manifest-path src-tauri/Cargo.toml --locked -p tradequill --lib ai::agent::job`：40 项通过，1 项真实模型测试按默认设置跳过。
+- GitHub 完整检查（[运行 52930529492](https://github.com/Bald-M/TradeQuill/actions/runs/52930529492)，提交 `b7a7800`）在 macOS 和 Windows 上都通过，包括格式、前端构建与测试、Clippy、Rust 测试和不生成安装包的桌面编译。Rust 测试 macOS 738 项、Windows 729 项通过，没有失败，各有 4 项按默认设置跳过。前端 465 项通过，本次没有改动前端。
 
 Rust 测试覆盖：
 
