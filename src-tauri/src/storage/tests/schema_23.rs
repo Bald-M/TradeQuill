@@ -36,33 +36,48 @@ fn workflow_workspace() -> TempData {
     root
 }
 
+/// 已升级到 schema 23 的库：在上面的库上执行 #170 的迁移，再建好商品档案。返回店铺编号。
+pub(super) fn archive_workspace() -> (TempData, String) {
+    let root = workflow_workspace();
+    let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
+    let tx = db.transaction().unwrap();
+    amazon_ops::migrate_products(&tx).unwrap();
+    tx.pragma_update(None, "user_version", 23).unwrap();
+    tx.commit().unwrap();
+    let store = write_archive(&mut db);
+    (root, store)
+}
+
 fn replay(db: &mut Connection, sample: &str) -> workflow::Receipt {
     let input = from_value(json!({ "sample": sample, "objectVersion": "1" })).unwrap();
     workflow::replay_sample(db, &Actor::local_human(), input).unwrap()
 }
 
-/// 建一个款式和子款，各关联一条厂家款号和店铺 SKU，再补录 ASIN。返回店铺编号。
 pub(super) fn save_archive(root: &TempData) -> String {
-    let mut db = open(root.0.clone()).unwrap();
+    write_archive(&mut open(root.0.clone()).unwrap())
+}
+
+/// 建一个款式和子款，各关联一条厂家款号和店铺 SKU，再补录 ASIN。返回店铺编号。
+fn write_archive(db: &mut Connection) -> String {
     let human = Actor::local_human();
     let today = "2026-12-12".parse().unwrap();
     let mut owner = |kind: &str, name: &str| {
         let input = json!({ "kind": kind, "name": name });
-        products::save_owner(&mut db, &human, from_value(input).unwrap())
+        products::save_owner(db, &human, from_value(input).unwrap())
             .unwrap()
             .id
     };
     let store = owner("store", "示例一店");
     let factory = owner("factory", "示例厂甲");
     let input = json!({ "code": "SAMPLE-A", "name": "样品", "notes": "" });
-    let style = products::save_style(&mut db, &human, from_value(input).unwrap()).unwrap();
+    let style = products::save_style(db, &human, from_value(input).unwrap()).unwrap();
     let input = json!({ "styleId": style.id, "code": "SAMPLE-A-RED",
         "attributes": [{ "name": "颜色", "value": "红" }] });
-    let variant = products::save_variant(&mut db, &human, from_value(input).unwrap()).unwrap();
+    let variant = products::save_variant(db, &human, from_value(input).unwrap()).unwrap();
     let mut bind = |code: serde_json::Value| {
         let input = json!({ "variantId": variant.id, "code": code,
             "effectiveFrom": "2026-03-01", "source": "合成样例" });
-        products::bind_code(&mut db, &human, from_value(input).unwrap(), today).unwrap()
+        products::bind_code(db, &human, from_value(input).unwrap(), today).unwrap()
     };
     bind(json!({ "kind": "factory", "factoryId": factory, "articleNo": "F-100", "spec": "红" }));
     let old = bind(json!({ "kind": "storeSku", "storeId": store, "sku": "SAMPLE-1" }));
@@ -71,7 +86,7 @@ pub(super) fn save_archive(root: &TempData) -> String {
         "effectiveFrom": "2026-04-01",
         "code": { "kind": "storeSku", "storeId": store, "sku": "SAMPLE-1", "asin": "B0TEST0001" },
     });
-    products::correct_code(&mut db, &human, from_value(input).unwrap(), today).unwrap();
+    products::correct_code(db, &human, from_value(input).unwrap(), today).unwrap();
     store
 }
 
@@ -111,24 +126,25 @@ fn restored(archive: &Path) -> (TempData, i64) {
 }
 
 /// 从 `version` 升级：失败时退回原来的版本，重试成功后旧数据不变，升级前的备份可以恢复。
-fn upgrade(root: TempData, version: i64) -> TempData {
+/// `last` 是某一级最后建的表。先占用它的名字，这一级的其他表建好后才失败，
+/// 这次升级里更早的各级也要一起撤销。
+pub(super) fn upgrade(root: TempData, version: i64, last: &str) -> TempData {
     let path = root.0.join(DATABASE);
     let safety = root.0.join(backup::SAFETY_BACKUPS);
-    // 最后建的表名已被占用，前面五张表建好后才失败。从 21 升级时，22 的改动也要一起撤销。
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE ops_store_skus(blocker TEXT);")
+    db.execute_batch(&format!("CREATE TABLE {last}(blocker TEXT);"))
         .unwrap();
     let before = fs::read(&path).unwrap();
     let message = initialize(root.0.clone()).err().unwrap();
     assert!(
-        message.contains("重试") && !message.contains("ops_store_skus"),
+        message.contains("重试") && !message.contains(last),
         "{message}"
     );
     assert!(fs::read(&path).unwrap() == before);
     assert_eq!(user_version(&path), version);
     assert!(!safety.exists() || folder_listing(&safety).is_empty());
 
-    db.execute_batch("DROP TABLE ops_store_skus;").unwrap();
+    db.execute_batch(&format!("DROP TABLE {last};")).unwrap();
     drop(db);
     let original = root.0.join("original.sqlite3");
     fs::copy(&path, &original).unwrap();
@@ -151,27 +167,28 @@ fn upgrade(root: TempData, version: i64) -> TempData {
         .unwrap();
     assert_preserved(&original, &target.0.join(DATABASE));
     assert_ops_unchanged(&original, &target.0.join(DATABASE));
-    save_archive(&target);
     target
 }
 
 #[test]
 fn product_tables_are_added_atomically_and_existing_data_is_kept() {
     let _serial = gate_serial();
-    upgrade(released_workspace(), 21);
+    save_archive(&upgrade(released_workspace(), 21, "ops_store_skus"));
+}
+
+pub(super) fn flows(root: &TempData) -> serde_json::Value {
+    let db = Connection::open(root.0.join(DATABASE)).unwrap();
+    json!(workflow::flows(&db, 1).unwrap())
 }
 
 #[test]
 fn workflow_data_is_kept_and_continues_after_product_tables_are_added() {
     let _serial = gate_serial();
-    let flows = |root: &TempData| {
-        let db = Connection::open(root.0.join(DATABASE)).unwrap();
-        json!(workflow::flows(&db, 1).unwrap())
-    };
     let root = workflow_workspace();
     let before = flows(&root);
     assert_eq!(before["pendingEvents"], 1);
-    let target = upgrade(root, 22);
+    let target = upgrade(root, 22, "ops_store_skus");
+    save_archive(&target);
     assert_eq!(flows(&target), before);
     // 升级前没处理完的事件接着处理。
     let recovery = workflow::recover(&mut open(target.0.clone()).unwrap()).unwrap();
@@ -179,7 +196,7 @@ fn workflow_data_is_kept_and_continues_after_product_tables_are_added() {
     assert_eq!(flows(&target)["pendingEvents"], 0);
 }
 
-/// 全新安装、从 v0.2.0 升级和从 schema 22 升级，运营表、索引和触发器都相同。
+/// 全新安装、从 v0.2.0、schema 22 和 schema 23 升级，运营表、索引和触发器都相同。
 #[test]
 fn every_starting_point_reaches_the_same_ops_schema() {
     let schema = |root: TempData| -> Vec<(String, String, Option<String>)> {
@@ -196,6 +213,7 @@ fn every_starting_point_reaches_the_same_ops_schema() {
     let installed = schema(TempData::new());
     assert_eq!(schema(released_workspace()), installed);
     assert_eq!(schema(workflow_workspace()), installed);
+    assert_eq!(schema(archive_workspace().0), installed);
 }
 
 #[test]
