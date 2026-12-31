@@ -662,17 +662,18 @@ fn nothing_is_saved_when_the_inputs_change_while_the_plan_is_being_computed() {
         .unwrap();
     };
     assert_eq!(attempt(&price), Err("first_batch_changed"));
-    // 早已失效的报价不在当天的快照里，但倒推到今天之前的日期会用到。
-    let lapsed = |db: &mut Connection| {
-        let (table, key) = ("freight_quote", "sea/off_peak");
-        let mut quote = param(None, 1, "0", Status::Active);
-        quote.content = Content::Json(cost::sample_parameters()[table][key].clone());
-        (quote.table, quote.key) = (table.into(), key.into());
-        (quote.effective_from, quote.effective_to) =
-            ("2025-01-01".into(), Some("2025-06-01".into()));
-        params::save(db, &human(), quote).unwrap();
-    };
-    assert_eq!(attempt(&lapsed), Err("first_batch_changed"));
+    // 早已失效的报价和淡旺季不在当天的快照里，但倒推到今天之前的日期会用到。
+    for (table, key) in [("freight_quote", "sea/off_peak"), ("cost_rule", "season")] {
+        let lapsed = |db: &mut Connection| {
+            let mut old = param(None, 1, "0", Status::Active);
+            old.content = Content::Json(cost::sample_parameters()[table][key].clone());
+            (old.table, old.key) = (table.into(), key.into());
+            (old.effective_from, old.effective_to) =
+                ("2025-01-01".into(), Some("2025-06-01".into()));
+            params::save(db, &human(), old).unwrap();
+        };
+        assert_eq!(attempt(&lapsed), Err("first_batch_changed"), "{key}");
+    }
     let evidence = |db: &mut Connection| {
         db.execute("UPDATE ops_evidence SET deleted=1 WHERE source='1688'", [])
             .unwrap();

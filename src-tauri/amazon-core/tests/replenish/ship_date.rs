@@ -318,7 +318,9 @@ fn the_latest_day_matches_trying_every_day() {
     let quotes = [
         off_peak("2026-01-01", Some("2026-09-03"), quote("7", 30)),
         off_peak("2026-09-20", Some("2026-11-01"), quote("7", 18)),
-        segment("peak", "2026-10-05", Some("2026-12-10"), quote("7", 40)),
+        segment("peak", "2026-10-05", Some("2026-11-20"), quote("7", 40)),
+        // 换得更慢：11-19 发 12-29 签收，14 天后才上架，反而晚于 1 月初签收的。
+        segment("peak", "2026-11-20", Some("2026-12-10"), quote("7", 45)),
         segment("peak", "2026-12-10", None, quote("7", 33)),
     ];
     let mut params = records();
@@ -339,7 +341,8 @@ fn the_latest_day_matches_trying_every_day() {
     // 当天有效的报价；没有时淡季用计划日那份 30 天的，旺季在计划日没有报价。
     let transit = |day: NaiveDate| match day {
         _ if within(day, "2026-10-01", "2026-10-05") => None,
-        _ if within(day, "2026-10-05", "2026-12-10") => Some(40),
+        _ if within(day, "2026-10-05", "2026-11-20") => Some(40),
+        _ if within(day, "2026-11-20", "2026-12-10") => Some(45),
         _ if within(day, "2026-12-10", "2027-01-15") => Some(33),
         _ if within(day, "2026-09-20", "2026-10-01") => Some(18),
         _ => Some(30),
