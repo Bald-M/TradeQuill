@@ -16,6 +16,7 @@ import {
 import {
   statusLabels,
   p2Labels,
+  riskStatus,
   shortTime,
   type Focus,
   seasonText,
@@ -90,6 +91,7 @@ export function Provenance({
                 {focus.risk.level ?? "未分级"} · {focus.risk.code}
                 {focus.risk.note && `；备注：${focus.risk.note}`}
               </p>
+              <p>状态：{riskStatus(focus.risk)}</p>
               {focus.risk.decidedReason && (
                 <p>
                   判定：

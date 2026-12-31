@@ -56,7 +56,8 @@ export type Figure = {
 } & (
   | { state: "ready"; value: string; reason: null; source: FigureSource }
   | {
-      state: "missing" | "error";
+      /** 缺数据；参数不可用，没有计算；数值或单位不合法。 */
+      state: "missing" | "unavailable" | "error";
       value: null;
       reason: string | null;
       source: null;
@@ -102,7 +103,7 @@ export interface CandidateReports {
   asin: string;
   marketplace: string;
   title: string;
-  /** 被风险规则排除，不生成报告。 */
+  /** 被风险规则排除，不再生成报告，也不能选「留」和定款。 */
   excluded: boolean;
   /** 新的在前。 */
   versions: ReportVersion[];
@@ -287,6 +288,12 @@ export interface ReportContent {
   metrics: Record<string, Metric>;
 }
 
+/** 平台不允许某个操作的一条原因。 */
+export interface Blocker {
+  code: string;
+  message: string;
+}
+
 export interface ReportView {
   version: ReportVersion;
   candidateId: string;
@@ -295,6 +302,8 @@ export interface ReportView {
   latest: boolean;
   /** 数据或参数在生成后有变化。 */
   stale: boolean;
+  /** 计划发货日早于今天。 */
+  shipPassed: boolean;
   /** 现在不能评分、评审和给结论的原因。 */
   lockedReason: string | null;
   content: ReportContent;
@@ -303,6 +312,7 @@ export interface ReportView {
   dimensionsReason: string | null;
   score: ScoreView | null;
   previousScore: { reportNo: number; scores: DimensionInput[] } | null;
+  /** 还没评分，或评分之后规则换了版本时为 null。 */
   conclusion: {
     band: Band;
     failedGates: Gate[];
@@ -311,11 +321,14 @@ export interface ReportView {
   reviews: Review[];
   averageRating: string | null;
   decision: ReportDecision | null;
+  /** 现在不能选「留」的原因。「待定」「砍」不受影响。 */
+  keepBlockers: Blocker[];
   history: ReportDecision[];
   vetting: VettingItem[];
   handoff: Handoff;
   finalization: Finalization | null;
-  blockers: { code: string; message: string }[];
+  /** 还不能定款的原因。 */
+  blockers: Blocker[];
 }
 
 export interface DiffValue {
@@ -341,6 +354,8 @@ export interface ReportDiff {
     label: string;
     before: GateStatus;
     after: GateStatus;
+    beforeReasons: string[];
+    afterReasons: string[];
   }[];
   texts: {
     section: SectionCode;
@@ -348,7 +363,11 @@ export interface ReportDiff {
     before: string | null;
     after: string | null;
   }[];
+  /** 换了版本，但没有随某个有变化的数字列出的参数。 */
+  params: { before: ParamRefView[]; after: ParamRefView[] };
   unchanged: number;
+  /** 两版内容完全相同。为 false 时即使没有列出变化，依据也不一样。 */
+  identical: boolean;
 }
 
 export interface ReportOptions {

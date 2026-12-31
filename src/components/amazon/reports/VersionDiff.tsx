@@ -12,7 +12,14 @@ import {
   type ReportVersion,
   type ReportView,
 } from "@/lib/amazon-reports";
-import { scroller, tdWrap, th, type OpenFocus } from "../shortlist/common";
+import {
+  NumberButton,
+  ruleFocus,
+  scroller,
+  tdWrap,
+  th,
+  type OpenFocus,
+} from "../shortlist/common";
 import { Block, FigureValue, figureText, gateLabels } from "./common";
 
 type State =
@@ -20,10 +27,16 @@ type State =
   | { kind: "failed"; message: string }
   | {
       kind: "ready";
+      /** 与哪一版对比的结果。 */
+      otherId: string;
+      /** 当前版本刚重新读取过，结果还没有跟上。 */
+      updating: boolean;
       diff: ReportDiff;
       /** 另一版的完整内容，用来打开那一版数字的出处。 */
       content: ReportContent;
     };
+
+const PANEL = "report-diff";
 
 /** 与同一候选产品的另一版对比，旧版在左、新版在右。 */
 export function VersionDiff({
@@ -56,25 +69,36 @@ export function VersionDiff({
           : compareReports(current.id, other.id),
         getReport(other.id),
       ]);
-      return { kind: "ready", diff, content };
+      return {
+        kind: "ready",
+        otherId: other.id,
+        updating: false,
+        diff,
+        content,
+      };
     } catch (error) {
       return { kind: "failed", message: errorText(error) };
     }
   }, [older, other.id, current.id]);
 
+  // 评分、放行和刷新都会重新读取当前版本，对比也要跟着重读。
   useEffect(() => {
     let active = true;
-    setState({ kind: "loading" });
+    setState((last) =>
+      last.kind === "ready" && last.otherId === other.id
+        ? { ...last, updating: true }
+        : { kind: "loading" },
+    );
     void read().then((next) => {
       if (active) setState(next);
     });
     return () => {
       active = false;
     };
-  }, [read, attempt]);
+  }, [read, other.id, report, attempt]);
 
   return (
-    <Block id="report-diff" title="版本对比">
+    <Block id={PANEL} title="版本对比">
       <div className="max-w-sm space-y-1.5">
         <label id={`${id}-other`} className="text-sm font-medium">
           与哪一版对比
@@ -100,10 +124,19 @@ export function VersionDiff({
           <Button
             size="sm"
             variant="outline"
-            onClick={() => retry(attempt + 1)}
+            onClick={() => {
+              // 重读时这个按钮会消失，焦点先移到面板标题。
+              document.getElementById(PANEL)?.focus();
+              retry(attempt + 1);
+            }}
           >
             重新对比
           </Button>
+        </p>
+      )}
+      {state.kind === "ready" && state.updating && (
+        <p role="status" className="text-sm text-muted-foreground">
+          正在更新对比，下面是上次的结果。
         </p>
       )}
       {state.kind === "ready" && (
@@ -131,20 +164,41 @@ function Changes({
   contents: [ReportContent, ReportContent];
   onFocus: OpenFocus;
 }) {
-  const { base, target, figures, gates, texts, unchanged } = diff;
-  const nothing = !figures.length && !gates.length && !texts.length;
+  const { base, target, figures, gates, texts, params, unchanged } = diff;
+  const others = params.before.length + params.after.length > 0;
+  const nothing = !figures.length && !gates.length && !texts.length && !others;
   return (
     <>
       <p className="text-sm font-medium">
         第 {base.reportNo} 版 → 第 {target.reportNo} 版
       </p>
       {gates.length > 0 && (
-        <ul className="space-y-1 text-sm">
-          {gates.map(({ gate, label, before, after }) => (
-            <li key={gate}>
-              {gate} {label}：{gateLabels[before]} → {gateLabels[after]}
-            </li>
-          ))}
+        <ul className="space-y-2 text-sm">
+          {gates.map(
+            ({ gate, label, before, after, beforeReasons, afterReasons }) => (
+              <li key={gate}>
+                {gate} {label}：
+                {before === after
+                  ? `${gateLabels[after]}，原因有变化`
+                  : `${gateLabels[before]} → ${gateLabels[after]}`}
+                {[beforeReasons, afterReasons].map((reasons, index) => (
+                  <span
+                    key={index}
+                    className="block text-xs leading-5 wrap-anywhere text-muted-foreground"
+                  >
+                    第 {index ? target.reportNo : base.reportNo} 版：
+                    {reasons.length
+                      ? reasons.map((reason) => (
+                          <span key={reason} className="block">
+                            {reason}
+                          </span>
+                        ))
+                      : "没有说明"}
+                  </span>
+                ))}
+              </li>
+            ),
+          )}
         </ul>
       )}
       {figures.length > 0 && (
@@ -201,13 +255,24 @@ function Changes({
                   <td className={`${tdWrap} min-w-44 text-xs leading-5`}>
                     {/* 只有一版有的数字没有可比的参数。 */}
                     {before && after && (
-                      <ParamChanges before={before} after={after} />
+                      <ParamChanges
+                        before={before.params}
+                        after={after.params}
+                      />
                     )}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+      {others && (
+        <div className="space-y-1 text-sm">
+          <h3 className="font-medium">其他有变化的参数版本</h3>
+          <div className="space-y-1 text-xs leading-5">
+            <ParamChanges before={params.before} after={params.after} />
+          </div>
         </div>
       )}
       {texts.map(({ section, title, before, after }) => (
@@ -228,9 +293,11 @@ function Changes({
         </div>
       ))}
       <p className="text-sm text-muted-foreground">
-        {nothing
-          ? "两版的数字、门禁和文字都相同。"
-          : `另有 ${unchanged} 个数字没有变化。`}
+        {!nothing
+          ? `另有 ${unchanged} 个数字没有变化。`
+          : diff.identical
+            ? "两版的数字、门禁和文字都相同。"
+            : "两版的依据有变化，但没有影响这里对比的数字、门禁、文字和参数版本。"}
       </p>
     </>
   );
@@ -250,16 +317,27 @@ function Side({
   onFocus: OpenFocus;
 }) {
   const found = findFigure(content, figureKey);
-  return found ? (
-    <FigureValue
-      figure={found.figure}
-      lines={found.lines}
-      name={name}
-      content={content}
-      onFocus={onFocus}
-    />
+  if (found)
+    return (
+      <FigureValue
+        figure={found.figure}
+        lines={found.lines}
+        name={name}
+        content={content}
+        onFocus={onFocus}
+      />
+    );
+  const text = figureText(value);
+  // 微小市场的财务数字不在正文里，出处是那一版的财务规则。
+  return figureKey.startsWith("finance.") ? (
+    <NumberButton
+      label={`${name} ${text}`}
+      onClick={() => onFocus(ruleFocus(content, "finance", name))}
+    >
+      {text}
+    </NumberButton>
   ) : (
-    figureText(value)
+    text
   );
 }
 
@@ -286,11 +364,11 @@ function findFigure(content: ReportContent, key: string) {
 
 /** 同一参数两版引用的版本不同，或只有一版引用。版本号按生效期各自计数，要带生效日期。 */
 function ParamChanges({
-  before: { params: old },
-  after: { params: next },
+  before: old,
+  after: next,
 }: {
-  before: DiffValue;
-  after: DiffValue;
+  before: ParamRefView[];
+  after: ParamRefView[];
 }) {
   const names = [...new Set([...old, ...next].map(paramName))];
   if (!names.length)

@@ -262,7 +262,7 @@ export function VerdictPanel({
       )}
       {denied && <p className="text-sm text-muted-foreground">{denied}</p>}
       <p className="text-xs leading-5 text-muted-foreground">
-        选「留」会生成定款前排雷清单。给出结论后任务不能重跑，分析文字不再变化，之后的新版本只更新数字。
+        选「留」会生成定款前排雷清单。任务里没有被排除的产品都有结论之后，任务不能再重跑或取消，分析文字不再变化，之后的新版本只更新数字。
       </p>
       {editor.form === "verdict" && (
         <VerdictForm report={report} title={title} editor={editor} />
@@ -295,22 +295,16 @@ function VerdictForm({
   editor: Editor;
 }) {
   const id = useId();
-  const { gates, access } = report;
+  const { gates, access, keepBlockers } = report;
   const [verdict, setVerdict] = useState<Verdict | "">("");
   const [reason, setReason] = useState("");
   const [ownerConfirmed, setOwnerConfirmed] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const submit = useRef<HTMLButtonElement>(null);
-  const failed = gates.filter((gate) => gate.status === "exclude");
   const open = gates.filter(
     ({ gate, status }) =>
       gate !== "G9" && (status === "review" || status === "pending"),
   );
-  const names = (list: typeof gates) =>
-    gateNames(
-      gates,
-      list.map((gate) => gate.gate),
-    );
   const form = useReportForm({
     dirty: verdict !== "" || reason.trim() !== "" || ownerConfirmed,
     check: () => {
@@ -350,9 +344,11 @@ function VerdictForm({
               <input
                 type="radio"
                 name={`${id}-verdict`}
-                autoFocus={value === (failed.length ? "undecided" : "keep")}
+                autoFocus={
+                  value === (keepBlockers.length ? "undecided" : "keep")
+                }
                 className="size-4 accent-primary dark:scheme-dark"
-                disabled={value === "keep" && failed.length > 0}
+                disabled={value === "keep" && keepBlockers.length > 0}
                 checked={verdict === value}
                 onChange={() => setVerdict(value)}
               />
@@ -360,16 +356,32 @@ function VerdictForm({
             </label>
           ))}
         </div>
-        {failed.length > 0 && (
-          <p className="text-xs leading-5 text-muted-foreground">
-            {names(failed)} 未通过，不能选「留」。
-            {failed.some(({ gate }) => gate !== "G8") &&
-              "硬门槛可在选品简化表写理由放行，再生成新版本。"}
-          </p>
+        {keepBlockers.length > 0 && (
+          <div className="text-xs leading-5 text-muted-foreground">
+            <p>现在不能选「留」：</p>
+            <ul className="list-disc pl-5">
+              {keepBlockers.map(({ code, message }) => (
+                <li key={code}>
+                  {message}
+                  {code === "gateFailed" &&
+                    gates.some(
+                      ({ gate, status }) =>
+                        status === "exclude" && gate !== "G8",
+                    ) &&
+                    "硬门槛可在选品简化表写理由放行，再生成新版本。"}
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
         {verdict === "keep" && open.length > 0 && (
           <p className="text-xs leading-5 text-muted-foreground">
-            还没有通过：{names(open)}。可以先留，定款前要处理。
+            还没有通过：
+            {gateNames(
+              gates,
+              open.map(({ gate }) => gate),
+            )}
+            。可以先留，定款前要处理。
           </p>
         )}
       </fieldset>

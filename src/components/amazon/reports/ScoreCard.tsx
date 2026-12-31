@@ -16,6 +16,7 @@ import {
   bandLabels,
   Block,
   EditButton,
+  gateLabels,
   gateNames,
   ReportForm,
   useReportForm,
@@ -35,6 +36,14 @@ export function ScoreCard({
   const failedGates = conclusion?.failedGates ?? [];
   // 测品在采购之后才开始，不算这里的待办。
   const openGates = conclusion?.openGates.filter((g) => g !== "G9") ?? [];
+  const g8 = gates.find((view) => view.gate === "G8")!;
+  // 已保存的评分按当时的满分和最低分显示，规则之后可能换了版本。
+  const usedRule = score?.lines
+    .flatMap((line) => line.params)
+    .find((param) => param.key === "score_dimensions");
+  const rows = score
+    ? score.dimensions.map((item) => ({ ...item, item, param: usedRule }))
+    : dimensions.map((dimension) => ({ ...dimension, item: null }));
   return (
     <Block
       id="report-score"
@@ -53,7 +62,11 @@ export function ScoreCard({
         <p
           className={`text-2xl font-semibold tracking-tight ${conclusion?.band === "eliminated" ? "text-destructive" : ""}`}
         >
-          {conclusion ? bandLabels[conclusion.band] : "未评分"}
+          {conclusion
+            ? bandLabels[conclusion.band]
+            : score
+              ? "待重新评分"
+              : "未评分"}
         </p>
         {score && (
           <p className="text-lg tabular-nums">
@@ -75,8 +88,8 @@ export function ScoreCard({
         )}
         {score && (
           <p className="text-xs text-muted-foreground">
-            G8 {score.g8Pass ? "通过" : "未通过"} · {actorLabel(score.scoredBy)}{" "}
-            · {shortTime(score.scoredAt)}
+            G8 {gateLabels[g8.status]} · {actorLabel(score.scoredBy)} ·{" "}
+            {shortTime(score.scoredAt)}
           </p>
         )}
       </div>
@@ -97,13 +110,18 @@ export function ScoreCard({
           六个维度由人打分并写理由，平台计算总分、档位和 G8。未评分不能定款。
         </p>
       )}
+      {score && !conclusion && (
+        <p className="text-sm text-muted-foreground">
+          {g8.reasons.join("")}下面是评分时的满分和最低分。
+        </p>
+      )}
       {report.dimensionsReason && (
         <p role="alert" className="text-sm text-destructive">
           评分规则不可用：{report.dimensionsReason}
           。请在选品简化表载入默认规则，或核对参数的生效期。
         </p>
       )}
-      {dimensions.length > 0 && (
+      {rows.length > 0 && (
         <div className="overflow-x-auto rounded-md border">
           <table className="w-full border-collapse text-sm">
             <caption className="sr-only">六个维度的得分与最低分</caption>
@@ -124,8 +142,7 @@ export function ScoreCard({
               </tr>
             </thead>
             <tbody>
-              {dimensions.map(({ code, label, max, min, param }) => {
-                const item = score?.dimensions.find((d) => d.code === code);
+              {rows.map(({ code, label, max, min, param, item }) => {
                 return (
                   <tr key={code} className="border-b last:border-b-0">
                     <th scope="row" className={`${td} text-left font-medium`}>
@@ -168,7 +185,7 @@ export function ScoreCard({
                                 item: `${label}最低分`,
                                 value: min,
                                 unit: "分",
-                                params: [param],
+                                params: param ? [param] : [],
                               },
                             ],
                           })
@@ -217,13 +234,20 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
     dirty: useDraftChanged(scores),
     check: () => {
       for (const [index, { label, max }] of dimensions.entries()) {
-        const { score, reason } = scores[index];
+        const { code, score, reason } = scores[index];
         if (
           !/^\d{1,3}(\.\d{1,2})?$/.test(score.trim()) ||
           Number(score) > Number(max)
         )
-          return `请填写「${label}」的得分，范围 0 到 ${max}。`;
-        if (!reason.trim()) return `请填写「${label}」的理由。`;
+          return {
+            field: `${id}-${code}-score`,
+            message: `「${label}」的得分须在 0–${max} 之间，最多两位小数。`,
+          };
+        if (!reason.trim())
+          return {
+            field: `${id}-${code}-reason`,
+            message: `请填写「${label}」的理由。`,
+          };
       }
       return "";
     },
@@ -240,6 +264,9 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
   });
   return (
     <ReportForm form={form} title="给六个维度打分" submitLabel="保存评分">
+      <p className="text-xs leading-5 text-muted-foreground">
+        得分最多两位小数，每项都要写理由。
+      </p>
       {!report.score && previousScore && (
         <p className="text-xs leading-5 text-muted-foreground">
           已带入第 {previousScore.reportNo} 版的评分，核对后保存才算本版评分。
@@ -259,6 +286,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
                 id={`${id}-${code}-score`}
                 autoFocus={index === 0}
                 inputMode="decimal"
+                {...form.invalid(`${id}-${code}-score`)}
                 value={scores[index].score}
                 onChange={(event) =>
                   change(index, { score: event.target.value })
@@ -276,6 +304,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
                 id={`${id}-${code}-reason`}
                 rows={1}
                 maxLength={1000}
+                {...form.invalid(`${id}-${code}-reason`)}
                 value={scores[index].reason}
                 onChange={(event) =>
                   change(index, { reason: event.target.value })

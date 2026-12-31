@@ -478,14 +478,15 @@ export const dimensions = [
   param: param("score_dimensions"),
 }));
 
-/** 总分 82，执行与合规低于最低分。 */
-export function score(): NonNullable<ReportView["score"]> {
-  const scores = ["18", "13", "12", "17", "16", "6"];
+/** 默认总分 82，执行与合规 6 分低于最低分；`execution` 给 7 以上时 G8 通过。 */
+export function score(execution = "6"): NonNullable<ReportView["score"]> {
+  const scores = ["18", "13", "12", "17", "16", execution];
+  const total = String(76 + Number(execution));
   return {
     calculationId: "calc-score",
-    total: "82",
+    total,
     band: "conditional",
-    g8Pass: false,
+    g8Pass: Number(execution) >= 7,
     dimensions: dimensions.map(({ code, label, max, min }, index) => ({
       code,
       label,
@@ -495,7 +496,7 @@ export function score(): NonNullable<ReportView["score"]> {
       meetsMin: Number(scores[index]) >= Number(min),
       reason: `${label}的打分依据`,
     })),
-    lines: [line("综合评分", "82", "分", param("score_dimensions"))],
+    lines: [line("综合评分", total, "分", param("score_dimensions"))],
     scoredBy: "human:local",
     scoredAt: at,
   };
@@ -577,6 +578,7 @@ export function report(overrides: Partial<ReportView> = {}): ReportView {
     access: "owner",
     latest: true,
     stale: false,
+    shipPassed: false,
     lockedReason: null,
     content: content(),
     gates: gates(),
@@ -588,6 +590,9 @@ export function report(overrides: Partial<ReportView> = {}): ReportView {
     reviews: [],
     averageRating: null,
     decision: null,
+    keepBlockers: [
+      { code: "gateFailed", message: "门禁未通过，不能选「留」：G4 竞品。" },
+    ],
     history: [],
     vetting: [],
     handoff: {
@@ -600,6 +605,22 @@ export function report(overrides: Partial<ReportView> = {}): ReportView {
     blockers: [{ code: "notKept", message: "还没有给出「留」的结论。" }],
     ...overrides,
   };
+}
+
+/** 已评分的报告：总分够，执行与合规低于最低分，G8 要人工判断。 */
+export function scored(overrides: Partial<ReportView> = {}): ReportView {
+  return report({
+    gates: gates({
+      G8: { status: "review", reasons: ["执行与合规 6 分，低于最低分 7。"] },
+    }),
+    score: score(),
+    conclusion: {
+      band: "eliminated",
+      failedGates: ["G4"],
+      openGates: ["G8", "G9"],
+    },
+    ...overrides,
+  });
 }
 
 export function plan(overrides: Partial<FirstBatch> = {}): FirstBatch {
@@ -624,8 +645,9 @@ export function kept(overrides: Partial<ReportView> = {}): ReportView {
       G4: { status: "pass", reasons: [] },
       G8: { status: "pass", reasons: [] },
     }),
-    score: { ...score(), g8Pass: true },
+    score: score("8"),
     conclusion: { band: "conditional", failedGates: [], openGates: ["G9"] },
+    keepBlockers: [],
     decision: {
       id: "decision-1",
       reportId: "report-1",
@@ -738,8 +760,46 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
         },
         after: null,
       },
+      // 不在报告正文里的数字，出处是那一版的财务规则。
+      {
+        key: "finance.paybackDays",
+        label: "回款周期",
+        group: "微小市场财务",
+        before: {
+          value: "50",
+          unit: "天",
+          state: "ready",
+          reason: null,
+          params: [param("microPlan")],
+        },
+        after: {
+          value: "55",
+          unit: "天",
+          state: "ready",
+          reason: null,
+          params: [param("microPlan", 2)],
+        },
+      },
     ],
-    gates: [{ gate: "G7", label: "经济性", before: "pass", after: "review" }],
+    gates: [
+      {
+        gate: "G7",
+        label: "经济性",
+        before: "pass",
+        after: "review",
+        beforeReasons: [],
+        afterReasons: ["压力下单件利润不为正。"],
+      },
+      // 状态没变，放行理由变了。
+      {
+        gate: "G4",
+        label: "竞品",
+        before: "pass",
+        after: "pass",
+        beforeReasons: ["垄断系数已放行：头部品牌即将退出"],
+        afterReasons: ["垄断系数已放行：已和新品牌谈好授权"],
+      },
+    ],
     texts: [
       {
         section: "cost",
@@ -752,10 +812,15 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
         section: "ip",
         title: "专利与商标",
         before: null,
-        after: "风险 P2 高门槛认证或侵权风险：通过",
+        after: "风险 P2 高门槛认证或侵权风险：有条件继续",
       },
     ],
+    params: {
+      before: [param("top5_target_factor")],
+      after: [param("top5_target_factor", 2)],
+    },
     unchanged: 41,
+    identical: false,
     ...overrides,
   };
 }

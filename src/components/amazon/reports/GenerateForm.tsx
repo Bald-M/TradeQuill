@@ -21,8 +21,9 @@ export function GenerateForm({
   onGenerated: (result: { reportNo: number; created: boolean }) => void;
 }) {
   const id = useId();
+  // 本版的发货日已过时，按原日期只会得到同一版，改填今天。
   const [shipOn, setShipOn] = useState(
-    report?.version.shipOn ?? localDateValue(),
+    report && !report.shipPassed ? report.version.shipOn : localDateValue(),
   );
   const [channel, setChannel] = useState(report?.version.channel ?? "");
   const [daily, setDaily] = useState(report?.version.dailySales ?? "");
@@ -68,7 +69,7 @@ export function GenerateForm({
       submitLabel="生成"
     >
       <p className="text-xs leading-5 text-muted-foreground">
-        按现有数据和当天生效的参数重算，旧版保留不变。评分和结论要在新版重新填写。
+        按现有数据和计划发货日生效的参数重算，旧版保留不变。评分和结论要在新版重新填写。
       </p>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">

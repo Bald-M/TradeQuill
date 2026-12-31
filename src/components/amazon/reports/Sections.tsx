@@ -8,7 +8,7 @@ import type {
 } from "@/lib/amazon-reports";
 import {
   NumberButton,
-  p2Labels,
+  riskStatus,
   shortTime,
   td,
   tdWrap,
@@ -255,8 +255,7 @@ function Risks({
       <h3 className="text-sm font-medium">风险项</h3>
       <ul className="space-y-1 text-sm">
         {content.risks.map((risk) => {
-          const decision = p2Labels[risk.decision as keyof typeof p2Labels];
-          const text = `${risk.level ?? "未知级别"} ${risk.label}${decision ? ` · ${decision}` : ""}`;
+          const text = `${risk.level ?? "未分级"} ${risk.label} · ${riskStatus(risk)}`;
           return (
             <li key={risk.id}>
               <NumberButton

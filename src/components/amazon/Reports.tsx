@@ -92,16 +92,22 @@ export function Reports({
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
+  /** 刷新失败之前刚写入成功，要说明不用再提交一次。 */
+  const [unread, setUnread] = useState(false);
   const [message, setMessage] = useState("");
   const request = useRef(0);
   const guard = useGuardedNavigation();
 
   const load = useCallback(
-    async (target: Selection, refreshTasks = false): Promise<boolean> => {
+    async (
+      target: Selection,
+      { refreshTasks = false, saved = false } = {},
+    ): Promise<boolean> => {
       const current = ++request.current;
       setSelection(target);
       setLoading(true);
       setLoadError("");
+      setUnread(saved);
       try {
         let wanted = target;
         if (refreshTasks) {
@@ -133,6 +139,18 @@ export function Reports({
           candidateId: candidate?.candidateId ?? null,
           report,
         });
+        // 阶段会随结论变化，任务列表不重读也要跟上。
+        const { id, stage } = overview.task;
+        setTasks((list) =>
+          list.kind === "ready"
+            ? {
+                kind: "ready",
+                tasks: list.tasks.map((task) =>
+                  task.id === id ? { ...task, status: stage } : task,
+                ),
+              }
+            : list,
+        );
         return true;
       } catch (error) {
         if (current === request.current) setLoadError(errorText(error));
@@ -179,7 +197,7 @@ export function Reports({
   const formOpener = useRef<HTMLElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const restoreFocus = useRef(false);
-  // 写入后原来的按钮可能已经不在，这时把焦点放到报告标题。
+  // 写入或换到最新版之后，原来的按钮可能已经不在，这时把焦点放到报告标题。
   useEffect(() => {
     if (!restoreFocus.current) return;
     restoreFocus.current = false;
@@ -201,10 +219,11 @@ export function Reports({
     loaded?.report?.version.id === reportId ? loaded!.report : null;
   const readOnly = loading || !!loadError;
 
-  const select = (next: Selection) =>
+  const select = (next: Selection, focusReport = false) =>
     guard(() => {
       setMessage("");
       setForm("");
+      restoreFocus.current = focusReport;
       void load(next);
     });
   const editor: Editor = {
@@ -225,11 +244,15 @@ export function Reports({
     saved: (nextReportId) => {
       editor.close();
       restoreFocus.current = true;
-      return load({
-        taskId: selection!.taskId,
-        candidateId: candidate!.candidateId,
-        reportId: nextReportId ?? reportId,
-      });
+      return load(
+        {
+          taskId: selection!.taskId,
+          candidateId: candidate!.candidateId,
+          reportId: nextReportId ?? reportId,
+        },
+        // 生成新版本另有自己的说明，内容相同时什么也没有保存。
+        { saved: !nextReportId },
+      );
     },
   };
 
@@ -258,13 +281,17 @@ export function Reports({
       </div>
     );
 
+  const reviewing = !!overview && OPEN_STAGES.includes(overview.task.stage);
   const canGenerate =
-    !!overview &&
+    reviewing &&
     !!candidate &&
     !candidate.excluded &&
     !candidate.finalized &&
-    overview.task.hold === null &&
-    OPEN_STAGES.includes(overview.task.stage);
+    overview.task.hold === null;
+  const excluded =
+    reviewing && candidate?.excluded && !candidate.finalized
+      ? exclusionText(overview, candidate)
+      : null;
 
   return (
     <div className="space-y-5">
@@ -280,7 +307,7 @@ export function Reports({
           guard(() => {
             setMessage("");
             setForm("");
-            void load(selection, true);
+            void load(selection, { refreshTasks: true });
           })
         }
       />
@@ -291,7 +318,10 @@ export function Reports({
       )}
       {loadError && report && (
         <p role="alert" className="text-sm text-destructive">
-          刷新失败：{loadError.replace(/。$/, "")}。下面是上次读取的内容。
+          {unread
+            ? "已保存，但刷新失败。点「刷新」重新读取，不用再次提交。"
+            : `刷新失败：${loadError.replace(/。$/, "")}。`}
+          下面是上次读取的内容。
         </p>
       )}
       {message && !loading && (
@@ -305,9 +335,10 @@ export function Reports({
           report={report}
           candidate={candidate}
           canGenerate={canGenerate}
+          excluded={excluded}
           editor={editor}
           heading={heading}
-          onSelectLatest={() => select({ ...selection, reportId: null })}
+          onSelectLatest={() => select({ ...selection, reportId: null }, true)}
           onOpenShortlist={onOpenShortlist}
           onMessage={setMessage}
           onFocus={openFocus}
@@ -333,6 +364,20 @@ export function Reports({
       {focus && <Provenance focus={focus} onClose={() => setFocus(null)} />}
     </div>
   );
+}
+
+/** 有报告之后才被排除的产品，接下来能做什么。 */
+function exclusionText(
+  { task, candidates }: ReportOverview,
+  { decision, versions }: CandidateReports,
+) {
+  const all = candidates.every((item) => item.excluded && !item.finalized);
+  const text = `${all ? "所有产品都" : "这个产品"}已被风险规则排除，不能选「留」，也不再生成新版本，原因见选品简化表。`;
+  if (decision?.decision === "drop" && decision.reportId === versions[0]?.id)
+    return text;
+  const next = "能放行的，重新放行后继续评审；确定不做就选「砍」";
+  if (!all) return `${text}${next}，任务不用再等它。`;
+  return `${text}任务不会自动结束。${next}${task.stage === "reviewing" ? "，或在任务看板取消任务" : ""}。`;
 }
 
 function Failure({ text, onRetry }: { text: string; onRetry: () => void }) {
@@ -368,14 +413,19 @@ function Selectors({
   onSelect: (next: Selection) => void;
   onRefresh: () => void;
 }) {
-  const state = (item: CandidateReports) =>
-    item.excluded
-      ? "（已排除）"
-      : item.finalized
-        ? "（已定款）"
-        : item.decision
-          ? `（${verdictLabels[item.decision.decision]}）`
-          : "";
+  const state = ({
+    finalized,
+    excluded,
+    decision,
+    versions,
+  }: CandidateReports) => {
+    // 定款之后才被排除的产品，结论不再变。
+    if (finalized) return "（已定款）";
+    if (excluded) return "（已排除）";
+    if (!decision) return "";
+    const outdated = decision.reportId !== versions[0]?.id;
+    return `（${verdictLabels[decision.decision]}${outdated ? "，待重新确认" : ""}）`;
+  };
   return (
     <Card className="shadow-none">
       <CardContent className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_auto]">
@@ -384,13 +434,7 @@ function Selectors({
           value={selection.taskId}
           options={tasks.map((task) => ({
             value: task.id,
-            label: `${task.title}（${
-              stageLabels[
-                task.id === overview?.task.id
-                  ? overview.task.stage
-                  : task.status
-              ]
-            }）`,
+            label: `${task.title}（${stageLabels[task.status]}）`,
           }))}
           onChange={(taskId) =>
             onSelect({ taskId, candidateId: null, reportId: null })
@@ -540,6 +584,7 @@ function Report({
   report,
   candidate,
   canGenerate,
+  excluded,
   editor,
   heading,
   onSelectLatest,
@@ -550,6 +595,8 @@ function Report({
   report: ReportView;
   candidate: CandidateReports;
   canGenerate: boolean;
+  /** 产品在评审中被排除时的说明，没有被排除时为 null。 */
+  excluded: string | null;
   editor: Editor;
   heading: React.RefObject<HTMLHeadingElement | null>;
   onSelectLatest: () => void;
@@ -557,7 +604,7 @@ function Report({
   onMessage: (text: string) => void;
   onFocus: (focus: Focus) => void;
 }) {
-  const { version, content, task, latest, stale, lockedReason } = report;
+  const { version, content, task, latest, lockedReason, decision } = report;
   const [comparing, setComparing] = useState(false);
   const title = content.product.titleZh ?? content.candidate.title;
   const newest = candidate.versions[0];
@@ -579,9 +626,11 @@ function Report({
                 {content.candidate.marketplace} · {content.candidate.asin}
               </span>
               <Badge variant="outline">{stageLabels[task.stage]}</Badge>
-              {report.decision && (
+              {decision && (
                 <Badge variant="secondary">
-                  结论：{verdictLabels[report.decision.decision]}
+                  结论：{verdictLabels[decision.decision]}
+                  {decision.reportId !== version.id &&
+                    `（针对第 ${decision.reportNo} 版）`}
                 </Badge>
               )}
             </p>
@@ -624,10 +673,17 @@ function Report({
             </Button>
           </Notice>
         )}
-        {stale && (
+        {excluded && <Notice>{excluded}</Notice>}
+        {!excluded && report.shipPassed && (
+          <Notice>
+            计划发货日 {version.shipOn}{" "}
+            已过。选「留」和定款之前，要按新的发货日生成新版本。
+          </Notice>
+        )}
+        {!excluded && report.stale && (
           <Notice>
             第 {version.reportNo}{" "}
-            版生成之后，数据或参数有变化。下面仍是生成时的数字，定款前要生成新版本。
+            版生成之后，数据或参数有变化。下面仍是生成时的数字，选「留」和定款之前要生成新版本。
           </Notice>
         )}
         {latest && lockedReason && (

@@ -1,4 +1,11 @@
-import { useId, useState, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useUnsavedChanges } from "@/components/ui/unsaved-changes";
@@ -52,6 +59,12 @@ export const originLabels: Record<ReportVersion["origin"], string> = {
 };
 
 export const seasonLabels = { offPeak: "淡季", peak: "旺季" } as const;
+
+const stateLabels = {
+  missing: "缺数据",
+  unavailable: "未计算",
+  error: "数据有误",
+} as const;
 
 export function gateNames(gates: GateView[], codes: Gate[]) {
   return codes
@@ -126,7 +139,7 @@ export function FigureValue({
             : "text-muted-foreground"
         }
       >
-        {figure.state === "error" ? "数据有误" : "缺数据"}
+        {stateLabels[figure.state]}
         {figure.reason && (
           <span className="block text-xs leading-5 whitespace-normal">
             {figure.reason}
@@ -260,6 +273,13 @@ export function EditButton({
   );
 }
 
+/** 不能保存的原因。每次都是新对象，同一句连续出现时也会重新聚焦。 */
+interface Problem {
+  message: string;
+  /** 出错输入框的 id；没有指明时聚焦提示本身。 */
+  field?: string;
+}
+
 /** 报告页各表单共用的提交：校验、写入、收起并重读。 */
 export function useReportForm<T>({
   dirty,
@@ -270,18 +290,20 @@ export function useReportForm<T>({
 }: {
   dirty: boolean;
   /** 返回要提示的问题，没有问题返回空字符串。 */
-  check: () => string;
+  check: () => string | Problem;
   submit: () => Promise<T>;
   editor: Editor;
   onSaved?: (result: T) => Promise<boolean>;
 }) {
+  const errorId = useId();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [problem, setProblem] = useState<Problem | null>(null);
   /** 有问题时显示并返回 false。 */
   const valid = () => {
-    const problem = check();
-    setError(problem);
-    return !problem;
+    const found = check();
+    const next = typeof found === "string" ? { message: found } : found;
+    setProblem(next.message ? next : null);
+    return !next.message;
   };
   const save = async () => {
     if (busy || !valid()) return false;
@@ -290,13 +312,28 @@ export function useReportForm<T>({
     try {
       result = await submit();
     } catch (failure) {
-      setError(errorText(failure));
+      setProblem({ message: errorText(failure) });
       setBusy(false);
       return false;
     }
     return onSaved(result);
   };
-  return { busy, dirty, error, valid, save, discard: editor.close };
+  /** 标出出错的输入框，读屏时一并读出原因。 */
+  const invalid = (field: string) =>
+    problem?.field === field && {
+      "aria-invalid": true,
+      "aria-describedby": errorId,
+    };
+  return {
+    busy,
+    dirty,
+    problem,
+    errorId,
+    invalid,
+    valid,
+    save,
+    discard: editor.close,
+  };
 }
 
 export function ReportForm({
@@ -307,7 +344,7 @@ export function ReportForm({
   onSubmit = form.save,
   children,
 }: {
-  form: Omit<ReturnType<typeof useReportForm>, "valid">;
+  form: Omit<ReturnType<typeof useReportForm>, "valid" | "invalid">;
   title: string;
   submitLabel: string;
   /** 需要二次确认的表单改为先打开确认框，关闭后焦点回到 submitRef。 */
@@ -316,6 +353,14 @@ export function ReportForm({
   children: ReactNode;
 }) {
   const id = useId();
+  const alert = useRef<HTMLParagraphElement>(null);
+  const { problem } = form;
+  // 保存时输入框会禁用而失去焦点，出错后要把人带回问题所在。
+  useEffect(() => {
+    if (!problem) return;
+    const field = problem.field && document.getElementById(problem.field);
+    (field || alert.current)?.focus();
+  }, [problem]);
   useUnsavedChanges({
     dirty: form.dirty,
     busy: form.busy,
@@ -338,9 +383,15 @@ export function ReportForm({
       <fieldset disabled={form.busy} className="min-w-0 space-y-3">
         {children}
       </fieldset>
-      {form.error && (
-        <p role="alert" className="text-sm text-destructive">
-          {form.error}
+      {problem && (
+        <p
+          ref={alert}
+          id={form.errorId}
+          tabIndex={-1}
+          role="alert"
+          className="rounded-sm text-sm text-destructive outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {problem.message}
         </p>
       )}
       <div className="flex gap-2">

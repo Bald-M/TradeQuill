@@ -48,6 +48,16 @@ export const p2Labels: Record<P2Decision, string> = {
   needMoreInfo: "补资料",
 };
 
+/** 风险项现在的处理结果。版本对比里由平台写的文字用同一套说法。 */
+export function riskStatus({ decision, status }: RiskView) {
+  if (decision === "release") return "已放行";
+  if (decision === "continueWithConditions") return "有条件继续";
+  if (decision === "needMoreInfo") return "待补资料";
+  if (status === "exclude") return "排除";
+  if (status === "review") return "须复核";
+  return status === "pass" ? "通过" : "待判定";
+}
+
 /** 标红的门槛：规则排除或须人工判断，且没有生效的放行。 */
 export function failing(cell: RuleCell) {
   return (
