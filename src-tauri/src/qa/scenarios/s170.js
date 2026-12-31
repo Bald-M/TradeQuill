@@ -1,7 +1,8 @@
-// phases: 3
+// phases: 4
 // 商品档案（#170）。第一阶段从空库开始建档、关联、更正、停用和查询。
 // 第二阶段核对重启后的内容，再逐个触发异常。
-// 第三阶段只用键盘操作一遍，最后完整备份与恢复。
+// 第三阶段核对历史、ASIN、不可见字符和候选依据的规则。
+// 第四阶段只用键盘操作一遍，最后完整备份与恢复。
 
 const STYLE = "SAMPLE-A";
 const RED = "SAMPLE-A-RED";
@@ -1017,6 +1018,251 @@ async function longContent() {
   await click("返回款式", "long-correct-back");
 }
 
+/** 打开更正表单并填好，不保存。 */
+async function correctForm(sku, values = {}) {
+  await click(`更正 ${STORE} ${sku}`, "fix-open");
+  return enter("更正店铺 SKU", {
+    来源: SOURCE,
+    更正原因: "合成更正",
+    ...values,
+  });
+}
+async function correct(sku, values, from) {
+  const form = await correctForm(sku, values);
+  if (from) await pickDay("生效日期", from);
+  await click("保存更正", "fix-save", form);
+  await wait(() => visible("已保存更正。") && variant(RED), "fixed");
+}
+/** 平台保存的某个 SKU 在示例一店的全部映射，先录入的在前。 */
+async function mappings(sku) {
+  const { variants } = await saved();
+  return variants
+    .flatMap(({ code, codes }) => codes.map((row) => ({ ...row, on: code })))
+    .filter(({ code }) => code.sku === sku && code.ownerName === STORE)
+    .sort((a, b) => (a.enteredAt < b.enteredAt ? -1 : 1));
+}
+const TO_BLUE = { 对应子款: `${BLUE}（颜色：蓝）` };
+
+/** 更正可以改到更早：同一编码的旧历史缩短或作废，编号仍能读回。 */
+async function correctEarlier() {
+  const sku = "SAMPLE-SKU-6";
+  await openStyle();
+  await bind(RED, "店铺 SKU", { 店铺: STORE, SKU: sku }, START);
+  await correct(sku, { "ASIN（选填）": "B0TEST0006" }, day(-2));
+  const ids = (await mappings(sku)).map(({ id }) => id);
+
+  const form = await correctForm(sku, TO_BLUE);
+  await pickDay("生效日期", day(-4));
+  await check(
+    visible(`${START} 至 ${day(-2)}`, form) && visible(day(-4), form),
+    "correction-names-affected-history",
+  );
+  await views("correct-earlier", () => region("更正店铺 SKU"));
+  await click("保存更正", "earlier-save", form);
+  await wait(() => visible("已保存更正。") && variant(RED), "earlier-saved");
+  const [first, second, third] = await mappings(sku);
+  await check(
+    [first.id, second.id].join() === ids.join() &&
+      first.on === RED &&
+      first.effectiveFrom === START &&
+      first.effectiveTo === day(-4) &&
+      second.on === RED &&
+      second.effectiveTo === second.effectiveFrom &&
+      third.on === BLUE &&
+      third.effectiveFrom === day(-4) &&
+      third.effectiveTo === null,
+    "earlier-correction-shortens-and-voids",
+  );
+  const shown = await history(RED);
+  const text = (id) => shown.find((row) => row.id === id).text;
+  await check(
+    text(first.id).includes(`${START} 至 ${day(-4)}（不含结束日）`) &&
+      text(second.id).includes("已作废"),
+    "shortened-and-voided-rows-stay-in-history",
+  );
+  await views("voided", () => variant(RED).querySelector("ol"));
+
+  await section("编码查询", "earlier-lookup");
+  const ask1 = (date) => ask({ 店铺: STORE, SKU: sku, 日期: date });
+  const before = await ask1(START);
+  const after = await ask1(day(-4));
+  await check(
+    before.includes(`对应 ${STYLE} / ${RED}。`) &&
+      before.includes(first.id) &&
+      after.includes(`对应 ${STYLE} / ${BLUE}。`) &&
+      after.includes(third.id),
+    "earlier-days-follow-the-correction",
+  );
+
+  // 这个 SKU 停用后又重新关联过，那段历史不是更正留下的，仍然不能覆盖。
+  await openStyle();
+  const kept = JSON.stringify(await mappings(OTHER));
+  const other = await correctForm(OTHER);
+  await pickDay("生效日期", START);
+  await click("保存更正", "separate-save", other);
+  await wait(
+    () => blames(field("生效日期", other), `请选择 ${TODAY} 或之后`),
+    "separate-blamed",
+  );
+  await check(
+    JSON.stringify(await mappings(OTHER)) === kept,
+    "separately-ended-history-is-protected",
+  );
+  await snap("separate-history", false);
+  await click("返回款式", "separate-back", other);
+  await leave("放弃并离开", "separate-discard");
+}
+
+/** 两个 SKU 共用 ASIN 时不能只改走一个；按提示先清空另一条就能改完。 */
+async function sharedAsin() {
+  const [one, two, asin] = ["SAMPLE-SKU-7", "SAMPLE-SKU-8", "B0TEST0007"];
+  await openStyle();
+  for (const SKU of [one, two])
+    await bind(
+      RED,
+      "店铺 SKU",
+      { 店铺: STORE, SKU, "ASIN（选填）": asin },
+      START,
+    );
+  const form = await correctForm(one, TO_BLUE);
+  await click("保存更正", "shared-save", form);
+  const blamed = field("ASIN（选填）", form);
+  await wait(() => blames(blamed, two) && blames(blamed, RED), "shared-blamed");
+  await check(
+    blames(blamed, "清空") && (await mappings(one)).length === 1,
+    "shared-asin-names-the-other-sku",
+  );
+  await views("shared-asin", () => region("更正店铺 SKU"));
+  await click("返回款式", "shared-back", form);
+  await leave("放弃并离开", "shared-discard");
+
+  await correct(two, { "ASIN（选填）": "" });
+  await correct(one, TO_BLUE);
+  await correct(two, { ...TO_BLUE, "ASIN（选填）": asin });
+  const moved = [...(await mappings(one)), ...(await mappings(two))].filter(
+    (row) => !row.effectiveTo,
+  );
+  await check(
+    moved.length === 2 &&
+      moved.every((row) => row.on === BLUE && row.code.asin === asin),
+    "shared-asin-moves-in-steps",
+  );
+}
+
+/** ASIN 只和已结束的历史重叠时，指出最早可用日期，而不是说它属于其他子款。 */
+async function endedAsin() {
+  const [old, next, asin] = ["SAMPLE-SKU-9", "SAMPLE-SKU-10", "B0TEST0009"];
+  await openStyle();
+  const listed = { 店铺: STORE, "ASIN（选填）": asin };
+  await bind(RED, "店铺 SKU", { ...listed, SKU: old }, START);
+  await click(`停用 ${STORE} ${old}`, "asin-end-open");
+  const end = await enter("停用店铺 SKU", { 停用原因: "合成停用" });
+  await pickDay("停用日期", day(-2));
+  await click("确认停用", "asin-end", end);
+  await wait(() => visible("已停用映射。") && variant(RED), "asin-ended");
+
+  const form = await bindForm(BLUE, "店铺 SKU", { ...listed, SKU: next });
+  await pickDay("生效日期", START);
+  await click("保存关联", "asin-overlap", form);
+  await wait(
+    () => blames(field("生效日期", form), `请选择 ${day(-2)} 或之后`),
+    "asin-overlaps",
+  );
+  await check(
+    field("ASIN（选填）", form).value === asin &&
+      !(await mappings(next)).length,
+    "ended-asin-gives-earliest-date",
+  );
+  await snap("ended-asin", false);
+  await pickDay("生效日期", day(-2));
+  await click("保存关联", "asin-again", form);
+  await wait(() => visible("已保存关联。") && variant(BLUE), "asin-bound");
+  await check(
+    (await mappings(next))[0].effectiveFrom === day(-2),
+    "earliest-date-is-accepted",
+  );
+}
+
+/** 编码里的特殊空格拒绝，查询也一样；名称里的换成普通空格。 */
+async function specialSpaces() {
+  const NBSP = "\u00a0";
+  const WIDE = "\u3000";
+  await openStyle();
+  const sku = `SAMPLE${NBSP}SKU`;
+  const form = await bindForm(BLUE, "店铺 SKU", { 店铺: STORE, SKU: sku });
+  await click("保存关联", "space-save", form);
+  await wait(() => blames(field("SKU", form), "SKU 不能包含"), "space-blamed");
+  await check(!(await mappings(sku)).length, "special-space-in-sku-rejected");
+  await snap("special-space", false);
+  await click("返回款式", "space-back", form);
+  await leave("放弃并离开", "space-discard");
+
+  await section("编码查询", "space-lookup");
+  const question = await enter("编码查询", {
+    店铺: STORE,
+    SKU: `SAMPLE${WIDE}SKU`,
+  });
+  await click("查询", "space-ask", question);
+  await wait(
+    () => blames(field("SKU", question), "SKU 不能包含"),
+    "space-lookup-blamed",
+  );
+  await check(!visible("查询结果"), "special-space-in-lookup-rejected");
+
+  await section("店铺与厂家", "space-owners");
+  const name = await enter("添加店铺", { 店铺名称: `示例${NBSP}戊店` });
+  await click("添加店铺", "space-owner", name);
+  await wait(() => visible("已添加店铺。"), "space-owner-saved");
+  const { stores } = await saved();
+  await check(
+    stores.some((store) => store.name === "示例 戊店") &&
+      Boolean(button("改名 示例 戊店")),
+    "special-space-in-name-becomes-plain",
+  );
+}
+
+/** 填写的 ASIN 与登记的不同时，结果要写出登记值并提示核对。 */
+async function lookupMismatch() {
+  await section("编码查询", "mismatch-open");
+  const question = { 店铺: STORE, SKU, 日期: TODAY };
+  const same = await ask({ ...question, "ASIN（选填）": ASIN });
+  const other = await ask({ ...question, "ASIN（选填）": "B0TEST0008" });
+  await check(
+    [same, other].every((text) => text.includes(`ASIN ${ASIN}`)) &&
+      !same.includes("不同") &&
+      other.includes("不同") &&
+      other.includes(`对应 ${STYLE} / ${RED}。`),
+    "lookup-points-out-different-asin",
+  );
+  await views("mismatch", () => region("编码查询").querySelector("h2"));
+}
+
+/** 停用留下的历史排在更正留下的前面，两种依据写法不同。 */
+async function candidateOrder() {
+  const [code, typo] = ["SAMPLE-SKU-11", "SAMPLE-SKU-12"];
+  await openStyle();
+  // 蓝色先录成这个编码，后来更正成另一个；红色用过之后停用。
+  await bind(BLUE, "店铺 SKU", { 店铺: STORE, SKU: code }, START);
+  await correct(code, { SKU: typo }, day(-3));
+  await bind(RED, "店铺 SKU", { 店铺: STORE, SKU: code }, day(-3));
+  await click(`停用 ${STORE} ${code}`, "order-end-open");
+  const end = await enter("停用店铺 SKU", { 停用原因: "合成停用" });
+  await click("确认停用", "order-end", end);
+  await wait(() => visible("已停用映射。") && variant(RED), "order-ended");
+  await section("编码查询", "order-lookup");
+  const answer = await ask({ 店铺: STORE, SKU: code });
+  const picks = find("button", region("编码查询"))
+    .map((el) => el.getAttribute("aria-label") ?? "")
+    .filter((label) => label.startsWith("选择此子款 "));
+  await check(
+    picks.join() === `选择此子款 ${RED},选择此子款 ${BLUE}` &&
+      answer.includes("停用") &&
+      answer.includes("更正"),
+    "ended-before-corrected",
+  );
+  await views("candidate-order", () => region("编码查询").querySelector("h2"));
+}
+
 async function personalUntouched(name) {
   await check(
     !(await changed("personal", (table) => !table.startsWith("ops_"))).length,
@@ -1324,6 +1570,14 @@ run(async () => {
     await saveFailures();
     await longContent();
     await personalUntouched("after-edits");
+  } else if (PHASE === 3) {
+    await nav("ops-products");
+    await correctEarlier();
+    await sharedAsin();
+    await endedAsin();
+    await specialSpaces();
+    await lookupMismatch();
+    await candidateOrder();
   } else {
     await keyboardOnly();
     await backupAndRestore();
