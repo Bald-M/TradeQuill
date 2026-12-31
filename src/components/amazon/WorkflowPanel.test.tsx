@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -13,6 +14,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   UnsavedChangesProvider,
   useGuardedNavigation,
+  useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
 import type {
   Blocker,
@@ -191,12 +193,16 @@ async function draftFailure(user: UserEvent, label: string, note: string) {
   await user.type(form.getByRole("textbox", { name: /失败说明/ }), note);
 }
 
-/** 带未保存保护的页面，「离开」代表任一页面切换。 */
+/** 带未保存保护的页面，「离开」代表任一页面切换，和导航按钮一样在保存期间禁用。 */
 async function renderGuarded() {
   const left = vi.fn();
   function Leave() {
     const guard = useGuardedNavigation();
-    return <button onClick={() => guard(left)}>离开</button>;
+    return (
+      <button disabled={useNavigationSaving()} onClick={() => guard(left)}>
+        离开
+      </button>
+    );
   }
   render(
     <UnsavedChangesProvider>
@@ -401,7 +407,7 @@ it("offers to continue only while an event is unfinished and reports what is lef
   expect(events()[0]).toHaveTextContent("事件已保存，尚未处理。");
   await user.click(resume);
   expect(invoke).toHaveBeenNthCalledWith(2, "resume_ops_events");
-  expect(await screen.findByText(/还有 1 条未能处理/)).toBeVisible();
+  expect(await screen.findByText(/还有 1 条未能处理/)).toHaveFocus();
   await user.click(
     screen.getByRole("button", { name: "继续处理 1 条未完成事件" }),
   );
@@ -592,6 +598,54 @@ it("leaves focus in a draft that is being written when a completed task is read 
   expect(note).toHaveValue("缺卖点");
 });
 
+it("scrolls to a completed task that already holds focus, as after a click in WebKit", async () => {
+  invoke
+    .mockResolvedValueOnce(page([flow()]))
+    .mockImplementationOnce(later(receipt()))
+    .mockImplementationOnce(
+      later(page([flow({ tasks: [images({ status: "done" }), copy()] })])),
+    );
+  render(<WorkflowPanel />);
+  await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+  const task = row("图片准备");
+  const shown: (string | null)[] = [];
+  vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (
+    this: Element,
+  ) {
+    if (this === task) shown.push(this.textContent);
+  });
+  // WebKit 点按钮时，焦点落在外层任务上，按钮本身没有焦点。
+  task.focus();
+  fireEvent.click(
+    actions("图片准备").getByRole("button", { name: "标记完成" }),
+  );
+  await waitFor(() => expect(shown).toHaveLength(1));
+  // 完成后流程会重新排序，显示新内容之后再滚动才准。
+  expect(shown[0]).toContain("已完成");
+  expect(task).toHaveFocus();
+});
+
+it("moves focus to the result when the completed task is no longer on the page", async () => {
+  const user = userEvent.setup();
+  const other = flow({
+    object: { kind: "product", id: "SAMPLE-STYLE-9", version: "1" },
+    tasks: [],
+  });
+  invoke
+    .mockResolvedValueOnce(page([flow()], { total: 31 }))
+    .mockResolvedValueOnce(receipt())
+    .mockResolvedValueOnce(page([other], { total: 31 }));
+  render(<WorkflowPanel />);
+  await screen.findByRole("region", { name: /SAMPLE-STYLE-1/ });
+  await user.click(
+    actions("图片准备").getByRole("button", { name: "标记完成" }),
+  );
+  await screen.findByRole("region", { name: /SAMPLE-STYLE-9/ });
+  await waitFor(() =>
+    expect(screen.getByText("「图片准备」已完成。")).toHaveFocus(),
+  );
+});
+
 it("shows a stale version error in the task until a newer version is read", async () => {
   const user = userEvent.setup();
   invoke
@@ -684,9 +738,16 @@ it("keeps a failure draft through a refresh and asks before leaving it", async (
   expect(left).not.toHaveBeenCalled();
   expect(screen.getByRole("textbox", { name: /失败说明/ })).toHaveValue("缺图");
   await user.click(screen.getByRole("button", { name: "离开" }));
+  await user.click(screen.getByRole("button", { name: "保存后离开" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "请选择失败原因。",
+  );
+  expect(left).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "离开" }));
   await user.click(screen.getByRole("button", { name: "放弃并离开" }));
   expect(left).toHaveBeenCalledOnce();
   expect(screen.queryByRole("textbox", { name: /失败说明/ })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("saves every failure draft in turn before leaving", async () => {
@@ -703,11 +764,14 @@ it("saves every failure draft in turn before leaving", async () => {
   const left = await renderGuarded();
   await draftFailure(user, "图片准备", "缺图");
   await draftFailure(user, "文案准备", "缺卖点");
+  const focus = vi.spyOn(HTMLElement.prototype, "focus");
   await press(user, "离开");
   await press(user, "保存后离开");
   await waitFor(() => expect(left).toHaveBeenCalledOnce());
   expect(reported()).toEqual(["images v1：缺图", "copy v1：缺卖点"]);
   expect(invoke).toHaveBeenCalledTimes(5);
+  // 还在保存下一份时，页面不先跳到已保存的任务。
+  expect(focus.mock.contexts).not.toContain(row("图片准备"));
 });
 
 it("stays at the draft that could not be saved and sends only that one again", async () => {
@@ -1034,6 +1098,8 @@ it("replays a sample on request and tells new tasks from a repeated event", asyn
     .mockResolvedValueOnce(page([flow()]))
     .mockResolvedValueOnce(receipt({ duplicate: true }))
     .mockResolvedValueOnce(page([flow()]))
+    .mockRejectedValueOnce(unavailable)
+    .mockResolvedValueOnce(receipt({ existing: ["images"] }))
     .mockRejectedValueOnce(unavailable);
   render(<WorkflowPanel />);
   const samples = await screen.findByRole("button", { name: /合成样例/ });
@@ -1062,6 +1128,11 @@ it("replays a sample on request and tells new tasks from a repeated event", asyn
     "运营数据操作失败",
   );
   expect(invoke).toHaveBeenCalledTimes(6);
+  await user.click(replay);
+  expect(await screen.findByText(/^刷新失败/)).toBeVisible();
+  expect(screen.getByText(/^沿用已有的 1 个任务/)).toBeVisible();
+  await nextFrame();
+  expect(replay).toHaveFocus();
 });
 
 it("pages through flows and asks before dropping an unsaved failure report", async () => {

@@ -120,7 +120,10 @@ export function WorkflowPanel() {
     const active = document.activeElement;
     const elsewhere =
       active && active !== document.body && !target?.contains(active);
-    if (!focusNext.ifLost || !elsewhere) target?.focus();
+    if (focusNext.ifLost && elsewhere) return;
+    target?.focus();
+    // WebKit 点按钮后焦点本来就在任务上，再聚焦不会滚动，而流程可能已排到最前。
+    target?.scrollIntoView?.({ block: "nearest" });
   }, [busy, loading, focusNext]);
 
   // 「保存后离开」会接连写入，中间不一定重新渲染，所以不能用渲染时的 busy 和 loading 判断。
@@ -179,9 +182,7 @@ export function WorkflowPanel() {
       writing.current = false;
       setBusy(false);
     }
-    setFocusNext(
-      focusId ? { id: focusId, ifLost: focusId !== noticeId } : null,
-    );
+    if (focusId) setFocusNext({ id: focusId, ifLost: focusId !== noticeId });
     if (await load(options.page ?? page)) return true;
     // 任务还显示旧状态，看不出已经写入。结果提示的下面就是刷新失败的原因。
     if (focusId) setFocusNext({ id: noticeId });
@@ -745,10 +746,10 @@ function TaskRow({
           busy={busy}
           blocked={blocked}
           onClose={() => show(null)}
-          // 「放弃并离开」由弹窗把焦点还给触发它的按钮，不回到「报告失败」。
           onDiscard={() => {
-            report("");
-            setOpen(null);
+            show(null);
+            // 「放弃并离开」由弹窗把焦点还给触发它的按钮，不回到「报告失败」。
+            returnTo.current = null;
           }}
           onError={report}
           onSave={(reason, note) =>
