@@ -111,7 +111,7 @@ const MONTHS: [&[&str]; 12] = [
 ];
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonthPart {
+pub(in crate::ai) enum MonthPart {
     Day(u32),
     Early,
     Mid,
@@ -167,7 +167,7 @@ fn month_part(before: &str, previous: &str, word: &str, next: &str) -> Option<Mo
 
 /// Keep each month paired with its day or period. Chinese characters and
 /// punctuation bound English phrases even when there are no spaces.
-pub(super) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
+pub(in crate::ai) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
     let text = ascii_digits(text).replace('-', " - ");
     let mut dates = Vec::new();
     for phrase in text.split(|c: char| {
