@@ -12,6 +12,33 @@ const CATEGORY: &str = "123:456";
 const SHIP: &str = "2026-05-01";
 /// 测试里的今天，正式入口由 IPC 传入本地日期。
 const TODAY: &str = SHIP;
+/// 空运淡季的单件利润用到的全部参数：选时段、装箱和日销方案、各项费率、汇率，以及财务假设。
+const UNIT_COST_PARAMS: [&str; 15] = [
+    "cost_rule/capital_monthly_rate",
+    "cost_rule/fuel_rate",
+    "cost_rule/high_price_above_usd",
+    "cost_rule/low_price_below_usd",
+    "cost_rule/season",
+    "exchange_rate/USD_CNY",
+    "fba_fulfillment_fee/general/standard/off_peak_usd",
+    "fba_size/us",
+    "freight_quote/air/off_peak",
+    "inbound_placement/standard/optimized_usd",
+    "low_inventory/standard_usd",
+    "referral_rate/sample",
+    "selection.costPlan/US/B0TEST0001",
+    "selection.microPlan/US/B0TEST0001",
+    "storage_monthly/standard",
+];
+/// 进入单件利润的六项冲击。销量冲击只进月利润。
+const UNIT_SHOCKS: [&str; 6] = [
+    "sensitivity_ad_change",
+    "sensitivity_first_leg_change",
+    "sensitivity_fx_change",
+    "sensitivity_price_change",
+    "sensitivity_purchase_change",
+    "sensitivity_return_rate_pp",
+];
 const SECTIONS: [&str; 6] = [
     "product",
     "cost",
@@ -239,6 +266,17 @@ fn figure<'a>(content: &'a Value, key: &str) -> &'a Value {
         .into_iter()
         .find(|figure| figure["key"] == key)
         .unwrap_or_else(|| panic!("missing figure {key}"))
+}
+
+/// 明细引用的全部参数版本，按「表/键」排列，相同的只列一次。
+fn cited(lines: &Value) -> std::collections::BTreeMap<String, Value> {
+    let params = array(lines).iter().flat_map(|line| array(&line["params"]));
+    params
+        .map(|param| {
+            let text = |name: &str| param[name].as_str().unwrap();
+            (format!("{}/{}", text("table"), text("key")), param.clone())
+        })
+        .collect()
 }
 
 fn gate(view: &Value, code: &str) -> Value {
@@ -521,7 +559,14 @@ fn every_number_opens_the_record_it_was_copied_from() {
     let record = scenarios["calculationId"].as_str().unwrap();
     let record = params::get_calculation(&case.db, record).unwrap();
     assert_eq!(record.kind, "selection.scenarios");
-    for (index, code) in ["conservative", "target", "upside"].into_iter().enumerate() {
+    for (index, (code, factor)) in [
+        ("conservative", "scenario_conservative_factor"),
+        ("target", "top5_target_factor"),
+        ("upside", "scenario_upside_factor"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let units = figure(&content, &format!("scenario.{code}.units"));
         assert_eq!(
             units["value"],
@@ -532,6 +577,29 @@ fn every_number_opens_the_record_it_was_copied_from() {
                 let shown = figure(&content, &format!("scenario.{code}.{side}.{field}"));
                 let expected = &record.output["rows"][index][side][field];
                 assert_eq!(&shown["value"], expected, "{code} {side} {field}");
+                // 单件成本取自哪次试算、用到哪些参数，每个数字和计算记录都能单独说明。
+                assert_eq!(
+                    shown["source"]["costCalculationId"],
+                    content["cost"]["calculationId"]
+                );
+                let monthly = field == "monthlyProfit";
+                let mut used: Vec<_> = UNIT_COST_PARAMS.map(String::from).into();
+                if side == "stressed" {
+                    used.extend(UNIT_SHOCKS.map(|key| format!("screen_rule/{key}")));
+                }
+                if monthly {
+                    used.push(format!("screen_rule/{factor}"));
+                }
+                if monthly && side == "stressed" {
+                    used.push("screen_rule/sensitivity_volume_change".into());
+                }
+                used.sort_unstable();
+                let cited = cited(&shown["source"]["lines"]);
+                let names: Vec<_> = cited.keys().cloned().collect();
+                assert_eq!(names, used, "{code} {side} {field}");
+                for (name, param) in cited {
+                    assert!(array(&record.param_refs).contains(&param), "{name}");
+                }
                 // 明细只列这一侧的算式和共用的财务假设。
                 let items: Vec<_> = array(&shown["source"]["lines"])
                     .iter()
@@ -667,17 +735,19 @@ fn scores_are_totalled_by_the_platform_and_never_offset_a_failed_gate() {
     let mut silent = scoring(&report, STRONG);
     silent.scores[0].reason = " ".into();
     let before = fingerprint(&case.db);
-    for bad in [
-        missing,
-        twice,
-        silent,
-        scoring(&report, ["20.5", "13", "13", "17", "17", "9"]),
-        scoring(&report, ["-1", "13", "13", "17", "17", "9"]),
-        scoring(&report, ["12.345", "13", "13", "17", "17", "9"]),
-        scoring(&report, ["", "13", "13", "17", "17", "9"]),
+    let out_of_range = |first| scoring(&report, [first, "13", "13", "17", "17", "9"]);
+    for (bad, field) in [
+        (missing, None),
+        (twice, None),
+        (silent, Some("market_top5-reason")),
+        (out_of_range("20.5"), Some("market_top5-score")),
+        (out_of_range("-1"), Some("market_top5-score")),
+        (out_of_range("12.345"), Some("market_top5-score")),
+        (out_of_range(""), Some("market_top5-score")),
     ] {
         let error = reports::score(&mut case.db, &human(), &bad).unwrap_err();
         assert_eq!(error.code, "OPS_INVALID_SCORE");
+        assert_eq!(error.field.as_deref(), field, "{}", error.message);
     }
     let by_agent = reports::score(&mut case.db, &agent(), &scoring(&report, STRONG));
     assert_eq!(by_agent.unwrap_err().code, "OPS_INVALID_SCORE");
@@ -885,7 +955,9 @@ fn identical_content_is_not_saved_twice_and_saved_reports_cannot_change() {
     let mut unknown = options(SHIP);
     unknown.channel = Some("rail".into());
     let refused = reports::generate(&mut case.db, &human(), &candidate, &unknown);
-    assert_eq!(refused.unwrap_err().code, "OPS_REPORT_GENERATE_FAILED");
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, "OPS_REPORT_GENERATE_FAILED");
+    assert_eq!(refused.field.as_deref(), Some("channel"));
     assert_eq!(fingerprint(&case.db), before);
     for sql in [
         "UPDATE ops_reports SET content='{}'",
@@ -1018,24 +1090,23 @@ fn confirmed_rate_changes_append_a_comparable_version() {
     assert_eq!(fee["group"], "成本结构 · air · 淡季");
     assert_eq!(fee["before"]["value"], "4.2");
     assert_eq!(fee["after"]["value"], "5.2");
-    let used = |side: &str| -> Vec<Value> {
-        array(&fee[side]["params"])
-            .iter()
-            .map(|p| p["id"].clone())
-            .collect()
-    };
-    let fee_param = |from: &str| -> String {
-        case.db
-            .query_row(
-                "SELECT uid FROM ops_params WHERE table_name='fba_fulfillment_fee'
-                   AND param_key='general/standard/off_peak_usd' AND effective_from=?1",
-                [from],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(used("after"), [json!(fee_param("2026-05-10"))]);
-    assert_eq!(used("before"), [json!(fee_param("2026-01-01"))]);
+    // 三档情景的利润也因为配送费变化，和成本表一样写明换了哪一段、从哪天起。
+    let profits = array(&diff["figures"])
+        .iter()
+        .filter(|f| f["key"].as_str().unwrap().starts_with("scenario."));
+    let changed: Vec<_> = profits.chain([fee]).collect();
+    assert_eq!(changed.len(), 3 * 2 * 3 + 1);
+    for figure in changed {
+        for (side, from) in [("before", "2026-01-01"), ("after", "2026-05-10")] {
+            let used: Vec<_> = array(&figure[side]["params"])
+                .iter()
+                .map(|p| json!([p["table"], p["key"], p["version"], p["effectiveFrom"]]))
+                .collect();
+            let segment = "general/standard/off_peak_usd";
+            let expected = json!(["fba_fulfillment_fee", segment, 1, from]);
+            assert_eq!(used, [expected], "{} {side}", figure["key"]);
+        }
+    }
     assert_eq!(
         find("options.shipOn").unwrap()["after"]["value"],
         "2026-05-10"
@@ -1109,15 +1180,19 @@ fn reviewers_rate_separately_and_update_only_the_version_they_read() {
     };
     let before = fingerprint(&case.db);
     let long = "长".repeat(81);
-    for bad in [
-        rating("甲", 0, None),
-        rating("甲", 6, None),
-        rating("  ", 3, None),
-        rating("甲\n乙", 3, None),
-        rating(&long, 3, None),
+    let mut rambling = rating("甲", 3, None);
+    rambling.comment = "长".repeat(1001);
+    for (bad, field) in [
+        (rating("甲", 0, None), "rating"),
+        (rating("甲", 6, None), "rating"),
+        (rating("  ", 3, None), "reviewer"),
+        (rating("甲\n乙", 3, None), "reviewer"),
+        (rating(&long, 3, None), "reviewer"),
+        (rambling, "comment"),
     ] {
         let error = reports::review(&mut case.db, &human(), &bad).unwrap_err();
         assert_eq!(error.code, "OPS_INVALID_REVIEW_INPUT");
+        assert_eq!(error.field.as_deref(), Some(field), "{}", error.message);
     }
     let by_agent = reports::review(&mut case.db, &agent(), &rating("甲", 4, None));
     assert_eq!(by_agent.unwrap_err().code, "OPS_INVALID_REVIEW_INPUT");
@@ -1126,9 +1201,12 @@ fn reviewers_rate_separately_and_update_only_the_version_they_read() {
     reports::review(&mut case.db, &human(), &rating("甲", 4, None)).unwrap();
     reports::review(&mut case.db, &human(), &rating(" 乙 ", 3, None)).unwrap();
     // 同一个名字再次提交须带读到的版本，避免覆盖别人的评分。
-    for (version, value) in [(None, 5), (Some(2), 5)] {
-        let error = reports::review(&mut case.db, &human(), &rating("甲", value, version));
-        assert_eq!(error.unwrap_err().code, "OPS_REPORT_CHANGED");
+    // 重名可以换个名字，版本不对只能刷新。
+    for (version, field) in [(None, Some("reviewer")), (Some(2), None)] {
+        let error = reports::review(&mut case.db, &human(), &rating("甲", 5, version));
+        let error = error.unwrap_err();
+        assert_eq!(error.code, "OPS_REPORT_CHANGED");
+        assert_eq!(error.field.as_deref(), field, "{}", error.message);
     }
     reports::review(&mut case.db, &human(), &rating("甲", 5, Some(1))).unwrap();
     reports::review(&mut case.db, &human(), &rating("甲", 5, Some(2))).unwrap();
@@ -1173,7 +1251,13 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
     assert_eq!(by_agent.unwrap_err().code, "OPS_DECISION_REJECTED");
     input.owner_confirmed = false;
     let unconfirmed = reports::conclude(&mut case.db, &LocalKey, &human(), &input, date(TODAY));
-    assert_eq!(unconfirmed.unwrap_err().code, "OPS_OWNER_REQUIRED");
+    let unconfirmed = unconfirmed.unwrap_err();
+    assert_eq!(unconfirmed.code, "OPS_OWNER_REQUIRED");
+    assert_eq!(unconfirmed.field.as_deref(), Some("ownerConfirmed"));
+    let mut silent = verdict(&case.db, &case.task, &report, Verdict::Undecided);
+    silent.reason = " ".into();
+    let silent = reports::conclude(&mut case.db, &LocalKey, &human(), &silent, date(TODAY));
+    assert_eq!(silent.unwrap_err().field.as_deref(), Some("reason"));
     crate::rates::bind(&mut case.db, &human(), &LocalKey).unwrap();
     let before = fingerprint(&case.db);
     for (key, access) in [
@@ -1186,15 +1270,19 @@ fn only_the_owner_concludes_and_an_unbound_computer_needs_confirmation() {
         assert_eq!(shown["access"], access);
         input.owner_confirmed = true;
         let refused = reports::conclude(&mut case.db, &store, &human(), &input, date(TODAY));
-        assert_eq!(refused.unwrap_err().code, "OPS_OWNER_REQUIRED");
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, "OPS_OWNER_REQUIRED");
+        assert_eq!(refused.field, None, "勾选也没有用");
         let finalize = FinalizeInput {
             report_id: report.clone(),
             task_version: input.task_version,
+            plan_calculation_id: String::new(),
             competitors: Vec::new(),
             reason: "定款".into(),
             owner_confirmed: true,
         };
-        let refused = reports::finalize(&mut case.db, &store, &human(), &finalize, date(TODAY));
+        let today = || date(TODAY);
+        let refused = reports::finalize(&mut case.db, &store, &human(), &finalize, today);
         assert_eq!(refused.unwrap_err().code, "OPS_OWNER_REQUIRED");
     }
     assert_eq!(fingerprint(&case.db), before);
@@ -1238,6 +1326,7 @@ fn a_candidate_excluded_during_review_cannot_be_kept_and_does_not_hold_the_board
     exclude(&mut case, 1);
     let error = conclude(&mut case, 1, Verdict::Keep).unwrap_err();
     assert_eq!(error.code, "OPS_DECISION_REJECTED");
+    assert_eq!(error.field.as_deref(), Some("decision"));
     assert!(error.message.contains("排除"), "{}", error.message);
     conclude(&mut case, 0, Verdict::Keep).unwrap();
     assert_eq!(stage(&case.db, &case.task), Stage::Vetting);
@@ -1291,8 +1380,13 @@ fn keeping_creates_the_checklist_once_and_a_changed_verdict_keeps_its_history() 
     };
     let by_agent = reports::update_vetting(&mut case.db, &agent(), &tick(&items[0], 1, ""));
     assert_eq!(by_agent.unwrap_err().code, "OPS_VETTING_REJECTED");
-    let silent = reports::update_vetting(&mut case.db, &human(), &tick(&items[3], 1, " "));
-    assert_eq!(silent.unwrap_err().code, "OPS_VETTING_REJECTED");
+    for (item, note) in [(3, " ".into()), (0, "长".repeat(1001))] {
+        let refused =
+            reports::update_vetting(&mut case.db, &human(), &tick(&items[item], 1, &note));
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, "OPS_VETTING_REJECTED");
+        assert_eq!(refused.field.as_deref(), Some("note"));
+    }
     let conflict = reports::update_vetting(&mut case.db, &human(), &tick(&items[0], 2, ""));
     assert_eq!(conflict.unwrap_err().code, "OPS_REPORT_CHANGED");
     reports::update_vetting(&mut case.db, &human(), &tick(&items[0], 1, "已观察三天")).unwrap();
@@ -1391,10 +1485,18 @@ fn plan_by(
     replenish::record(&mut case.db, actor, candidate, &options, date(TODAY))
 }
 
+/// 照页面现在显示的内容填好的定款输入，包括最近保存的方案。
 fn finalizing(case: &Case, report: &str, asins: &[&str]) -> FinalizeInput {
+    let candidate = "SELECT candidate_id FROM ops_reports WHERE uid=?1";
+    let candidate: String = case
+        .db
+        .query_row(candidate, [report], |r| r.get(0))
+        .unwrap();
+    let plan = replenish::latest(&case.db, &candidate, date(TODAY)).unwrap();
     FinalizeInput {
         report_id: report.into(),
         task_version: tasks::get(&case.db, &case.task).unwrap().version,
+        plan_calculation_id: plan.and_then(|p| p.calculation_id).unwrap_or_default(),
         competitors: asins
             .iter()
             .map(|asin| CompetitorInput {
@@ -1421,7 +1523,8 @@ fn finalize_by(
     today: &str,
 ) -> Result<(), reports::Error> {
     let before = fingerprint(&case.db);
-    let result = reports::finalize(&mut case.db, &LocalKey, actor, input, date(today));
+    let today = || date(today);
+    let result = reports::finalize(&mut case.db, &LocalKey, actor, input, today);
     if result.is_err() {
         assert_eq!(fingerprint(&case.db), before);
     }
@@ -1460,13 +1563,16 @@ fn each_unmet_condition_alone_blocks_finalization() {
         let input = finalizing(&case, &report, asins);
         let error = finalize(&mut case, &input).unwrap_err();
         assert!(error.message.contains(expected), "{}", error.message);
+        assert_eq!(error.field.as_deref(), Some("competitors"));
     }
     let mut silent = finalizing(&case, &report, &COMPETITORS);
     silent.competitors[1].reason = " ".into();
-    assert!(finalize(&mut case, &silent).is_err());
+    let silent = finalize(&mut case, &silent).unwrap_err();
+    assert_eq!(silent.field.as_deref(), Some("B0TEST0005-reason"));
     let mut silent = finalizing(&case, &report, &COMPETITORS);
     silent.reason = String::new();
-    assert!(finalize(&mut case, &silent).is_err());
+    let silent = finalize(&mut case, &silent).unwrap_err();
+    assert_eq!(silent.field.as_deref(), Some("reason"));
     let mut outdated = finalizing(&case, &report, &COMPETITORS);
     outdated.task_version -= 1;
     let error = finalize(&mut case, &outdated).unwrap_err();
@@ -1510,6 +1616,7 @@ fn each_unmet_condition_alone_blocks_finalization() {
         case.db.execute(broken, []).unwrap();
         let error = finalize(&mut case, &input).unwrap_err();
         assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
+        assert_eq!(error.field, None, "不是哪个输入框的问题");
         assert!(error.message.contains(expected), "{}", error.message);
         case.db.execute(restored, []).unwrap();
     }

@@ -20,7 +20,13 @@ import {
   th,
   type OpenFocus,
 } from "../shortlist/common";
-import { Block, FigureValue, figureText, gateLabels } from "./common";
+import {
+  Block,
+  FigureValue,
+  figureText,
+  gateLabels,
+  useOverflow,
+} from "./common";
 
 type State =
   | { kind: "loading" }
@@ -165,6 +171,7 @@ function Changes({
   onFocus: OpenFocus;
 }) {
   const { base, target, figures, gates, texts, params, unchanged } = diff;
+  const [area, overflows] = useOverflow();
   const others = params.before.length + params.after.length > 0;
   const nothing = !figures.length && !gates.length && !texts.length && !others;
   return (
@@ -201,14 +208,18 @@ function Changes({
           )}
         </ul>
       )}
+      {overflows && (
+        <p className="text-sm text-muted-foreground">下面的表格可左右滚动。</p>
+      )}
       {figures.length > 0 && (
         <div
+          ref={area}
           role="region"
           aria-label="有变化的数字"
           tabIndex={0}
           className={scroller}
         >
-          <table className="w-full border-collapse text-sm [&_button]:whitespace-nowrap [&_td]:px-2 [&_th]:px-2">
+          <table className="w-full border-collapse text-sm [&_button]:whitespace-nowrap [&_td]:px-1.5 [&_th]:px-1.5">
             <thead className="bg-muted/60">
               <tr className="border-b">
                 {[
@@ -228,7 +239,7 @@ function Changes({
                 <tr key={key} className="border-b last:border-b-0">
                   <th
                     scope="row"
-                    className={`${tdWrap} min-w-32 text-left font-medium`}
+                    className={`${tdWrap} min-w-30 text-left font-medium`}
                   >
                     {label}
                     <span className="block text-xs font-normal text-muted-foreground">
@@ -252,12 +263,16 @@ function Changes({
                       )}
                     </td>
                   ))}
-                  <td className={`${tdWrap} min-w-44 text-xs leading-5`}>
+                  <td className={`${tdWrap} min-w-42 text-xs leading-5`}>
                     {/* 只有一版有的数字没有可比的参数。 */}
                     {before && after && (
                       <ParamChanges
                         before={before.params}
                         after={after.params}
+                        unrecorded={[
+                          ...(before.paramsRecorded ? [] : [base.reportNo]),
+                          ...(after.paramsRecorded ? [] : [target.reportNo]),
+                        ]}
                       />
                     )}
                   </td>
@@ -366,14 +381,17 @@ function findFigure(content: ReportContent, key: string) {
 function ParamChanges({
   before: old,
   after: next,
+  unrecorded = [],
 }: {
   before: ParamRefView[];
   after: ParamRefView[];
+  /** 没有记录单件成本用到哪些参数的版本，不能说参数没有变化。 */
+  unrecorded?: number[];
 }) {
   const names = [...new Set([...old, ...next].map(paramName))];
-  if (!names.length)
+  if (!names.length && !unrecorded.length)
     return <span className="text-muted-foreground">参数版本没有变化</span>;
-  return names.map((name) => {
+  const changes = names.map((name) => {
     const versions = (list: ParamRefView[]) => {
       const used = list.filter((param) => paramName(param) === name);
       return used.length
@@ -392,6 +410,16 @@ function ParamChanges({
       </span>
     );
   });
+  return (
+    <>
+      {changes}
+      {unrecorded.length > 0 && (
+        <span className="block text-muted-foreground">
+          第 {unrecorded.join("、")} 版没有记录单件成本用到的参数版本，不能对比
+        </span>
+      )}
+    </>
+  );
 }
 
 function paramName({ table, key }: ParamRefView) {

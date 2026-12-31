@@ -19,6 +19,8 @@ pub struct DiffValue {
     pub reason: Option<String>,
     /// 该数字引用、且另一版没有用同一版本的参数。
     pub params: Vec<ParamRefView>,
+    /// 早期版本的三档情景没有记录单件成本用到的参数，这时为 false，不能说参数没有变化。
+    pub params_recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -202,24 +204,31 @@ fn same(before: &DiffValue, after: &DiffValue) -> bool {
 }
 
 fn change(key: String, before: Option<Entry>, after: Option<Entry>) -> FigureDiff {
-    let used = |entry: &Option<Entry>| -> Vec<(String, u32)> {
+    let used = |entry: &Option<Entry>| -> Vec<ParamRefView> {
         let params = entry.iter().flat_map(|entry| &entry.value.params);
-        params
-            .map(|param| (param.id.clone(), param.version))
-            .collect()
+        params.cloned().collect()
     };
     let (old, new) = (used(&before), used(&after));
+    // 有一版没有记全时，只对比两版都写明的参数，其余不能当成新引用或不再引用。
+    let partial = [&before, &after]
+        .into_iter()
+        .flatten()
+        .any(|entry| !entry.value.params_recorded);
     let (label, group) = after
         .as_ref()
         .or(before.as_ref())
         .map(|entry| (entry.label.clone(), entry.group.clone()))
         .unwrap_or_default();
-    let side = |entry: Option<Entry>, other: &[(String, u32)]| {
+    let side = |entry: Option<Entry>, other: &[ParamRefView]| {
         entry.map(|entry| {
             let mut value = entry.value;
-            value
-                .params
-                .retain(|param| !other.contains(&(param.id.clone(), param.version)));
+            value.params.retain(|param| {
+                let same =
+                    |other: &ParamRefView| (&other.id, other.version) == (&param.id, param.version);
+                let comparable =
+                    |other: &ParamRefView| (&other.table, &other.key) == (&param.table, &param.key);
+                !other.iter().any(same) && (!partial || other.iter().any(comparable))
+            });
             value
         })
     };
@@ -268,6 +277,7 @@ fn entry(figure: &Value, group: &str, params: Vec<ParamRefView>) -> (String, Ent
         state: text(&figure["state"]),
         reason: figure["reason"].as_str().map(String::from),
         params,
+        params_recorded: true,
     };
     let entry = Entry {
         label: text(&figure["label"]),
@@ -285,6 +295,7 @@ fn fact(key: String, label: &str, group: &str, value: &Value) -> Option<(String,
         state: "ready".into(),
         reason: None,
         params: Vec::new(),
+        params_recorded: true,
     };
     let entry = Entry {
         label: label.into(),
@@ -381,23 +392,27 @@ fn entries(content: &Value) -> Vec<(String, Entry)> {
             all.push(entry(&figure, "微小市场财务", params));
         }
     }
-    let mut add = |figure: &Value, group: &str| {
-        all.push(entry(figure, group, source_params(content, figure)));
+    let mut add = |figure: &Value, group: &str, recorded: bool| {
+        let (key, mut item) = entry(figure, group, source_params(content, figure));
+        item.value.params_recorded = recorded;
+        all.push((key, item));
     };
     for shock in array(&scenarios["shocks"]) {
-        add(shock, "敏感性冲击");
+        add(shock, "敏感性冲击", true);
     }
     for row in array(&scenarios["rows"]) {
         let group = format!("三档情景 · {}", text(&row["label"]));
-        add(&row["units"], &group);
+        add(&row["units"], &group, true);
         for (side, label) in [("base", "基准"), ("stressed", "压力")] {
             for figure in array(&row[side]) {
-                add(figure, &format!("{group} · {label}"));
+                // 单件成本的参数和成本试算的编号一起记录，早期版本两样都没有。
+                let recorded = figure["source"]["costCalculationId"].is_string();
+                add(figure, &format!("{group} · {label}"), recorded);
             }
         }
     }
     for price in array(&content["sample"]["prices"]) {
-        add(price, "Top100 价格");
+        add(price, "Top100 价格", true);
     }
     for row in array(&content["sample"]["competitors"]) {
         let group = format!("竞品样本 · 第 {} 名", row["rank"]);

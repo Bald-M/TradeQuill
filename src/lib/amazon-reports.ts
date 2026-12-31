@@ -43,7 +43,13 @@ export interface ReportMoney {
 export type FigureSource =
   | { kind: "metric"; metric: Metric }
   | { kind: "rule"; rule: RuleKey }
-  | { kind: "calculation"; calculationId: string; lines: LineView[] }
+  | {
+      kind: "calculation";
+      calculationId: string;
+      /** 三档情景的利润另记单件成本取自哪次成本试算，早期版本没有。 */
+      costCalculationId?: string;
+      lines: LineView[];
+    }
   | { kind: "evidence"; evidenceId: string };
 
 /** 报告里的一个数字。`key` 稳定，也是版本对比的键；算得出的数字必有出处。 */
@@ -106,6 +112,10 @@ export interface CandidateReports {
   title: string;
   /** 被风险规则排除，不再生成报告，也不能选「留」和定款。 */
   excluded: boolean;
+  /** 排除的原因，写明是哪条风险。没有被排除时为空。 */
+  exclusionReasons: string[];
+  /** P2 已判为「排除」，不能改判也不能放行。 */
+  ruledOut: boolean;
   /** 新的在前。 */
   versions: ReportVersion[];
   decision: ReportDecision | null;
@@ -201,6 +211,8 @@ export interface Handoff {
   competitorMax: number;
   plan: ReportFirstBatch | null;
   planReason: string | null;
+  /** 任务已结束而这个产品没有定款：方案只供查看，不能再保存新的。 */
+  closed: boolean;
 }
 
 export interface Finalization {
@@ -345,6 +357,8 @@ export interface DiffValue {
   state: Figure["state"];
   reason: string | null;
   params: ParamRefView[];
+  /** 为 false 表示这一版没有记录单件成本用到的参数，不能说参数没有变化。 */
+  paramsRecorded: boolean;
 }
 
 export interface ReportDiff {
@@ -448,6 +462,8 @@ export function updateVettingItem(input: {
 export function finalizeCandidate(input: {
   reportId: string;
   taskVersion: number;
+  /** 页面上显示的首批方案，之后另存过时平台会拒绝。 */
+  planCalculationId: string;
   competitors: { asin: string; reason: string }[];
   reason: string;
   ownerConfirmed: boolean;

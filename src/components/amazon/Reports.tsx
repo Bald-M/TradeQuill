@@ -21,6 +21,7 @@ import {
   type ReportOverview,
   type ReportView,
 } from "@/lib/amazon-reports";
+import { localDateValue } from "@/lib/business";
 import type { ChatContext } from "@/lib/chat";
 import { fillingOutside } from "@/lib/focus";
 import type { FirstBatchTarget } from "@/lib/first-batch";
@@ -289,6 +290,12 @@ export function Reports({
         { saved: !nextReportId },
       );
     },
+    reload: () =>
+      load({
+        taskId: selection!.taskId,
+        candidateId: candidate!.candidateId,
+        reportId,
+      }),
   };
 
   if (tasks.kind === "loading")
@@ -306,9 +313,10 @@ export function Reports({
     );
   if (!selection)
     return (
-      <div className="space-y-3 rounded-md border border-dashed p-6 text-sm leading-6 text-muted-foreground">
-        <p>
-          还没有带候选产品的选品任务。任务进入「待评审」后，平台为每个候选产品生成一份报告。
+      <div className="space-y-3 rounded-md border border-dashed p-6 text-sm leading-6">
+        <p className="text-muted-foreground">
+          还没有带候选产品的选品任务。在任务看板新建任务，Agent
+          提交候选产品并推进到「待评审」后，平台为每个候选产品生成一份报告。
         </p>
         <Button variant="outline" onClick={() => void loadTasks()}>
           刷新
@@ -399,6 +407,7 @@ export function Reports({
           candidate={candidate}
           canGenerate={canGenerate}
           editor={editor}
+          onOpenShortlist={onOpenShortlist}
           onMessage={setMessage}
         />
       )}
@@ -407,18 +416,45 @@ export function Reports({
   );
 }
 
-/** 有报告之后才被排除的产品，接下来能做什么。 */
+const RULED_OUT = "P2 判为「排除」后不能改判，也不能放行。";
+const RELEASE = "在选品简化表写理由放行后可以继续评审";
+
+/** 有报告之后才被排除的产品：现在的限制，和接下来能做什么。 */
 function exclusionText(
   { task, candidates }: ReportOverview,
-  { decision, versions }: CandidateReports,
+  { decision, versions, ruledOut }: CandidateReports,
 ) {
   const all = candidates.every((item) => item.excluded && !item.finalized);
-  const text = `${all ? "所有产品都" : "这个产品"}已被风险规则排除，不能选「留」，也不再生成新版本，原因见选品简化表。`;
+  const text = `${all ? "所有产品都" : "这个产品"}已被风险规则排除，不能选「留」，也不再生成新版本。`;
   if (decision?.decision === "drop" && decision.reportId === versions[0]?.id)
-    return text;
-  const next = "能放行的，重新放行后继续评审；确定不做就选「砍」";
-  if (!all) return `${text}${next}，任务不用再等它。`;
-  return `${text}任务不会自动结束。${next}${task.stage === "reviewing" ? "，或在任务看板取消任务" : ""}。`;
+    return { text, next: "" };
+  if (all) {
+    const cancel = task.stage === "reviewing" ? "，或在任务看板取消任务" : "";
+    return {
+      text,
+      next: `${ruledOut ? RULED_OUT : `${RELEASE}。`}任务不会自动结束，确定都不做就选「砍」${cancel}。`,
+    };
+  }
+  return {
+    text,
+    next: ruledOut
+      ? `${RULED_OUT}任务不等这个产品，不用再处理。`
+      : `${RELEASE}；确定不做就选「砍」，任务不用再等它。`,
+  };
+}
+
+/** 平台给出的排除原因，逐条写明是哪条风险。 */
+function ExclusionReasons({ reasons }: { reasons: string[] }) {
+  return (
+    <>
+      <p>这个产品的排除原因（风险分级规则）：</p>
+      <ul className="list-disc pl-5 wrap-anywhere">
+        {reasons.map((reason) => (
+          <li key={reason}>{reason}</li>
+        ))}
+      </ul>
+    </>
+  );
 }
 
 function Failure({ text, onRetry }: { text: string; onRetry: () => void }) {
@@ -469,59 +505,61 @@ function Selectors({
   };
   return (
     <Card className="shadow-none">
-      <CardContent className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_auto]">
-        <Picker
-          label="选品任务"
-          value={selection.taskId}
-          options={tasks.map((task) => ({
-            value: task.id,
-            label: `${task.title}（${stageLabels[task.status]}）`,
-          }))}
-          onChange={(taskId) =>
-            onSelect({ taskId, candidateId: null, reportId: null })
-          }
-        />
-        <Picker
-          label="候选产品"
-          value={candidate?.candidateId ?? ""}
-          options={(overview?.candidates ?? []).map((item) => ({
-            value: item.candidateId,
-            label: `${item.title} · ${item.asin}${state(item)}`,
-          }))}
-          onChange={(candidateId) =>
-            onSelect({ ...selection, candidateId, reportId: null })
-          }
-        />
-        <div className="col-span-2 lg:col-span-1">
+      <CardContent className="@container">
+        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-3 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_auto]">
           <Picker
-            label="版本"
-            value={reportId ?? ""}
-            options={(candidate?.versions ?? []).map((version, index) => ({
-              value: version.id,
-              label: `第 ${version.reportNo} 版 · ${version.shipOn} 发货${index === 0 ? "（最新）" : ""}`,
+            label="选品任务"
+            value={selection.taskId}
+            options={tasks.map((task) => ({
+              value: task.id,
+              label: `${task.title}（${stageLabels[task.status]}）`,
             }))}
-            onChange={(id) =>
-              onSelect({
-                ...selection,
-                candidateId: candidate!.candidateId,
-                reportId: id,
-              })
+            onChange={(taskId) =>
+              onSelect({ taskId, candidateId: null, reportId: null })
             }
           />
-        </div>
-        <Button
-          variant="outline"
-          aria-disabled={loading}
-          onClick={() => {
-            if (!loading) onRefresh();
-          }}
-        >
-          <RefreshCw
-            aria-hidden="true"
-            className={loading ? "animate-spin" : ""}
+          <Picker
+            label="候选产品"
+            value={candidate?.candidateId ?? ""}
+            options={(overview?.candidates ?? []).map((item) => ({
+              value: item.candidateId,
+              label: `${item.title} · ${item.asin}${state(item)}`,
+            }))}
+            onChange={(candidateId) =>
+              onSelect({ ...selection, candidateId, reportId: null })
+            }
           />
-          刷新
-        </Button>
+          <div className="col-span-2 @2xl:col-span-1">
+            <Picker
+              label="版本"
+              value={reportId ?? ""}
+              options={(candidate?.versions ?? []).map((version, index) => ({
+                value: version.id,
+                label: `第 ${version.reportNo} 版 · ${version.shipOn} 发货${index === 0 ? "（最新）" : ""}`,
+              }))}
+              onChange={(id) =>
+                onSelect({
+                  ...selection,
+                  candidateId: candidate!.candidateId,
+                  reportId: id,
+                })
+              }
+            />
+          </div>
+          <Button
+            variant="outline"
+            aria-disabled={loading}
+            onClick={() => {
+              if (!loading) onRefresh();
+            }}
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={loading ? "animate-spin" : ""}
+            />
+            刷新
+          </Button>
+        </div>
       </CardContent>
     </Card>
   );
@@ -565,45 +603,76 @@ const generated =
     );
 
 function NoReport({
-  overview,
+  overview: { task },
   candidate,
   canGenerate,
   editor,
+  onOpenShortlist,
   onMessage,
 }: {
   overview: ReportOverview;
   candidate: CandidateReports | null;
   canGenerate: boolean;
   editor: Editor;
+  onOpenShortlist: (preset: ShortlistPreset) => void;
   onMessage: (text: string) => void;
 }) {
-  const stage = overview.task.stage;
+  const { stage } = task;
+  const reviewed = REPORT_STAGES.includes(stage);
   const text = !candidate
-    ? "这个任务已没有候选产品。"
+    ? // 有评审结论的任务不能重跑。
+      `这个任务已没有候选产品。${reviewed && stage !== "reviewing" ? "要重新筛选，请在任务看板新建任务。" : "在任务看板重跑，由 Agent 重新提交候选产品。"}`
     : candidate.excluded
-      ? "这个候选产品被风险规则排除，不生成报告。原因见选品简化表。"
-      : !REPORT_STAGES.includes(stage)
+      ? "这个候选产品被风险规则排除，不生成报告。"
+      : !reviewed
         ? `任务还在「${stageLabels[stage]}」。Agent 提交六段分析并推进到「待评审」后，平台自动生成报告。`
         : canGenerate
           ? "这个候选产品还没有报告。平台可以按现有数据和 Agent 已提交的文字生成。"
           : "这个候选产品没有报告，任务当前的状态也不能生成。";
+  const closed = stage === "dropped" || stage === "finalized";
   return (
-    <div className="space-y-3 rounded-md border border-dashed p-6 text-sm leading-6 text-muted-foreground">
-      <p>{text}</p>
+    <div className="space-y-3 rounded-md border border-dashed p-6 text-sm leading-6">
+      <div className="text-muted-foreground">
+        <p>{text}</p>
+        {candidate?.excluded && (
+          <>
+            <ExclusionReasons reasons={candidate.exclusionReasons} />
+            {candidate.ruledOut ? (
+              <p>{RULED_OUT}</p>
+            ) : (
+              !closed && <p>在选品简化表写理由放行后，才能生成报告。</p>
+            )}
+          </>
+        )}
+      </div>
+      {candidate?.excluded && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() =>
+            onOpenShortlist({
+              taskId: task.id,
+              asOf: localDateValue(),
+              channel: null,
+              dailySales: null,
+            })
+          }
+        >
+          打开选品简化表
+        </Button>
+      )}
       {candidate && canGenerate && (
         <>
           <EditButton editor={editor} form="generate">
             生成报告
           </EditButton>
           {editor.form === "generate" && (
-            <div className="text-foreground">
-              <GenerateForm
-                candidateId={candidate.candidateId}
-                report={null}
-                editor={editor}
-                onGenerated={generated(onMessage)}
-              />
-            </div>
+            <GenerateForm
+              candidateId={candidate.candidateId}
+              report={null}
+              editor={editor}
+              onGenerated={generated(onMessage)}
+            />
           )}
         </>
       )}
@@ -638,7 +707,7 @@ function Report({
   candidate: CandidateReports;
   canGenerate: boolean;
   /** 产品在评审中被排除时的说明，没有被排除时为 null。 */
-  excluded: string | null;
+  excluded: ReturnType<typeof exclusionText> | null;
   editor: Editor;
   heading: React.RefObject<HTMLHeadingElement | null>;
   onSelectLatest: () => void;
@@ -716,7 +785,21 @@ function Report({
             </Button>
           </Notice>
         )}
-        {excluded && <Notice>{excluded}</Notice>}
+        {excluded && (
+          <>
+            <Notice>
+              <div className="min-w-0">
+                <p>{excluded.text}</p>
+                <ExclusionReasons reasons={candidate.exclusionReasons} />
+                {excluded.next && <p>{excluded.next}</p>}
+              </div>
+            </Notice>
+            <Notice>
+              下面的门禁和数字仍是第 {version.reportNo}{" "}
+              版生成时的结果，没有算入排除和之后的变化。
+            </Notice>
+          </>
+        )}
         {!excluded && report.shipPassed && (
           <Notice>
             计划发货日 {version.shipOn}{" "}
@@ -761,8 +844,10 @@ function Report({
         />
       )}
       <GateStrip gates={report.gates} content={content} onFocus={onFocus} />
-      <p className="text-sm leading-6 text-muted-foreground">
-        门禁按本版的发货日、渠道和日销判断。在其他方案下写的放行会显示为失效，可在选品简化表按本版方案重新判断，再生成新版本。{" "}
+      <p className="text-sm leading-6">
+        <span className="text-muted-foreground">
+          门禁按本版的发货日、渠道和日销判断。在其他方案下写的放行会显示为失效，可在选品简化表按本版方案重新判断，再生成新版本。
+        </span>{" "}
         <Button
           size="sm"
           variant="outline"
@@ -805,8 +890,8 @@ function Report({
 
 function Notice({ children }: { children: React.ReactNode }) {
   return (
-    <p className="flex flex-wrap items-center gap-3 rounded-md bg-warning px-3 py-2 text-sm leading-6 text-warning-foreground">
+    <div className="flex flex-wrap items-center gap-3 rounded-md bg-warning px-3 py-2 text-sm leading-6 text-warning-foreground">
       {children}
-    </p>
+    </div>
   );
 }

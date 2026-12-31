@@ -385,6 +385,8 @@ pub struct Page {
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
     pub entry: Entry,
+    /// 产品已定款或任务已结束、不能再保存方案的原因，这时只供查看。
+    pub closed_reason: Option<&'static str>,
     pub can_load_rules: bool,
     /// 缺哪些证据或参数。不为空时不能测算。
     pub missing: Vec<String>,

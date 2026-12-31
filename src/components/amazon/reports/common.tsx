@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -108,6 +109,9 @@ export function figureFocus(
     kind: "calculation",
     label,
     calculationId: source.calculationId,
+    costCalculationId: /^scenario\.\w+\.(base|stressed)\./.test(figure.key)
+      ? (source.costCalculationId ?? null)
+      : undefined,
     value: unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`,
     lines: lines ?? source.lines,
   };
@@ -159,7 +163,9 @@ export function FigureValue({
         {text}
       </NumberButton>
       {figure.estimated && (
-        <span className="text-xs text-muted-foreground">估算</span>
+        <span className="text-xs whitespace-nowrap text-muted-foreground">
+          估算
+        </span>
       )}
     </span>
   );
@@ -245,6 +251,30 @@ export function Block({
   );
 }
 
+/** 表格是否比可视区宽。系统可能不显示滚动条，放不下时要写明可以左右滚动。 */
+export function useOverflow() {
+  const [overflows, setOverflows] = useState(false);
+  const area = useCallback((box: HTMLDivElement) => {
+    const observer = new ResizeObserver(() =>
+      setOverflows(box.scrollWidth > box.clientWidth),
+    );
+    // 内容变宽时可视区不变，所以里面的表格也要看。
+    observer.observe(box);
+    observer.observe(box.firstElementChild!);
+    return () => {
+      observer.disconnect();
+      setOverflows(false);
+    };
+  }, []);
+  return [area, overflows] as const;
+}
+
+export const scrollHint = (
+  <span className="font-normal text-muted-foreground">
+    （窗口较窄时可左右滚动）
+  </span>
+);
+
 /** 整页同一时间只开一个表单。 */
 export interface Editor {
   form: string;
@@ -254,6 +284,8 @@ export interface Editor {
   close: () => void;
   /** 写入成功后调用：收起表单并重读。刷新失败返回 false，不再重复提交。 */
   saved: (reportId?: string) => Promise<boolean>;
+  /** 重读当前这一版，表单和已填的内容不动。刷新失败返回 false。 */
+  reload: () => Promise<boolean>;
 }
 
 export function EditButton({
@@ -297,14 +329,21 @@ interface Problem {
   late?: boolean;
 }
 
+/** 页面上没有对应的输入框时不指明，原因写在表单底部。 */
+const located = (field?: string) =>
+  field && document.getElementById(field) ? field : undefined;
+
 /** 报告页各表单共用的提交：校验、写入、收起并重读。 */
 export function useReportForm<T>({
+  id,
   dirty,
   check,
   submit,
   editor,
   onSaved = () => editor.saved(),
 }: {
+  /** 输入框 id 的前缀，后面是「-」和提交的参数名，平台拒绝时按这个名字找到输入框。 */
+  id: string;
   dirty: boolean;
   /** 返回要提示的问题，没有问题返回空字符串。 */
   check: () => string | Problem;
@@ -321,7 +360,7 @@ export function useReportForm<T>({
   const valid = () => {
     const found = check();
     const next = typeof found === "string" ? { message: found } : found;
-    setProblem(next.message ? next : null);
+    setProblem(next.message ? { ...next, field: located(next.field) } : null);
     return !next.message;
   };
   /**
@@ -335,7 +374,12 @@ export function useReportForm<T>({
     try {
       result = await submit();
     } catch (failure) {
-      setProblem({ message: errorText(failure), late: !leaving });
+      const field = (failure as { field?: string } | null)?.field;
+      setProblem({
+        message: errorText(failure),
+        field: field && located(`${id}-${field}`),
+        late: !leaving,
+      });
       setBusy(false);
       return false;
     }

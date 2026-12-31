@@ -148,6 +148,42 @@ fn products_ruled_out_by_people_do_not_end_the_task_without_a_verdict() {
     assert_eq!(now_at(&case), Stage::Dropped);
 }
 
+/// 概览里第二个产品被排除的原因，以及人是否已经判为「排除」。
+fn exclusion(case: &mut Case) -> (Value, bool) {
+    let row = overview(case)["candidates"][1].clone();
+    assert_eq!(row["excluded"], row["exclusionReasons"] != json!([]));
+    (row["exclusionReasons"].clone(), row["ruledOut"] == true)
+}
+
+#[test]
+fn the_overview_says_which_risk_excluded_a_product_and_whether_it_can_be_released() {
+    let mut case = drafted();
+    assert_eq!(exclusion(&mut case), (json!([]), false));
+    let risk = shortlist::NewRisk {
+        candidate_id: case.candidates[1].clone(),
+        code: "electronics".into(),
+        evidence_id: case.evidence.clone(),
+        note: Some("带锂电池".into()),
+    };
+    shortlist::flag_risk(&mut case.db, &agent(), risk, date(SHIP)).unwrap();
+    let unreleased = "P1 电子产品：没有放行，备注：带锂电池";
+    assert_eq!(exclusion(&mut case), (json!([unreleased]), false));
+
+    let released = release_again(&mut case, 1);
+    assert_eq!(exclusion(&mut case), (json!([]), false));
+    // 规则换版后原放行失效，和没有放行过不是一回事。
+    renew(&mut case, "screen_rule/risk_levels", |_| {});
+    let stale = "P1 电子产品：原放行已失效，须重新核对，备注：带锂电池";
+    assert_eq!(exclusion(&mut case), (json!([stale]), false));
+    revoke(&mut case, released);
+    assert_eq!(exclusion(&mut case), (json!([unreleased]), false));
+
+    // P2 判为「排除」后不能再放行，其他原因仍一并列出。
+    exclude(&mut case, 1);
+    let ruled_out = "P2 液体、膏体或粉末：判为「排除」，理由：不做液体";
+    assert_eq!(exclusion(&mut case), (json!([unreleased, ruled_out]), true));
+}
+
 #[test]
 fn excluding_the_last_open_product_moves_the_board_in_the_same_transaction() {
     use Verdict::*;
@@ -188,6 +224,8 @@ fn excluding_the_last_open_product_moves_the_board_in_the_same_transaction() {
         assert_eq!(now_at(&case), Stage::Reviewing);
         shortlist::decide_legacy_p2(&mut case.db, &human(), judged, &candidate).unwrap();
         assert_eq!(now_at(&case), expected, "{decision:?}");
+        let reason = "历史 P2 液体、膏体或粉末：判为「排除」，理由：不做液体";
+        assert_eq!(exclusion(&mut case), (json!([reason]), true));
     }
 
     // 撤销放行，以及风险分级规则另存新版后原放行失效。

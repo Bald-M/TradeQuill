@@ -6,8 +6,7 @@
 //! - 渠道多时计算要几秒，所以取数和保存各开一个短事务，计算时不占数据库锁。
 //! - 人工填写的数写进计算记录并标明来源，不写回参数表。
 //! - Agent 保存的试算只供报告引用，界面和定款只认人保存的方案。
-//! - 界面和报告用 [`require_finalizable`] 显示能否定款；真正定款按候选走 [`Finalizable`]，
-//!   以当天重算的结果为准。
+//! - 报告用 [`standing`] 显示能否定款；真正定款按候选走 [`Finalizable`]，以当天重算的结果为准。
 
 mod input;
 mod view;
@@ -120,11 +119,18 @@ fn candidate(conn: &Connection, id: &str) -> Result<Candidate> {
 
 /// 不能再给这个候选保存方案的原因。任务可能还在等另一个产品，已定款的产品同样不能换方案。
 fn closed(conn: &Connection, candidate: &Candidate) -> Result<Option<&'static str>> {
-    if candidate.stage.closed() {
-        return Ok(Some("任务已定款或已淘汰，不能再保存首批方案。"));
+    if crate::reports::finalized(conn, &candidate.id).map_err(|_| storage())? {
+        return Ok(Some("该产品已定款，不能再保存首批方案。"));
     }
-    let finalized = crate::reports::finalized(conn, &candidate.id).map_err(|_| storage())?;
-    Ok(finalized.then_some("该产品已定款，不能再保存首批方案。"))
+    let closed = candidate.stage.closed();
+    Ok(closed.then_some("任务已定款或已淘汰，不能再保存首批方案。"))
+}
+
+fn require_open(conn: &Connection, candidate: &Candidate) -> Result<()> {
+    match closed(conn, candidate)? {
+        Some(reason) => Err(Error::new("task_closed", reason)),
+        None => Ok(()),
+    }
 }
 
 // ---------- 测算与保存 ----------
@@ -218,9 +224,7 @@ impl Draft {
     ) -> Result<String> {
         let record = &self.inputs.record;
         let candidate = candidate(tx, &record.candidate_id)?;
-        if let Some(reason) = closed(tx, &candidate)? {
-            return Err(Error::new("task_closed", reason));
-        }
+        require_open(tx, &candidate)?;
         if !self.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
                 "first_batch_changed",
@@ -273,6 +277,8 @@ pub fn record(
     options: &Options,
     today: NaiveDate,
 ) -> Result<FirstBatch> {
+    // 已经结束的先拒绝，不用等算完，也不会先报资料不全。
+    require_open(conn, &candidate(conn, candidate_id)?)?;
     let draft = compute(conn, candidate_id, options, today)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = draft.save(&tx, actor, today)?;
@@ -508,6 +514,11 @@ pub fn latest(
         .transpose()
 }
 
+/// 方案只供查看的原因，还能保存新方案时为空。
+pub(crate) fn closed_reason(conn: &Connection, candidate_id: &str) -> Result<Option<&'static str>> {
+    closed(conn, &candidate(conn, candidate_id)?)
+}
+
 /// 最近一次人保存的方案的摘要。简化表和报告的成本部分用它，没有时要写明尚未测算。
 pub(crate) fn brief(
     conn: &Connection,
@@ -593,6 +604,7 @@ pub fn detail(conn: &mut Connection, candidate_id: &str, today: NaiveDate) -> Re
         }
     }
     Ok(Detail {
+        closed_reason: closed(&tx, &candidate)?,
         can_load_rules: !missing_rules(&records, today).is_empty(),
         missing,
         defaults,
@@ -621,6 +633,19 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
+    fn new(saved: Saved, stale_reasons: Vec<String>) -> Self {
+        let stale = !stale_reasons.is_empty();
+        Self {
+            reasons: if stale {
+                stale_reasons
+            } else {
+                saved.outcome.plan.blocking()
+            },
+            saved,
+            stale,
+        }
+    }
+
     /// 不能定款的原因合成一句，能定款时为空。
     pub(crate) fn refusal(&self) -> Option<String> {
         let reasons = self.reasons.join("；");
@@ -632,8 +657,23 @@ impl Standing {
     }
 }
 
-/// 候选能否定款，供界面和报告显示：要有人保存过方案、没有过期，也没有阻止项。
-/// 没有人保存过方案时返回空。这里不重算，写入定款要用 [`Finalizable`]。
+/// 候选能否定款，供报告显示：要有人保存过方案、没有过期，也没有阻止项。没有人保存过方案时返回空。
+/// 过期与补货计划页说法一致，不能再保存新方案时不再判断；这时报告已锁定，不会因此放过定款。
+/// 这里不重算，写入定款要用 [`Finalizable`]。
+pub(crate) fn standing(
+    conn: &Connection,
+    task_id: &str,
+    candidate_id: &str,
+    today: NaiveDate,
+) -> Result<Option<Standing>> {
+    let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
+        return Ok(None);
+    };
+    let reasons = saved.shown_reasons(conn, &param_store::records(conn)?, today)?;
+    Ok(Some(Standing::new(saved, reasons)))
+}
+
+/// 定款关口用的 [`standing`]：任务结束后也照常判断过期。
 pub(crate) fn require_finalizable(
     conn: &Connection,
     task_id: &str,
@@ -643,16 +683,8 @@ pub(crate) fn require_finalizable(
     let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
         return Ok(None);
     };
-    let mut reasons = saved.stale_reasons(conn, &param_store::records(conn)?, today)?;
-    let stale = !reasons.is_empty();
-    if !stale {
-        reasons = saved.outcome.plan.blocking();
-    }
-    Ok(Some(Standing {
-        saved,
-        stale,
-        reasons,
-    }))
+    let reasons = saved.stale_reasons(conn, &param_store::records(conn)?, today)?;
+    Ok(Some(Standing::new(saved, reasons)))
 }
 
 /// 已按当天重算、可以定款的候选。推迟下单会改变批次日期，占用可能越过上限，推荐也可能换走法，
@@ -711,7 +743,7 @@ impl Finalizable {
         if !same || !self.draft.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
                 "first_batch_changed",
-                "核对期间首批方案、证据或参数有更新，这次没有定款，请再试一次。",
+                "核对期间日期、首批方案、证据或参数有变化，这次没有定款，请再试一次。",
             ));
         }
         Ok(self.calculation_id.clone())

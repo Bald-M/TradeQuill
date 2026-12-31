@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Textarea } from "@/components/ui/input";
 import { useNavigationSaving } from "@/components/ui/unsaved-changes";
-import { actorLabel } from "@/lib/amazon-ops";
+import { actorLabel, errorText } from "@/lib/amazon-ops";
 import {
   finalizeCandidate,
   updateVettingItem,
@@ -17,6 +17,7 @@ import { shortTime, type OpenFocus } from "../shortlist/common";
 import {
   Block,
   EditButton,
+  FieldProblem,
   gateNames,
   PlanFigure,
   planText,
@@ -88,10 +89,14 @@ function VettingForm({ item, editor }: { item: VettingItem; editor: Editor }) {
   const [note, setNote] = useState(item.note);
   const recalculate = item.code === "recalculate";
   const form = useReportForm({
+    id,
     dirty: done !== item.done || note.trim() !== item.note,
     check: () =>
       recalculate && done && !note.trim()
-        ? "请填写备注，写明按哪一版报告核对了利润。"
+        ? {
+            field: `${id}-note`,
+            message: "请填写备注，写明按哪一版报告核对了利润。",
+          }
         : "",
     submit: () =>
       updateVettingItem({
@@ -123,10 +128,12 @@ function VettingForm({ item, editor }: { item: VettingItem; editor: Editor }) {
         </label>
         <Textarea
           id={`${id}-note`}
+          {...form.invalid(`${id}-note`)}
           maxLength={1000}
           value={note}
           onChange={(event) => setNote(event.target.value)}
         />
+        <FieldProblem form={form} field={`${id}-note`} />
       </div>
     </ReportForm>
   );
@@ -188,7 +195,12 @@ export function HandoffPanel({
               </ul>
             </div>
           )}
-          <Plan plan={handoff.plan} onOpen={onOpenPlan} onFocus={onFocus} />
+          <Plan
+            plan={handoff.plan}
+            closed={handoff.closed}
+            onOpen={onOpenPlan}
+            onFocus={onFocus}
+          />
           {editor.form === "finalize" && (
             <FinalizeForm report={report} title={title} editor={editor} />
           )}
@@ -203,10 +215,13 @@ export function HandoffPanel({
 
 function Plan({
   plan,
+  closed = false,
   onOpen,
   onFocus,
 }: {
   plan: ReportFirstBatch | null;
+  /** 任务已结束，不能再保存新方案。 */
+  closed?: boolean;
   /** 打开补货计划页的这个候选。 */
   onOpen: () => void;
   onFocus: OpenFocus;
@@ -219,6 +234,9 @@ function Plan({
       <h3 className="text-sm font-medium">首批备货方案</h3>
       {plan ? (
         <>
+          {closed && (
+            <p className="text-sm">任务已结束，这是最后保存的方案。</p>
+          )}
           {(plan.stale || !plan.finalizable) && (
             <div className="space-y-1 text-sm">
               <p id={id}>
@@ -260,12 +278,16 @@ function Plan({
         </>
       ) : (
         <p className="text-sm text-muted-foreground">
-          还没有保存首批方案，请到「补货计划」测算并保存。
+          {closed
+            ? "任务已结束，没有保存首批方案。"
+            : "还没有保存首批方案，请到「补货计划」测算并保存。"}
         </p>
       )}
-      <Button size="sm" variant="outline" disabled={saving} onClick={onOpen}>
-        {plan ? "打开补货计划" : "去补货计划测算"}
-      </Button>
+      {(plan || !closed) && (
+        <Button size="sm" variant="outline" disabled={saving} onClick={onOpen}>
+          {plan ? "打开补货计划" : "去补货计划测算"}
+        </Button>
+      )}
     </div>
   );
 }
@@ -336,28 +358,50 @@ function FinalizeForm({
   // 按样本排名提交，与勾选先后无关。
   const chosen = competitors.filter(({ asin }) => asin in picked);
   const form = useReportForm({
+    id,
     dirty: chosen.length > 0 || reason.trim() !== "" || ownerConfirmed,
     check: () => {
       if (chosen.length < min || chosen.length > max)
-        return `请选 ${min} 到 ${max} 个对标竞品，现在是 ${chosen.length} 个。`;
+        return {
+          field: `${id}-competitors`,
+          message: `请选 ${min} 到 ${max} 个对标竞品，现在是 ${chosen.length} 个。`,
+        };
       const bare = chosen.find(({ asin }) => !picked[asin].trim());
-      if (bare) return `请填写 ${bare.asin} 的入选理由。`;
-      if (!reason.trim()) return "请填写定款理由。";
+      if (bare)
+        return {
+          field: `${id}-${bare.asin}-reason`,
+          message: `请填写 ${bare.asin} 的入选理由。`,
+        };
+      if (!reason.trim())
+        return { field: `${id}-reason`, message: "请填写定款理由。" };
       if (access === "unbound" && !ownerConfirmed)
-        return "请确认你是负责人，再提交定款。";
+        return {
+          field: `${id}-ownerConfirmed`,
+          message: "请确认你是负责人，再提交定款。",
+        };
       return "";
     },
-    submit: () =>
-      finalizeCandidate({
-        reportId: report.version.id,
-        taskVersion: report.task.version,
-        competitors: chosen.map(({ asin }) => ({
-          asin,
-          reason: picked[asin].trim(),
-        })),
-        reason: reason.trim(),
-        ownerConfirmed,
-      }),
+    submit: async () => {
+      try {
+        return await finalizeCandidate({
+          reportId: report.version.id,
+          taskVersion: report.task.version,
+          planCalculationId: plan?.calculationId ?? "",
+          competitors: chosen.map(({ asin }) => ({
+            asin,
+            reason: picked[asin].trim(),
+          })),
+          reason: reason.trim(),
+          ownerConfirmed,
+        });
+      } catch (failure) {
+        // 打开页面之后方案或任务变了：先换成最新内容，填过的留着，由负责人核对后再确认一次。
+        const code = (failure as { code?: string } | null)?.code;
+        if (code === "OPS_REPORT_CHANGED" && (await editor.reload()))
+          throw new Error(`${errorText(failure)}已重新读取，填写的内容还在。`);
+        throw failure;
+      }
+    },
     editor,
   });
   return (
@@ -371,14 +415,17 @@ function FinalizeForm({
         return false;
       }}
     >
-      <fieldset className="space-y-2">
+      <fieldset {...form.invalid(`${id}-competitors`)} className="space-y-2">
         <legend className="text-sm font-medium">
           对标竞品（选 {min} 到 {max} 个，每个写入选理由）
         </legend>
+        {/* 名单可能比窗口高，个数不对时焦点在第一个竞品上，原因要写在它旁边。 */}
+        <FieldProblem form={form} field={`${id}-competitors`} />
         {competitors.map(({ asin, rank, title: name }, index) => (
           <div key={asin} className="space-y-1">
             <label className="flex items-start gap-2 text-sm">
               <Checkbox
+                id={index === 0 ? `${id}-competitors` : undefined}
                 className="mt-0.5"
                 autoFocus={form.autoFocus && index === 0}
                 checked={asin in picked}
@@ -396,19 +443,23 @@ function FinalizeForm({
               </span>
             </label>
             {asin in picked && (
-              <Input
-                aria-label={`${asin} 入选理由`}
-                placeholder="入选理由"
-                className="ml-6 w-[calc(100%-1.5rem)]"
-                maxLength={1000}
-                value={picked[asin]}
-                onChange={(event) =>
-                  setPicked((current) => ({
-                    ...current,
-                    [asin]: event.target.value,
-                  }))
-                }
-              />
+              <div className="ml-6 space-y-1">
+                <Input
+                  id={`${id}-${asin}-reason`}
+                  {...form.invalid(`${id}-${asin}-reason`)}
+                  aria-label={`${asin} 入选理由`}
+                  placeholder="入选理由"
+                  maxLength={1000}
+                  value={picked[asin]}
+                  onChange={(event) =>
+                    setPicked((current) => ({
+                      ...current,
+                      [asin]: event.target.value,
+                    }))
+                  }
+                />
+                <FieldProblem form={form} field={`${id}-${asin}-reason`} />
+              </div>
             )}
           </div>
         ))}
@@ -428,12 +479,16 @@ function FinalizeForm({
         )}
         <Textarea
           id={`${id}-reason`}
+          {...form.invalid(`${id}-reason`)}
           maxLength={1000}
           value={reason}
           onChange={(event) => setReason(event.target.value)}
         />
+        <FieldProblem form={form} field={`${id}-reason`} />
       </div>
       <OwnerConfirm
+        id={`${id}-ownerConfirmed`}
+        form={form}
         access={access}
         checked={ownerConfirmed}
         onChange={setOwnerConfirmed}
