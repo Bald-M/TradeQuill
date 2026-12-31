@@ -143,6 +143,17 @@ async function settled(text, tag) {
   );
   await pause(100);
 }
+/** 结果先显示，焦点在下一拍才移过去：最多等 2 秒，到位后隔一会儿再由调用处核对它没被移走。 */
+async function noticeFocus(tag) {
+  const shown = Date.now();
+  await wait(
+    () => focused(document.getElementById("flow-notice")),
+    tag + "-focus",
+    2000,
+  );
+  await mark(`${tag}-focus-after-${Date.now() - shown}`);
+  await pause(300);
+}
 async function act(card, label, action, text, tag) {
   const row = await wait(() => task(card, label), tag + "-row");
   await click(action, tag, row);
@@ -925,6 +936,7 @@ async function reviewedDrafts() {
     current("流程任务") && visible("刷新失败：") && visible(STALE),
     "saved-but-unread-stays-on-the-page",
   );
+  await noticeFocus("unread");
   await check(
     notice() === `已记录「${IMAGES}」失败。` &&
       focused(document.getElementById("flow-notice")),
@@ -949,6 +961,7 @@ async function reviewedDrafts() {
   await click("选品任务", "expired-leave");
   await answer("保存后离开", "expired-leave");
   await wait(() => visible(EXPIRED) && tab("流程任务"), "expired-message");
+  await noticeFocus("expired");
   await check(
     current("流程任务") &&
       notice() === unsaved(lot(32), IMAGES) + EXPIRED &&
