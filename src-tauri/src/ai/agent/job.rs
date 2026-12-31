@@ -1,5 +1,6 @@
 //! 内置 Agent 的后台任务：核对条件、领取选品任务、运行到交人评审，再写下结果。
-//! 没有做完就把任务放回，不留下异常，其他 Agent 可以立即领取。
+//! 没有做完就把任务放回，不留下异常，其他 Agent 可以立即领取。报价识别没有任务，
+//! 名额、开始条件和收尾与选品任务相同。
 
 mod figures;
 mod host;
@@ -16,10 +17,10 @@ use amazon_ops::{tasks::Stage, tools::ToolError};
 use chrono::{Local, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 use tokio::{sync::oneshot, time};
 
-use super::{converse, protocol, End, AGENT_DISABLED};
+use super::{converse, protocol, End, ToolHost, AGENT_DISABLED};
 use crate::{
     agents::{
         dispatch::{self, Identity},
@@ -33,7 +34,7 @@ use crate::{
     },
     sources::budget,
 };
-use host::{JobHost, Outcome};
+use host::JobHost;
 
 const MAX_NOTES: usize = 20_000;
 /// 一次最多查询这么多个任务，远多于看板上会有的数量。
@@ -134,6 +135,11 @@ impl JobRuntime {
         if let Some(active) = self.active().as_mut() {
             active.stage = Some(stage);
         }
+    }
+
+    /// 正在运行的任务被要求停止的原因。
+    fn reason(&self) -> Option<&'static str> {
+        self.active().as_ref().and_then(|active| active.reason)
     }
 }
 
@@ -265,13 +271,41 @@ pub(crate) fn plan(
     })
 }
 
-/// 条件都满足、还没有领取任务。
+/// 已经占用名额，AI、密钥和内置 Agent 都可用。
 struct Ready {
     slot: Slot,
     stopped: oneshot::Receiver<()>,
     plan: TestPlan,
     identity: Identity,
-    tools: Vec<protocol::ToolSpec>,
+}
+
+impl Ready {
+    /// 先占名额：之后设置、密钥或数据有变化，都能停下这次运行。
+    fn new(
+        runtime: &JobRuntime,
+        dir: &Path,
+        plan: impl FnOnce(&Path, &str) -> Result<TestPlan>,
+    ) -> Result<Self> {
+        let (slot, stopped) = runtime.begin(dir)?;
+        let plan = plan(dir, &slot.id)?;
+        let identity = host::identity(dir).map_err(|error| match error.code {
+            AGENT_DISABLED => error.into(),
+            _ => unavailable("接入记录库暂不可用，请稍后重试。"),
+        })?;
+        Ok(Self {
+            slot,
+            stopped,
+            plan,
+            identity,
+        })
+    }
+
+    /// 按第一次要发送的内容核对单价和本月上限。
+    fn afford(&self, system: &str, tools: &[protocol::ToolSpec], first: String) -> Result<()> {
+        let plan = &self.plan;
+        let body = protocol::body(plan, system, tools, &[protocol::Item::User(first)], true);
+        plan.ledger.ready(plan.provider, &plan.model, &body)
+    }
 }
 
 fn prepare(
@@ -280,14 +314,8 @@ fn prepare(
     allow_source: bool,
     notes: String,
     plan: impl FnOnce(&Path, &str) -> Result<TestPlan>,
-) -> Result<Ready> {
-    // 先占名额：之后设置、密钥或数据有变化，都能停下这次运行。
-    let (slot, stopped) = runtime.begin(dir)?;
-    let plan = plan(dir, &slot.id)?;
-    let identity = host::identity(dir).map_err(|error| match error.code {
-        AGENT_DISABLED => error.into(),
-        _ => unavailable("接入记录库暂不可用，请稍后重试。"),
-    })?;
+) -> Result<(Ready, Vec<protocol::ToolSpec>)> {
+    let ready = Ready::new(runtime, dir, plan)?;
     if allow_source {
         let local = store::open(dir).map_err(unavailable)?;
         let usage = budget::usage(&local, Utc::now());
@@ -304,16 +332,8 @@ fn prepare(
     }
     let tools = host::declarations(allow_source);
     // 说明书要领取后才有，这里按已知的内容估算。真正发送前账本还会按完整请求核对一次。
-    let known = [protocol::Item::User(notes)];
-    let body = protocol::body(&plan, host::PROMPT, &tools, &known, true);
-    plan.ledger.ready(plan.provider, &plan.model, &body)?;
-    Ok(Ready {
-        slot,
-        stopped,
-        plan,
-        identity,
-        tools,
-    })
+    ready.afford(host::PROMPT, &tools, notes)?;
+    Ok((ready, tools))
 }
 
 /// 核对条件，由平台领取指定的任务并记下这次运行。返回的 [`Run`] 由调用方放到后台执行。
@@ -336,7 +356,7 @@ pub(crate) async fn start(
         ));
     }
     let dir = Arc::new(dir);
-    let ready = blocking({
+    let (ready, tools) = blocking({
         let (runtime, dir, notes) = (runtime.clone(), dir.clone(), notes.clone());
         move || prepare(&runtime, &dir, allow_source, notes, plan)
     })
@@ -357,7 +377,6 @@ pub(crate) async fn start(
         stopped,
         plan,
         identity,
-        tools,
     } = ready;
     let host = JobHost::new(
         dir.clone(),
@@ -370,7 +389,6 @@ pub(crate) async fn start(
     );
     let run = Run {
         dir,
-        task: task_id,
         host,
         plan,
         briefing: briefing.to_string(),
@@ -393,34 +411,60 @@ pub(crate) async fn start(
 
 // ---- 运行和收尾 ----
 
-/// 已经领取并记下的一次运行。
-pub(crate) struct Run {
+/// 后台任务的工具宿主，除了提供工具，还要交代这次运行的结果。
+pub(crate) trait Background: ToolHost + Send + 'static {
+    const KIND: JobKind;
+    fn agent(&self) -> &str;
+    /// 领取到的任务和租约。
+    fn claim(&self) -> Option<(&str, &str)> {
+        None
+    }
+    /// 不用再请求模型时的结果，以及没有成功的原因。
+    fn result(&self) -> Option<(JobStatus, Option<&'static str>)>;
+    /// 模型自己停下来的原因。
+    fn unfinished(&self) -> &'static str;
+    /// 同一工具反复失败的原因。
+    fn repeated(&self, code: &'static str) -> &'static str;
+    /// 收尾，返回最后要写下的原因。
+    fn close(&self, _status: JobStatus, error: Option<&'static str>) -> Option<&'static str> {
+        error
+    }
+    /// 写入的待确认记录。
+    fn records(&self) -> Option<Value> {
+        None
+    }
+}
+
+/// 已经记下的一次运行。
+pub(crate) struct Run<H = JobHost> {
     dir: Arc<PathBuf>,
-    task: String,
-    host: JobHost,
+    host: H,
     plan: TestPlan,
-    /// 第一条用户消息：说明书、任务输入和补充资料。
+    /// 第一条用户消息。
     briefing: String,
     slot: Slot,
     stopped: oneshot::Receiver<()>,
     limit: Duration,
 }
 
-impl Run {
+impl<H: Background> Run<H> {
     fn record(&self) -> Result<AgentJob> {
         let db = store::open(&self.dir).map_err(unavailable)?;
         let id = &self.slot.id;
+        let claim = self.host.claim();
         let job = NewJob {
             id,
             agent_id: self.host.agent(),
-            kind: JobKind::Task,
-            task_id: Some(&self.task),
-            lease_id: Some(self.host.lease()),
+            kind: H::KIND,
+            task_id: claim.map(|(task, _)| task),
+            lease_id: claim.map(|(_, lease)| lease),
             provider: self.plan.provider.account(),
             model: &self.plan.model,
         };
         jobs::insert(&db, &job).map_err(unavailable)?;
-        jobs::set_tool(&db, id, "task_claim").map_err(unavailable)?;
+        if claim.is_some() {
+            jobs::set_tool(&db, id, "task_claim").map_err(unavailable)?;
+        }
         let record = jobs::get(&db, id).map_err(unavailable)?;
         let record = record.ok_or_else(|| unavailable("后台任务记录暂不可用，请重试。"))?;
         view(&self.slot.runtime, &db, record)
@@ -447,58 +491,31 @@ impl Run {
         let _ = settled.await;
     }
 
-    /// 放回没有做完的任务，写下结果，最后让出名额。
+    /// 由宿主收尾，写下结果，最后让出名额。
     fn settle(self, end: End, rounds: u32, expired: bool) {
-        let stopped = self
-            .slot
-            .runtime
-            .active()
-            .as_ref()
-            .and_then(|active| active.reason);
-        let mut error = None;
-        let status = match (self.host.outcome(), stopped) {
-            (Some(Outcome::Submitted), _) => JobStatus::Succeeded,
-            (Some(Outcome::Failed), _) => {
-                error = Some("TASK_FAILED");
-                JobStatus::Failed
-            }
-            (Some(Outcome::Lost), _) => {
-                error = Some(self.host.lost());
-                JobStatus::Failed
-            }
-            (Some(Outcome::Disabled), _) => {
-                error = Some(AGENT_DISABLED);
-                JobStatus::Cancelled
-            }
-            (None, Some(reason)) => {
-                error = Some(reason);
-                JobStatus::Cancelled
-            }
-            (None, None) => {
-                error = Some(self.reason(end, expired));
-                JobStatus::Failed
-            }
+        let stopped = self.slot.runtime.reason();
+        let (status, error) = match (self.host.result(), stopped) {
+            (Some(result), _) => result,
+            (None, Some(reason)) => (JobStatus::Cancelled, Some(reason)),
+            (None, None) => (JobStatus::Failed, Some(self.reason(end, expired))),
         };
-        let holding = matches!(self.host.outcome(), None | Some(Outcome::Disabled));
-        if let Some(reason) = error.filter(|_| holding) {
-            let note = format!("内置 Agent 后台任务已停止：{reason}");
-            let released = retry(|| self.host.release(&note));
-            // 收尾前刚被人暂停、改派或取消，平台已经改了状态。
-            let gone = released.is_err_and(|error| error.code == "lease_invalid");
-            if gone && status == JobStatus::Failed {
-                error = Some(self.host.lost());
-            }
-        }
+        let error = self.host.close(status, error);
+        let records = self.host.records();
         let _ = retry(|| {
-            let db = store::open(&self.dir)?;
-            Ok(jobs::finish(&db, &self.slot.id, status, error, rounds)?)
+            let mut db = store::open(&self.dir)?;
+            let tx = db.transaction()?;
+            if let Some(records) = &records {
+                jobs::set_records(&tx, &self.slot.id, records)?;
+            }
+            jobs::finish(&tx, &self.slot.id, status, error, rounds)?;
+            Ok(tx.commit()?)
         });
     }
 
     fn reason(&self, end: End, expired: bool) -> &'static str {
         match end {
             End::Answered => self.host.unfinished(),
-            End::Repeated(code) => JobHost::repeated(code),
+            End::Repeated(code) => self.host.repeated(code),
             End::Truncated => "OUTPUT_LIMIT",
             End::Refused => "REFUSED",
             End::Limit => "ROUND_LIMIT",

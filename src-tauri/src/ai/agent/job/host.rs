@@ -15,11 +15,11 @@ use amazon_ops::{
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Map, Value};
 
-use super::{blocking, notes::Notes, JobRuntime};
+use super::{blocking, notes::Notes, retry, Background, JobRuntime};
 use crate::{
     agents::{
         dispatch::{self, Identity},
-        jobs, registry, store, AgentStatus,
+        jobs, registry, store, AgentStatus, JobKind, JobStatus,
     },
     ai::agent::{
         host::{self, ScopedHost},
@@ -152,7 +152,7 @@ fn blocker(code: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) struct JobHost {
+pub(crate) struct JobHost {
     dir: Arc<PathBuf>,
     runtime: JobRuntime,
     /// 这次运行的编号。
@@ -203,21 +203,13 @@ impl JobHost {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn agent(&self) -> &str {
-        &self.caller.id
-    }
-
-    pub fn lease(&self) -> &str {
-        &self.lease
-    }
-
     /// 把上次续租的时间往前调。
     #[cfg(test)]
     pub fn age(&self, by: TimeDelta) {
         self.state().renewed -= by;
     }
 
-    pub fn outcome(&self) -> Option<Outcome> {
+    pub(super) fn outcome(&self) -> Option<Outcome> {
         self.state().outcome
     }
 
@@ -315,16 +307,52 @@ impl JobHost {
     }
 
     /// 任务不归这次运行之后的原因。平台自己挂起的（例如卖家精灵额度用完）也算任务异常。
-    pub fn lost(&self) -> &'static str {
+    fn lost(&self) -> &'static str {
         let task = self.business(|db| Ok(tasks::get(db, &self.task)?));
         match task {
             Ok(task) if task.exception.is_some() => "TASK_FAILED",
             _ => "LEASE_LOST",
         }
     }
+}
 
-    /// 模型自己停下来的原因。
-    pub fn unfinished(&self) -> &'static str {
+impl Background for JobHost {
+    const KIND: JobKind = JobKind::Task;
+
+    fn agent(&self) -> &str {
+        &self.caller.id
+    }
+
+    fn claim(&self) -> Option<(&str, &str)> {
+        Some((&self.task, &self.lease))
+    }
+
+    fn result(&self) -> Option<(JobStatus, Option<&'static str>)> {
+        Some(match self.outcome()? {
+            Outcome::Submitted => (JobStatus::Succeeded, None),
+            Outcome::Failed => (JobStatus::Failed, Some("TASK_FAILED")),
+            Outcome::Lost => (JobStatus::Failed, Some(self.lost())),
+            Outcome::Disabled => (JobStatus::Cancelled, Some(AGENT_DISABLED)),
+        })
+    }
+
+    /// 没有做完就停下时放回任务。
+    fn close(&self, status: JobStatus, error: Option<&'static str>) -> Option<&'static str> {
+        let holding = matches!(self.outcome(), None | Some(Outcome::Disabled));
+        let Some(reason) = error.filter(|_| holding) else {
+            return error;
+        };
+        let note = format!("内置 Agent 后台任务已停止：{reason}");
+        let released = retry(|| self.release(&note));
+        // 收尾前刚被人暂停、改派或取消，平台已经改了状态。
+        let gone = released.is_err_and(|error| error.code == "lease_invalid");
+        if gone && status == JobStatus::Failed {
+            return Some(self.lost());
+        }
+        error
+    }
+
+    fn unfinished(&self) -> &'static str {
         let (stage, blocked) = {
             let state = self.state();
             (state.stage, state.blocked)
@@ -345,8 +373,7 @@ impl JobHost {
         }
     }
 
-    /// 同一工具反复失败的原因。
-    pub fn repeated(code: &str) -> &'static str {
+    fn repeated(&self, code: &'static str) -> &'static str {
         blocker(code).unwrap_or("TOOL_FAILED")
     }
 }

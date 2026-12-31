@@ -107,6 +107,16 @@ pub fn set_tool(conn: &Connection, id: &str, tool: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `records` 是写入的待确认记录的编号和版本。
+pub fn set_records(conn: &Connection, id: &str, records: &Value) -> Result<(), String> {
+    conn.execute(
+        "UPDATE agent_jobs SET records=?2 WHERE uid=?1 AND status='running'",
+        params![id, records.to_string()],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
 /// 已经结束的不再改。
 pub fn finish(
     conn: &Connection,

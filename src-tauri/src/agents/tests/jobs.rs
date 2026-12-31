@@ -63,6 +63,20 @@ fn a_run_is_recorded_from_start_to_end_and_an_ended_one_does_not_change() {
 }
 
 #[test]
+fn the_records_written_by_a_quote_are_kept_until_the_run_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store::open(dir.path()).unwrap();
+    started(&db, "job-1", None);
+    let written = json!([{ "id": "SAMPLE-1", "version": 1 }]);
+    jobs::set_records(&db, "job-1", &written).unwrap();
+    assert_eq!(read(&db, "job-1").records, written);
+    jobs::finish(&db, "job-1", JobStatus::Succeeded, None, 1).unwrap();
+    // 已经结束的不再改。
+    jobs::set_records(&db, "job-1", &json!([])).unwrap();
+    assert_eq!(read(&db, "job-1").records, written);
+}
+
+#[test]
 fn the_latest_run_of_each_requested_task_and_the_latest_quote_are_listed() {
     let dir = tempfile::tempdir().unwrap();
     let db = store::open(dir.path()).unwrap();
