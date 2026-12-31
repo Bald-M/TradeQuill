@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -17,6 +18,7 @@ import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
 import * as sample from "@/test/report-fixtures";
 import { chooseSelectOption } from "@/test/select";
 import { Reports } from "./Reports";
+import { shortTime } from "./shortlist/common";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@/lib/amazon-ops", async (original) => ({
@@ -39,11 +41,16 @@ vi.mock("@/lib/amazon-reports", async (original) => ({
 }));
 
 const openShortlist = vi.fn();
+const openFirstBatch = vi.fn();
 
 function renderPage(taskId?: string) {
   return render(
     <UnsavedChangesProvider>
-      <Reports initialTaskId={taskId} onOpenShortlist={openShortlist} />
+      <Reports
+        initialTaskId={taskId}
+        onOpenShortlist={openShortlist}
+        onOpenFirstBatch={openFirstBatch}
+      />
     </UnsavedChangesProvider>,
   );
 }
@@ -95,6 +102,28 @@ afterEach(() => {
   vi.resetAllMocks();
   vi.useRealTimers();
 });
+
+/** 平台还没有回答的一次写入，由测试决定什么时候成功或失败。 */
+function hold(write: (...args: never[]) => Promise<unknown>) {
+  let resolve!: (value: unknown) => void;
+  let reject!: (reason: unknown) => void;
+  vi.mocked(write).mockReturnValueOnce(
+    new Promise((done, fail) => {
+      resolve = done;
+      reject = fail;
+    }),
+  );
+  return {
+    answer: (value?: unknown) => act(async () => resolve(value)),
+    refuse: (reason: unknown) => act(async () => reject(reason)),
+  };
+}
+
+/** 报告旁边可以开着对话栏，等平台回答时用户可能正在里面输入。 */
+function besideChat() {
+  render(<textarea aria-label="消息" />);
+  return screen.getByLabelText("消息");
+}
 
 /** 固定今天，只替换 Date，不影响异步等待。 */
 function setToday(day: string) {
@@ -312,7 +341,7 @@ it("makes every ready number open its source and never shows a gap as zero", asy
   );
   // 首批方案不在快照里，没有方案时写明原因。
   expect(region("2. 成本结构")).toHaveTextContent(
-    "首批分批方案的单件完整成本缺数据：尚未保存首批备货方案。",
+    "首批分批方案的单件完整成本缺数据：还没有人保存过首批方案。",
   );
   const gap = within(region("3. 需求与竞争"))
     .getByText("核心词月搜索量")
@@ -1339,26 +1368,166 @@ it("moves focus to the problem after a confirmed verdict was refused", async () 
   await user.click(screen.getByRole("radio", { name: "砍" }));
   await user.type(screen.getByLabelText("理由（必填）"), "头部集中");
   await user.click(press("保存结论", "负责人结论"));
-  // 平台的回答总在确认框关闭、焦点回到提交按钮之后才到。
-  vi.mocked(api.concludeReport).mockImplementation(
-    () =>
-      new Promise((_, reject) =>
-        setTimeout(
-          () =>
-            reject({
-              code: "OPS_REPORT_CHANGED",
-              message: "任务已被更新，请刷新后重试。",
-            }),
-          20,
-        ),
-      ),
+  let refuse!: (reason: unknown) => void;
+  vi.mocked(api.concludeReport).mockReturnValueOnce(
+    new Promise((_, reject) => {
+      refuse = reject;
+    }),
   );
   await user.click(press("确认砍掉"));
-  const alert = await within(region("负责人结论")).findByRole("alert");
-  expect(alert).toHaveTextContent("任务已被更新，请刷新后重试。");
+  // 平台的回答总在确认框关闭、焦点回到提交按钮之后才到。
+  await waitFor(() => expect(press("正在处理…", "负责人结论")).toHaveFocus());
+  const message = "任务已被更新，请刷新后重试。";
+  await act(async () => refuse({ code: "OPS_REPORT_CHANGED", message }));
+  const alert = within(region("负责人结论")).getByRole("alert");
+  expect(alert).toHaveTextContent(message);
   expect(alert).toHaveFocus();
   expect(screen.getByLabelText("理由（必填）")).toHaveValue("头部集中");
 });
+
+it("returns to the button that opened a form when it is saved with Enter", async () => {
+  const user = await show();
+  await user.click(press("添加评分", "团队评审"));
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  await user.type(
+    screen.getByLabelText("评审人姓名（自填）"),
+    "评审人甲{Enter}",
+  );
+  await ready("添加评分", "团队评审");
+  expect(api.reviewReport).toHaveBeenCalledTimes(1);
+  expect(press("添加评分", "团队评审")).toHaveFocus();
+});
+
+it("leaves a message being typed alone when a rating is slow to save", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("添加评分", "团队评审"));
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  const saving = hold(api.reviewReport);
+  await user.click(press("保存", "团队评审"));
+  await user.type(message, "前");
+  await saving.answer();
+  await ready("添加评分", "团队评审");
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+});
+
+it("leaves a message being typed alone when a new version is slow to generate", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("生成新版本", "硅胶烘焙垫"));
+  const generating = hold(api.generateReport);
+  await user.click(press("生成", "硅胶烘焙垫"));
+  await user.type(message, "前");
+  twoVersions();
+  vi.mocked(api.getReport).mockResolvedValue(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  await generating.answer({ id: "report-2", reportNo: 2, created: true });
+  expect(await screen.findByText("已生成第 2 版。")).toBeVisible();
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+});
+
+it("says the refresh after a save failed without pulling the focus out of a message", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("添加评分", "团队评审"));
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  const reading = hold(api.getReport);
+  await user.click(press("保存", "团队评审"));
+  await user.type(message, "前");
+  await reading.refuse("读取失败。");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "已保存，但刷新失败。",
+  );
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+});
+
+it("reports a late refusal without pulling the focus out of a message", async () => {
+  const user = await show();
+  const message = besideChat();
+  await user.click(press("添加评分", "团队评审"));
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  const saving = hold(api.reviewReport);
+  await user.click(press("保存", "团队评审"));
+  await user.type(message, "前");
+  await saving.refuse("报告已有新版本，请刷新。");
+  expect(within(region("团队评审")).getByRole("alert")).toHaveTextContent(
+    "报告已有新版本，请刷新。",
+  );
+  await user.keyboard("后");
+  expect(message).toHaveValue("前后");
+  expect(screen.getByLabelText("评审人姓名（自填）")).toHaveValue("评审人甲");
+});
+
+it.each([
+  ["重新评分", "综合评分"],
+  ["添加评分", "团队评审"],
+  ["修改评审人甲的评分", "团队评审"],
+  ["修改结论", "负责人结论"],
+  ["更新「试发布观察 2–3 天」", "定款前排雷清单"],
+  ["定款", "定款交接"],
+])(
+  "opens %s in %s after a slow save without taking the focus from a message",
+  async (name, part) => {
+    const user = await show(
+      sample.kept({
+        reviews: [
+          {
+            id: "review-1",
+            version: 3,
+            reviewer: "评审人甲",
+            rating: 4,
+            comment: "",
+            updatedAt: "2026-12-15T08:00:00.000Z",
+          },
+        ],
+        averageRating: "4",
+      }),
+    );
+    const message = besideChat();
+    await user.click(press("生成新版本", "硅胶烘焙垫"));
+    await user.type(screen.getByLabelText("目标日销"), "20");
+    const generating = hold(api.generateReport);
+    await user.click(press(name, part));
+    await user.click(press("保存后离开"));
+    await waitFor(() => expect(api.generateReport).toHaveBeenCalled());
+    await user.type(message, "前");
+    await generating.answer({ id: "report-1", reportNo: 1, created: false });
+    await waitFor(() =>
+      expect(press(name, part)).toHaveAttribute("aria-expanded", "true"),
+    );
+    await user.keyboard("后");
+    expect(message).toHaveValue("前后");
+  },
+);
+
+it.each([
+  ["is refused", "4", "报告已有新版本，请刷新。"],
+  ["is incomplete", "", "请选择 1 到 5 分。"],
+])(
+  "moves focus to the problem when the form saved before leaving %s",
+  async (_, rating, problem) => {
+    const user = await show();
+    const message = besideChat();
+    await user.click(press("添加评分", "团队评审"));
+    await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+    if (rating) await user.click(screen.getByRole("radio", { name: rating }));
+    vi.mocked(api.reviewReport).mockRejectedValueOnce(problem);
+    // WebKit 点按钮不移动焦点，对话框关闭后焦点回到消息框，用户并没有在里面输入。
+    await user.click(message);
+    fireEvent.click(press("评分", "综合评分"));
+    await user.click(press("保存后离开"));
+    const alert = await within(region("团队评审")).findByRole("alert");
+    expect(alert).toHaveTextContent(problem);
+    await waitFor(() => expect(alert).toHaveFocus());
+  },
+);
 
 it("says when a task can no longer be rerun", async () => {
   await show();
@@ -1493,40 +1662,194 @@ it("updates checklist items and needs a note for the profit recalculation", asyn
   expect(press("更新「重算利润」", "定款前排雷清单")).toHaveFocus();
 });
 
-it("blocks finalizing over the cap and shows the peak and the cap", async () => {
-  await show(
+/** 打开补货计划时带上的候选，读到方案之前先用它显示标题。 */
+const target = {
+  candidateId: "c1",
+  taskId: "t1",
+  asin: "B0TEST0001",
+  title: "硅胶烘焙垫",
+  taskTitle: "类目节点：Kitchen",
+  stage: "vetting",
+};
+/** 打开定款表单，选三个竞品并写好理由，停在提交之前。 */
+async function fillFinalize(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(press("定款", "定款交接"));
+  const panel = within(region("定款交接"));
+  for (const rank of ["01", "20", "70"]) {
+    await user.click(panel.getByLabelText(new RegExp(`· B0SAMPLE${rank} ·`)));
+    await user.type(
+      panel.getByLabelText(`B0SAMPLE${rank} 入选理由`),
+      `参照 ${rank}`,
+    );
+  }
+  await user.type(panel.getByLabelText("定款理由（必填）"), "清单已完成");
+}
+const planFigures = (panel: HTMLElement) =>
+  within(panel)
+    .getAllByRole("button", { name: /查看出处$/ })
+    .map((figure) => figure.getAttribute("aria-label"));
+
+it("shows a first batch that can be finalized and opens it in the plan page", async () => {
+  const user = await show(sample.kept());
+  const panel = region("定款交接");
+  expect(planFigures(panel)).toEqual([
+    "总件数 1,540 件：查看出处",
+    "批次 2 批：查看出处",
+    "资金占用最高点 42,300.00 CNY：查看出处",
+    "资金上限 50,000.00 CNY：查看出处",
+    "单件完整成本 5.31 USD：查看出处",
+  ]);
+  expect(panel).toHaveTextContent(
+    `${shortTime("2026-12-14T08:00:00.000Z")} · 本机保存`,
+  );
+  expect(panel).not.toHaveTextContent("不可定款");
+  expect(panel).not.toHaveTextContent("过期");
+  expect(press("定款", "定款交接")).toHaveAttribute("aria-disabled", "false");
+  await user.click(press("打开补货计划", "定款交接"));
+  expect(openFirstBatch).toHaveBeenCalledTimes(1);
+  expect(openFirstBatch).toHaveBeenCalledWith(target);
+});
+
+it("rounds the first batch like the plan page and keeps the exact value in its source", async () => {
+  const user = await show(
     sample.kept({
       handoff: {
-        competitorMin: 3,
-        competitorMax: 7,
+        ...sample.kept().handoff,
         plan: sample.plan({
-          peak: { amount: "61200", currency: "CNY" },
-          finalizable: false,
+          peak: { value: "42300.123456", unit: "CNY" },
+          completePerUnit: { value: "5.312345678", unit: "USD" },
         }),
-        planReason: null,
+      },
+    }),
+  );
+  const panel = region("定款交接");
+  expect(planFigures(panel)).toContain("单件完整成本 ≈5.3123 USD：查看出处");
+  await user.click(
+    press("资金占用最高点 ≈42,300.1235 CNY：查看出处", "定款交接"),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent("42300.123456 CNY");
+  expect(ops.getCalculationSource).toHaveBeenCalledWith("calc-plan");
+  await user.keyboard("{Escape}");
+  // 确认定款时说的数字与上面一致。
+  await fillFinalize(user);
+  await user.click(press("提交定款", "定款交接"));
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "首批方案的资金占用最高点是 ≈42,300.1235 CNY，上限 50,000.00 CNY。",
+  );
+});
+
+it("blocks finalizing over the cap and lists every reason of the plan", async () => {
+  const reasons = [
+    "资金占用最高 61,200 元，超过上限 50,000 元，超出 11,200 元",
+    "第 2 批最晚要在 2026-12-18 发出，已经过了",
+  ];
+  const user = await show(
+    sample.kept({
+      handoff: {
+        ...sample.kept().handoff,
+        plan: sample.plan({
+          peak: { value: "61200", unit: "CNY" },
+          finalizable: false,
+          reasons,
+        }),
       },
       blockers: [
         {
-          code: "planOverCap",
-          message:
-            "首批资金占用最高点 61200 CNY 超过上限 50000 CNY，不能定款。",
+          code: "planNotFinalizable",
+          message: `首批方案有阻止项：${reasons.join("；")}。`,
         },
       ],
     }),
   );
   const panel = region("定款交接");
-  expect(panel).toHaveTextContent("61200 CNY 超过上限 50000 CNY，不能定款");
+  // 平台把原因合成一句放在阻止原因里，下面已经逐条列出，不重复一遍。
+  expect(panel).toHaveTextContent("还不能定款：首批方案有阻止项，原因见下方。");
+  expect(within(panel).getAllByRole("listitem")).toHaveLength(3);
+  expect(planFigures(panel)).toContain(
+    "资金占用最高点 61,200.00 CNY：查看出处",
+  );
+  expect(planFigures(panel)).toContain("资金上限 50,000.00 CNY：查看出处");
+  const list = within(panel).getByRole("list", { name: "方案不可定款：" });
   expect(
-    within(panel).getByRole("button", {
-      name: "资金占用最高点 61200 CNY：查看出处",
+    within(list)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual(reasons);
+  expect(panel).not.toHaveTextContent("过期");
+  const finalize = press("定款", "定款交接");
+  expect(finalize).toHaveAttribute("aria-disabled", "true");
+  await user.click(finalize);
+  expect(screen.queryByLabelText("定款理由（必填）")).not.toBeInTheDocument();
+  await user.click(press("打开补货计划", "定款交接"));
+  expect(openFirstBatch).toHaveBeenCalledWith(target);
+});
+
+it("asks for a new calculation once the saved first batch is out of date", async () => {
+  const reasons = [
+    "所用参数已更新或失效：首批资金上限",
+    "首批发出日 2026-12-12 已过",
+  ];
+  const user = await show(
+    sample.kept({
+      handoff: {
+        ...sample.kept().handoff,
+        plan: sample.plan({ stale: true, reasons }),
+      },
+      blockers: [
+        { code: "checklist", message: "排雷清单还有 1 项未完成。" },
+        {
+          code: "planStale",
+          message: `首批方案已过期（${reasons.join("；")}）。`,
+        },
+      ],
     }),
-  ).toBeVisible();
+  );
+  const panel = region("定款交接");
   expect(
-    within(panel).getByRole("button", {
-      name: "资金上限 50000 CNY：查看出处",
-    }),
-  ).toBeVisible();
+    within(panel)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual([
+    "排雷清单还有 1 项未完成。",
+    "首批方案已过期，原因见下方。",
+    ...reasons,
+  ]);
+  const list = within(panel).getByRole("list", {
+    name: "方案已过期，需要重新测算：",
+  });
+  expect(
+    within(list)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual(reasons);
+  // 旧数字仍可查看，但不说成可以定款。
+  expect(planFigures(panel)).toContain("总件数 1,540 件：查看出处");
+  expect(panel).not.toHaveTextContent("方案不可定款");
   expect(press("定款", "定款交接")).toHaveAttribute("aria-disabled", "true");
+  expect(region("2. 成本结构")).toHaveTextContent("方案已过期");
+  await user.click(press("打开补货计划", "定款交接"));
+  expect(openFirstBatch).toHaveBeenCalledWith(target);
+});
+
+it("says where to make the first batch when none was saved", async () => {
+  const user = await show(
+    sample.kept({
+      handoff: sample.report().handoff,
+      blockers: [{ code: "planMissing", message: "还没有人保存过首批方案。" }],
+    }),
+  );
+  const panel = region("定款交接");
+  expect(panel).toHaveTextContent(
+    "还没有保存首批方案，请到「补货计划」测算并保存。",
+  );
+  expect(panel).not.toHaveTextContent("总件数");
+  expect(panel).not.toHaveTextContent("0 件");
+  expect(press("定款", "定款交接")).toHaveAttribute("aria-disabled", "true");
+  expect(
+    within(panel).queryByRole("button", { name: "打开补货计划" }),
+  ).toBeNull();
+  await user.click(press("去补货计划测算", "定款交接"));
+  expect(openFirstBatch).toHaveBeenCalledWith(target);
 });
 
 it("shows the unit cost of the saved first batch in the cost section", async () => {
@@ -1590,6 +1913,103 @@ it("finalizes with three to seven reasoned competitors after a confirmation", as
   });
 });
 
+/** 定款之后平台返回的内容：方案按定款时保存。 */
+const finalized = () =>
+  sample.kept({
+    task: { ...sample.task, stage: "finalized", version: 10 },
+    lockedReason: "这个候选产品已定款。",
+    finalization: {
+      reportId: "report-1",
+      reportNo: 1,
+      reason: "清单已完成",
+      competitors: [
+        { asin: "B0SAMPLE01", title: "合成竞品 1", reason: "头部参照" },
+      ],
+      plan: sample.plan(),
+      finalizedBy: "human:local",
+      finalizedAt: "2026-12-18T08:00:00.000Z",
+    },
+  });
+
+it("shows the stored handoff once finalizing succeeded", async () => {
+  const user = await show(sample.kept());
+  await fillFinalize(user);
+  await user.click(press("提交定款", "定款交接"));
+  vi.mocked(api.getReport).mockResolvedValue(finalized());
+  await user.click(press("确认定款"));
+  const panel = region("定款交接");
+  expect(await within(panel).findByText("已定款")).toBeVisible();
+  expect(panel).toHaveTextContent("头部参照");
+  expect(screen.queryByLabelText("定款理由（必填）")).not.toBeInTheDocument();
+  expect(within(panel).queryByRole("button", { name: "定款" })).toBeNull();
+  // 定款按钮已经不在，焦点回到报告标题。
+  expect(screen.getByRole("heading", { name: "硅胶烘焙垫" })).toHaveFocus();
+  expect(api.finalizeCandidate).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the input and says why when the platform refuses to finalize", async () => {
+  const user = await show(sample.kept());
+  await fillFinalize(user);
+  const panel = region("定款交接");
+  let refuse!: (reason: unknown) => void;
+  vi.mocked(api.finalizeCandidate).mockReturnValueOnce(
+    new Promise((_, reject) => {
+      refuse = reject;
+    }),
+  );
+  await user.click(press("提交定款", "定款交接"));
+  await user.click(press("确认定款"));
+  // 平台要重算几秒，这段时间不能重复提交，也不能离开。
+  expect(press("正在处理…", "定款交接")).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  expect(press("打开补货计划", "定款交接")).toBeDisabled();
+  const message =
+    "还不能定款：首批方案按今天（2026-12-31）重新测算：资金占用最高 50,200 元，超过上限 50,000 元，超出 200 元。";
+  await act(async () => refuse({ code: "OPS_FINALIZE_BLOCKED", message }));
+  const alert = within(panel).getByRole("alert");
+  expect(alert).toHaveTextContent(message);
+  expect(alert).toHaveFocus();
+  expect(within(panel).getByLabelText("定款理由（必填）")).toHaveValue(
+    "清单已完成",
+  );
+  expect(within(panel).getByLabelText("B0SAMPLE20 入选理由")).toHaveValue(
+    "参照 20",
+  );
+  expect(panel).not.toHaveTextContent("已定款");
+  expect(press("打开补货计划", "定款交接")).toBeEnabled();
+  expect(api.getReport).toHaveBeenCalledTimes(1);
+});
+
+it("does not finalize twice when only the refresh after it failed", async () => {
+  const user = await show(sample.kept());
+  await fillFinalize(user);
+  await user.click(press("提交定款", "定款交接"));
+  vi.mocked(api.getReport)
+    .mockRejectedValueOnce("读取失败。")
+    .mockResolvedValue(finalized());
+  await user.click(press("确认定款"));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(
+    "已保存，但刷新失败。点「刷新」重新读取，不用再次提交。下面是上次读取的内容。",
+  );
+  // 说明在页面顶部，表单在页面底部，要把人带过去。
+  expect(alert).toHaveFocus();
+  const again = press("定款", "定款交接");
+  expect(again).toHaveAttribute("aria-disabled", "true");
+  await user.click(again);
+  expect(screen.queryByLabelText("定款理由（必填）")).not.toBeInTheDocument();
+  vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
+  await user.click(press("刷新"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("已保存");
+  // 之后由人自己刷新，焦点留在按钮上。
+  expect(press("刷新")).toHaveFocus();
+  await user.click(press("刷新"));
+  expect(await within(region("定款交接")).findByText("已定款")).toBeVisible();
+  expect(api.finalizeCandidate).toHaveBeenCalledTimes(1);
+});
+
 it("names the gates that the finalizing reason has to answer for", async () => {
   const kept = sample.kept();
   const user = await show({
@@ -1608,28 +2028,21 @@ it("names the gates that the finalizing reason has to answer for", async () => {
 });
 
 it("shows the stored handoff after finalizing without claiming the next modules", async () => {
-  await show(
-    sample.kept({
-      task: { ...sample.task, stage: "finalized" },
-      lockedReason: "这个候选产品已定款。",
-      finalization: {
-        reportId: "report-1",
-        reportNo: 1,
-        reason: "清单已完成",
-        competitors: [
-          { asin: "B0SAMPLE01", title: "合成竞品 1", reason: "头部参照" },
-        ],
-        plan: sample.plan(),
-        finalizedBy: "human:local",
-        finalizedAt: "2026-12-18T08:00:00.000Z",
-      },
-    }),
-  );
+  const user = await show(finalized());
   const panel = region("定款交接");
   expect(panel).toHaveTextContent("已定款");
   expect(panel).toHaveTextContent("头部参照");
-  expect(panel).toHaveTextContent("竞品跟踪和补货模块尚未接入");
+  expect(planFigures(panel)).toHaveLength(5);
+  expect(panel).toHaveTextContent(
+    "竞品跟踪和动态补货尚未实现，这里只保存内容，不会自动推送。",
+  );
   expect(screen.queryByRole("button", { name: "定款" })).toBeNull();
+  // 任务结束后仍可查看方案明细，能不能再保存由补货计划页说明。
+  await user.click(press("打开补货计划", "定款交接"));
+  expect(openFirstBatch).toHaveBeenCalledWith({
+    ...target,
+    stage: "finalized",
+  });
 });
 
 it("moves focus to a chosen part of the page", async () => {

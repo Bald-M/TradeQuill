@@ -206,7 +206,7 @@ function Changes({
           role="region"
           aria-label="有变化的数字"
           tabIndex={0}
-          className={`${scroller} dark:scheme-dark`}
+          className={scroller}
         >
           <table className="w-full border-collapse text-sm [&_button]:whitespace-nowrap [&_td]:px-2 [&_th]:px-2">
             <thead className="bg-muted/60">

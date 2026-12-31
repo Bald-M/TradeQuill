@@ -23,7 +23,7 @@ pub use restore::import_database;
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 24;
+pub(crate) const SCHEMA_VERSION: i64 = 25;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -559,10 +559,27 @@ fn initialize_database(
             relations::check(&transaction, 21)?;
             transaction.pragma_update(None, "user_version", 21)?;
         }
+        // 从这里起各级依次追加，已执行过的版本跳过。
+        if version < 22 {
+            amazon_ops::migrate_workflow(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 22)?;
+            transaction.pragma_update(None, "user_version", 22)?;
+        }
+        if version < 23 {
+            amazon_ops::migrate_products(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 23)?;
+            transaction.pragma_update(None, "user_version", 23)?;
+        }
         if version < 24 {
-            amazon_ops::migrate_reports(&transaction).map_err(rebuild_error)?;
+            crate::ai::chat::context::migrate(&transaction).map_err(rebuild_error)?;
+            amazon_ops::migrate_conversations(&transaction).map_err(rebuild_error)?;
             relations::check(&transaction, 24)?;
             transaction.pragma_update(None, "user_version", 24)?;
+        }
+        if version < 25 {
+            amazon_ops::migrate_reports(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 25)?;
+            transaction.pragma_update(None, "user_version", 25)?;
         }
         transaction.commit()?;
         connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
@@ -610,10 +627,21 @@ pub(crate) fn check_current_relations(
     relations::check(connection, SCHEMA_VERSION)
 }
 
-/// Pre-board fixtures need the original UUID columns, including the old composite key.
+/// Pre-board fixtures need the original UUID columns, including the old composite key, and
+/// chats without the schema 24 additions.
 #[cfg(test)]
 pub(crate) fn undo_schema_16(connection: &Connection) {
     clear_ops_tables(connection);
+    connection
+        .execute_batch(
+            "DROP TABLE chat_tool_calls;
+             DROP INDEX chat_sessions_task_idx;
+             DROP INDEX chat_sessions_candidate_idx;
+             ALTER TABLE chat_sessions DROP COLUMN candidate_id;
+             ALTER TABLE chat_sessions DROP COLUMN task_id;
+             ALTER TABLE chat_messages DROP COLUMN citations;",
+        )
+        .unwrap();
     let tx = connection.unchecked_transaction().unwrap();
     amazon_ops::migrate(&tx).unwrap();
     tx.commit().unwrap();

@@ -1,5 +1,6 @@
 //! 本机 MCP 与进程内 Agent 共用的业务工具。调用方由接入层认证，不从工具参数读取。
-//! 本机操作在事务内完成。联网前后分段校验租约，不在等待网络时占用写锁。
+//! 本机操作在事务内完成。联网前后分段校验租约，不在等待网络时占用写锁；
+//! 首批方案要算几秒，取数和保存分成两个事务，计算时也不占锁。
 
 mod cache;
 pub(crate) use cache::verified;
@@ -9,6 +10,8 @@ pub(crate) use cost::{estimate, Trial};
 mod package;
 mod playbook;
 mod query;
+pub(crate) use query::{for_candidate, Metric};
+mod replenish;
 pub(crate) mod report;
 mod rules;
 pub(crate) mod submit;
@@ -20,6 +23,7 @@ use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
 
+#[derive(Clone)]
 pub struct Caller {
     pub id: String,
     /// 看板允许手填名称。接入层只传入本机可以唯一识别的名称。
@@ -82,6 +86,8 @@ enum Access {
 
 enum Handler {
     Local(fn(&Transaction<'_>, &Caller, Value) -> Result<Value>),
+    /// 自己分段开事务。
+    Staged(fn(&mut Connection, &Caller, Value) -> Result<Value>),
     Source,
 }
 
@@ -127,8 +133,10 @@ impl Definition {
         if !arguments.is_object() || arguments.to_string().len() > 64 * 1024 {
             return Err(invalid("参数必须为不超过 64 KiB 的对象。"));
         }
-        let Handler::Local(execute) = self.handler else {
-            return cache::query(conn, caller, parse(arguments)?, send);
+        let execute = match self.handler {
+            Handler::Local(execute) => execute,
+            Handler::Staged(execute) => return execute(conn, caller, arguments),
+            Handler::Source => return cache::query(conn, caller, parse(arguments)?, send),
         };
         let behavior = if self.read_only() {
             TransactionBehavior::Deferred
@@ -326,6 +334,18 @@ pub static TOOLS: &[Definition] = &[
         "cost_estimate",
         "按有据指标、负责人确认的方案及发货日试算各渠道淡旺季成本。报告引用 calculationId，逐项明细用 data_query 的 costLines 查询。",
         Access::TrackedRead,
+    ),
+    Definition {
+        name: "replenish_simulate",
+        description: "以今天为下单日，按有据指标、负责人确认的成本方案和补货参数，测算首批件数、分批渠道、日期与资金占用。结果存为试算，报告 cost 段可与 cost_estimate 一起引用其 calculationId；定款只认由人保存的方案。逐项明细用 data_query 的 costLines 查询。",
+        access: Access::TrackedRead,
+        input_schema: schema::<replenish::Simulate>,
+        handler: Handler::Staged(replenish::simulate),
+    },
+    define::<replenish::Latest>(
+        "replenish_plan_get",
+        "读取候选最近一次由人保存的首批方案，附能否定款、是否过期及原因。没有时返回 plan_unavailable。",
+        Access::Read,
     ),
     define::<cost::Quote>(
         "quote_get",

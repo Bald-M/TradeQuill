@@ -3,17 +3,18 @@
 //! 只读。先算出全部内容和摘要，与上一版不同才由调用方落库。缺数据时写明原因，不补零；
 //! 每个算得出的数字都带出处。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use amazon_core::{
     cost::{Cost, Season},
+    replenish::{SeasonSpan, ShipCalendar},
     selection::{
         sensitivity, SensitivityInput, SensitivityResult, UnitEconomics, SCREEN_RULE_TABLE,
     },
     Breakdown, BreakdownLine, Calculation, CoreError, Money, ParamKey, ParamRecord, ParamRef,
     ParamSnapshot,
 };
-use chrono::{Days, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::Transaction;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,7 @@ pub struct ReportOptions {
     pub ship_on: NaiveDate,
     pub channel: Option<String>,
     pub daily_sales: Option<String>,
-    /// 旺季开始销售的日期，用来倒推最晚发货日。
+    /// 旺季开始销售的日期，货要在这天或之前上架，用来倒推最晚发货日。
     pub peak_start_on: Option<NaiveDate>,
 }
 
@@ -83,8 +84,8 @@ pub(super) struct Board {
     pub(super) task: Task,
     pub(super) template: Result<Template, String>,
     snapshot: ParamSnapshot,
-    /// 淡旺季参数和头程报价的各段记录，倒推发货日时要看其他日期用哪一段。
-    dated: Vec<ParamRecord>,
+    /// 参数的全部记录，倒推发货日时要看其他日期的淡旺季和报价。
+    records: Vec<ParamRecord>,
     view: ShortlistView,
 }
 
@@ -100,10 +101,7 @@ impl Board {
             task: tasks::get(tx, task_id)?,
             template: template::load(&records, &snapshot),
             snapshot,
-            dated: records
-                .into_iter()
-                .filter(|record| record.key == season_key() || record.key.table == FREIGHT_QUOTE)
-                .collect(),
+            records,
             view: shortlist::view_with_options(
                 tx,
                 task_id,
@@ -114,205 +112,6 @@ impl Board {
                 },
             )?,
         })
-    }
-
-    /// 某渠道在 `on` 那天发货的时效。那天没有有效报价时，按计划发货日有效的同时段报价估算；
-    /// 报价互相冲突或时效有误时不估算。
-    fn transit(&self, on: &ParamSnapshot, channel: &str, season: Season) -> Transit {
-        let key = quote_key(channel, season);
-        let (quote, reference) = match on.json(&key) {
-            Err(
-                error @ (CoreError::MissingParam { .. }
-                | CoreError::ExpiredParam { .. }
-                | CoreError::NotYetEffective { .. }),
-            ) => self.snapshot.json(&key).map_err(|_| error)?,
-            quoted => quoted?,
-        };
-        match quote["transit_days"].as_u64() {
-            Some(days @ 1..=3650) => Ok((days as u32, reference)),
-            _ => Err(CoreError::InvalidParamValue {
-                key,
-                reason: "时效须为 1–3650 整天".into(),
-            }),
-        }
-    }
-
-    /// 那天发货属于哪个时段、时效多长。淡旺季参数没有覆盖那天时返回错误。
-    fn sailing(
-        &self,
-        on: &ParamSnapshot,
-        channel: &str,
-    ) -> Result<(Season, ParamRef, Transit), CoreError> {
-        let (season, reference) = season_on(on)?;
-        Ok((season, reference, self.transit(on, channel, season)))
-    }
-
-    /// 不晚于 `start` 到仓的最后一个发货日。时效随发货那天的时段和报价变，所以逐段往回找，不直接
-    /// 相减。没有报价的日子跳过并写明；不知道时段的日子不猜，会影响结果时就算不出。
-    fn latest_ship(&self, channel: &str, start: NaiveDate) -> Result<LatestShip, String> {
-        let seasons = [Season::OffPeak, Season::Peak];
-        let quotes = seasons.map(|season| quote_key(channel, season));
-        let records: Vec<ParamRecord> = self
-            .dated
-            .iter()
-            .filter(|record| record.key == season_key() || quotes.contains(&record.key))
-            .cloned()
-            .collect();
-        let params_on = |day| ParamSnapshot::resolve(&records, day);
-        // 时段和报价只在这些日子变，两次变化之间每天都一样；最早一段之前什么都没有。
-        let mut changes: BTreeSet<NaiveDate> = records
-            .iter()
-            .flat_map(|record| [Some(record.effective_from), record.effective_to])
-            .flatten()
-            .collect();
-        changes.insert(NaiveDate::MIN);
-        // 从某一天往回，依次给出每一段的首日和末日。
-        let spans = |mut last: NaiveDate| {
-            changes.range(..=last).rev().map(move |from| {
-                let span = (*from, last);
-                last = from.pred_opt().unwrap_or(last);
-                span
-            })
-        };
-
-        let mut shortest = None;
-        let found = spans(start).find_map(|(from, last)| {
-            let params = params_on(last);
-            let known = seasons.map(|season| self.transit(&params, channel, season));
-            let known = known.iter().flatten().map(|(days, _)| *days);
-            shortest = known.chain(shortest).min();
-            let (season, season_ref, transit) = self.sailing(&params, channel).ok()?;
-            let (days, quote) = transit.ok()?;
-            let day = last.min(start - Days::new(days.into()));
-            (day >= from).then_some((day, season, season_ref, days, quote))
-        });
-
-        // 没有报价的日子按不快于沿途最短的时效处理：离旺季开始日比它还近就算赶不上，不影响结果。
-        let limit = shortest.map_or(start, |days| start - Days::new(days.into()));
-        let mut gaps: Vec<(NaiveDate, NaiveDate, Season, ParamRef)> = Vec::new();
-        for (from, to) in spans(limit) {
-            if found.as_ref().is_some_and(|(day, ..)| to <= *day) {
-                break;
-            }
-            let (season, season_ref, transit) = self
-                .sailing(&params_on(to), channel)
-                .map_err(|error| format!("不知道 {to} 属于淡季还是旺季：{error}"))?;
-            let Err(error) = transit else { continue };
-            if found.is_none() {
-                let name = season_label(season);
-                return Err(format!("{to} 属于{name}，没有可用报价：{error}"));
-            }
-            match gaps.last_mut() {
-                // 中途变的是别的参数，仍是同一段。
-                Some((first, _, _, same)) if *same == season_ref && *first == to + Days::new(1) => {
-                    *first = from;
-                }
-                _ => gaps.push((from, to, season, season_ref)),
-            }
-        }
-        let (day, season, season_ref, days, quote) =
-            found.ok_or("没有能在旺季开始日之前到仓的发货日。")?;
-
-        let line = |item: String, value: i64, unit: &str, params: Vec<ParamRef>| BreakdownLine {
-            item,
-            value: value.into(),
-            unit: unit.into(),
-            params,
-        };
-        let name = season_label(season);
-        let arrive = day + Days::new(days.into());
-        let remark = requote(&quote, day);
-        let mut notes = Vec::new();
-        if !remark.is_empty() {
-            notes.push(format!("{day} 按{name}报价估算{remark}"));
-        }
-        let item = format!("最晚发货日 {day} 属于{name}，按{name}报价时效 {arrive} 到仓{remark}");
-        let peak = i64::from(season == Season::Peak);
-        let mut basis = vec![
-            line(item, days.into(), "天", vec![quote]),
-            line(format!("{day} 是否为旺季"), peak, "是=1", vec![season_ref]),
-        ];
-        // 到仓日早于旺季开始日，说明日期是被换季或换报价卡住的。
-        let next = day + Days::new(1);
-        if arrive < start {
-            if let Ok((season, season_ref, Ok((days, quote)))) =
-                self.sailing(&params_on(next), channel)
-            {
-                let name = season_label(season);
-                let remark = requote(&quote, next);
-                let item = format!(
-                    "再晚一天（{next}）属于{name}，按{name}报价时效赶不上旺季开始日 {start}{remark}"
-                );
-                basis.push(line(item, days.into(), "天", vec![quote, season_ref]));
-            }
-        }
-        for (from, to, season, season_ref) in gaps {
-            let name = season_label(season);
-            let span = if from == to {
-                to.to_string()
-            } else {
-                format!("{from} 至 {to}")
-            };
-            let note = format!(
-                "{span} 属于{name}，没有可用报价，没有考虑在这段时间发货，实际可能可以更晚"
-            );
-            let skipped = (to - from).num_days() + 1;
-            basis.push(line(note.clone(), skipped, "天", vec![season_ref]));
-            notes.push(note);
-        }
-        Ok(LatestShip { day, basis, notes })
-    }
-}
-
-/// 整天的时效和依据的报价。
-type Transit = Result<(u32, ParamRef), CoreError>;
-
-struct LatestShip {
-    day: NaiveDate,
-    basis: Vec<BreakdownLine>,
-    /// 这个日期的前提。明细里已经写了，还要直接显示在数字下面。
-    notes: Vec<String>,
-}
-
-/// 接在说明后面的提醒：发货那天报价无效，只能用来估算。报价有效时为空。
-fn requote(quote: &ParamRef, day: NaiveDate) -> String {
-    let when = match quote.effective_to {
-        _ if day < quote.effective_from => format!("{} 才生效", quote.effective_from),
-        Some(end) if end <= day => format!("{end} 失效"),
-        _ => return String::new(),
-    };
-    format!("；该报价 {when}，发货前要重新询价")
-}
-
-fn season_on(on: &ParamSnapshot) -> Result<(Season, ParamRef), CoreError> {
-    let (value, reference) = on.json(&season_key())?;
-    match Season::deserialize(value) {
-        Ok(season) => Ok((season, reference)),
-        Err(_) => Err(CoreError::InvalidParamValue {
-            key: season_key(),
-            reason: "须为 off_peak 或 peak".into(),
-        }),
-    }
-}
-
-const FREIGHT_QUOTE: &str = "freight_quote";
-
-fn quote_key(channel: &str, season: Season) -> ParamKey {
-    let period = match season {
-        Season::OffPeak => "off_peak",
-        Season::Peak => "peak",
-    };
-    ParamKey::new(FREIGHT_QUOTE, format!("{channel}/{period}"))
-}
-
-fn season_key() -> ParamKey {
-    ParamKey::new("cost_rule", "season")
-}
-
-fn season_label(season: Season) -> &'static str {
-    match season {
-        Season::OffPeak => "淡季",
-        Season::Peak => "旺季",
     }
 }
 
@@ -1296,14 +1095,20 @@ impl<'a> Draft<'a> {
             Ok(trial) => trial,
             Err(reason) => {
                 // 与成本表同一原因，写法也一致。
-                figures.push(Figure {
+                let unusable = |key: &str, label: &str| Figure {
                     state: "unavailable",
-                    ..Figure::missing("lifecycle.transitDays", "渠道时效", *reason)
-                });
+                    ..Figure::missing(key, label, *reason)
+                };
+                figures.push(unusable("lifecycle.transitDays", "渠道时效"));
+                if self.options.peak_start_on.is_some() {
+                    figures.push(unusable("lifecycle.latestShipOn", "最晚发货日"));
+                }
                 return figures;
             }
         };
         let all = lines(&trial.calculation.breakdown);
+        let board = self.board;
+        let seasons = SeasonSpan::read(&board.records);
         for row in &trial.matrix.rows {
             let channel = &row.channel;
             let (cost, prefix) = match trial.matrix.planned_season {
@@ -1340,22 +1145,23 @@ impl<'a> Draft<'a> {
                 continue;
             };
             let label = format!("{channel} 最晚发货日");
-            figures.push(match self.board.latest_ship(channel, start) {
-                Ok(LatestShip { day, basis, notes }) => {
+            let calendar = ShipCalendar::new(channel, &seasons, &board.records, &board.snapshot);
+            figures.push(match calendar.map(|calendar| calendar.latest(start)) {
+                Ok(Ok(latest)) => {
                     let basis = lines(&Breakdown {
-                        as_of: self.board.snapshot.as_of(),
-                        lines: basis,
+                        as_of: board.snapshot.as_of(),
+                        lines: latest.lines,
                     });
                     let source = from_calculation(cost_id, basis);
+                    let day = latest.ship_on.to_string();
+                    let notes = latest.notes.iter();
                     Figure {
-                        notes: notes
-                            .iter()
-                            .map(|note| format!("{label}：{note}。"))
-                            .collect(),
-                        ..Figure::ready(key("latestShipOn"), label, day.to_string(), "", source)
+                        notes: notes.map(|note| format!("{label}：{note}。")).collect(),
+                        ..Figure::ready(key("latestShipOn"), label, day, "", source)
                     }
                 }
-                Err(reason) => Figure::missing(key("latestShipOn"), label, reason),
+                Ok(Err(reason)) => Figure::missing(key("latestShipOn"), label, reason),
+                Err(error) => Figure::failed(key("latestShipOn"), label, &error),
             });
         }
         if self.options.peak_start_on.is_none() {

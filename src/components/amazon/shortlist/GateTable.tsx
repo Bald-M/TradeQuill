@@ -15,6 +15,7 @@ import {
   type ShortlistView,
   type ShortlistOptions,
 } from "@/lib/amazon-ops";
+import { fillingOutside } from "@/lib/focus";
 import {
   statusLabels,
   tierLabels,
@@ -108,7 +109,9 @@ export function GateTable({
     });
   const close = () => {
     setEditing(null);
-    if (opener.current?.isConnected) opener.current.focus();
+    const button = opener.current;
+    if (button?.isConnected && !fillingOutside(button.closest("section")))
+      button.focus();
   };
   const [rowError, setRowError] = useState<{
     rowId: string;

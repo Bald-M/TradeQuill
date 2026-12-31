@@ -16,7 +16,7 @@ import {
   type OpenFocus,
 } from "../shortlist/common";
 import { OfferLink } from "../shortlist/MainTable";
-import { Block, FigureValue, PlanMoney } from "./common";
+import { Block, FigureValue, PlanFigure } from "./common";
 import { CostMatrix, Scenarios } from "./CostTables";
 
 const tiers: Record<Competitor["tier"], string> = {
@@ -298,7 +298,7 @@ function BatchCost({
       <h3 className="font-medium">首批分批方案的单件完整成本</h3>
       {plan ? (
         <p>
-          <PlanMoney
+          <PlanFigure
             plan={plan}
             field="completePerUnit"
             label="首批方案单件完整成本"
@@ -336,7 +336,7 @@ function Sample({
         </p>
       )}
       {competitors.length > 0 && (
-        <div className="overflow-x-auto rounded-md border">
+        <div className="overflow-x-auto rounded-md border dark:scheme-dark">
           <table
             aria-labelledby="report-sample"
             className="w-full border-collapse text-sm"

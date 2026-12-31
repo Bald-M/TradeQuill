@@ -5,6 +5,7 @@ import {
   type LineView,
   type Metric,
   type P2Decision,
+  type ParamRefView,
   type RiskView,
   type RuleCell,
   type RuleKey,
@@ -111,6 +112,12 @@ export function shortTime(value: string) {
 
 export type Focus =
   | { kind: "evidence"; label: string; evidenceId: string }
+  | {
+      kind: "parameter";
+      label: string;
+      parameter: Pick<ParamRefView, "id" | "version" | "table" | "key">;
+    }
+  | { kind: "tool"; label: string; tool: string; at: string }
   | { kind: "metric"; label: string; metric: Metric }
   | { kind: "rule"; label: string; cell: RuleCell; inputs: Metric[] }
   | { kind: "check"; label: string; check: Check }
@@ -120,8 +127,9 @@ export type Focus =
       label: string;
       /** 只引用参数、没有计算记录时为 null。 */
       calculationId: string | null;
-      value: string;
-      lines: LineView[];
+      /** 对话回复里的数字只有计算编号，没有下面两项。 */
+      value?: string;
+      lines?: LineView[];
     }
   | {
       kind: "gate";
@@ -176,7 +184,7 @@ export const tdWrap = "px-3 py-2 align-top wrap-anywhere";
 export const pinned =
   "sticky left-0 z-10 w-40 min-w-40 max-w-40 border-r bg-card";
 export const scroller =
-  "relative scroll-pl-40 overflow-x-auto rounded-md border outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "relative scroll-pl-40 overflow-x-auto rounded-md border outline-none dark:scheme-dark focus-visible:ring-2 focus-visible:ring-ring";
 
 export type OpenFocus = (focus: Focus) => void;
 

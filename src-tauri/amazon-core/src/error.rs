@@ -63,6 +63,20 @@ pub enum CoreError {
     InvalidInput { field: String, reason: String },
 }
 
+impl CoreError {
+    /// 参数缺失、不在生效期或取值无效时是哪一个，补齐或改正以后可能就算得出来。
+    pub fn param(&self) -> Option<&ParamKey> {
+        match self {
+            Self::MissingParam { key, .. }
+            | Self::ConflictingParams { key, .. }
+            | Self::ExpiredParam { key, .. }
+            | Self::NotYetEffective { key, .. }
+            | Self::InvalidParamValue { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

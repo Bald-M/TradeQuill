@@ -56,7 +56,7 @@ export function CostMatrix({
           role="region"
           aria-label="各渠道淡旺季成本与利润"
           tabIndex={0}
-          className={`${scroller} dark:scheme-dark`}
+          className={scroller}
         >
           <table className={table}>
             <thead className="bg-muted/60">
@@ -170,7 +170,7 @@ export function Scenarios({
           role="region"
           aria-labelledby="report-scenarios"
           tabIndex={0}
-          className={`${scroller} dark:scheme-dark`}
+          className={scroller}
         >
           <table className={table}>
             <thead className="bg-muted/60">

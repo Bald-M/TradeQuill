@@ -1,0 +1,158 @@
+//! 平台工具的唯一调用入口。权限检查、数据源排队与预算、业务库共享访问和审计都在这里，
+//! 接入层只负责核实身份和包装结果。
+
+use super::store;
+use super::*;
+use amazon_ops::tools::{self, ToolError};
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(super) const UNKNOWN_TOOL: &str = "unknown";
+
+/// 已核实的调用方。令牌哈希用于在联网前后复核授权。
+#[derive(Clone)]
+pub(crate) struct Identity {
+    pub ops: tools::Caller,
+    pub token_hash: String,
+}
+
+/// 按身份权限执行一个平台工具，成功和失败都写审计。
+pub(crate) async fn call(
+    dir: Arc<PathBuf>,
+    id: &Identity,
+    name: &str,
+    args: Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let started = Instant::now();
+    let outcome = execute(dir.clone(), id.clone(), name, args).await;
+    audit(
+        dir,
+        id.ops.id.clone(),
+        name,
+        started,
+        outcome.as_ref().err(),
+    )
+    .await;
+    outcome
+}
+
+async fn execute(
+    dir: Arc<PathBuf>,
+    id: Identity,
+    name: &str,
+    args: Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let tool = tools::TOOLS
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| ToolError::new("unknown_tool", "工具不存在。"))?;
+    let Identity {
+        ops: caller,
+        token_hash,
+    } = id;
+    if !tool.allowed(&caller) {
+        return Err(ToolError::new(
+            "permission_denied",
+            "当前 Agent 无权调用此工具。",
+        ));
+    }
+    // 同机排队后重新读缓存。即使客户端断开，已发出的请求也要完成记账。
+    static SOURCE_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let slot = if tool.uses_source() {
+        Some(SOURCE_QUEUE.lock().await)
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _query_lock = tool
+            .uses_source()
+            .then(|| crate::sources::access::query_lock(&dir))
+            .transpose()?;
+        let auth = if tool.uses_source() {
+            let local = store::open(&dir)?;
+            crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+            Some(local)
+        } else {
+            None
+        };
+        let _access = crate::storage::shared_access()?;
+        let mut db = crate::storage::open((*dir).clone())?;
+        let result = tool.call_with_source(&mut db, &caller, Value::Object(args), |conn, query| {
+            crate::sources::query::Proxy {
+                dir: &dir,
+                caller: &caller,
+                token_hash: &token_hash,
+                store: &crate::source_keys(),
+                endpoint: crate::sources::ENDPOINT,
+            }
+            .send(conn, query)
+        });
+        if let Some(local) = auth {
+            crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+        }
+        result
+    })
+    .await
+    .map_err(|_| ToolError::unavailable())?
+}
+
+/// 按结果写一条审计。成功的调用同时更新该 Agent 的最近调用时间。
+pub(crate) async fn audit(
+    dir: Arc<PathBuf>,
+    agent_id: String,
+    name: &str,
+    started: Instant,
+    error: Option<&ToolError>,
+) {
+    let reason = error.map(|e| e.code);
+    let result = match reason {
+        None => AuditResult::Ok,
+        Some("permission_denied" | "lease_invalid" | "scope_denied" | "AGENT_DISABLED") => {
+            AuditResult::Denied
+        }
+        Some(_) => AuditResult::Error,
+    };
+    let entry = AuditEntry {
+        agent_id: Some(agent_id.clone()),
+        tool: audit_label(name),
+        result,
+        reason,
+        duration_ms: started.elapsed().as_millis() as u64,
+    };
+    record(dir, entry, reason.is_none().then_some(agent_id)).await;
+}
+
+/// 只记录已知方法和工具名，避免把误填在方法名里的令牌或业务数据写入日志。
+pub(super) fn audit_label(name: &str) -> String {
+    if matches!(
+        name,
+        "initialize"
+            | "notifications/initialized"
+            | "ping"
+            | "tools/list"
+            | "tools/call"
+            | "whoami"
+    ) || tools::TOOLS.iter().any(|t| t.name == name)
+    {
+        name.to_string()
+    } else {
+        UNKNOWN_TOOL.into()
+    }
+}
+
+/// Appends an audit row (and touches `last_call_at` for `touch`) off the
+/// async runtime. Failures are swallowed: audit must not break the call.
+pub(super) async fn record(dir: Arc<PathBuf>, entry: AuditEntry, touch: Option<String>) {
+    let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = store::open(&dir)?;
+        store::append_audit(&conn, &entry)?;
+        if let Some(id) = touch {
+            store::touch_last_call(&conn, &id)?;
+        }
+        Ok(())
+    })
+    .await;
+}

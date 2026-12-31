@@ -27,6 +27,9 @@ fn test_database(rates: bool) -> Connection {
     migrate_shortlist(&tx).unwrap();
     migrate_uids(&tx).unwrap();
     migrate_usage_runs(&tx).unwrap();
+    migrate_workflow(&tx).unwrap();
+    migrate_products(&tx).unwrap();
+    migrate_conversations(&tx).unwrap();
     migrate_reports(&tx).unwrap();
     tx.commit().unwrap();
     conn
@@ -249,7 +252,16 @@ fn write_everything(conn: &mut Connection) {
         reason: "补 MSDS".into(),
     };
     shortlist::decide_p2(conn, &human(), judged, date("2026-06-01")).unwrap();
+    let attached = conversations::conversation(&run.task_id, &["选定的一条消息"]);
+    conversations::save(conn, &human(), attached).unwrap();
     tasks::finish_run(conn, &agent(), &run.id, 2, None).unwrap();
+    let sample = crate::workflow::SampleInput {
+        sample: crate::workflow::SourceKind::UpstreamCompleted,
+        store_id: None,
+        object_version: "1".into(),
+    };
+    crate::workflow::replay_sample(conn, &human(), sample).unwrap();
+    products::write_archive(conn);
     write_report(conn);
 }
 
@@ -304,21 +316,12 @@ fn write_report(conn: &mut Connection) {
         note: "已观察".into(),
     };
     reports::update_vetting(conn, &human(), &tick).unwrap();
-    let money = |amount: i64| amazon_core::Money::new(amount.into(), amazon_core::Currency::Cny);
-    let plan = reports::FirstBatch {
-        calculation_id: conn
-            .query_row("SELECT uid FROM ops_calculations LIMIT 1", [], |r| r.get(0))
-            .unwrap(),
-        peak: money(100),
-        cap: money(200),
-        finalizable: true,
-        stale: false,
-        reasons: Vec::new(),
-        complete_per_unit: money(30),
-        lines: Vec::new(),
-    };
+    let plan: String = conn
+        .query_row("SELECT uid FROM ops_calculations LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let (report, shown, none) = (&report.id, json!({}), json!([]));
     let tx = conn.transaction().unwrap();
-    reports::record_finalization(&tx, &human(), &report.id, &plan, &json!([]), "试卖").unwrap();
+    reports::record_finalization(&tx, &human(), report, &plan, &shown, &none, "试卖").unwrap();
     tx.commit().unwrap();
 }
 
@@ -331,7 +334,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 18);
+    assert_eq!(tables.len(), 27);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -1067,6 +1070,9 @@ fn ops_tables_reference_only_ops_tables() {
     for &(child, _, parent, _) in LOGICAL_RELATIONS
         .iter()
         .chain(SHORTLIST_RELATIONS)
+        .chain(WORKFLOW_RELATIONS)
+        .chain(PRODUCT_RELATIONS)
+        .chain(CONVERSATION_RELATIONS)
         .chain(REPORT_RELATIONS)
     {
         for table in [child, parent] {
@@ -1655,4 +1661,12 @@ mod shortlist_view {
 
 mod tool_contracts;
 
+mod model_prices;
+
 mod rates;
+
+mod workflow;
+
+mod products;
+
+mod conversations;

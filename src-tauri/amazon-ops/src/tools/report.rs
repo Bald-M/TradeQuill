@@ -29,7 +29,7 @@ pub(super) struct Section {
     analysis: String,
     /// 与候选相关的证据编号，1–20 条。
     evidence_ids: Vec<String>,
-    /// 该候选的有效成本试算编号。cost 段至少引用一条，其他段可选。
+    /// 该候选的有效成本试算编号。cost 段至少引用一条，还可以同时引用首批方案，其他段可选。
     #[serde(default)]
     calculation_ids: Vec<String>,
     /// 仅 product 必填，键为 essential、lowPrice、niche、lightSmall、singleFunction、imagination。
@@ -138,23 +138,25 @@ fn validate_basis(
         submit::linked(tx, task_id, candidate_id, id)?;
         cache::verified(tx, task_id, id)?;
     }
-    if section == "cost" && basis.calculations.is_empty() {
-        return Err(calculation_missing());
-    }
+    let mut estimated = false;
     for id in &basis.calculations {
-        let (input, output): (String, String) = tx
+        // 首批方案只补充成本段，不能代替成本试算。
+        let (kind, input, output): (String, String, String) = tx
             .query_row(
-                "SELECT input, output FROM ops_calculations WHERE uid=?1 AND task_id=?2
-                   AND kind='cost.estimate'
+                "SELECT kind, input, output FROM ops_calculations WHERE uid=?1 AND task_id=?2
+                   AND (kind='cost.estimate' OR (kind='replenish.firstBatch' AND ?4='cost'))
                    AND deleted=0 AND json_extract(input,'$.candidateId')=?3",
-                params![id, task_id, candidate_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![id, task_id, candidate_id, section],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(evidence_missing)?;
-        let output: Value = serde_json::from_str(&output).map_err(|_| calculation_missing())?;
-        if !has_usable_cost(&output) {
-            return Err(calculation_missing());
+        if kind == "cost.estimate" {
+            let output: Value = serde_json::from_str(&output).map_err(|_| calculation_missing())?;
+            if !has_usable_cost(&output) {
+                return Err(calculation_missing());
+            }
+            estimated = true;
         }
         // 复核试算当时引用的原始证据，不使用后来覆盖的指标或最新费率替代。
         let input: Value = serde_json::from_str(&input).map_err(|_| evidence_missing())?;
@@ -171,6 +173,9 @@ fn validate_basis(
                 cache::verified(tx, task_id, source)?;
             }
         }
+    }
+    if section == "cost" && !estimated {
+        return Err(calculation_missing());
     }
     Ok(())
 }

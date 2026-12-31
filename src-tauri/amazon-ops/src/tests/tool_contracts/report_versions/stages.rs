@@ -113,14 +113,14 @@ fn a_verdict_counts_only_while_its_version_is_the_latest() {
 
 #[test]
 fn an_old_version_only_says_that_it_is_not_the_latest() {
-    let (mut case, report, plan) = vetted();
+    let (mut case, report) = vetted();
     let candidate = case.candidates[0].clone();
     let next = reports::generate(&mut case.db, &human(), &candidate, &options("2026-05-02"));
     let next = next.unwrap().id;
     conclude(&mut case, 0, Verdict::Keep).unwrap();
     // 最新版照常逐条列出还差什么。
     let shown = view(&mut case.db, &next);
-    assert_eq!(blockers(&shown), ["checklist", "score", "planMissing"]);
+    assert_eq!(blockers(&shown), ["checklist", "score"]);
     // 「留」是在第 2 版给的。第 1 版上什么都做不了，不能再要求在本版重新给出结论。
     let old = view(&mut case.db, &report);
     assert_eq!(
@@ -128,7 +128,7 @@ fn an_old_version_only_says_that_it_is_not_the_latest() {
         json!([{"code":"locked","message":"这不是最新版，请在最新版上操作。"}])
     );
     let input = finalizing(&case, &report, &COMPETITORS);
-    let error = finalize(&mut case, &input, Some(&plan)).unwrap_err();
+    let error = finalize(&mut case, &input).unwrap_err();
     assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
     assert_eq!(
         error.message,
@@ -250,20 +250,20 @@ fn a_product_excluded_before_the_review_is_not_waited_for() {
 }
 
 /// 第一个候选带一条已放行的风险，只差定款；第二个候选还是「待定」。
-fn vetted_with_release() -> (Case, String, FirstBatch, shortlist::RevokeInput) {
+fn vetted_with_release() -> (Case, String, shortlist::RevokeInput) {
     let mut case = drafted();
     let released = release(&mut case, 0);
     progress(&mut case.db, &case.lease, "reviewing");
-    let (report, plan) = vet(&mut case);
+    let report = vet(&mut case, 0);
     conclude(&mut case, 1, Verdict::Undecided).unwrap();
-    (case, report, plan, released)
+    (case, report, released)
 }
 
 #[test]
 fn a_product_excluded_after_it_was_finalized_still_counts_as_finalized() {
-    let (mut case, report, plan, released) = vetted_with_release();
+    let (mut case, report, released) = vetted_with_release();
     let input = finalizing(&case, &report, &COMPETITORS);
-    finalize(&mut case, &input, Some(&plan)).unwrap();
+    finalize(&mut case, &input).unwrap();
     assert_eq!(now_at(&case), Stage::Vetting);
     revoke(&mut case, released);
     assert_eq!(now_at(&case), Stage::Vetting);
@@ -276,11 +276,11 @@ fn a_finalized_product_does_not_end_the_task_while_another_can_be_released_again
     let mut case = drafted();
     let released = release(&mut case, 1);
     progress(&mut case.db, &case.lease, "reviewing");
-    let (report, plan) = vet(&mut case);
+    let report = vet(&mut case, 0);
     conclude(&mut case, 1, Verdict::Undecided).unwrap();
     revoke(&mut case, released);
     let input = finalizing(&case, &report, &COMPETITORS);
-    finalize(&mut case, &input, Some(&plan)).unwrap();
+    finalize(&mut case, &input).unwrap();
     // 已定款的任务不能再打开，另一个产品重新放行后还要能继续评审。
     assert_eq!(now_at(&case), Stage::Vetting);
     release_again(&mut case, 1);
@@ -359,23 +359,23 @@ fn finalizing_checks_the_risk_rules_of_that_day() {
     params::save(&mut case.db, &human(), earlier).unwrap();
     release(&mut case, 0);
     progress(&mut case.db, &case.lease, "reviewing");
-    let (report, plan) = vet(&mut case);
+    let report = vet(&mut case, 0);
     conclude(&mut case, 1, Verdict::Drop).unwrap();
     assert_eq!(now_at(&case), Stage::Vetting);
-    assert_eq!(blockers(&view(&mut case.db, &report)), ["planMissing"]);
+    assert!(blockers(&view(&mut case.db, &report)).is_empty());
 
     let other_day = "2026-03-15";
     let shown = view_on(&mut case.db, &report, other_day);
     assert_eq!(keep_blockers(&shown), ["excluded"]);
-    assert_eq!(blockers(&shown), ["excluded", "planMissing"]);
+    assert_eq!(blockers(&shown), ["excluded"]);
     let input = finalizing(&case, &report, &COMPETITORS);
-    let error = finalize_on(&mut case, &input, Some(&plan), other_day).unwrap_err();
+    let error = finalize_by(&mut case, &human(), &input, other_day).unwrap_err();
     assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
     assert_eq!(
         error.message,
         "还不能定款：该产品已被风险规则排除，不能定款。"
     );
-    finalize(&mut case, &input, Some(&plan)).unwrap();
+    finalize(&mut case, &input).unwrap();
 }
 
 #[test]
@@ -444,16 +444,16 @@ fn only_an_up_to_date_version_can_be_kept() {
 
 #[test]
 fn a_passed_ship_date_allows_neither_keeping_nor_finalizing() {
-    let (mut case, report, plan) = vetted();
+    let (mut case, report) = vetted();
     let next_day = "2026-05-02";
     assert_eq!(view(&mut case.db, &report)["shipPassed"], false);
     let shown = view_on(&mut case.db, &report, next_day);
     assert_eq!(shown["shipPassed"], true);
     assert_eq!(shown["stale"], false, "与数据、参数变化分开");
     assert_eq!(keep_blockers(&shown), ["shipPassed"]);
-    assert_eq!(blockers(&shown), ["shipPassed", "planMissing"]);
+    assert_eq!(blockers(&shown), ["shipPassed"]);
     let input = finalizing(&case, &report, &COMPETITORS);
-    let error = finalize_on(&mut case, &input, Some(&plan), next_day).unwrap_err();
+    let error = finalize_by(&mut case, &human(), &input, next_day).unwrap_err();
     assert_eq!(
         error.message,
         "还不能定款：计划发货日已过，请按新的发货日生成新版本。"
@@ -475,7 +475,7 @@ fn a_passed_ship_date_allows_neither_keeping_nor_finalizing() {
 
 #[test]
 fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
-    let (mut case, report, plan) = vetted();
+    let (mut case, report) = vetted();
     let scored = view(&mut case.db, &report);
     assert_eq!(scored["conclusion"]["band"], "strong");
     renew(&mut case, "screen_rule/score_conditional_min", |value| {
@@ -487,14 +487,14 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
     assert_eq!(g8["reasons"], json!(["评分规则已变化，请重新评分。"]));
     assert_eq!(shown["stale"], false, "报告内容不含评分规则");
     assert_eq!(keep_blockers(&shown), ["score"]);
-    assert_eq!(blockers(&shown), ["score", "planMissing"]);
+    assert_eq!(blockers(&shown), ["score"]);
     // 已保存的分数按评分时的满分和最低分显示，不套用新规则给出结论。
     assert_eq!(shown["score"], scored["score"]);
     assert!(shown["conclusion"].is_null());
     let error = conclude(&mut case, 0, Verdict::Keep).unwrap_err();
     assert_eq!(error.message, "评分规则已变化，请重新评分。");
     let input = finalizing(&case, &report, &COMPETITORS);
-    let error = finalize(&mut case, &input, Some(&plan)).unwrap_err();
+    let error = finalize(&mut case, &input).unwrap_err();
     assert!(error.message.contains("请重新评分"), "{}", error.message);
 
     let again = scoring(&report, STRONG);

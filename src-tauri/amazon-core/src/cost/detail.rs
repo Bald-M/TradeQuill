@@ -1,4 +1,6 @@
 //! 明细与计算共用同一个数值，合成费用时只合并实际操作数的参数版本。
+use std::rc::Rc;
+
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
 
@@ -6,30 +8,30 @@ use crate::{
     exchange_rate_key, BreakdownLine, CoreError, Currency, Money, ParamKey, ParamRef, ParamSnapshot,
 };
 
-pub(super) type Result<T> = std::result::Result<T, CoreError>;
+pub(crate) type Result<T> = std::result::Result<T, CoreError>;
 
-pub(super) fn invalid(field: &str, reason: &str) -> CoreError {
+pub(crate) fn invalid(field: &str, reason: &str) -> CoreError {
     CoreError::InvalidInput {
         field: field.into(),
         reason: reason.into(),
     }
 }
 
-pub(super) fn bad(reference: &ParamRef, reason: &str) -> CoreError {
+pub(crate) fn bad(reference: &ParamRef, reason: &str) -> CoreError {
     CoreError::InvalidParamValue {
         key: reference.key.clone(),
         reason: reason.into(),
     }
 }
 
-pub(super) fn checked(value: Option<Decimal>) -> Result<Decimal> {
+pub(crate) fn checked(value: Option<Decimal>) -> Result<Decimal> {
     value.ok_or_else(|| invalid("cost", "运算超出定点范围或除数为零"))
 }
 
 /// JSON 中的费用、费率和档位边界只接受非负的十进制字符串，避免经由浮点数。
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(try_from = "String")]
-pub(super) struct Rate(pub Decimal);
+pub(crate) struct Rate(pub Decimal);
 
 impl TryFrom<String> for Rate {
     type Error = &'static str;
@@ -42,7 +44,7 @@ impl TryFrom<String> for Rate {
     }
 }
 
-pub(super) fn table<T: DeserializeOwned>(
+pub(crate) fn table<T: DeserializeOwned>(
     params: &ParamSnapshot,
     table: &str,
     key: &str,
@@ -57,14 +59,15 @@ pub(super) fn table<T: DeserializeOwned>(
     Ok((value, reference))
 }
 
-pub(super) fn ascending<T, K: Ord>(rows: &[T], key: impl Fn(&T) -> K) -> bool {
+pub(crate) fn ascending<T, K: Ord>(rows: &[T], key: impl Fn(&T) -> K) -> bool {
     rows.windows(2).all(|pair| key(&pair[0]) < key(&pair[1]))
 }
 
 #[derive(Clone)]
-pub(super) struct Figure {
+pub(crate) struct Figure {
     pub value: Decimal,
-    pub refs: Vec<ParamRef>,
+    /// 每步运算都要合并，只共享引用，写进明细时才复制。
+    pub refs: Vec<Rc<ParamRef>>,
 }
 
 impl Figure {
@@ -78,11 +81,11 @@ impl Figure {
     pub fn sourced(value: impl Into<Decimal>, source: &ParamRef) -> Self {
         Self {
             value: value.into(),
-            refs: vec![source.clone()],
+            refs: vec![Rc::new(source.clone())],
         }
     }
 
-    pub fn with(mut self, sources: &[ParamRef]) -> Self {
+    pub fn with(mut self, sources: &[Rc<ParamRef>]) -> Self {
         for source in sources {
             if !self.refs.contains(source) {
                 self.refs.push(source.clone());
@@ -114,7 +117,7 @@ impl Figure {
     }
 }
 
-pub(super) fn number(params: &ParamSnapshot, key: ParamKey) -> Result<Figure> {
+pub(crate) fn number(params: &ParamSnapshot, key: ParamKey) -> Result<Figure> {
     let (value, source) = params.number(&key)?;
     if value < Decimal::ZERO {
         return Err(bad(&source, "不能为负数"));
@@ -126,7 +129,7 @@ pub(super) fn rule(params: &ParamSnapshot, key: &str) -> Result<Figure> {
     number(params, ParamKey::new("cost_rule", key))
 }
 
-pub(super) fn fraction(params: &ParamSnapshot, table: &str, key: &str) -> Result<Figure> {
+pub(crate) fn fraction(params: &ParamSnapshot, table: &str, key: &str) -> Result<Figure> {
     let rate = number(params, ParamKey::new(table, key))?;
     if rate.value > Decimal::ONE {
         return Err(bad(&rate.refs[0], "比例不能大于 1"));
@@ -134,9 +137,10 @@ pub(super) fn fraction(params: &ParamSnapshot, table: &str, key: &str) -> Result
     Ok(rate)
 }
 
-pub(super) struct Detail {
+pub(crate) struct Detail {
     pub lines: Vec<BreakdownLine>,
     pub fx: Figure,
+    quiet: bool,
 }
 
 impl Detail {
@@ -145,15 +149,30 @@ impl Detail {
         if fx.value.is_zero() {
             return Err(bad(&fx.refs[0], "汇率必须为正"));
         }
-        Ok(Self { lines: vec![], fx })
+        Ok(Self {
+            lines: vec![],
+            fx,
+            quiet: false,
+        })
+    }
+
+    /// 只要结果、不写明细，供大量试算使用。
+    pub fn quiet(params: &ParamSnapshot) -> Result<Self> {
+        Ok(Self {
+            quiet: true,
+            ..Self::new(params)?
+        })
     }
 
     pub fn line(&mut self, item: impl Into<String>, n: &Figure, unit: &str) {
+        if self.quiet {
+            return;
+        }
         self.lines.push(BreakdownLine {
             item: item.into(),
             value: n.value,
             unit: unit.into(),
-            params: n.refs.clone(),
+            params: n.refs.iter().map(|r| ParamRef::clone(r)).collect(),
         });
     }
 

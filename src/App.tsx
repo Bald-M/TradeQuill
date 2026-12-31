@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Sun,
   Users,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,6 +40,7 @@ import { emptyConversation, rememberConversation } from "@/lib/conversation";
 import { FollowUpWorkspace } from "@/components/business/FollowUpWorkspace";
 import { CatalogWorkspace } from "@/components/catalog/CatalogWorkspace";
 import { AiSettingsCard } from "@/components/settings/AiSettingsCard";
+import { ModelUsageCard } from "@/components/settings/ModelUsageCard";
 import { ChatWorkspace } from "@/components/chat/ChatWorkspace";
 import { BackupWorkspace } from "@/components/backup/BackupWorkspace";
 import { SafetyBackupsCard } from "@/components/backup/SafetyBackupsCard";
@@ -64,10 +66,12 @@ import {
   type WorkspaceStatus,
 } from "@/lib/workspace";
 import { AmazonOpsOverview } from "@/components/amazon/AmazonOpsOverview";
+import { ProductArchive } from "@/components/amazon/products/ProductArchive";
 import { Reports } from "@/components/amazon/Reports";
 import { Shortlist, type ShortlistPreset } from "@/components/amazon/Shortlist";
 import { RateLibrary } from "@/components/amazon/rates/RateLibrary";
-import { TaskBoard } from "@/components/amazon/TaskBoard";
+import { Replenishment } from "@/components/amazon/replenishment/Replenishment";
+import { OpsBoard } from "@/components/amazon/OpsBoard";
 import { amazonPages } from "@/components/amazon/pages";
 import { CommerceWorkspace } from "@/components/commerce/CommerceWorkspace";
 import {
@@ -75,6 +79,8 @@ import {
   type CommerceSnapshot,
   type CommerceRoute,
 } from "@/lib/commerce";
+import type { ChatContext } from "@/lib/chat";
+import type { FirstBatchTarget } from "@/lib/first-batch";
 import "./App.css";
 import { version } from "../package.json";
 
@@ -100,7 +106,9 @@ const implementedAmazonPages = new Set<string>([
   "ops-board",
   "ops-shortlist",
   "ops-reports",
+  "ops-products",
   "ops-rates",
+  "ops-replenishment",
   "ops-agents",
 ]);
 type Page = (typeof pages)[number]["id"];
@@ -127,22 +135,34 @@ function Workspace() {
   const guard = useGuardedNavigation();
   const formSaving = useNavigationSaving();
   const [page, setPageNow] = useState<Page>("overview");
-  // 看板、简化表和报告互相打开时带的参数，从导航进入时清空。
+  // 看板、简化表、报告和补货计划之间打开时带的参数，从导航进入时清空。
   const [opsLink, setOpsLink] = useState<{
     reportTaskId?: string;
     shortlist?: ShortlistPreset;
+    firstBatch?: FirstBatchTarget;
   }>({});
   const openOps = (next: Page, link: typeof opsLink) =>
     guard(() => {
       setOpsLink(link);
       setPageNow(next);
+      // 运营页各自提供正在看的任务，留着上一页的会把别的任务当成当前任务。
+      if (amazonPages.some((item) => item.id === next)) setChatSuggestion(null);
     });
   const setPage = (next: Page) => {
     if (next !== page) openOps(next, {});
   };
   const [storage, setStorage] = useState<StorageState>({ kind: "loading" });
   const [chatOpened, setChatOpened] = useState(false);
-  if (page === "chat" && !chatOpened) setChatOpened(true);
+  const [chatPanel, setChatPanel] = useState(false);
+  /** The operations task or candidate last looked at; the chat only offers it. */
+  const [chatSuggestion, setChatSuggestion] = useState<ChatContext | null>(
+    null,
+  );
+  const contentRef = useRef<HTMLDivElement>(null);
+  const chatRef = useRef<HTMLDivElement>(null);
+  const chatToggle = useRef<HTMLButtonElement>(null);
+  const chatOpener = useRef<HTMLElement | null>(null);
+  const focusChat = useRef(false);
   const [business, setBusiness] = useState<BusinessState>({ kind: "idle" });
   const [attempt, setAttempt] = useState(0);
   const [backupBusy, setBackupBusy] = useState(false);
@@ -198,6 +218,9 @@ function Workspace() {
   const tour = useProductTour();
   const activePage = pages.find((item) => item.id === page)!;
   const amazonPage = amazonPages.find((item) => item.id === page);
+  const panelShown = chatPanel && !!amazonPage && storage.kind === "ready";
+  const chatShown = page === "chat" || panelShown;
+  if (chatShown && !chatOpened) setChatOpened(true);
   const workspaceBusy =
     backupBusy || reconnecting || importState.kind === "busy";
   const reminder = useDailyReminder(
@@ -290,12 +313,81 @@ function Workspace() {
     setBusinessSection("followups");
     // Its links pointed into the old database, so the whole in-memory draft goes.
     rememberConversation(emptyConversation());
+    setChatSuggestion(null);
     retry();
   }, [retry]);
 
   useEffect(() => {
     if (storage.kind !== "loading") setReconnecting(false);
   }, [storage.kind]);
+
+  const openChat = (opener: HTMLElement) => {
+    chatOpener.current = opener;
+    focusChat.current = true;
+    setChatPanel(true);
+  };
+  const askInChat = (context: ChatContext, opener: HTMLElement) => {
+    setChatSuggestion(context);
+    openChat(opener);
+  };
+  const closeChat = () => {
+    setChatPanel(false);
+    const opener = chatOpener.current;
+    (opener?.isConnected ? opener : chatToggle.current)?.focus();
+  };
+  // Runs after the panel is on screen; the input is missing until its session has loaded.
+  useEffect(() => {
+    if (!focusChat.current || !panelShown) return;
+    focusChat.current = false;
+    const panel = chatRef.current;
+    (panel?.querySelector("textarea") ?? panel)?.focus();
+  });
+  // Below `xl` the panel lies over the page, which stays usable: the panel closes once a control
+  // it hides has the focus, and with Escape from the page. Neither stops a reply.
+  useEffect(() => {
+    if (!panelShown) return;
+    const panel = chatRef.current!;
+    const edge = () => panel.getBoundingClientRect().left;
+    let frame = 0;
+    const onFocusIn = ({ target }: FocusEvent) => {
+      // Dialogs and lists are outside the page content and open above the panel.
+      if (
+        !(target instanceof Element) ||
+        !contentRef.current?.contains(target) ||
+        panel.contains(target)
+      )
+        return;
+      cancelAnimationFrame(frame);
+      // By then the browser has scrolled the control into view.
+      frame = requestAnimationFrame(() => {
+        const { left, right } = target.getBoundingClientRect();
+        if (target === document.activeElement && left >= edge() && right > left)
+          setChatPanel(false);
+      });
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        panel.contains(event.target as Node)
+      )
+        return;
+      // Beside the page it only closes from within.
+      if (panel.closest("main")!.getBoundingClientRect().right <= edge() + 1)
+        return;
+      if (document.activeElement === document.body) closeChat();
+      else setChatPanel(false);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [panelShown]);
 
   const refreshWorkspaceStatus = async () => {
     const data = await getWorkspaceStatus();
@@ -403,7 +495,10 @@ function Workspace() {
         </div>
       </aside>
 
-      <div className="min-w-0 flex-1">
+      <div
+        ref={contentRef}
+        className={`min-w-0 flex-1 ${panelShown ? "xl:pr-96" : ""}`}
+      >
         <header className="flex h-16 items-center justify-between border-b px-8">
           <div className="flex items-center gap-2 text-sm">
             <span className="text-muted-foreground">
@@ -428,6 +523,23 @@ function Workspace() {
             <Badge variant="outline" data-tour="header-status">
               {amazonPage ? "未连接团队" : "本地模式"}
             </Badge>
+            {amazonPage && storage.kind === "ready" && (
+              <Button
+                ref={chatToggle}
+                variant="outline"
+                size="sm"
+                aria-expanded={panelShown}
+                aria-controls={panelShown ? "chat-panel" : undefined}
+                onClick={(event) => {
+                  if (!panelShown) return openChat(event.currentTarget);
+                  chatOpener.current = event.currentTarget;
+                  closeChat();
+                }}
+              >
+                <Bot aria-hidden="true" />
+                对话
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="icon"
@@ -473,21 +585,25 @@ function Workspace() {
                     : page === "catalog"
                       ? "维护产品档案、确认资料并在本机检索，整理竞品对比。公开搜索和 AI 均为可选，默认关闭。"
                       : page === "chat"
-                        ? "向已配置的模型临时提问、改写或整理思路。只发送你输入的内容和本会话历史，记录只存本机。"
+                        ? "向已配置的模型临时提问、改写或整理思路。默认只发送你输入的内容和本会话历史，记录只存本机。"
                         : amazonPage
                           ? page === "ops-overview"
                             ? "每一步里，人、Agent、平台和数据源各自负责什么。"
                             : page === "ops-board"
-                              ? "建选品任务，按状态跟进进度，处理暂停、异常和重跑。"
+                              ? "跟进选品任务和事件生成的流程任务，处理暂停、异常和重跑。"
                               : page === "ops-shortlist"
                                 ? "看候选产品是否过市场与竞争硬门槛，判定 P2 风险，必要时写理由放行。"
                                 : page === "ops-reports"
                                   ? "看六部分报告和门禁，给产品评分，决定留、砍或待定。"
-                                  : page === "ops-rates"
-                                    ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
-                                    : page === "ops-agents"
-                                      ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
-                                      : "亚马逊运营模块的规划页面。"
+                                  : page === "ops-products"
+                                    ? "维护款式与子款，关联厂家款号和店铺 SKU，按日期查当时的映射。"
+                                    : page === "ops-rates"
+                                      ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
+                                      : page === "ops-replenishment"
+                                        ? "测算首批分批发货方案、资金占用曲线，以及是否满足定款条件。动态补货尚未实现。"
+                                        : page === "ops-agents"
+                                          ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
+                                          : "亚马逊运营模块的规划页面。"
                           : "一个专注、轻量的本地外贸工作空间。"}
             </p>
           </div>
@@ -817,42 +933,51 @@ function Workspace() {
             <CatalogWorkspace />
           )}
 
-          {/* Kept mounted once opened, so a reply keeps streaming while other pages are used. */}
-          {chatOpened && storage.kind === "ready" && (
-            <div hidden={page !== "chat"}>
-              <ChatWorkspace
-                key={attempt}
-                active={page === "chat"}
-                onOpenSettings={() => setPage("settings")}
-              />
-            </div>
-          )}
-
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <TaskBoard
+            <OpsBoard
               key={attempt}
               onOpenReport={(reportTaskId) =>
                 openOps("ops-reports", { reportTaskId })
               }
+              onAsk={askInChat}
             />
           )}
 
           {page === "ops-shortlist" && storage.kind === "ready" && (
-            <Shortlist key={attempt} preset={opsLink.shortlist} />
+            <Shortlist
+              key={attempt}
+              preset={opsLink.shortlist}
+              onSelect={setChatSuggestion}
+              onAsk={askInChat}
+            />
           )}
           {page === "ops-reports" && storage.kind === "ready" && (
             <Reports
               key={attempt}
               initialTaskId={opsLink.reportTaskId}
+              onSelect={setChatSuggestion}
               onOpenShortlist={(shortlist) =>
                 openOps("ops-shortlist", { shortlist })
               }
+              onOpenFirstBatch={(firstBatch) =>
+                openOps("ops-replenishment", { firstBatch })
+              }
             />
+          )}
+          {page === "ops-products" && storage.kind === "ready" && (
+            <ProductArchive key={attempt} />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
             <RateLibrary key={attempt} />
+          )}
+          {page === "ops-replenishment" && storage.kind === "ready" && (
+            <Replenishment
+              key={attempt}
+              initialTarget={opsLink.firstBatch}
+              onSelect={setChatSuggestion}
+            />
           )}
 
           {page === "ops-agents" && <AgentAccessCard />}
@@ -1015,8 +1140,63 @@ function Workspace() {
           {page === "settings" && storage.kind === "ready" && (
             <>
               <AiSettingsCard />
+              <ModelUsageCard />
               <SearchSettingsCard />
             </>
+          )}
+
+          {/* Kept mounted once opened, so a reply keeps streaming while other pages are used.
+              The chat page and the operations pages' side panel share this one instance:
+              only its container changes. The panel covers the page below `xl`. */}
+          {chatOpened && storage.kind === "ready" && (
+            <div
+              ref={chatRef}
+              id="chat-panel"
+              tabIndex={-1}
+              hidden={!chatShown}
+              role={panelShown ? "region" : undefined}
+              aria-labelledby={panelShown ? "chat-panel-title" : undefined}
+              className={
+                panelShown
+                  ? "fixed inset-y-0 right-0 z-40 m-0 flex w-96 max-w-full flex-col gap-3 border-l bg-background p-4 shadow-lg outline-none xl:shadow-none"
+                  : "outline-none"
+              }
+              onKeyDown={(event) => {
+                // The chat takes Escape first to stop a reply; open lists, dialogs and
+                // input methods (key code 229) also have their own use for it.
+                if (
+                  panelShown &&
+                  event.key === "Escape" &&
+                  !event.defaultPrevented &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229
+                )
+                  closeChat();
+              }}
+            >
+              {panelShown && (
+                <div className="flex items-center justify-between">
+                  <h2 id="chat-panel-title" className="text-sm font-medium">
+                    对话
+                  </h2>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label="关闭对话"
+                    onClick={closeChat}
+                  >
+                    <X aria-hidden="true" />
+                  </Button>
+                </div>
+              )}
+              <ChatWorkspace
+                key={attempt}
+                active={chatShown}
+                layout={panelShown ? "panel" : "page"}
+                suggestion={chatSuggestion}
+                onOpenSettings={() => setPage("settings")}
+              />
+            </div>
           )}
         </main>
       </div>

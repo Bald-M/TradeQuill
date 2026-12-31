@@ -1,12 +1,19 @@
 //! General-purpose AI chat: local sessions and messages, streamed replies.
 //!
 //! A request carries only what the user typed in this session and the session's earlier
-//! messages; no customer, quote or knowledge data is attached. Sessions and messages live
-//! in the local SQLite database and are never synced. Keys are read from the credential
-//! store per request and never written to the database.
+//! messages; no customer, quote or knowledge data is attached. In a session that carries a
+//! task or candidate, the model can also read that record's data through read-only platform
+//! tools (`agent`). Sessions and messages live in the local SQLite database and are never
+//! synced; the messages a user attaches to a task are copied (`context`). Keys are read from
+//! the credential store per request and never written to the database.
 
 use super::*;
+use amazon_ops::conversations::Error;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+pub mod context;
+pub(crate) mod exchange;
+pub(crate) use super::agent::Event;
 
 pub const DEFAULT_TITLE: &str = "新对话";
 const MAX_TITLE: usize = 80;
@@ -17,8 +24,8 @@ const MAX_MESSAGE: usize = 20_000;
 const MAX_HISTORY: usize = 60_000;
 /// A reply longer than this stops reading and is kept as truncated.
 const MAX_REPLY_BYTES: usize = 512 * 1024;
-/// Anthropic requires an explicit output limit; the other vendors use their defaults.
-const ANTHROPIC_MAX_TOKENS: u32 = 8192;
+/// Sent with every request, so its highest possible cost is known beforehand.
+pub(super) const MAX_OUTPUT_TOKENS: u32 = 8192;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reasoning models can stay silent for a while before the first visible text.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -79,6 +86,16 @@ pub struct Session {
     pub title: String,
     pub provider: Provider,
     pub model: String,
+    /// The task whose data goes with new messages, or one candidate of it. Names are read
+    /// from the current records.
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+    pub candidate_id: Option<String>,
+    pub candidate_asin: Option<String>,
+    pub candidate_title: Option<String>,
+    /// The task or candidate is gone. The session still opens, but nothing can be sent until
+    /// it is replaced or removed.
+    pub context_missing: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -124,11 +141,37 @@ pub struct Message {
     pub reported_model: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// Estimated cost in US dollars from this device's ledger: null when no price had been
+    /// entered, absent when the ledger has no entry or the vendor returned no usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<Option<String>>,
+    /// Where the numbers in the reply come from, as checked when it was saved.
+    pub citations: Vec<serde_json::Value>,
+    pub tools: Vec<ToolCall>,
     pub created_at: String,
 }
 
+/// One platform tool call made for a reply. Arguments and results are never kept here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub tool: String,
+    pub ok: bool,
+    pub error_code: Option<String>,
+    #[serde(skip)]
+    pub called_at: String,
+}
+
+/// What is stored with a reply besides its text; empty for a plain chat.
+#[derive(Debug, Default)]
+pub struct Trail {
+    pub citations: Vec<serde_json::Value>,
+    /// In the order they ran.
+    pub tools: Vec<ToolCall>,
+}
+
 /// What the command reports once the user message is stored: the saved reply, if any
-/// text arrived, and the error that ended the request, if one did.
+/// text arrived or any tool ran, and the error that ended the request, if one did.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendResult {
@@ -165,16 +208,47 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         model: row.get(3)?,
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
+        task_id: row.get(6)?,
+        task_title: row.get(7)?,
+        candidate_id: row.get(8)?,
+        candidate_asin: row.get(9)?,
+        candidate_title: row.get(10)?,
+        context_missing: row.get(11)?,
     })
 }
 
-const SESSION_COLUMNS: &str = "id, title, provider, model, created_at, updated_at";
+/// Only selection tasks carry data for a chat; a flow task (#168) counts as missing.
+const SESSIONS: &str = "SELECT s.id, s.title, s.provider, s.model, s.created_at, s.updated_at,
+        s.task_id, t.title, s.candidate_id, c.asin, c.title,
+        (s.task_id IS NOT NULL AND t.deleted IS NOT 0) OR (s.candidate_id IS NOT NULL
+            AND (c.deleted IS NOT 0 OR c.task_id IS NOT s.task_id))
+     FROM chat_sessions s
+     LEFT JOIN ops_tasks t ON t.uid = s.task_id AND t.module = 'selection'
+     LEFT JOIN ops_candidates c ON c.uid = s.candidate_id";
 const MESSAGE_COLUMNS: &str = "id, session_id, role, content, status, provider, model, \
-     reported_model, input_tokens, output_tokens, created_at";
+     reported_model, input_tokens, output_tokens, created_at, citations";
 
-fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+fn tool_calls(connection: &Connection, message_id: i64) -> rusqlite::Result<Vec<ToolCall>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT tool, ok, error_code, called_at FROM chat_tool_calls
+         WHERE message_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([message_id], |row| {
+        Ok(ToolCall {
+            tool: row.get(0)?,
+            ok: row.get(1)?,
+            error_code: row.get(2)?,
+            called_at: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn message_row(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let id = row.get(0)?;
+    let citations: String = row.get(11)?;
     Ok(Message {
-        id: row.get(0)?,
+        id,
         session_id: row.get(1)?,
         role: row.get(2)?,
         content: row.get(3)?,
@@ -187,27 +261,31 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         reported_model: row.get(7)?,
         input_tokens: row.get(8)?,
         output_tokens: row.get(9)?,
+        cost_usd: None,
+        citations: serde_json::from_str(&citations).map_err(|error| {
+            let kind = rusqlite::types::Type::Text;
+            rusqlite::Error::FromSqlConversionFailure(11, kind, error.into())
+        })?,
+        tools: tool_calls(connection, id)?,
         created_at: row.get(10)?,
     })
 }
 
-fn session(connection: &Connection, id: i64) -> Result<Session, String> {
+fn find(connection: &Connection, id: i64) -> rusqlite::Result<Option<Session>> {
     connection
-        .query_row(
-            &format!("SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE id = ?1"),
-            [id],
-            session_row,
-        )
+        .query_row(&format!("{SESSIONS} WHERE s.id = ?1"), [id], session_row)
         .optional()
+}
+
+fn session(connection: &Connection, id: i64) -> Result<Session, String> {
+    find(connection, id)
         .map_err(db_error)?
         .ok_or_else(|| "该会话不存在或已删除，请刷新会话列表。".to_string())
 }
 
 pub fn list_sessions(connection: &Connection) -> Result<Vec<Session>, String> {
     let mut statement = connection
-        .prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM chat_sessions ORDER BY updated_at DESC, id DESC"
-        ))
+        .prepare(&format!("{SESSIONS} ORDER BY s.updated_at DESC, s.id DESC"))
         .map_err(db_error)?;
     let rows = statement.query_map([], session_row).map_err(db_error)?;
     rows.collect::<Result<_, _>>().map_err(db_error)
@@ -253,10 +331,18 @@ pub fn rename_session(connection: &Connection, id: i64, title: &str) -> Result<S
     session(connection, id)
 }
 
-/// Deleting a session removes its messages with it.
+/// Deleting a session removes its messages and their tool records with it. Copies attached
+/// to a task stay.
 pub fn delete_session(connection: &mut Connection, id: i64) -> Result<(), String> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    transaction
+        .execute(
+            "DELETE FROM chat_tool_calls WHERE message_id IN
+                (SELECT id FROM chat_messages WHERE session_id = ?1)",
+            [id],
+        )
         .map_err(db_error)?;
     transaction
         .execute("DELETE FROM chat_messages WHERE session_id = ?1", [id])
@@ -294,7 +380,7 @@ pub fn messages(connection: &Connection, session_id: i64) -> Result<Vec<Message>
         ))
         .map_err(db_error)?;
     let rows = statement
-        .query_map([session_id], message_row)
+        .query_map([session_id], |row| message_row(connection, row))
         .map_err(db_error)?;
     rows.collect::<Result<_, _>>().map_err(db_error)
 }
@@ -374,7 +460,7 @@ fn message(connection: &Connection, id: i64) -> Result<Message, String> {
         .query_row(
             &format!("SELECT {MESSAGE_COLUMNS} FROM chat_messages WHERE id = ?1"),
             [id],
-            message_row,
+            |row| message_row(connection, row),
         )
         .map_err(db_error)
 }
@@ -457,9 +543,9 @@ pub struct Reply {
     pub output_tokens: Option<u64>,
 }
 
-/// Stores the outcome of a request: a reply with text replaces `replace` (the previous
-/// last reply when regenerating). Without text nothing changes, so a failed regenerate
-/// keeps the old reply.
+/// Stores how a reply ended: one with text replaces `replace` (the previous last reply when
+/// regenerating) together with its trail. One without text is stored only for the tools it
+/// ran, and never in place of an old reply, so a failed regenerate keeps that one.
 pub fn save_outcome(
     connection: &mut Connection,
     target: Target,
@@ -470,7 +556,9 @@ pub fn save_outcome(
         created_at,
         replace,
     } = target;
-    let Some(reply) = outcome.reply.filter(|reply| !reply.text.is_empty()) else {
+    let ran_tools = replace.is_none() && !outcome.trail.tools.is_empty();
+    let kept = |reply: &Reply| !reply.text.is_empty() || ran_tools;
+    let Some(reply) = outcome.reply.filter(kept) else {
         return Ok(SendResult {
             message: None,
             error: outcome.error,
@@ -485,6 +573,13 @@ pub fn save_outcome(
     if let Some(id) = replace {
         transaction
             .execute(
+                "DELETE FROM chat_tool_calls WHERE message_id IN (SELECT id FROM chat_messages
+                 WHERE id = ?1 AND session_id = ?2 AND role = 'assistant')",
+                params![id, session_id],
+            )
+            .map_err(db_error)?;
+        transaction
+            .execute(
                 "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2 AND role = 'assistant'",
                 params![id, session_id],
             )
@@ -495,8 +590,8 @@ pub fn save_outcome(
     transaction
         .execute(
             "INSERT INTO chat_messages(session_id, role, content, status, provider, model,
-                reported_model, input_tokens, output_tokens, created_at)
-             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                reported_model, input_tokens, output_tokens, created_at, citations)
+             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 session_id,
                 reply.text,
@@ -506,11 +601,28 @@ pub fn save_outcome(
                 reply.reported_model,
                 tokens(reply.input_tokens),
                 tokens(reply.output_tokens),
-                at
+                at,
+                serde_json::Value::Array(outcome.trail.citations).to_string()
             ],
         )
         .map_err(db_error)?;
     let id = transaction.last_insert_rowid();
+    for (position, call) in (0_i64..).zip(&outcome.trail.tools) {
+        transaction
+            .execute(
+                "INSERT INTO chat_tool_calls(message_id, position, tool, ok, error_code, called_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    position,
+                    call.tool,
+                    call.ok,
+                    call.error_code,
+                    call.called_at
+                ],
+            )
+            .map_err(db_error)?;
+    }
     transaction
         .execute(
             "UPDATE chat_sessions SET updated_at = ?2 WHERE id = ?1",
@@ -522,6 +634,22 @@ pub fn save_outcome(
         message: Some(message(connection, id)?),
         error: outcome.error,
     })
+}
+
+/// Stores the reply and records in the ledger which requests it came from.
+pub fn save_reply(
+    data_dir: &Path,
+    connection: &mut Connection,
+    target: Target,
+    mut outcome: Outcome,
+) -> Result<SendResult, String> {
+    let requests = std::mem::take(&mut outcome.requests);
+    let saved = save_outcome(connection, target, outcome)?;
+    if let Some(message) = &saved.message {
+        // The reply is stored; without this record only its own cost stays unknown.
+        let _ = ledger::link(data_dir, &requests, message);
+    }
+    Ok(saved)
 }
 
 /// Resolves the vendor, model and key before any network use. AI must be enabled and
@@ -540,6 +668,7 @@ pub fn plan(
             model: choice.model,
         },
         store,
+        Ledger::new(data_dir, Purpose::Chat),
     )
 }
 
@@ -551,24 +680,47 @@ fn request_body(plan: &TestPlan, turns: &[Turn]) -> serde_json::Value {
     match plan.provider {
         Provider::Anthropic => serde_json::json!({
             "model": plan.model,
-            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "stream": true,
             "messages": messages,
         }),
-        Provider::Openai | Provider::Deepseek => serde_json::json!({
-            "model": plan.model,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-            "messages": messages,
-        }),
+        Provider::Openai | Provider::Deepseek => {
+            // Newer OpenAI models reject `max_tokens` and take `max_completion_tokens`.
+            let limit = if plan.provider == Provider::Openai {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            serde_json::json!({
+                "model": plan.model,
+                limit: MAX_OUTPUT_TOKENS,
+                "stream": true,
+                "stream_options": { "include_usage": true },
+                "messages": messages,
+            })
+        }
     }
 }
 
-/// How a request ended: the text received so far, if any, and the error that ended it.
-#[derive(Debug)]
+/// How a reply ended: the text received so far, if any, and the error that ended it.
+#[derive(Debug, Default)]
 pub struct Outcome {
     pub reply: Option<Reply>,
     pub error: Option<String>,
+    /// The ledger entries of the requests the vendor may have processed.
+    pub requests: Vec<String>,
+    pub trail: Trail,
+}
+
+/// Parses one streamed reply as it arrives. Chat and the tool loop use different
+/// protocols but share the sending and reading below.
+pub(super) trait Reader {
+    /// Feeds complete lines from `buffer`, leaving any partial line in place.
+    fn feed(&mut self, buffer: &mut Vec<u8>, on_text: &mut impl FnMut(&str));
+    /// Whether the reply ended, so nothing more needs to be read.
+    fn finished(&self) -> bool;
+    /// What the vendor has reported so far, to settle the request with.
+    fn reported(&self) -> Reported;
 }
 
 /// Accumulates one streamed reply from server-sent event lines.
@@ -628,7 +780,7 @@ impl Stream {
             "message_start" => {
                 let message = &value["message"];
                 self.set_model(message["model"].as_str());
-                self.reply.input_tokens = message["usage"]["input_tokens"].as_u64();
+                self.reply.input_tokens = usage_tokens(Provider::Anthropic, &message["usage"]).0;
                 None
             }
             // Thinking blocks are not part of the answer.
@@ -636,12 +788,9 @@ impl Stream {
                 value["delta"]["text"].as_str().map(str::to_string)
             }
             "message_delta" => {
-                if let Some(output) = value["usage"]["output_tokens"].as_u64() {
-                    self.reply.output_tokens = Some(output);
-                }
-                if let Some(input) = value["usage"]["input_tokens"].as_u64() {
-                    self.reply.input_tokens = Some(input);
-                }
+                let (input, output) = usage_tokens(Provider::Anthropic, &value["usage"]);
+                self.reply.input_tokens = input.or(self.reply.input_tokens);
+                self.reply.output_tokens = output.or(self.reply.output_tokens);
                 self.reply.status = match value["delta"]["stop_reason"].as_str() {
                     Some("max_tokens") => Status::Truncated,
                     _ => Status::Complete,
@@ -660,8 +809,8 @@ impl Stream {
         self.set_model(value["model"].as_str());
         let usage = &value["usage"];
         if usage.is_object() {
-            self.reply.input_tokens = usage["prompt_tokens"].as_u64();
-            self.reply.output_tokens = usage["completion_tokens"].as_u64();
+            (self.reply.input_tokens, self.reply.output_tokens) =
+                usage_tokens(self.reply.provider, usage);
         }
         let choice = &value["choices"][0];
         match choice["finish_reason"].as_str() {
@@ -680,8 +829,9 @@ impl Stream {
             self.reply.reported_model = Some(model.to_string());
         }
     }
+}
 
-    /// Feeds complete lines from `buffer`, leaving any partial line in place.
+impl Reader for Stream {
     fn feed(&mut self, buffer: &mut Vec<u8>, on_text: &mut impl FnMut(&str)) {
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=end).collect();
@@ -706,6 +856,20 @@ impl Stream {
         }
     }
 
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn reported(&self) -> Reported {
+        Reported {
+            model: self.reply.reported_model.clone(),
+            input: self.reply.input_tokens,
+            output: self.reply.output_tokens,
+        }
+    }
+}
+
+impl Stream {
     fn end(mut self, error: Option<String>) -> Outcome {
         let error = error.or(self.error.take());
         if !self.finished && error.is_none() {
@@ -713,11 +877,8 @@ impl Stream {
         }
         if error.is_none() && self.reply.text.is_empty() {
             return Outcome {
-                reply: None,
-                error: Some(
-                    "模型没有返回可显示的内容（可能输出额度用在了推理上，或被服务过滤），可重新生成或换用其他模型。"
-                        .into(),
-                ),
+                error: Some(EMPTY.into()),
+                ..Outcome::default()
             };
         }
         if error.is_some() && self.reply.status == Status::Complete {
@@ -730,11 +891,49 @@ impl Stream {
         Outcome {
             reply: (!self.reply.text.is_empty()).then_some(self.reply),
             error,
+            ..Outcome::default()
         }
     }
 }
 
-const STOPPED: &str = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
+pub(super) const STOPPED: &str = "已停止生成（手动停止，或 AI 设置、API Key、本地数据已更改）。";
+pub(super) const EMPTY: &str = "模型没有返回可显示的内容（可能输出额度用在了推理上，或被服务过滤），可重新生成或换用其他模型。";
+
+/// What ends a reply early: a stop request, and a time limit if there is one.
+pub(super) struct Interrupt<'a> {
+    pub cancelled: &'a mut oneshot::Receiver<()>,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+impl Interrupt<'_> {
+    const EXPIRED: &'static str = "已达到单次回复的时间上限，已收到的内容已保留。";
+
+    /// The reason to end the reply now, if there is one.
+    pub fn check(&mut self) -> Option<&'static str> {
+        if self.cancelled.try_recv().is_ok() {
+            return Some(STOPPED);
+        }
+        let now = tokio::time::Instant::now();
+        self.deadline
+            .is_some_and(|deadline| deadline <= now)
+            .then_some(Self::EXPIRED)
+    }
+
+    /// Waits for a reason to end the reply. Must not be awaited again once it returned.
+    async fn wait(&mut self) -> &'static str {
+        let expired = async {
+            match self.deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut *self.cancelled => STOPPED,
+            _ = expired => Self::EXPIRED,
+        }
+    }
+}
 
 /// Sends the request and streams the reply, keeping whatever text arrived when the user
 /// stops, the connection drops or a limit is reached.
@@ -745,13 +944,36 @@ async fn stream(
     on_text: &mut impl FnMut(&str),
 ) -> Outcome {
     let mut state = Stream::new(plan);
+    let body = request_body(plan, turns);
     let path = match plan.provider {
         Provider::Anthropic => "/v1/messages",
         Provider::Openai | Provider::Deepseek => "/chat/completions",
     };
+    let mut interrupt = Interrupt {
+        cancelled,
+        deadline: None,
+    };
+    let (request, error) = send(plan, path, &body, &mut state, &mut interrupt, on_text).await;
+    Outcome {
+        requests: request.into_iter().collect(),
+        ..state.end(error)
+    }
+}
+
+/// Sends one request and feeds the streamed reply to `reader`. Returns its ledger entry,
+/// unless it was not sent or was refused, and the error that ended it, if one did. The
+/// highest possible cost is reserved first, so a request over the monthly cap is never sent.
+pub(super) async fn send(
+    plan: &TestPlan,
+    path: &str,
+    body: &serde_json::Value,
+    reader: &mut impl Reader,
+    interrupt: &mut Interrupt<'_>,
+    on_text: &mut impl FnMut(&str),
+) -> (Option<String>, Option<String>) {
     let client = match client() {
         Ok(client) => client,
-        Err(error) => return state.end(Some(error)),
+        Err(error) => return (None, Some(error)),
     };
     let request = authorize(
         client.post(format!("{}{path}", plan.endpoint)),
@@ -759,82 +981,132 @@ async fn stream(
         &plan.key,
     )
     .header("content-type", "application/json")
-    .header("accept", "text/event-stream")
-    .body(request_body(plan, turns).to_string());
+    .header("accept", "text/event-stream");
 
+    let reserved = plan.ledger.reserve(plan.provider, &plan.model, body).await;
+    // A stop requested while preparing takes effect here, before anything is sent.
+    if let Some(reason) = interrupt.check() {
+        if let Ok(reservation) = reserved {
+            reservation.settle(Reported::default()).await;
+        }
+        return (None, Some(reason.into()));
+    }
+    let mut reservation = match reserved {
+        Ok(reservation) => reservation,
+        Err(error) => return (None, Some(error.message)),
+    };
+    let request = request.body(reservation.body(body));
     let sent = tokio::select! {
         biased;
-        _ = &mut *cancelled => return state.end(Some(STOPPED.into())),
-        sent = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => sent,
+        reason = interrupt.wait() => Err(reason),
+        sent = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => Ok(sent),
     };
-    let mut response = match sent {
-        Err(_) => return state.end(Some("等待服务响应超时，请稍后重试。".into())),
-        Ok(Err(error)) => return state.end(Some(classify_transport(&error))),
-        Ok(Ok(response)) => response,
+    let error = match sent {
+        Err(reason) => Some(reason.into()),
+        Ok(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
+        Ok(Ok(Err(error))) => Some(classify_transport(&error)),
+        Ok(Ok(Ok(response))) => {
+            receive(plan, response, &mut reservation, reader, interrupt, on_text).await
+        }
     };
+    let reported = reader.reported();
+    let request = reservation.settle(Reported {
+        model: reported.model.map(|model| redact(&model, Some(&plan.key))),
+        ..reported
+    });
+    (request.await, error)
+}
+
+/// Reads the reply into `reader` and tells `reservation` how the vendor answered. Returns
+/// the error that ended it, if one did.
+async fn receive(
+    plan: &TestPlan,
+    mut response: reqwest::Response,
+    reservation: &mut Reservation,
+    reader: &mut impl Reader,
+    interrupt: &mut Interrupt<'_>,
+    on_text: &mut impl FnMut(&str),
+) -> Option<String> {
     let status = response.status();
+    reservation.answered(status, None);
     if status.is_redirection() {
-        return state.end(Some("服务要求重定向，为避免凭据被转发已停止请求。".into()));
+        return Some("服务要求重定向，为避免凭据被转发已停止请求。".into());
     }
     if !status.is_success() {
         let mut body = Vec::new();
-        while let Ok(Ok(Some(chunk))) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                break;
+        let complete = loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
+                Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
+                    body.extend_from_slice(&chunk);
+                }
+                end => break matches!(end, Ok(Ok(None))),
             }
-            body.extend_from_slice(&chunk);
-        }
+        };
         let body = String::from_utf8_lossy(&body);
-        return state.end(Some(classify_status(
-            status.as_u16(),
-            &body,
-            Some(&plan.key),
-        )));
+        if complete {
+            reservation.answered(status, Some(&body));
+        }
+        return Some(classify_status(status.as_u16(), &body, Some(&plan.key)));
     }
 
     let mut buffer = Vec::new();
     loop {
         let chunk = tokio::select! {
             biased;
-            _ = &mut *cancelled => return state.end(Some(STOPPED.into())),
+            reason = interrupt.wait() => return Some(reason.into()),
             chunk = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()) => chunk,
         };
         match chunk {
-            Err(_) => return state.end(Some("等待服务响应超时，已收到的内容已保留。".into())),
-            Ok(Err(error)) => return state.end(Some(classify_transport(&error))),
+            Err(_) => return Some("等待服务响应超时，已收到的内容已保留。".into()),
+            Ok(Err(error)) => return Some(classify_transport(&error)),
             Ok(Ok(None)) => {
                 buffer.push(b'\n');
-                state.feed(&mut buffer, on_text);
-                return state.end(None);
+                reader.feed(&mut buffer, on_text);
+                return None;
             }
             Ok(Ok(Some(chunk))) => {
                 buffer.extend_from_slice(&chunk);
-                state.feed(&mut buffer, on_text);
-                if state.finished {
-                    return state.end(None);
+                reader.feed(&mut buffer, on_text);
+                if reader.finished() {
+                    return None;
                 }
             }
         }
     }
 }
 
-/// Runs one chat request through the chat slot. `prepare` stores the user's message and
-/// reads the history; its errors mean nothing was stored or sent. It is short and runs to
-/// completion even if stopped meanwhile, so a stored message is never reported as unsent;
-/// the stop then takes effect before anything is sent. `on_text` receives each piece of
-/// visible text as it arrives.
+/// Why a message was not sent, or its reply not stored. The text is shown as it is.
+fn failed(message: impl Into<String>) -> Error {
+    Error::new("CHAT_REQUEST_FAILED", message)
+}
+
+/// Generates one reply through the chat slot. `prepare` stores the user's message and reads
+/// the history and the material the session carries; its errors mean nothing was stored or
+/// sent. It is short and runs to completion even if stopped meanwhile, so a stored message is
+/// never reported as unsent; the stop then takes effect before anything is sent. `on_event`
+/// receives each piece of visible text as it arrives and, with material, each tool call.
 pub async fn run<C>(
     runtime: &AiRuntime,
-    prepare: impl std::future::Future<Output = Result<(TestPlan, Vec<Turn>, C), String>>,
-    mut on_text: impl FnMut(&str),
-) -> Result<(Outcome, C), String> {
-    let (id, mut cancelled) = runtime.begin()?;
+    prepare: impl std::future::Future<
+        Output = Result<(TestPlan, Vec<Turn>, Option<exchange::Material>, C), Error>,
+    >,
+    mut on_event: impl FnMut(Event),
+) -> Result<(Outcome, C), Error> {
+    let (id, mut cancelled) = runtime.begin().map_err(failed)?;
     let result = async {
-        let (plan, turns, context) = prepare.await?;
-        Ok((
-            stream(&plan, &turns, &mut cancelled, &mut on_text).await,
-            context,
-        ))
+        let (plan, turns, material, context) = prepare.await?;
+        let outcome = match material {
+            Some(material) => {
+                let on_event = &mut on_event;
+                let reply = material.reply(&plan, &turns, &mut cancelled, on_event);
+                reply.await
+            }
+            None => {
+                let mut on_text = |text: &str| on_event(Event::Text { text: text.into() });
+                stream(&plan, &turns, &mut cancelled, &mut on_text).await
+            }
+        };
+        Ok((outcome, context))
     }
     .await;
     runtime.finish(id);

@@ -467,6 +467,149 @@ fn matching_uses_whole_words_plurals_and_uk_domains() {
     assert!(tricky.findings[0].citations[0].excerpt.contains("Vacuum"));
 }
 
+/// The excerpt quoted for the product "vacuum flask".
+fn product_excerpt(text: &str) -> String {
+    let a = assess(
+        &profile("", BuyerType::Any),
+        "example.com",
+        &[evidence("Source", text)],
+    );
+    a.findings[0].citations[0].excerpt.clone()
+}
+
+#[test]
+fn excerpts_start_at_a_whole_word_and_mark_what_is_left_out() {
+    // The first mention is at the beginning, or its 41st character back is in the first word.
+    for whole in [
+        "Vacuum flask importer in Germany. We also repair and engrave any vacuum flask.",
+        "Synthetic acceptance fixture: importer of vacuum flasks",
+    ] {
+        assert_eq!(product_excerpt(whole), whole);
+    }
+    for (text, excerpt) in [
+        // That character is inside a later word, or inside a number.
+        (
+            "We are one of the old established importers of stainless vacuum flasks in Europe.",
+            "…the old established importers of stainless vacuum flasks in Europe.",
+        ),
+        (
+            "Minimum yearly volume of 1,000,000 pieces for importers and shops: vacuum flasks",
+            "…1,000,000 pieces for importers and shops: vacuum flasks",
+        ),
+        // Chinese starts at that very character, or at the one before a punctuation mark.
+        (
+            "我们是一家专注于欧洲市场多年的德国家居用品进口企业，主要向连锁超市、百货商场和专业零售商长期稳定供应 vacuum flask 产品。",
+            "…市场多年的德国家居用品进口企业，主要向连锁超市、百货商场和专业零售商长期稳定供应 vacuum flask 产品。",
+        ),
+        (
+            "德国家居用品进口企业，主要向连锁超市、百货商场和专业零售商长期稳定供应不锈钢保温水具和各类厨房的用品 vacuum flask",
+            "…业，主要向连锁超市、百货商场和专业零售商长期稳定供应不锈钢保温水具和各类厨房的用品 vacuum flask",
+        ),
+    ] {
+        assert_eq!(product_excerpt(text), excerpt);
+    }
+}
+
+#[test]
+fn excerpts_never_start_inside_a_word_wherever_the_match_is() {
+    // Lengthening the lead one character at a time puts each of its characters at the cut.
+    let lead = "Großhändler für Küche,\n\n1,000 Händler 🫖 in Österreich. ".repeat(3);
+    for (at, c) in lead.char_indices() {
+        let text = format!("{} VACUUM FLASKS", &lead[..at + c.len_utf8()]);
+        let excerpt = product_excerpt(&text);
+        let quoted = excerpt.trim_start_matches('…');
+        let left_out = text.strip_suffix(quoted).unwrap();
+        assert!(quoted.contains("VACUUM"), "{excerpt}");
+        assert!(excerpt.chars().count() <= 160, "{excerpt}");
+        assert_eq!(left_out.is_empty(), quoted == excerpt, "{excerpt}");
+        assert!(!quoted.starts_with(char::is_whitespace), "{excerpt}");
+        assert!(
+            left_out.is_empty() || left_out.ends_with(char::is_whitespace),
+            "{excerpt}"
+        );
+    }
+}
+
+#[test]
+fn excerpts_drop_a_word_too_long_to_quote_with_the_match() {
+    let quote = |length: usize| {
+        product_excerpt(&format!(
+            "Link {} vacuum flasks for retailers",
+            "a".repeat(length)
+        ))
+    };
+    // The longest word that fits in 160 characters with the ellipsis, then one more.
+    assert_eq!(quote(152), format!("…{} vacuum", "a".repeat(152)));
+    assert_eq!(quote(153), "…vacuum flasks for retailers");
+    // The match itself can be part of a long link.
+    let link = format!("https://alpha.example/{}/vacuum-flasks", "a".repeat(200));
+    assert_eq!(product_excerpt(&link), "…vacuum-flasks");
+}
+
+#[test]
+fn excerpts_show_the_words_the_rules_matched() {
+    let quote = |profile: Criteria, dimension: usize, start: &str, end: &str| {
+        let text = format!("{start} {}{end}", "Kitchenware for hotels. ".repeat(8));
+        let a = assess(&profile, "example.com", &[evidence("Source", &text)]);
+        a.findings[dimension].citations[0].excerpt.clone()
+    };
+    let bottle = Criteria {
+        product: "bottle".into(),
+        ..profile("", BuyerType::Any)
+    };
+    for (profile, dimension, start, end) in [
+        // Rules compare whole words, so a longer word that comes first is not the match.
+        (
+            profile("IN", BuyerType::Any),
+            1,
+            "Indiana office.",
+            "We sell in India",
+        ),
+        (
+            profile("", BuyerType::Importer),
+            2,
+            "Important notice.",
+            "We import drinkware",
+        ),
+        (bottle, 0, "Bottleneck report.", "Steel Bottles"),
+        // Countries have no plural: a misspelling is not the match either.
+        (
+            profile("NL", BuyerType::Any),
+            1,
+            "Netherland Trading.",
+            "The Netherlands",
+        ),
+        // Lowercasing "İ" changes its length.
+        (
+            profile("", BuyerType::Any),
+            0,
+            "İstanbul office.",
+            "VACUUM FLASKS",
+        ),
+    ] {
+        let excerpt = quote(profile, dimension, start, end);
+        assert!(excerpt.ends_with(end), "{excerpt}");
+    }
+}
+
+#[test]
+fn excerpts_hold_160_characters_with_the_ellipsis() {
+    let filler = "Kitchenware for hotels. ".repeat(8);
+    let text = format!("{filler}Vacuum flasks. {filler}");
+    let excerpt = product_excerpt(&text);
+    assert!(excerpt.starts_with("…Kitchenware"), "{excerpt}");
+    assert!(excerpt.contains("Vacuum flasks"), "{excerpt}");
+    assert_eq!(excerpt.chars().count(), 160);
+    // The lead's own site is cited without a word to point at: it is quoted from the start.
+    let own = assess(
+        &profile("", BuyerType::Any),
+        "alpha-trading.de",
+        &[evidence("Source", &text)],
+    );
+    let from_the_start: String = text.chars().take(160).collect();
+    assert_eq!(own.findings[3].citations[0].excerpt, from_the_start);
+}
+
 #[test]
 fn stale_rule_versions_and_unreadable_records_do_not_break_the_pool() {
     let dir = setup();

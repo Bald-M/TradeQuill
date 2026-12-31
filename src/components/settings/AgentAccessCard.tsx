@@ -129,7 +129,7 @@ export function AgentAccessCard() {
   const select = (agent: AgentRecord) => {
     selectedRef.current = agent.id;
     setSelectedId(agent.id);
-    setTab(agent.client);
+    if (agent.client !== "builtin") setTab(agent.client);
     setTest({ kind: "idle" });
   };
 
@@ -140,9 +140,15 @@ export function AgentAccessCard() {
       setPort(String(next.port));
       setLoadError("");
       const wanted = selectId ?? selectedRef.current;
+      const external = next.agents.filter((a) => a.client !== "builtin");
       const agent =
-        next.agents.find((a) => a.id === wanted) ?? next.agents[0] ?? null;
-      if (agent && agent.id !== selectedRef.current) setTab(agent.client);
+        next.agents.find((a) => a.id === wanted) ?? external[0] ?? null;
+      if (
+        agent &&
+        agent.client !== "builtin" &&
+        agent.id !== selectedRef.current
+      )
+        setTab(agent.client);
       selectedRef.current = agent?.id ?? null;
       setSelectedId(selectedRef.current);
     } catch (failure) {
@@ -376,11 +382,12 @@ export function AgentAccessCard() {
                   新建 Agent
                 </Button>
               </div>
-              {overview.agents.length === 0 ? (
+              {!overview.agents.some((a) => a.client !== "builtin") && (
                 <p className="text-sm text-muted-foreground">
-                  还没有登记的 Agent
+                  还没有登记的外部 Agent
                 </p>
-              ) : (
+              )}
+              {overview.agents.length > 0 && (
                 <ul className="space-y-1">
                   {overview.agents.map((agent) => (
                     <li key={agent.id}>
@@ -393,8 +400,10 @@ export function AgentAccessCard() {
                         <span className="min-w-0 break-words">
                           <span className="font-medium">{agent.name}</span>
                           <span className="block text-xs text-muted-foreground">
-                            {PERMISSION_LABELS[agent.permission]} ·{" "}
-                            {since(agent.lastCallAt)}
+                            {agent.client === "builtin"
+                              ? "应用自带 · 对话中只读"
+                              : PERMISSION_LABELS[agent.permission]}{" "}
+                            · {since(agent.lastCallAt)}
                           </span>
                         </span>
                         <Badge
@@ -413,99 +422,114 @@ export function AgentAccessCard() {
             <Separator />
             <section className="space-y-3" aria-labelledby="config-heading">
               <h3 id="config-heading" className="text-sm font-medium">
-                接入配置{selected && ` · ${selected.name}`}
+                {selected?.client === "builtin"
+                  ? selected.name
+                  : `接入配置${selected ? ` · ${selected.name}` : ""}`}
               </h3>
-              <Tabs.Root
-                value={tab}
-                onValueChange={(value) => setTab(value as Client)}
-              >
-                <Tabs.List
-                  aria-label="客户端"
-                  className="inline-flex flex-wrap gap-1 rounded-md border p-1"
-                >
-                  {clients.map((client) => (
-                    <Tabs.Trigger
-                      key={client}
-                      value={client}
-                      className="rounded-sm px-3 py-1 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=active]:bg-secondary data-[state=active]:font-medium"
+              {selected?.client === "builtin" ? (
+                <p className="text-sm leading-6 text-muted-foreground">
+                  内置 Agent
+                  是应用自己的身份，没有令牌，外部程序不能用它接入，也不需要配置。对话附带任务或候选时，模型用它读取平台数据，每次调用都写审计。停用后，普通对话照常，附带资料的对话不能发送。后台任务尚未实现。
+                </p>
+              ) : (
+                <>
+                  <Tabs.Root
+                    value={tab}
+                    onValueChange={(value) => setTab(value as Client)}
+                  >
+                    <Tabs.List
+                      aria-label="客户端"
+                      className="inline-flex flex-wrap gap-1 rounded-md border p-1"
                     >
-                      {CLIENT_LABELS[client]}
-                    </Tabs.Trigger>
-                  ))}
-                </Tabs.List>
-                {clients.map((client) => {
-                  const s = agentSnippets({
-                    client,
-                    platform: overview.platform,
-                    port: overview.port,
-                  });
-                  return (
-                    <Tabs.Content
-                      key={client}
-                      value={client}
-                      className="mt-3 space-y-3 outline-none"
-                    >
-                      <Snippet
-                        label="第 1 步：设置环境变量"
-                        what="环境变量命令"
-                        text={s.envStep}
-                        hint={s.envHint}
-                        onCopy={copy}
-                      />
-                      {client === "dsh" ? (
-                        <p className="text-sm">第 2 步：{s.registerStep}</p>
-                      ) : (
-                        <Snippet
-                          label="第 2 步：登记命令"
-                          what="登记命令"
-                          text={s.registerStep}
-                          onCopy={copy}
-                        />
-                      )}
-                      {s.configFile && (
-                        <Snippet
-                          label={
-                            client === "dsh"
-                              ? s.configFile.path
-                              : `等价配置：${s.configFile.path}`
-                          }
-                          what="配置片段"
-                          text={s.configFile.body}
-                          onCopy={copy}
-                        />
-                      )}
-                    </Tabs.Content>
-                  );
-                })}
-              </Tabs.Root>
-              <p className="text-xs leading-5 text-muted-foreground">
-                片段里不含令牌；令牌只在创建或重置时显示一次。
-              </p>
+                      {clients.map((client) => (
+                        <Tabs.Trigger
+                          key={client}
+                          value={client}
+                          className="rounded-sm px-3 py-1 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=active]:bg-secondary data-[state=active]:font-medium"
+                        >
+                          {CLIENT_LABELS[client]}
+                        </Tabs.Trigger>
+                      ))}
+                    </Tabs.List>
+                    {clients.map((client) => {
+                      const s = agentSnippets({
+                        client,
+                        platform: overview.platform,
+                        port: overview.port,
+                      });
+                      return (
+                        <Tabs.Content
+                          key={client}
+                          value={client}
+                          className="mt-3 space-y-3 outline-none"
+                        >
+                          <Snippet
+                            label="第 1 步：设置环境变量"
+                            what="环境变量命令"
+                            text={s.envStep}
+                            hint={s.envHint}
+                            onCopy={copy}
+                          />
+                          {client === "dsh" ? (
+                            <p className="text-sm">第 2 步：{s.registerStep}</p>
+                          ) : (
+                            <Snippet
+                              label="第 2 步：登记命令"
+                              what="登记命令"
+                              text={s.registerStep}
+                              onCopy={copy}
+                            />
+                          )}
+                          {s.configFile && (
+                            <Snippet
+                              label={
+                                client === "dsh"
+                                  ? s.configFile.path
+                                  : `等价配置：${s.configFile.path}`
+                              }
+                              what="配置片段"
+                              text={s.configFile.body}
+                              onCopy={copy}
+                            />
+                          )}
+                        </Tabs.Content>
+                      );
+                    })}
+                  </Tabs.Root>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    片段里不含令牌；令牌只在创建或重置时显示一次。
+                  </p>
+                </>
+              )}
               {selected && (
                 <div className="space-y-2">
                   <div className="flex flex-wrap gap-2">
-                    <Button
-                      disabled={busy || test.kind === "running"}
-                      onClick={() => void runTest(selected.id)}
-                    >
-                      {test.kind === "running" && (
-                        <LoaderCircle
-                          className="animate-spin motion-reduce:animate-none"
-                          aria-hidden="true"
-                        />
-                      )}
-                      测试连接
-                    </Button>
-                    <Button
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() => {
-                        setResetError("");
-                        setResetting(selected);
-                      }}
-                    >
-                      重置令牌
-                    </Button>
+                    {selected.client !== "builtin" && (
+                      <>
+                        <Button
+                          disabled={busy || test.kind === "running"}
+                          onClick={() => void runTest(selected.id)}
+                        >
+                          {test.kind === "running" && (
+                            <LoaderCircle
+                              className="animate-spin motion-reduce:animate-none"
+                              aria-hidden="true"
+                            />
+                          )}
+                          测试连接
+                        </Button>
+                        <Button
+                          variant="outline"
+                          disabled={busy}
+                          onClick={() => {
+                            setResetError("");
+                            setResetting(selected);
+                          }}
+                        >
+                          重置令牌
+                        </Button>
+                      </>
+                    )}
                     <Button
                       variant="ghost"
                       disabled={busy}
