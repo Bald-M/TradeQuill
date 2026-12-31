@@ -919,4 +919,4 @@ fn code_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

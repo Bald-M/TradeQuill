@@ -1,13 +1,11 @@
 //! 内置 Agent：对话附带任务资料时，模型经平台工具取数后作答。
 //! 循环只管轮次、上限和记录；能调用什么、能看哪些资料由工具宿主决定。
 
+pub(super) mod host;
 mod protocol;
-mod provenance;
+pub(super) mod provenance;
 
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use amazon_ops::tools::ToolError;
 use chrono::{SecondsFormat, Utc};
@@ -35,6 +33,9 @@ const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 const MAX_SAME_FAILURES: u32 = 3;
 /// 模型可能给出不存在的工具名，只留可以显示和保存的长度。
 const MAX_NAME: usize = 64;
+
+/// 内置 Agent 已停用。这个错误不交给模型，整条回复停在这里。
+const AGENT_DISABLED: &str = "AGENT_DISABLED";
 
 const CLOSING: &str = "工具调用已到上限，请根据已有结果作答；还缺数据就直接说明缺什么。";
 const LIMIT: &str = "已达到单次回复的工具调用上限，回复可能不完整。可以缩小问题后再问。";
@@ -71,7 +72,7 @@ pub(crate) enum ToolState {
     Failed,
 }
 
-/// 一次工具调用的记录，按执行顺序排列。参数和结果不在这里，另有审计。
+/// 一次工具调用的记录，按执行顺序排列。参数和结果不保存，耗时在审计里。
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct ToolRun {
@@ -79,7 +80,6 @@ pub(crate) struct ToolRun {
     /// 成功时为空。
     pub error_code: Option<&'static str>,
     pub called_at: String,
-    pub duration_ms: u64,
 }
 
 /// 一次回复的全部结果，供保存。
@@ -267,14 +267,13 @@ impl Calls {
             };
             on_event(event(ToolState::Running, None));
             let called_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let started = Instant::now();
             let outcome = match call.arguments {
                 _ if index >= MAX_CALLS => Err(ToolError::new(
                     "too_many_calls",
                     "一轮最多执行 8 个工具调用，这个没有执行，请在下一轮重新调用。",
                 )),
                 Err(message) => Err(ToolError::new("invalid_arguments", message)),
-                // 中途停止也等它执行完，写操作和审计才完整。
+                // 中途停止也等它执行完，审计才完整。
                 Ok(arguments) => host.call(&call.name, arguments).await,
             };
             let stopped = interrupt.check();
@@ -289,7 +288,6 @@ impl Calls {
                 tool: name.clone(),
                 error_code: code,
                 called_at,
-                duration_ms: started.elapsed().as_millis() as u64,
             });
             if let Some(reason) = stopped {
                 return Err(reason.into());
@@ -302,6 +300,9 @@ impl Calls {
                     content
                 }
                 Err(error) => {
+                    if error.code == AGENT_DISABLED {
+                        return Err(error.message.into());
+                    }
                     if self.repeated(name, error.code, round) {
                         return Err(format!(
                             "平台工具连续 {MAX_SAME_FAILURES} 次因同一原因失败，已停止。最后一次的说明：{}",

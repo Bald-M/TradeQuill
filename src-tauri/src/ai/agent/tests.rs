@@ -304,7 +304,6 @@ fn every_vendor_gets_the_results_and_answers_from_them() {
         assert_eq!((run.tool.as_str(), run.error_code), ("cost_estimate", None));
         assert!(run.called_at.ends_with('Z'), "{}", run.called_at);
         chrono::DateTime::parse_from_rfc3339(&run.called_at).unwrap();
-        assert!(run.duration_ms < 10_000);
 
         // 第二次请求只在末尾追加，其余字段与第一次完全相同。
         let field = match provider {
@@ -526,6 +525,26 @@ fn the_same_failure_in_three_rounds_running_stops_the_reply() {
     );
     assert_eq!(parallel.text(), "缺少汇率。");
     assert_eq!(parallel.calls.len(), 4);
+}
+
+#[test]
+fn a_disabled_agent_stops_the_reply_at_once() {
+    let calls = [("cost_estimate", ARGUMENTS), ("rules_get", "{}")];
+    let talk = talk(vec![round("先查成本。", &calls)], |_| {
+        failure(AGENT_DISABLED)
+    });
+    assert_eq!(talk.text(), "先查成本。");
+    assert_eq!(talk.status(), Some(Status::Interrupted));
+    assert_eq!(talk.error(), "合成的失败说明。");
+    assert_eq!((talk.requests.len(), talk.calls.len()), (1, 1));
+    assert_eq!(
+        talk.trace(),
+        [
+            "cost_estimate running",
+            "cost_estimate failed AGENT_DISABLED"
+        ]
+    );
+    assert_eq!(talk.answer.tools.len(), 1);
 }
 
 #[test]

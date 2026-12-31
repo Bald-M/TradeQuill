@@ -10,17 +10,18 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use State::{Sourced, Unverified, User};
 
-struct Platform {
-    _dir: tempfile::TempDir,
-    db: rusqlite::Connection,
-    task: String,
+/// 宿主的测试也用它。
+pub(in crate::ai::agent) struct Platform {
+    pub dir: tempfile::TempDir,
+    pub db: rusqlite::Connection,
+    pub task: String,
     evidence: String,
-    candidate: String,
+    pub candidate: String,
 }
 
 impl Platform {
     /// 一个已有证据、指标和采购价的合成候选，规则和成本参数齐全。
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut db = crate::storage::open(dir.path().to_path_buf()).unwrap();
         let owner = Actor::local_human();
@@ -52,14 +53,7 @@ impl Platform {
                 params::save(&mut db, &owner, input).unwrap();
             }
         }
-        let input = tasks::NewTask {
-            module: tasks::Module::Selection,
-            title: "合成样本".into(),
-            input: json!({"source":"category","value":"100:200:300"}),
-            assignee: None,
-            agent: None,
-        };
-        let task = tasks::create(&mut db, &owner, input).unwrap().id;
+        let task = add_task(&mut db, "category", "100:200:300");
         let input = evidence::NewEvidence {
             task_id: Some(task.clone()),
             source: "sellersprite".into(),
@@ -76,7 +70,7 @@ impl Platform {
         };
         let evidence = evidence::record(&mut db, &Actor::Platform, input).unwrap();
         let mut platform = Self {
-            _dir: dir,
+            dir,
             db,
             task,
             evidence,
@@ -98,7 +92,7 @@ impl Platform {
     }
 
     /// 给任务再加一个候选，只有售价，出处是它自己的证据。
-    fn add_candidate(&mut self, task: &str, asin: &str, price: &str) -> String {
+    pub fn add_candidate(&mut self, task: &str, asin: &str, price: &str) -> String {
         let owner = Actor::local_human();
         let input = evidence::NewEvidence {
             task_id: Some(task.into()),
@@ -156,6 +150,22 @@ impl Platform {
             id: self.evidence.clone(),
         }
     }
+}
+
+/// 新建选品任务。标题由平台按来源和值生成，如“关键词：……”。
+pub(in crate::ai::agent) fn add_task(
+    db: &mut rusqlite::Connection,
+    source: &str,
+    value: &str,
+) -> String {
+    let input = tasks::NewTask {
+        module: tasks::Module::Selection,
+        title: String::new(),
+        input: json!({"source":source,"value":value}),
+        assignee: None,
+        agent: None,
+    };
+    tasks::create(db, &Actor::local_human(), input).unwrap().id
 }
 
 fn text(value: &Value) -> String {
