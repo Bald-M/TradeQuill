@@ -1003,7 +1003,9 @@ fn a_batch_that_sells_out_exactly_is_not_counted_a_day_late() {
     // 保守每天 10 ÷ 3 件，900 件正好卖 270 天。
     let single = run(&i, &split_records(json!([["1"]])));
     assert_eq!(
-        issue(&single.plan, "conservative_sell_out").unwrap().message,
+        issue(&single.plan, "conservative_sell_out")
+            .unwrap()
+            .message,
         "保守销量下第 1 批上架后 270 天才卖完，超过 90 天"
     );
     // 乐观每天 40 ÷ 3 件，首批 400 件正好卖 30 天。提前 7 天上架，减 7 天上架处理、10 天空派。
