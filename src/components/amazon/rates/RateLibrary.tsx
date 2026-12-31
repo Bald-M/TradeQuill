@@ -273,7 +273,7 @@ export function RateLibrary({
       <p aria-live="polite" className="sr-only">
         {announcement}
       </p>
-      <AgentReadError jobs={jobs} />
+      {jobs.running?.kind !== "quote" && <AgentReadError jobs={jobs} />}
       <QuoteRun
         jobs={jobs}
         today={tab === "freight" || tab === "pending" ? lib?.today : undefined}

@@ -2,13 +2,19 @@ import type { Ref } from "react";
 import { LoaderCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { jobToolLabels, type AgentJob } from "@/lib/agent-jobs";
+import { shortTime } from "./shortlist/common";
 import type { useAgentJobs } from "./useAgentJobs";
+
+/** 运行结束的时间。应用退出而中断的没有准确时间，写开始时间。 */
+export function endTime({ startedAt, finishedAt }: AgentJob) {
+  return finishedAt ? shortTime(finishedAt) : `${shortTime(startedAt)} 开始`;
+}
 
 /** 运行中的后台任务：进度和「停止」。报价识别没有阶段。 */
 export function AgentProgress({
   job,
   stage,
-  jobs: { stop, stopping, stopError },
+  jobs: { error, stop, stopping, stopError },
   stopRef,
 }: {
   job: AgentJob;
@@ -40,6 +46,11 @@ export function AgentProgress({
         />
         {title}
       </p>
+      {error && (
+        <p role="alert" className="leading-5 text-destructive">
+          读取运行状态失败：{error}正在重试，下面是上次读到的进度。
+        </p>
+      )}
       <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-muted-foreground">
         {rows.map(
           ([name, value]) =>
@@ -77,7 +88,7 @@ function cost(usd: string | null) {
   return /[1-9]/.test(usd) ? `估算 $${usd}` : "还没有已结算的费用";
 }
 
-/** 读不到运行状态。有运行时会自动重试，没有时由人重试。 */
+/** 页面上没有进度时，读不到运行状态写在这里。有运行时会自动重试，没有时由人重试。 */
 export function AgentReadError({
   jobs: { running, error, refresh },
 }: {
@@ -91,7 +102,7 @@ export function AgentReadError({
     >
       <p>
         读取内置 Agent 运行状态失败：{error}
-        {running && "正在重试，下面是上次读到的进度。"}
+        {running && "正在重试。"}
       </p>
       {!running && (
         <Button size="sm" variant="outline" onClick={() => void refresh()}>

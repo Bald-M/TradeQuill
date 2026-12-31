@@ -9,8 +9,7 @@ import {
 import { localDateValue } from "@/lib/business";
 import type { Original } from "@/lib/logistics-rates";
 import { AgentJobDialog, type SettingsPage } from "../AgentJobDialog";
-import { AgentProgress } from "../AgentProgress";
-import { shortTime } from "../shortlist/common";
+import { AgentProgress, endTime } from "../AgentProgress";
 import type { useAgentJobs } from "../useAgentJobs";
 
 /** 最近一次报价识别：运行中是进度，结束后是当天的结果。`today` 为空时不显示结果。 */
@@ -44,7 +43,7 @@ export function QuoteRun({
         tabIndex={-1}
         className="min-w-0 flex-1 leading-6 wrap-anywhere outline-none"
       >
-        报价识别 · {shortTime(at)}：{jobResult(job)}。{nextStep(job)}
+        报价识别 · {endTime(job)}：{jobResult(job)}。{nextStep(job)}
       </p>
       {job.status === "succeeded" && openDrafts && (
         <Button type="button" variant="outline" onClick={openDrafts}>

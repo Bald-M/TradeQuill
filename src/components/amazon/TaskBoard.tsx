@@ -246,6 +246,7 @@ export function TaskBoard({
   const filtered = Object.values(filters).some((value) => value !== ALL);
   const running = jobs.running;
   const runningCard = cards?.find((card) => card.id === running?.taskId);
+  const runningShown = !!runningCard && visible.includes(runningCard);
 
   function handOver(card: BoardCard) {
     // 换了任务就不带上一个任务的资料。
@@ -335,7 +336,7 @@ export function TaskBoard({
               刷新失败：{loadError.replace(/。$/, "")}。下面是上次读取的内容。
             </p>
           )}
-          <AgentReadError jobs={jobs} />
+          {!runningShown && <AgentReadError jobs={jobs} />}
           <div
             role="group"
             aria-label="筛选任务"
@@ -362,7 +363,7 @@ export function TaskBoard({
               />
             ))}
           </div>
-          {runningCard && !visible.includes(runningCard) && (
+          {runningCard && !runningShown && (
             <div className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
               <p className="min-w-0 flex-1 wrap-anywhere">
                 内置 Agent 正在处理「{runningCard.title}

@@ -193,7 +193,7 @@ export function AgentJobDialog({
             <fieldset disabled={starting} className="min-w-0 space-y-4">
               {ready && choice && (
                 <div className="space-y-1.5">
-                  <label id={`${id}-model`} className="font-medium">
+                  <label id={`${id}-model`} className="block font-medium">
                     厂商与模型
                   </label>
                   <SelectField
@@ -213,56 +213,58 @@ export function AgentJobDialog({
             </fieldset>
           </div>
 
-          {ready?.missing && (
-            <div
-              role="alert"
-              className="space-y-2 rounded-md bg-warning px-3 py-2 leading-6 text-warning-foreground"
-            >
-              <p id={`${id}-missing`}>还不能开始：{ready.missing}</p>
-              {settingsButton("settings")}
-            </div>
-          )}
-          {blocked && (
-            <p id={`${id}-blocked`} role="status" className="leading-6">
-              {blocked}一次只运行一个后台任务，结束后可以开始。
-            </p>
-          )}
-          {error && (
-            <div role="alert" className="space-y-2 leading-6">
-              <p className="wrap-anywhere text-destructive">
-                没有开始：{error.message}
-                {error.code === "no_task" &&
-                  "任务可能已被其他 Agent 领取、改派或暂停。领取最长锁定 15 分钟，到期后可再试。"}
+          <div className="space-y-3 border-t pt-3">
+            {ready?.missing && (
+              <div
+                role="alert"
+                className="space-y-2 rounded-md bg-warning px-3 py-2 leading-6 text-warning-foreground"
+              >
+                <p id={`${id}-missing`}>还不能开始：{ready.missing}</p>
+                {settingsButton("settings")}
+              </div>
+            )}
+            {blocked && (
+              <p id={`${id}-blocked`} role="status" className="leading-6">
+                {blocked}一次只运行一个后台任务，结束后可以开始。
               </p>
-              {fixPage && settingsButton(fixPage)}
+            )}
+            {error && (
+              <div role="alert" className="space-y-2 leading-6">
+                <p className="wrap-anywhere text-destructive">
+                  没有开始：{error.message}
+                  {error.code === "no_task" &&
+                    "任务可能已被其他 Agent 领取、改派或暂停。领取最长锁定 15 分钟，到期后可再试。"}
+                </p>
+                {fixPage && settingsButton(fixPage)}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button
+                ref={cancel}
+                variant="outline"
+                className="aria-disabled:opacity-50"
+                aria-disabled={starting}
+                onClick={close}
+              >
+                取消
+              </Button>
+              <Button
+                className="aria-disabled:opacity-50"
+                aria-disabled={starting || unavailable}
+                aria-describedby={
+                  [
+                    ready?.missing && `${id}-missing`,
+                    blocked && `${id}-blocked`,
+                    invalidId,
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || undefined
+                }
+                onClick={() => void begin()}
+              >
+                {starting ? "正在开始…" : "开始"}
+              </Button>
             </div>
-          )}
-          <div className="flex justify-end gap-2">
-            <Button
-              ref={cancel}
-              variant="outline"
-              className="aria-disabled:opacity-50"
-              aria-disabled={starting}
-              onClick={close}
-            >
-              取消
-            </Button>
-            <Button
-              className="aria-disabled:opacity-50"
-              aria-disabled={starting || unavailable}
-              aria-describedby={
-                [
-                  ready?.missing && `${id}-missing`,
-                  blocked && `${id}-blocked`,
-                  invalidId,
-                ]
-                  .filter(Boolean)
-                  .join(" ") || undefined
-              }
-              onClick={() => void begin()}
-            >
-              {starting ? "正在开始…" : "开始"}
-            </Button>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

@@ -23,6 +23,7 @@ export interface AgentJob extends ModelChoice {
   costUsd: string | null;
   errorCode: string | null;
   startedAt: string;
+  /** 应用退出而中断时为空：不知道准确时间。 */
   finishedAt: string | null;
   /** 报价识别写入的待确认记录，选品任务为空。 */
   records: Revision[];
@@ -83,10 +84,13 @@ export const jobToolLabels: Record<string, string> = {
 };
 
 const reasons: Record<string, string> = {
-  TASK_FAILED: "内置 Agent 报告了任务异常",
+  TASK_FAILED: "任务被标记为异常",
   SETTINGS_CHANGED: "设置、密钥或数据库有变化",
   AGENT_DISABLED: "内置 Agent 已停用",
   MODEL_BUDGET_EXCEEDED: "每月费用上限不够下一次请求",
+  MODEL_CAP_REQUIRED: "每月费用上限被取消",
+  MODEL_PRICE_MISSING: "所选模型没有当日生效的单价",
+  MODEL_USAGE_UNAVAILABLE: "读不到模型用量或单价，不能继续计费",
   ROUND_LIMIT: "达到一次运行的轮数上限",
   TIME_LIMIT: "达到一次运行的时长上限",
   PROVIDER_ERROR: "模型厂商返回错误",
@@ -94,6 +98,8 @@ const reasons: Record<string, string> = {
   OUTPUT_LIMIT: "模型输出过长，被截断",
   LEASE_LOST: "任务被暂停、改派、重跑或取消",
   NO_SUBMISSION: "模型停下来，但没有提交结果",
+  PRICE_MISSING: "缺少采购价",
+  TOOL_FAILED: "同一个平台工具连续三轮因同一原因失败",
   VALUE_NOT_IN_TEXT: "模型两次给出原文没有的数字或日期",
 };
 
@@ -120,12 +126,17 @@ export const settledCodes: readonly (string | null)[] = [
   "SETTINGS_CHANGED",
   "AGENT_DISABLED",
   "MODEL_BUDGET_EXCEEDED",
+  "MODEL_CAP_REQUIRED",
+  "MODEL_PRICE_MISSING",
+  "MODEL_USAGE_UNAVAILABLE",
   "ROUND_LIMIT",
   "TIME_LIMIT",
   "PROVIDER_ERROR",
   "REFUSED",
   "OUTPUT_LIMIT",
   "NO_SUBMISSION",
+  "PRICE_MISSING",
+  "TOOL_FAILED",
   "VALUE_NOT_IN_TEXT",
 ];
 

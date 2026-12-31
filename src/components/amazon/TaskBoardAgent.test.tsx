@@ -506,24 +506,37 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
       exception: "sourceError",
       holdNote: "没有可用的缓存数据。",
     },
-    /失败：内置 Agent 报告了任务异常。原因见上方的异常说明，点「已处理」后可重新开始。$/,
+    /失败：任务被标记为异常。原因见上方的异常说明，点「已处理」后可重新开始。$/,
   ],
   [
     "a missing purchase price",
-    { errorCode: "TASK_FAILED" },
-    {
-      status: "pricing",
-      hold: "exception",
-      exception: "dataMissing",
-      holdNote: "没有采购价。",
-    },
-    /点「已处理」后可重新开始。缺少采购价：请补充资料后再开始，或由外部 Agent 补录。$/,
+    { errorCode: "PRICE_MISSING" },
+    { status: "pricing" },
+    /失败：缺少采购价。任务已放回。请补充资料后再开始，或由外部 Agent 补录。$/,
   ],
   [
-    "no submission while waiting for prices",
+    "a purchase price added since",
+    { errorCode: "PRICE_MISSING" },
+    { status: "shortlisted" },
+    /失败：缺少采购价。任务已放回，可重新开始。$/,
+  ],
+  [
+    "no submission",
     { errorCode: "NO_SUBMISSION" },
     { status: "pricing" },
-    /没有提交结果。任务已放回，可重新开始。缺少采购价：请补充资料后再开始/,
+    /没有提交结果。任务已放回，可重新开始。$/,
+  ],
+  [
+    "a tool that keeps failing",
+    { errorCode: "TOOL_FAILED" },
+    { status: "screening" },
+    /连续三轮因同一原因失败。任务已放回，可重新开始。$/,
+  ],
+  [
+    "a cap removed during the run",
+    { errorCode: "MODEL_CAP_REQUIRED" },
+    { status: "screening" },
+    /失败：每月费用上限被取消。任务已放回，可重新开始。$/,
   ],
   [
     "a vendor error",
@@ -539,7 +552,7 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
   ],
   [
     "a task paused elsewhere",
-    { status: "cancelled", errorCode: "LEASE_LOST" },
+    { errorCode: "LEASE_LOST" },
     { status: "screening", hold: "paused" },
     /已结束：任务被暂停、改派、重跑或取消。以卡片现在的状态为准。$/,
   ],
@@ -551,9 +564,9 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
   ],
   [
     "a closed app",
-    { status: "interrupted" },
+    { status: "interrupted", finishedAt: null },
     { status: "screening" },
-    /应用退出，运行中断。任务最多锁定 15 分钟，到期后可重新开始。$/,
+    /\d{2}:\d{2} 开始：应用退出，运行中断。任务最多锁定 15 分钟，到期后可重新开始。$/,
   ],
   [
     "an unknown code",
@@ -599,9 +612,7 @@ it("ends the run on the card when the task is reassigned elsewhere", async () =>
   board.mockResolvedValue([
     card({ status: "screening", version: 3, agent: "claude" }),
   ]);
-  jobs.mockResolvedValue(
-    ended({ status: "cancelled", errorCode: "LEASE_LOST" }),
-  );
+  jobs.mockResolvedValue(ended({ errorCode: "LEASE_LOST" }));
   await pass(2000);
   expect(item("Kitchen")).toHaveTextContent("Agentclaude");
   expect(item("Kitchen")).toHaveTextContent(
@@ -612,7 +623,7 @@ it("ends the run on the card when the task is reassigned elsewhere", async () =>
   ).toBeNull();
 });
 
-it("keeps the last progress while the status cannot be read", async () => {
+it("keeps the last progress and says so on the card while the status cannot be read", async () => {
   jobs.mockResolvedValue(running());
   mount();
   await region();
@@ -620,8 +631,9 @@ it("keeps the last progress while the status cannot be read", async () => {
   jobs.mockRejectedValueOnce({ code: "STORAGE", message: "暂时不能读取。" });
   await pass(2000);
   expect(screen.getByRole("alert")).toHaveTextContent(
-    "读取内置 Agent 运行状态失败：暂时不能读取。正在重试，下面是上次读到的进度。",
+    "读取运行状态失败：暂时不能读取。正在重试，下面是上次读到的进度。",
   );
+  expect(run).toContainElement(screen.getByRole("alert"));
   expect(run).toHaveTextContent("已完成 3 轮");
   await pass(2000);
   expect(screen.queryByRole("alert")).toBeNull();
@@ -689,6 +701,12 @@ it("says so when the filters hide the running task", async () => {
   expect(
     screen.getByText(/内置 Agent 正在处理「类目节点：Kitchen」/),
   ).toHaveTextContent("不在当前筛选结果里");
+  // 进度不在页面上，读取失败就写在看板上方。
+  jobs.mockRejectedValueOnce({ code: "STORAGE", message: "暂时不能读取。" });
+  await pass(2000);
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    /^读取内置 Agent 运行状态失败：暂时不能读取。正在重试。$/,
+  );
   await user.click(screen.getByRole("button", { name: "显示全部任务" }));
   expect(
     screen.getByRole("group", { name: "内置 Agent 运行中" }),

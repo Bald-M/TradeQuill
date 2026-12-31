@@ -417,7 +417,7 @@ it.each<[string, Partial<AgentJob>, RegExp]>([
   [
     "a closed app",
     { status: "interrupted", finishedAt: null },
-    /应用退出，运行中断。重新识别前，先看「待确认」里有没有新草稿。$/,
+    /\d{2}:\d{2} 开始：应用退出，运行中断。重新识别前，先看「待确认」里有没有新草稿。$/,
   ],
   [
     "an unknown code",
@@ -488,9 +488,11 @@ it("keeps the progress while the status cannot be read", async () => {
   await screen.findByRole("button", { name: "停止" });
   jobs.mockRejectedValueOnce({ code: "STORAGE", message: "暂时不能读取。" });
   await pass(2000);
-  expect(screen.getByRole("alert")).toHaveTextContent(
-    "读取内置 Agent 运行状态失败：暂时不能读取。正在重试，下面是上次读到的进度。",
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(
+    "读取运行状态失败：暂时不能读取。正在重试，下面是上次读到的进度。",
   );
+  expect(progress()).toContainElement(alert);
   expect(progress()).toHaveTextContent("已完成 2 轮");
 });
 
