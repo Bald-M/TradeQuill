@@ -200,6 +200,30 @@ fn a_product_that_can_be_released_again_is_not_dropped_with_the_others() {
     assert_eq!(now_at(&case), Stage::Dropped);
 }
 
+#[test]
+fn a_product_excluded_before_the_review_is_not_waited_for() {
+    let mut case = drafted();
+    let released = release(&mut case, 1);
+    revoke(&mut case, released);
+    progress(&mut case.db, &case.lease, "reviewing");
+    // 它没有报告，给不了结论。一直等下去，任务就结束不了。
+    conclude(&mut case, 0, Verdict::Drop).unwrap();
+    assert_eq!(now_at(&case), Stage::Dropped);
+
+    // 评审中重新放行的，要等它生成报告并给出结论。
+    let mut case = drafted();
+    let released = release(&mut case, 1);
+    revoke(&mut case, released);
+    progress(&mut case.db, &case.lease, "reviewing");
+    release_again(&mut case, 1);
+    conclude(&mut case, 0, Verdict::Drop).unwrap();
+    assert_eq!(now_at(&case), Stage::Reviewing);
+    let candidate = case.candidates[1].clone();
+    reports::generate(&mut case.db, &human(), &candidate, &options(SHIP)).unwrap();
+    conclude(&mut case, 1, Verdict::Undecided).unwrap();
+    assert_eq!(now_at(&case), Stage::Undecided);
+}
+
 /// 第一个候选带一条已放行的风险，只差定款；第二个候选还是「待定」。
 fn vetted_with_release() -> (Case, String, FirstBatch, shortlist::RevokeInput) {
     let mut case = drafted();
