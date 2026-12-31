@@ -170,6 +170,18 @@ async function replay(sample, version, store) {
   return notice();
 }
 
+/** 整个在视口内，也没有被别的内容盖住。 */
+function seen(el) {
+  if (!el) return false;
+  const { left, top, right, bottom } = el.getBoundingClientRect();
+  return (
+    top >= 0 &&
+    bottom <= innerHeight &&
+    el.contains(
+      document.elementFromPoint((left + right) / 2, (top + bottom) / 2),
+    )
+  );
+}
 /** 超出视口，或内容比自己的框还宽的元素。 */
 const overflowing = () =>
   find("*", dialog() ?? document.querySelector("main")).filter((el) => {
@@ -734,7 +746,15 @@ async function unsavedDraft() {
   await click("回放样例", "draft-replay");
   await answer("继续编辑", "draft-replay");
   await check(kept(), "replay-asks-before-leaving");
+  await click("回放样例", "draft-replay-again");
+  await answer("放弃并离开", "draft-replay-again");
+  await settled(REPEATED, "draft-replay-discarded");
+  await check(
+    !task(card, IMAGES).querySelector("form") && focused(button("回放样例")),
+    "discard-returns-focus-to-the-trigger",
+  );
 
+  await draft(card, IMAGES, "合成的草稿");
   await press(navButton("overview"));
   await answer("放弃并离开", "draft-discard");
   await wait(
@@ -793,6 +813,10 @@ async function reviewedDrafts() {
       (await failure(31, IMAGES)) === "可以保存的草稿",
     "refused-draft-stays-and-is-named",
   );
+  await check(
+    seen(find('[role="alert"]', task(lot(29), COPY))[0]),
+    "refused-draft-error-is-in-view",
+  );
   await snap("refused-draft", false);
   await click(
     "取消",
@@ -821,6 +845,11 @@ async function reviewedDrafts() {
   await check(
     current("流程任务") && visible("刷新失败：") && visible(STALE),
     "saved-but-unread-stays-on-the-page",
+  );
+  await check(
+    notice() === `已记录「${IMAGES}」失败。` &&
+      focused(document.getElementById("flow-notice")),
+    "saved-but-unread-moves-focus-to-the-result",
   );
   await snap("saved-but-unread");
   await mark("heal-ops_events");
@@ -882,6 +911,66 @@ async function reviewedDrafts() {
       (await failure(5, COPY)) === secondPage,
     "second-page-draft-saved-then-completed",
   );
+  await check(
+    focused(task(far, IMAGES)) && seen(task(far, IMAGES)),
+    "page-follows-a-task-from-the-second-page",
+  );
+
+  // 用鼠标点按钮时，WebKit 把焦点放在任务上而不是按钮上。完成后流程排到最前，页面要跟过去。
+  const low = lot(12);
+  const target = button("标记完成", task(low, IMAGES));
+  task(low, IMAGES).focus();
+  target.click();
+  await settled(`「${IMAGES}」已完成。`, "low-completed");
+  await check(
+    focused(task(low, IMAGES)) && seen(task(low, IMAGES)),
+    "page-follows-the-completed-task",
+  );
+}
+
+/**
+ * 两份草稿，第一份完整，第二份缺原因或说明，选「保存后离开」。第一份照常保存；
+ * 页面停下来，焦点在第二份缺的那一项上，字段和错误都看得见。
+ */
+async function unfinishedDraft(first, second, missing) {
+  const tag = "missing-" + missing;
+  const saved = "先写好的草稿";
+  await openFlows();
+  await draft(lot(first), IMAGES, saved);
+  await openFailure(lot(second), COPY);
+  const form = () => present(task(lot(second), COPY)).querySelector("form");
+  if (missing === "reason") fill(note(form()), "没有选原因的草稿");
+  else await selectOption(reason(form()), DRAFT_REASON);
+  await click("选品任务", tag);
+  await answer("保存后离开", tag);
+  const [blamed, message] =
+    missing === "reason"
+      ? [reason, "请选择失败原因。"]
+      : [note, "请填写失败说明。"];
+  await wait(
+    () => form() && alertText(form()) === message && button("刷新"),
+    tag + "-error",
+  );
+  await pause(500);
+  await check(
+    current("流程任务") &&
+      focused(blamed(form())) &&
+      blamed(form()).getAttribute("aria-invalid") === "true",
+    tag + "-keeps-focus-on-the-unsaved-draft",
+  );
+  await check(
+    seen(blamed(form())) && seen(find('[role="alert"]', form())[0]),
+    tag + "-field-and-error-are-in-view",
+  );
+  await check(
+    (await failure(first, IMAGES)) === saved &&
+      status(lot(first), IMAGES) === "失败：" + DRAFT_REASON &&
+      (await failure(second, COPY)) === null &&
+      status(lot(second), COPY) === "待处理",
+    tag + "-saves-only-the-complete-draft",
+  );
+  await snap(tag + "-draft", false);
+  await click("取消", tag + "-close", form());
 }
 
 /** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
@@ -1393,6 +1482,10 @@ const phases = {
     await paging();
     await unsavedDraft();
     await reviewedDrafts();
+    await unfinishedDraft(28, 20, "reason");
+    await size(true);
+    await theme(true);
+    await unfinishedDraft(27, 18, "note");
     await keyboardOnly();
     await consistent("drafts");
   },
