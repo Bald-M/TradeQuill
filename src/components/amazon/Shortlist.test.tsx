@@ -793,11 +793,14 @@ it("renders F2 fields, seasonal costs, expiry and scoped source details", async 
 
 const firstBatchLabel = "首批方案单件完整成本（含预计在库仓储费）";
 
-async function openCost(firstBatch: ShortlistRow["firstBatch"]) {
+async function openCost(
+  firstBatch: ShortlistRow["firstBatch"],
+  status = task.status,
+) {
   const user = userEvent.setup();
   const data = costView();
   data.rows[0].firstBatch = firstBatch;
-  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.listBoard).mockResolvedValue([{ ...task, status }]);
   vi.mocked(api.getShortlist).mockResolvedValue(data);
   vi.mocked(api.getEvidence).mockReturnValue(new Promise(() => {}));
   // 报价过期、算不出成本时也能看到这一行。
@@ -866,6 +869,20 @@ it("says when the saved plan cannot be finalized so its cost is not read as appr
   expect(box.getByText(/不可定款/)).toHaveTextContent(/原因见「补货计划」/);
   expect(box.queryByText(/已过期/)).toBeNull();
 });
+
+it.each([
+  ["finalized", true, "任务已结束，这是最后保存的方案。"],
+  ["dropped", false, "任务已结束，这是最后保存的方案，不可定款。"],
+] as const)(
+  "presents the plan of a %s task as the last one without asking for another",
+  async (status, finalizable, text) => {
+    const { box } = await openCost({ ...firstBatch, finalizable }, status);
+    expect(box.getByText(text)).toBeVisible();
+    // 补货计划不列已结束任务的候选，不能指过去。
+    expect(box.queryByText(/补货计划|重新测算/)).toBeNull();
+    expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+  },
+);
 
 it("says no plan has been calculated yet and never shows zero for it", async () => {
   const { box } = await openCost(null);

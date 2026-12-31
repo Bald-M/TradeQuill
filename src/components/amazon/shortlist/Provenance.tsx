@@ -36,9 +36,12 @@ type Source =
 
 export function Provenance({
   focus,
+  closed,
   onClose,
 }: {
   focus: Focus;
+  /** 任务已定款或已砍，不能再测算首批方案。 */
+  closed: boolean;
   onClose: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -152,7 +155,7 @@ export function Provenance({
                   ))}
                 </div>
               )}
-              <FirstBatchCost plan={focus.row.firstBatch} />
+              <FirstBatchCost plan={focus.row.firstBatch} closed={closed} />
               <InputSources
                 inputs={[
                   "weight",
@@ -175,7 +178,13 @@ export function Provenance({
 }
 
 /** 按推荐的分批方案算出，和上面这次试算的渠道、发货日无关，所以单列并附自己的出处。 */
-function FirstBatchCost({ plan }: { plan: ShortlistRow["firstBatch"] }) {
+function FirstBatchCost({
+  plan,
+  closed,
+}: {
+  plan: ShortlistRow["firstBatch"];
+  closed: boolean;
+}) {
   const id = useId();
   return (
     <div
@@ -195,7 +204,13 @@ function FirstBatchCost({ plan }: { plan: ShortlistRow["firstBatch"] }) {
             {count(String(plan.units))} 件，分 {plan.batches} 批 ·{" "}
             {shortTime(plan.calculatedAt)} 保存
           </p>
-          {plan.stale ? (
+          {closed ? (
+            // 补货计划不列已结束任务的候选，不指过去。
+            <p>
+              任务已结束，这是最后保存的方案
+              {plan.finalizable ? "" : "，不可定款"}。
+            </p>
+          ) : plan.stale ? (
             <p className="rounded bg-warning p-2 text-warning-foreground">
               方案已过期，请到「补货计划」查看原因并重新测算。
             </p>
