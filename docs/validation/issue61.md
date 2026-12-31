@@ -20,7 +20,7 @@
 
 之后首批方案的代码没有再改，只给定款核对补了一个测试场景，并改了两处对话代码：发送说明写明会附带首批方案，回复里的数字核对多认一些单位。上表没有包含这些改动。
 
-两个平台的完整检查以 [PR #220](https://github.com/Bald-M/TradeQuill/pull/220) 的检查为准。
+提交 `6adcfe5` 在 GitHub 上两个平台都通过（[运行记录](https://github.com/Bald-M/TradeQuill/actions/runs/52959923794)）。之后的改动以 [PR #220](https://github.com/Bald-M/TradeQuill/pull/220) 的检查为准。
 
 ## 再次复查后的修正
 
