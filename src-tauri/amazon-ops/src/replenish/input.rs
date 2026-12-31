@@ -388,6 +388,10 @@ impl Gatherer<'_> {
         let channels = cost.channels.join("、");
         self.inputs
             .push(PlanInput::label("装箱、渠道和店铺方案", channels, &source));
+        // 方案里的箱规、渠道和店铺口径处处用到，明细只引用一次。
+        let units = cost.cartons.first().map_or(0, |carton| carton.units);
+        let item = "成本方案的标准箱每箱件数";
+        self.line(item, units.into(), "件", vec![source.clone()]);
         Some((cost, source))
     }
 

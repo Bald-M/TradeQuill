@@ -1,0 +1,748 @@
+//! 首批方案从 Agent 的证据和负责人维护的参数开始，一直走到保存、过期和定款关口。
+//!
+//! 合成样本：第 5 名月销 1000 × 1.05 ÷ 30 = 目标日销 35 件，按 0.3、0.6、1 爬坡；每箱 10 件。
+use super::*;
+use crate::replenish::{self as plans, FirstBatch, Options, Origin, Phase};
+use crate::shortlist;
+use chrono::{Datelike, NaiveDate};
+use rust_decimal::Decimal;
+
+const TODAY: &str = "2026-03-02";
+
+fn today() -> NaiveDate {
+    date(TODAY)
+}
+
+/// 合成费率长期有效，月仓储费铺到几年以后：方案要一直算到最后一批卖完。
+fn rates(db: &mut Connection) {
+    let mut records = cost::sample_parameters();
+    let months = &mut records["storage_monthly"]["standard"]["per_ft3_usd"];
+    for year in 2026..=chrono::Local::now().year() + 3 {
+        for month in 1..=12 {
+            months[format!("{year}-{month:02}")] = json!("0.70");
+        }
+    }
+    cost::load_parameters(db, &records, None);
+}
+
+struct Case {
+    db: Connection,
+    task: String,
+    lease: Value,
+    evidence: String,
+    candidate: String,
+}
+
+/// 有商品证据和 1688 采购价的候选，还没有任何参数。
+fn sourced() -> Case {
+    let mut db = db();
+    let task = task(&mut db);
+    let lease = claim(&mut db, &task);
+    let evidence = product_evidence(&mut db, &task);
+    let candidate = priced(&mut db, &lease, &evidence);
+    Case {
+        db,
+        task,
+        lease,
+        evidence,
+        candidate,
+    }
+}
+
+fn ready() -> Case {
+    let mut case = sourced();
+    rates(&mut case.db);
+    shortlist::load_default_rules(&mut case.db, &human(), date("2026-01-01")).unwrap();
+    case
+}
+
+impl Case {
+    fn preview(&mut self, options: &Options) -> Result<FirstBatch, plans::Error> {
+        plans::preview(&mut self.db, &self.candidate, options, today())
+    }
+
+    fn save(&mut self, actor: &Actor) -> FirstBatch {
+        let options = Options::default();
+        plans::record(&mut self.db, actor, &self.candidate, &options, today()).unwrap()
+    }
+
+    fn detail(&mut self) -> plans::Detail {
+        plans::detail(&mut self.db, &self.candidate, today()).unwrap()
+    }
+
+    fn finalizable(&self) -> Result<(), String> {
+        plans::require_finalizable(&self.db, &self.task, &self.candidate, today())
+    }
+
+    fn calculations(&self) -> i64 {
+        count(&self.db, "SELECT count(*) FROM ops_calculations")
+    }
+}
+
+/// 参数换一个新版本，没有就新建。
+fn set(db: &mut Connection, table: &str, key: &str, content: Content) {
+    let current = params::list(db)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.table == table && p.key == key)
+        .max_by_key(|p| p.version);
+    let mut input = param(None, 1, "0", Status::Active);
+    if let Some(current) = current {
+        (input.id, input.version) = (Some(current.id), current.version + 1);
+    }
+    (input.table, input.key, input.content) = (table.into(), key.into(), content);
+    params::save(db, &human(), input).unwrap();
+}
+
+fn number(value: &str) -> Content {
+    Content::Number(value.into())
+}
+
+fn reference<'a>(calc: &'a params::CalculationRecord, table: &str, key: &str) -> &'a Value {
+    let mut refs = calc.param_refs.as_array().unwrap().iter();
+    refs.find(|r| r["table"] == table && r["key"] == key)
+        .unwrap_or_else(|| panic!("没有引用 {table}/{key}"))
+}
+
+// ---------- 参数与缺口 ----------
+
+#[test]
+fn loading_defaults_only_fills_missing_rules_and_never_replaces_a_confirmed_one() {
+    let mut case = sourced();
+    rates(&mut case.db);
+    // 老用户已载入过选品规则，负责人还自己定了资金上限。
+    activate_rules(&mut case.db);
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "funding_cap_cny",
+        number("70000"),
+    );
+    let before = params::list(&case.db).unwrap();
+    let detail = case.detail();
+    assert!(detail.can_load_rules);
+    assert_eq!(detail.missing, ["缺少首批补货参数"]);
+
+    assert!(shortlist::load_default_rules(&mut case.db, &agent(), today()).is_err());
+    assert_eq!(params::list(&case.db).unwrap(), before);
+    let loaded = shortlist::load_default_rules(&mut case.db, &human(), today()).unwrap();
+    assert_eq!(loaded, 20, "21 条补货参数里已有 1 条");
+    let after = params::list(&case.db).unwrap();
+    assert!(before.iter().all(|rule| after.contains(rule)));
+    let added: Vec<_> = after.iter().filter(|rule| !before.contains(rule)).collect();
+    assert!(added.iter().all(|rule| rule.table == "replenish_rule"
+        && rule.effective_from == TODAY
+        && rule.confirmed_by.as_deref() == Some("human:local")
+        && rule.document.as_deref().unwrap().contains("需求-04")));
+
+    let detail = case.detail();
+    assert!(!detail.can_load_rules && detail.missing.is_empty());
+    let plan = case.preview(&Options::default()).unwrap();
+    assert_eq!(plan.outcome.cap.amount, "70000");
+    let again = shortlist::load_default_rules(&mut case.db, &human(), today()).unwrap();
+    assert_eq!(again, 0);
+}
+
+#[test]
+fn every_gap_is_listed_at_once_and_nothing_is_filled_in() {
+    let mut case = sourced();
+    // 第二个候选只有售价，没有重量、尺寸和采购价。
+    let items = json!({"items":[{"asin":"B0TEST0002","evidenceId":case.evidence}]});
+    let submitted = invoke(
+        &mut case.db,
+        "candidates_submit",
+        with(case.lease.clone(), items),
+    );
+    let complete = std::mem::replace(
+        &mut case.candidate,
+        submitted["candidateIds"][0].as_str().unwrap().into(),
+    );
+    let detail = case.detail();
+    assert_eq!(
+        detail.missing,
+        [
+            "缺少商品重量证据",
+            "缺少商品长度证据",
+            "缺少商品宽度证据",
+            "缺少商品高度证据",
+            "缺少采购价证据",
+            "缺少首批补货参数",
+            "缺少选品规则参数",
+            "缺少已生效的成本方案（装箱、渠道和日销），或内容需要负责人核对",
+            "2026-03-02 没有已生效的参数 cost_rule/season",
+        ]
+        .map(String::from)
+    );
+    assert!(detail.can_load_rules && detail.latest.is_none());
+    assert_eq!(detail.defaults, plans::Defaults::default());
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert_eq!(error.code, "evidence_missing");
+    assert!(detail
+        .missing
+        .iter()
+        .all(|reason| error.message.contains(reason)));
+
+    // 证据齐了，只缺参数。
+    case.candidate = complete;
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert_eq!(error.code, "rules_unavailable");
+    rates(&mut case.db);
+    shortlist::load_default_rules(&mut case.db, &human(), today()).unwrap();
+    assert!(case.preview(&Options::default()).is_ok());
+
+    // 一条渠道缺报价时跳过它并说明，全部缺失才不能算。
+    let quotes = "UPDATE ops_params SET status='voided' WHERE table_name='freight_quote'";
+    case.db
+        .execute(&format!("{quotes} AND param_key LIKE 'sea/%'"), [])
+        .unwrap();
+    let plan = case.preview(&Options::default()).unwrap().outcome;
+    assert!(plan.plan.batches.iter().all(|batch| batch.channel == "air"));
+    assert!(plan
+        .skipped
+        .iter()
+        .any(|reason| reason.contains("渠道 sea")));
+    case.db.execute(quotes, []).unwrap();
+    assert_eq!(case.detail().missing, ["缺少有效的头程报价（air、sea）"]);
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert_eq!(error.code, "rate_unavailable");
+    assert_eq!(case.calculations(), 0);
+}
+
+#[test]
+fn an_invalid_rule_is_named_instead_of_being_replaced_by_the_default() {
+    let mut case = ready();
+    set(&mut case.db, "replenish_rule", "safety_days", number("-1"));
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert_eq!(error.code, "rate_unavailable");
+    assert!(error.message.contains("replenish_rule/safety_days"));
+    assert!(case.detail().missing[0].contains("replenish_rule/safety_days"));
+}
+
+// ---------- 试算与保存 ----------
+
+#[test]
+fn a_saved_plan_keeps_the_evidence_and_parameter_versions_behind_every_number() {
+    let mut case = ready();
+    let writes = case.db.total_changes();
+    let trial = case.preview(&Options::default()).unwrap();
+    assert_eq!(case.db.total_changes(), writes, "试算不写库");
+    assert!(trial.calculation_id.is_none() && trial.calculated_by.is_none());
+    // 14 × 10.5 + 14 × 21 + 62 × 35 = 2611 件，凑整箱 2620；货款 2620 × 7.99。
+    let plan = &trial.outcome.plan;
+    assert_eq!(plan.units, 2620);
+    assert_eq!(plan.batches.iter().map(|b| b.units).sum::<u32>(), 2620);
+    let paid: Vec<_> = trial.outcome.events.iter().take(2).collect();
+    assert_eq!(
+        paid.iter().map(|e| e.amount.as_str()).collect::<Vec<_>>(),
+        ["-6280.14", "-14653.66"]
+    );
+    // 全部货款加前三批的国内处理费（0.7 元/件）和海运（0.8 元/件）：20933.8 + 1570 × 1.5。
+    assert_eq!(plan.peak.amount, "23288.8");
+    assert_eq!(plan.peak_on, "2026-04-19");
+    assert_eq!(trial.outcome.cap.amount, "50000");
+    assert!(trial.outcome.finalizable);
+
+    let params_before = count(&case.db, "SELECT count(*) FROM ops_params");
+    let audits = audit::list(&case.db).unwrap().len();
+    let saved = case.save(&human());
+    assert_eq!(saved.outcome, trial.outcome);
+    assert_eq!(saved.inputs, trial.inputs);
+    assert_eq!(saved.calculated_by.as_deref(), Some("human:local"));
+    assert!(!saved.stale && saved.stale_reason.is_none());
+    let id = saved.calculation_id.unwrap();
+    let calc = params::get_calculation(&case.db, &id).unwrap();
+    assert_eq!(calc.kind, "replenish.firstBatch");
+    assert_eq!(calc.task_id.as_ref(), Some(&case.task));
+    assert_eq!(calc.as_of, TODAY);
+    assert_eq!(calc.input["candidateId"], case.candidate);
+    assert_eq!(calc.output, json!(saved.outcome));
+    // 六项成本数据和两项市场数据都能追到证据，采购价来自单独的 1688 摘录。
+    let metrics = calc.input["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 8);
+    assert!(metrics.iter().all(|m| m["origin"]["fetchedAt"].is_string()
+        && m["origin"]["requestedBy"] == "agent:a1"
+        && (m["origin"]["evidenceId"] == case.evidence) == (m["name"] != "purchase_price")));
+    for (table, key) in [
+        ("replenish_rule", "funding_cap_cny"),
+        ("replenish_rule", "split_options"),
+        ("replenish_rule", "sales_ramp"),
+        ("screen_rule", "top5_target_factor"),
+        ("screen_rule", "scenario_conservative_factor"),
+        ("selection.costPlan", "US/B0TEST0001"),
+        ("freight_quote", "sea/off_peak"),
+        ("storage_monthly", "standard"),
+        ("exchange_rate", "USD_CNY"),
+    ] {
+        assert_eq!(reference(&calc, table, key)["version"], 1, "{table}/{key}");
+    }
+    let lines = calc.breakdown.as_array().unwrap();
+    assert_eq!(lines.len(), saved.lines.len());
+    assert!(lines
+        .iter()
+        .any(|line| line["item"] == "资金上限" && line["params"][0]["key"] == "funding_cap_cny"));
+
+    let entries = audit::list(&case.db).unwrap();
+    assert_eq!(entries.len(), audits + 1);
+    let entry = entries.iter().find(|e| e.entity_id == id).unwrap();
+    assert_eq!(entry.actor, "human:local");
+    let params_after = count(&case.db, "SELECT count(*) FROM ops_params");
+    assert_eq!(params_after, params_before);
+}
+
+#[test]
+fn manual_inputs_apply_to_this_plan_only_and_are_marked_as_manual() {
+    let mut case = ready();
+    let params_before = params::list(&case.db).unwrap();
+    let options = Options {
+        order_units: Some(305),
+        production_days: Some(20),
+        minimum_order: Some(300),
+        deposit_share: Some("0.5".into()),
+        ad_cost_usd: Some("1.25".into()),
+        sales: Some(vec![Phase {
+            from_day: 0,
+            daily_units: "5".into(),
+        }]),
+    };
+    let candidate = case.candidate.clone();
+    let plan = plans::record(&mut case.db, &human(), &candidate, &options, today()).unwrap();
+    // 305 件凑整 31 箱；3 月 2 日 + 生产 20 + 到仓 3 + 质检 7；定金 310 × 7.99 × 0.5。
+    assert_eq!(plan.outcome.plan.units, 310);
+    assert_eq!(plan.outcome.ready_on, "2026-04-01");
+    assert_eq!(plan.outcome.events[0].amount, "-1238.45");
+    let manual: Vec<_> = plan
+        .inputs
+        .iter()
+        .filter(|input| input.origin == Origin::Manual)
+        .map(|input| (input.label.as_str(), input.value.as_str()))
+        .collect();
+    assert_eq!(
+        manual,
+        [
+            ("上架后第 0 天起日销", "5"),
+            ("起订量", "300"),
+            ("下单件数", "305"),
+            ("生产天数", "20"),
+            ("定金比例", "50"),
+            ("单件广告费", "1.25"),
+        ]
+    );
+    let id = plan.calculation_id.unwrap();
+    let calc = params::get_calculation(&case.db, &id).unwrap();
+    assert_eq!(calc.input["options"], json!(options));
+    assert_eq!(calc.calculated_by, "human:local");
+    // 不写回参数表；重新打开仍是平台默认值，已存方案里能看出哪些是人填的。
+    assert_eq!(params::list(&case.db).unwrap(), params_before);
+    let detail = case.detail();
+    assert_eq!(detail.defaults.options.order_units, Some(2620));
+    assert_eq!(detail.latest.unwrap().inputs, plan.inputs);
+}
+
+#[test]
+fn defaults_name_their_source_and_prefer_the_more_specific_one() {
+    let mut case = ready();
+    let phases = |values: [&str; 3]| {
+        let days = [0, 14, 28].into_iter().zip(values);
+        Some(
+            days.map(|(from_day, units)| Phase {
+                from_day,
+                daily_units: units.into(),
+            })
+            .collect(),
+        )
+    };
+    let detail = case.detail();
+    let expected = Options {
+        order_units: Some(2620),
+        production_days: Some(7),
+        minimum_order: Some(10),
+        deposit_share: Some("0.3".into()),
+        // 售价 12.39 × 广告费占比 0.2。
+        ad_cost_usd: Some("2.478".into()),
+        sales: phases(["10.5", "21", "35"]),
+    };
+    assert_eq!(detail.defaults.options, expected);
+    assert_eq!(
+        detail.defaults.sales_source,
+        "第 5 名月销 1000 件 × 目标系数 1.05 ÷ 30 = 每天 35 件，再按上架后的爬坡比例分段。"
+    );
+
+    // 微小市场财务假设里的广告费优先于通用比例。
+    set(
+        &mut case.db,
+        "selection.microPlan",
+        "US/B0TEST0001",
+        Content::Json(
+            json!({"netSalesUsd":"11","adCostUsd":"1.1","returnRate":"0.01",
+            "lossPerReturnUsd":"1","paybackDays":"55","investmentCny":"15000"}),
+        ),
+    );
+    let plan = case.preview(&Options::default()).unwrap();
+    let ads = |plan: &FirstBatch| {
+        let mut inputs = plan.inputs.iter();
+        let ads = inputs.find(|input| input.label == "单件广告费").unwrap();
+        (
+            ads.value.clone(),
+            ads.origin,
+            ads.reference.as_ref().map(|r| r.table.clone()),
+        )
+    };
+    assert_eq!(
+        ads(&plan),
+        (
+            "1.1".into(),
+            Origin::Param,
+            Some("selection.microPlan".into())
+        )
+    );
+    let manual = Options {
+        ad_cost_usd: Some("0.9".into()),
+        ..Options::default()
+    };
+    let plan = case.preview(&manual).unwrap();
+    assert_eq!(ads(&plan), ("0.9".into(), Origin::Manual, None));
+
+    // 没有市场证据时退回成本方案的日销 2 件，并写明依据。
+    case.db
+        .execute(
+            "UPDATE ops_metrics SET deleted=1 WHERE name='rank5_monthly_units'",
+            [],
+        )
+        .unwrap();
+    let detail = case.detail();
+    assert_eq!(detail.defaults.options.sales, phases(["0.6", "1.2", "2"]));
+    assert!(detail
+        .defaults
+        .sales_source
+        .starts_with("缺市场证据，按成本方案的日销每天 2 件"));
+}
+
+#[test]
+fn malformed_options_are_refused_with_a_reason_before_anything_is_read_or_written() {
+    let mut case = ready();
+    let phase = |from_day, units: &str| Phase {
+        from_day,
+        daily_units: units.into(),
+    };
+    let none = Options::default;
+    #[rustfmt::skip]
+    let cases = [
+        (Options { order_units: Some(0), ..none() }, "下单件数"),
+        (Options { minimum_order: Some(10_000_000), ..none() }, "起订量"),
+        (Options { production_days: Some(366), ..none() }, "生产天数"),
+        (Options { deposit_share: Some("1.01".into()), ..none() }, "定金比例"),
+        (Options { deposit_share: Some("30%".into()), ..none() }, "定金比例"),
+        (Options { deposit_share: Some("0.12345".into()), ..none() }, "定金比例"),
+        (Options { ad_cost_usd: Some("-1".into()), ..none() }, "单件广告费"),
+        (Options { ad_cost_usd: Some("1e3".into()), ..none() }, "单件广告费"),
+        (Options { ad_cost_usd: Some("1.23456".into()), ..none() }, "单件广告费"),
+        (Options { sales: Some(vec![]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(0, "1"); 21]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(1, "5")]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(0, "5"), phase(0, "6")]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(0, "5"), phase(730, "6")]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(0, "0")]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(0, "1.2345")]), ..none() }, "日销"),
+        (Options { sales: Some(vec![phase(0, "NaN")]), ..none() }, "日销"),
+    ];
+    for (options, field) in cases {
+        let error = case.preview(&options).unwrap_err();
+        assert_eq!(error.code, "first_batch_invalid", "{options:?}");
+        assert!(error.message.contains(field), "{options:?} {error:?}");
+        let candidate = case.candidate.clone();
+        let saved = plans::record(&mut case.db, &human(), &candidate, &options, today());
+        assert_eq!(saved.unwrap_err(), error);
+    }
+    // 格式合法但排不出方案时，也给出原因。
+    let low = Options {
+        order_units: Some(20),
+        minimum_order: Some(500),
+        ..none()
+    };
+    let error = case.preview(&low).unwrap_err();
+    assert_eq!(error.code, "first_batch_invalid");
+    assert!(error.message.contains("起订量"));
+    assert_eq!(case.calculations(), 0);
+}
+
+#[test]
+fn nothing_is_saved_when_the_inputs_change_while_the_plan_is_being_computed() {
+    let mut case = ready();
+    let options = Options::default();
+    let mut attempt = |change: &dyn Fn(&mut Connection)| {
+        let draft = plans::compute(&mut case.db, &case.candidate, &options, today()).unwrap();
+        // 计算期间没有占着事务，别的写入可以照常完成。
+        change(&mut case.db);
+        let tx = case.db.transaction().unwrap();
+        let saved = draft.save(&tx, &human(), today());
+        tx.commit().unwrap();
+        saved.map_err(|error| error.code)
+    };
+    assert!(attempt(&|_| {}).is_ok());
+    let cap = |db: &mut Connection| set(db, "replenish_rule", "funding_cap_cny", number("40000"));
+    assert_eq!(attempt(&cap), Err("first_batch_changed"));
+    let price = |db: &mut Connection| {
+        db.execute(
+            "UPDATE ops_metrics SET value='11.99' WHERE name='price'",
+            [],
+        )
+        .unwrap();
+    };
+    assert_eq!(attempt(&price), Err("first_batch_changed"));
+    let evidence = |db: &mut Connection| {
+        db.execute("UPDATE ops_evidence SET deleted=1 WHERE source='1688'", [])
+            .unwrap();
+    };
+    assert_eq!(attempt(&evidence), Err("first_batch_changed"));
+    assert_eq!(case.calculations(), 1);
+}
+
+// ---------- 最近方案、过期与定款 ----------
+
+#[test]
+fn only_plans_saved_by_a_person_count_as_the_latest() {
+    let mut case = ready();
+    case.save(&agent());
+    assert!(case.detail().latest.is_none());
+    assert!(case.detail().entry.latest.is_none());
+    assert_eq!(case.finalizable().unwrap_err(), "还没有人保存过首批方案");
+    let first = case.save(&human());
+    let second = case.save(&human());
+    assert_ne!(first.calculation_id, second.calculation_id);
+    case.save(&agent());
+    let detail = case.detail();
+    let brief = detail.entry.latest.unwrap();
+    assert_eq!(Some(&brief.calculation_id), second.calculation_id.as_ref());
+    assert_eq!(
+        (brief.units, brief.batches),
+        (2620, second.outcome.plan.batches.len())
+    );
+    assert_eq!(brief.peak, second.outcome.plan.peak);
+    assert_eq!(
+        brief.complete_per_unit,
+        second.outcome.plan.complete_per_unit
+    );
+    assert!(brief.finalizable && !brief.stale);
+    assert_eq!(detail.latest, Some(second));
+    assert_eq!(case.calculations(), 4, "历史方案都保留");
+}
+
+#[test]
+fn a_plan_goes_stale_when_any_parameter_season_or_evidence_it_used_changes() {
+    let reason = |change: &dyn Fn(&mut Case)| {
+        let mut case = ready();
+        case.save(&human());
+        change(&mut case);
+        let latest = case.detail().latest.unwrap();
+        assert_eq!(latest.stale, latest.stale_reason.is_some());
+        assert_eq!(latest.stale, case.finalizable().is_err());
+        assert_eq!(latest.stale, case.detail().entry.latest.unwrap().stale);
+        latest.stale_reason
+    };
+    // 没有用到的参数和指标不影响。
+    let unrelated = |case: &mut Case| {
+        set(
+            &mut case.db,
+            "screen_rule",
+            "concentration_review_max",
+            number("0.5"),
+        );
+        case.db
+            .execute("UPDATE ops_metrics SET value='1' WHERE name='bsr'", [])
+            .unwrap();
+    };
+    assert_eq!(reason(&unrelated), None);
+
+    let sql = |text: &'static str| {
+        move |case: &mut Case| {
+            assert!(case.db.execute(text, []).unwrap() > 0);
+        }
+    };
+    let cap = |case: &mut Case| {
+        set(
+            &mut case.db,
+            "replenish_rule",
+            "funding_cap_cny",
+            number("70000"),
+        );
+    };
+    let quote = "UPDATE ops_params SET effective_to='2026-03-02' WHERE param_key='sea/off_peak'";
+    // 旺季从 10 月才开始，对今天的参数快照没有影响，但会改变后面批次的头程和配送费。
+    let season = |case: &mut Case| {
+        let mut input = param(None, 1, "0", Status::Active);
+        (input.table, input.key) = ("cost_rule".into(), "season".into());
+        input.content = Content::Json(json!("peak"));
+        input.effective_from = "2026-10-01".into();
+        case.db
+            .execute(
+                "UPDATE ops_params SET effective_to='2026-10-01' WHERE param_key='season'",
+                [],
+            )
+            .unwrap();
+        params::save(&mut case.db, &human(), input).unwrap();
+    };
+    for (change, expected) in [
+        (
+            &cap as &dyn Fn(&mut Case),
+            "所用参数已更新或失效：replenish_rule/funding_cap_cny。",
+        ),
+        (
+            &sql(quote),
+            "所用参数已更新或失效：freight_quote/sea/off_peak。",
+        ),
+        (&season, "淡旺季参数已更新。"),
+        (
+            &sql("UPDATE ops_metrics SET value='11.99' WHERE name='price'"),
+            "所用证据已更新或失效：售价。",
+        ),
+        (
+            &sql("UPDATE ops_metrics SET value='900' WHERE name='rank5_monthly_units'"),
+            "所用证据已更新或失效：第 5 名月销量。",
+        ),
+        (
+            &sql("UPDATE ops_evidence SET deleted=1"),
+            "所用证据已更新或失效：商品重量、商品长度、商品宽度、商品高度、售价 等 8 项。",
+        ),
+    ] {
+        assert_eq!(reason(change).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn a_plan_over_the_funding_cap_cannot_be_finalized_until_it_fits() {
+    let mut case = ready();
+    // 恰好等于最高占用时可以定款，少一分就不行。
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "funding_cap_cny",
+        number("23288.80"),
+    );
+    assert!(case.save(&human()).outcome.finalizable);
+    assert_eq!(case.finalizable(), Ok(()));
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "funding_cap_cny",
+        number("10000"),
+    );
+    let saved = case.save(&human());
+    assert!(!saved.outcome.finalizable);
+    let blocked = case.finalizable().unwrap_err();
+    assert!(
+        blocked.contains("超过上限 10,000 元") && blocked.contains("资金占用最高"),
+        "{blocked}"
+    );
+    assert!(!saved.outcome.suggestions.is_empty());
+
+    let units = saved.outcome.affordable_units.unwrap();
+    let save = |case: &mut Case, units| {
+        let options = Options {
+            order_units: Some(units),
+            ..Options::default()
+        };
+        let candidate = case.candidate.clone();
+        plans::record(&mut case.db, &human(), &candidate, &options, today()).unwrap()
+    };
+    assert!(
+        !save(&mut case, units + 1).outcome.finalizable,
+        "再多一箱就超"
+    );
+    assert!(case.finalizable().is_err());
+    assert!(save(&mut case, units).outcome.finalizable);
+    assert_eq!(case.finalizable(), Ok(()));
+}
+
+#[test]
+fn finalizing_a_task_needs_one_candidate_with_a_current_plan() {
+    let mut db = db();
+    let bare = task(&mut db);
+    let gate = |db: &Connection, id: &str| plans::require_any_finalizable(db, id, today());
+    assert_eq!(gate(&db, &bare).unwrap_err(), "任务下没有候选，不能定款。");
+
+    let mut case = ready();
+    let items = json!({"items":[{"asin":"B0TEST0002","evidenceId":case.evidence}]});
+    invoke(
+        &mut case.db,
+        "candidates_submit",
+        with(case.lease.clone(), items),
+    );
+    let refused = gate(&case.db, &case.task).unwrap_err();
+    assert_eq!(
+        refused,
+        "还不能定款。B0TEST0001：还没有人保存过首批方案；B0TEST0002：还没有人保存过首批方案。"
+    );
+    // 两个候选里有一个能定款就可以。
+    case.save(&human());
+    assert_eq!(gate(&case.db, &case.task), Ok(()));
+    set(&mut case.db, "replenish_rule", "safety_days", number("8"));
+    let refused = gate(&case.db, &case.task).unwrap_err();
+    assert!(refused.contains(
+        "B0TEST0001：首批方案已过期（所用参数已更新或失效：replenish_rule/safety_days）"
+    ));
+}
+
+/// 逐个换掉参数：只要方案会因此不同，已保存的就必须算过期，否则定款关口会放过旧数字。
+#[test]
+fn any_parameter_that_changes_the_plan_makes_the_saved_one_stale() {
+    let mut case = ready();
+    let saved = case.save(&human()).outcome;
+    // 成本方案、报价和费率表各换一处会影响结果的取值，其余数字参数翻倍。
+    let edits = [
+        ("\"0.20\"", "\"0.90\""),
+        ("\"rate\":\"9\"", "\"rate\":\"1\""),
+        ("\"rate\":\"4\"", "\"rate\":\"5\""),
+        ("\"4.20\"", "\"4.60\""),
+        ("\"0.70\"", "\"0.90\""),
+        ("\"usd\":\"0\"", "\"usd\":\"0.3\""),
+        ("\"exempt_days\":365", "\"exempt_days\":1"),
+        ("\"max_lb\":\"50\"", "\"max_lb\":\"1\""),
+    ];
+    let two = Decimal::from(2);
+    let mut changed = Vec::new();
+    for rule in params::list(&case.db).unwrap() {
+        let content = match &rule.content {
+            Content::Number(value) => {
+                let value: Decimal = value.parse().unwrap();
+                number(&(value * two).max(Decimal::new(1, 1)).to_string())
+            }
+            Content::Json(value) => Content::Json(match rule.key.as_str() {
+                "season" => json!("peak"),
+                "peak_months" => json!([3, 4, 5]),
+                "split_options" => json!([["0.5", "0.5"]]),
+                "sales_ramp" => json!([{"fromDay": 0, "share": "1"}]),
+                _ => {
+                    let text = edits
+                        .iter()
+                        .fold(value.to_string(), |text, (from, to)| text.replace(from, to));
+                    serde_json::from_str(&text).unwrap()
+                }
+            }),
+        };
+        set(&mut case.db, &rule.table, &rule.key, content);
+        let name = format!("{}/{}", rule.table, rule.key);
+        let now = case.preview(&Options::default());
+        if now.map_or(true, |plan| plan.outcome != saved) {
+            let latest = case.detail().latest.unwrap();
+            assert!(latest.stale, "{name} 变了，方案却没有过期");
+            changed.push(name);
+        }
+        // 每个版本各占一行，删掉新版本就还原了。
+        let restore = "DELETE FROM ops_params WHERE uid=?1 AND version=?2";
+        let version = rule.version + 1;
+        let restored = case
+            .db
+            .execute(restore, rusqlite::params![rule.id, version]);
+        assert_eq!(restored.unwrap(), 1);
+    }
+    assert!(!case.detail().latest.unwrap().stale);
+    for key in [
+        "selection.costPlan/US/B0TEST0001",
+        "freight_quote/air/off_peak",
+        "freight_quote/sea/off_peak",
+        "cost_rule/season",
+        "replenish_rule/safety_days",
+    ] {
+        assert!(changed.iter().any(|name| name == key), "{key} 没有改到方案");
+    }
+}

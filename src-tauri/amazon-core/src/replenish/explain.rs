@@ -123,7 +123,7 @@ impl Planner<'_> {
         for channel in channels {
             for season in [Season::OffPeak, Season::Peak] {
                 let mut lines = Detail::new(self.params)?;
-                // 算不了的渠道已经写进跳过原因。
+                // 缺报价或费率的不列。
                 let priced = reached(season)
                     .then(|| price_batch(&cost, channel, season, season, self.params, &mut lines));
                 if let Some(Ok(priced)) = priced {
