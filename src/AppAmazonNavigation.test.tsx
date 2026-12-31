@@ -160,6 +160,18 @@ it("opens selection tasks first and asks before leaving a draft for flow tasks",
   expect(await screen.findByText(/还没有选品任务/)).toBeVisible();
 });
 
+it("keeps the report page unavailable until the desktop workspace connects", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(screen.getByRole("button", { name: "选品报告" }));
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
+    "选品报告",
+  );
+  expect(screen.queryByText("选品报告尚未实现")).toBeNull();
+  expect(screen.getByText(/需要桌面环境/)).toBeVisible();
+  expect(screen.queryByRole("combobox", { name: "候选产品" })).toBeNull();
+});
+
 it("keeps the rate library unavailable until the desktop workspace connects", async () => {
   const user = userEvent.setup();
   render(<App />);
@@ -203,6 +215,7 @@ it.each(
       id !== "ops-overview" &&
       id !== "ops-board" &&
       id !== "ops-shortlist" &&
+      id !== "ops-reports" &&
       id !== "ops-agents" &&
       id !== "ops-rates" &&
       id !== "ops-products" &&

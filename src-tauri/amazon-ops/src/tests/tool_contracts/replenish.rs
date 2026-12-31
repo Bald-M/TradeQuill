@@ -1009,49 +1009,11 @@ fn a_change_between_the_check_and_the_write_stops_finalizing() {
     assert_eq!(attempt(&cap), Err("first_batch_changed"));
 }
 
+/// 能否定款由报告模块核对，这里只看定款之后：任务结束，不能再挂起、重跑，也不能换方案。
 #[test]
-fn finalizing_a_task_needs_one_candidate_with_a_current_plan() {
-    let mut db = db();
-    let bare = task(&mut db);
-    let gate = |db: &mut Connection, id: &str| {
-        plans::any_finalizable(db, id, today()).map(|checked| {
-            let tx = db.transaction().unwrap();
-            checked.confirm(&tx, today()).unwrap()
-        })
-    };
-    assert_eq!(
-        gate(&mut db, &bare).unwrap_err(),
-        "任务下没有候选，不能定款。"
-    );
-
+fn a_finalized_task_cannot_be_held_rerun_or_given_another_plan() {
     let mut case = ready();
-    let items = json!({"items":[{"asin":"B0TEST0002","evidenceId":case.evidence}]});
-    invoke(
-        &mut case.db,
-        "candidates_submit",
-        with(case.lease.clone(), items),
-    );
-    let refused = gate(&mut case.db, &case.task).unwrap_err();
-    assert_eq!(
-        refused,
-        "还不能定款。B0TEST0001：还没有人保存过首批方案；B0TEST0002：还没有人保存过首批方案。"
-    );
-    // 两个候选里有一个能定款就可以。
-    let saved = case.save(&human()).calculation_id.unwrap();
-    assert_eq!(gate(&mut case.db, &case.task), Ok(saved));
-    set(&mut case.db, "replenish_rule", "safety_days", number("8"));
-    let refused = gate(&mut case.db, &case.task).unwrap_err();
-    assert!(refused.contains(
-        "B0TEST0001：首批方案已过期（所用参数已更新或失效：replenish_rule/safety_days）"
-    ));
-}
-
-#[test]
-fn a_task_moves_to_finalized_only_with_a_plan_that_fits_and_is_current() {
-    let mut case = ready();
-    case.today = real_today();
     let task = case.task.clone();
-    let go = |db: &mut Connection, stage| advance(db, &human(), &task, stage);
     for stage in [
         Stage::Shortlisted,
         Stage::Reporting,
@@ -1059,52 +1021,17 @@ fn a_task_moves_to_finalized_only_with_a_plan_that_fits_and_is_current() {
         Stage::Kept,
         Stage::Vetting,
     ] {
-        go(&mut case.db, stage).unwrap();
+        advance(&mut case.db, &human(), &task, stage).unwrap();
     }
-    let vetting = tasks::get(&case.db, &case.task).unwrap();
-    let audits = count(&case.db, "SELECT count(*) FROM ops_audit_log");
-    // Agent 不能定款；没有人保存过方案时，人也不能。
-    let refused = advance(&mut case.db, &agent(), &case.task, Stage::Finalized).unwrap_err();
-    assert!(refused.contains("人确认"));
-    let refused = go(&mut case.db, Stage::Finalized).unwrap_err();
-    assert_eq!(refused, "还不能定款。B0TEST0001：还没有人保存过首批方案。");
-    assert_eq!(tasks::get(&case.db, &case.task).unwrap(), vetting);
-    assert_eq!(
-        count(&case.db, "SELECT count(*) FROM ops_audit_log"),
-        audits
-    );
-
-    // 超过资金上限的方案可以保存，但不能定款，原因里有金额。
-    set(
-        &mut case.db,
-        "replenish_rule",
-        "funding_cap_cny",
-        number("20000"),
-    );
-    assert!(!case.save(&human()).outcome.finalizable);
-    let refused = go(&mut case.db, Stage::Finalized).unwrap_err();
-    assert!(refused.contains("超过上限 20,000 元"), "{refused}");
-    // 上限改回去以后，原来的方案算过期，要重新测算。
-    set(
-        &mut case.db,
-        "replenish_rule",
-        "funding_cap_cny",
-        number("50000"),
-    );
-    let refused = go(&mut case.db, Stage::Finalized).unwrap_err();
-    assert!(refused.contains("首批方案已过期"), "{refused}");
     case.save(&human());
-    // 只有先在事务外重算过，才能写入定款。
     let version = tasks::get(&case.db, &task).unwrap().version;
-    let tx = case.db.transaction().unwrap();
-    let refused = tasks::advance_in(&tx, &human(), &task, version, Stage::Finalized).unwrap_err();
-    assert!(refused.contains("重新测算"), "{refused}");
-    drop(tx);
-    let done = go(&mut case.db, Stage::Finalized).unwrap();
+    let done = write(&mut case.db, |tx| {
+        tasks::finalize_in(tx, &human(), &task, version)
+    })
+    .unwrap();
     assert_eq!(done.status, Stage::Finalized);
     assert_eq!(done.updated_by, "human:local");
 
-    // 定款后任务结束：不能再挂起、重跑，也不能换方案。
     assert!(act(&mut case.db, &task, Action::Pause)
         .unwrap_err()
         .contains("已结束"));

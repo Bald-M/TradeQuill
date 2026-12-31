@@ -380,9 +380,17 @@ pub fn recalculate(
                 "影响清单已变化或没有可重算的产品，请刷新预览。",
             ));
         }
-        trials
+        let saved = trials
             .iter()
             .map(|trial| trial.save(tx, actor).map_err(|_| storage_error()))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // 已有报告的产品在同一事务里另存一版，旧版不变。
+        let candidates: Vec<&str> = trials
+            .iter()
+            .filter_map(|trial| trial.input["candidateId"].as_str())
+            .collect();
+        crate::reports::generate_for_rates(tx, actor, &candidates, date(&request.ship_on)?)
+            .map_err(|_| storage_error())?;
+        Ok(saved)
     })
 }

@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::shortlist::{self, ParamRefView};
 use crate::tasks::Stage;
-use crate::{candidates, params as param_store, Actor};
+use crate::{params as param_store, Actor};
 use input::{gather, metric_label, missing_rules, param_name, seasons, Gap, Inputs, Record};
 use view::{season_text, SeasonView};
 
@@ -629,30 +629,4 @@ impl Finalizable {
         }
         Ok(self.calculation_id.clone())
     }
-}
-
-/// 任务的定款关口：至少一个候选可以定款。按候选定款时直接用 [`Finalizable`]。
-pub(crate) fn any_finalizable(
-    conn: &mut Connection,
-    task_id: &str,
-    today: NaiveDate,
-) -> std::result::Result<Finalizable, String> {
-    let mut reasons = Vec::new();
-    for candidate in candidates::list(conn, task_id)? {
-        match Finalizable::check(conn, task_id, &candidate.id, today) {
-            Ok(checked) => return Ok(checked),
-            Err(error) => reasons.push(format!("{}：{}", candidate.asin, error.message)),
-        }
-    }
-    if reasons.is_empty() {
-        return Err("任务下没有候选，不能定款。".into());
-    }
-    let more = reasons.len().saturating_sub(5);
-    reasons.truncate(5);
-    let rest = if more == 0 {
-        String::new()
-    } else {
-        format!("；另有 {more} 个候选也不满足")
-    };
-    Err(format!("还不能定款。{}{rest}。", reasons.join("；")))
 }

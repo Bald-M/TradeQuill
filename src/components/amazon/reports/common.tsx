@@ -1,0 +1,433 @@
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { useUnsavedChanges } from "@/components/ui/unsaved-changes";
+import { errorText, type LineView } from "@/lib/amazon-ops";
+import type {
+  Band,
+  Figure,
+  FirstBatch,
+  Gate,
+  GateStatus,
+  GateView,
+  ReportContent,
+  ReportVersion,
+  Verdict,
+} from "@/lib/amazon-reports";
+import {
+  count,
+  displayMoney,
+  NumberButton,
+  percent,
+  ruleFocus,
+  type Focus,
+  type OpenFocus,
+} from "../shortlist/common";
+
+export const gateLabels: Record<GateStatus, string> = {
+  pass: "通过",
+  review: "需人工判断",
+  pending: "待处理",
+  exclude: "未通过",
+  notStarted: "未开始",
+};
+
+export const bandLabels: Record<Band, string> = {
+  strong: "强推荐",
+  conditional: "有条件通过",
+  needsEvidence: "补证或降级",
+  eliminated: "淘汰",
+};
+
+export const verdictLabels: Record<Verdict, string> = {
+  keep: "留",
+  undecided: "待定",
+  drop: "砍",
+};
+
+export const originLabels: Record<ReportVersion["origin"], string> = {
+  review: "进入待评审时生成",
+  rateUpdate: "费率重算后生成",
+  manual: "手动生成",
+};
+
+export const seasonLabels = { offPeak: "淡季", peak: "旺季" } as const;
+
+const stateLabels = {
+  missing: "缺数据",
+  unavailable: "未计算",
+  error: "数据有误",
+} as const;
+
+export function gateNames(gates: GateView[], codes: Gate[]) {
+  return codes
+    .map((code) => `${code} ${gates.find((g) => g.gate === code)!.label}`)
+    .join("、");
+}
+
+export function figureText({
+  value,
+  unit,
+}: {
+  value: string | null;
+  unit: string;
+}) {
+  if (value === null) return "缺数据";
+  if (unit === "USD" || unit === "CNY")
+    return displayMoney({ amount: value, currency: unit });
+  if (unit === "比例") return percent(value);
+  if (unit === "件") return `${count(value)} 件`;
+  return unit ? `${value} ${unit}` : value;
+}
+
+type Sources = Pick<ReportContent, "rules" | "metrics">;
+
+/** `lines` 只在一组数字共用一份明细时传入，例如成本矩阵的一格。 */
+export function figureFocus(
+  figure: Extract<Figure, { state: "ready" }>,
+  label: string,
+  content: Sources,
+  lines?: LineView[],
+): Focus {
+  const { source, value, unit } = figure;
+  if (source.kind === "metric")
+    return { kind: "metric", label, metric: source.metric };
+  if (source.kind === "rule") return ruleFocus(content, source.rule, label);
+  if (source.kind === "evidence")
+    return { kind: "evidence", label, evidenceId: source.evidenceId };
+  return {
+    kind: "calculation",
+    label,
+    calculationId: source.calculationId,
+    value: unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`,
+    lines: lines ?? source.lines,
+  };
+}
+
+/** 报告里的一个数字：算得出就能点开出处，缺数据写原因，不显示成 0。 */
+export function FigureValue({
+  figure,
+  name,
+  content,
+  lines,
+  signed = false,
+  onFocus,
+}: {
+  figure: Figure;
+  /** 读屏名称，要能单独说清是哪个数字。 */
+  name: string;
+  content: Sources;
+  lines?: LineView[];
+  /** 正数带加号，用于变动幅度。 */
+  signed?: boolean;
+  onFocus: OpenFocus;
+}) {
+  if (figure.state !== "ready")
+    return (
+      <span
+        data-figure
+        className={
+          figure.state === "error"
+            ? "text-destructive"
+            : "text-muted-foreground"
+        }
+      >
+        {stateLabels[figure.state]}
+        {figure.reason && (
+          <span className="block text-xs leading-5 whitespace-normal">
+            {figure.reason}
+          </span>
+        )}
+      </span>
+    );
+  const text = `${signed && Number(figure.value) > 0 ? "+" : ""}${figureText(figure)}`;
+  return (
+    <span data-figure className="tabular-nums">
+      <NumberButton
+        label={`${name} ${text}`}
+        onClick={() => onFocus(figureFocus(figure, name, content, lines))}
+      >
+        {text}
+      </NumberButton>
+      {figure.estimated && (
+        <span className="text-xs text-muted-foreground">估算</span>
+      )}
+    </span>
+  );
+}
+
+/** 首批备货方案里的一个金额，点开看方案的计算记录。 */
+export function PlanMoney({
+  plan,
+  field,
+  label,
+  onFocus,
+}: {
+  plan: FirstBatch;
+  field: "peak" | "cap" | "completePerUnit";
+  label: string;
+  onFocus: OpenFocus;
+}) {
+  const { amount, currency } = plan[field];
+  const text = displayMoney(plan[field]);
+  return (
+    <span className="tabular-nums">
+      <NumberButton
+        label={`${label} ${text}`}
+        onClick={() =>
+          onFocus({
+            kind: "calculation",
+            label: `首批备货方案 · ${label}`,
+            calculationId: plan.calculationId,
+            value: `${amount} ${currency}`,
+            lines: plan.lines,
+          })
+        }
+      >
+        {text}
+      </NumberButton>
+    </span>
+  );
+}
+
+/** 报告页的一块内容。标题可获得焦点，供页内跳转使用。 */
+export function Block({
+  id,
+  title,
+  action,
+  children,
+}: {
+  id: string;
+  title: string;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section aria-labelledby={id}>
+      <Card className="shadow-none">
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2
+              id={id}
+              tabIndex={-1}
+              className="scroll-mt-4 rounded-sm text-base font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {title}
+            </h2>
+            {action}
+          </div>
+          {children}
+        </CardContent>
+      </Card>
+    </section>
+  );
+}
+
+/** 整页同一时间只开一个表单。 */
+export interface Editor {
+  form: string;
+  /** 正在读取或上次刷新失败，旧内容只供查看。 */
+  readOnly: boolean;
+  open: (form: string, opener: HTMLElement) => void;
+  close: () => void;
+  /** 写入成功后调用：收起表单并重读。刷新失败返回 false，不再重复提交。 */
+  saved: (reportId?: string) => Promise<boolean>;
+}
+
+export function EditButton({
+  editor,
+  form,
+  blocked = false,
+  children,
+  "aria-label": label,
+}: {
+  editor: Editor;
+  form: string;
+  blocked?: boolean;
+  children: ReactNode;
+  "aria-label"?: string;
+}) {
+  // 保存后焦点会回到这里，此时仍在重读，不能用 disabled 让焦点丢失。
+  const disabled = editor.readOnly || blocked;
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      className="aria-disabled:opacity-50"
+      aria-label={label}
+      aria-expanded={editor.form === form}
+      aria-disabled={disabled}
+      onClick={(event) => {
+        if (!disabled) editor.open(form, event.currentTarget);
+      }}
+    >
+      {children}
+    </Button>
+  );
+}
+
+/** 不能保存的原因。每次都是新对象，同一句连续出现时也会重新聚焦。 */
+interface Problem {
+  message: string;
+  /** 出错输入框的 id，用 FieldProblem 把原因写在它下面；没有指明时写在表单底部。 */
+  field?: string;
+}
+
+/** 报告页各表单共用的提交：校验、写入、收起并重读。 */
+export function useReportForm<T>({
+  dirty,
+  check,
+  submit,
+  editor,
+  onSaved = () => editor.saved(),
+}: {
+  dirty: boolean;
+  /** 返回要提示的问题，没有问题返回空字符串。 */
+  check: () => string | Problem;
+  submit: () => Promise<T>;
+  editor: Editor;
+  onSaved?: (result: T) => Promise<boolean>;
+}) {
+  const errorId = useId();
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<Problem | null>(null);
+  /** 有问题时显示并返回 false。 */
+  const valid = () => {
+    const found = check();
+    const next = typeof found === "string" ? { message: found } : found;
+    setProblem(next.message ? next : null);
+    return !next.message;
+  };
+  const save = async () => {
+    if (busy || !valid()) return false;
+    setBusy(true);
+    let result: T;
+    try {
+      result = await submit();
+    } catch (failure) {
+      setProblem({ message: errorText(failure) });
+      setBusy(false);
+      return false;
+    }
+    return onSaved(result);
+  };
+  /** 标出出错的输入框，读屏时一并读出原因。 */
+  const invalid = (field: string) =>
+    problem?.field === field && {
+      "aria-invalid": true,
+      "aria-describedby": errorId,
+    };
+  return {
+    busy,
+    dirty,
+    problem,
+    errorId,
+    invalid,
+    valid,
+    save,
+    discard: editor.close,
+  };
+}
+
+/** 出错输入框下面的原因。 */
+export function FieldProblem({
+  form,
+  field,
+}: {
+  form: Pick<ReturnType<typeof useReportForm>, "problem" | "errorId">;
+  field: string;
+}) {
+  if (form.problem?.field !== field) return null;
+  return (
+    <p id={form.errorId} role="alert" className="text-sm text-destructive">
+      {form.problem.message}
+    </p>
+  );
+}
+
+export function ReportForm({
+  form,
+  title,
+  submitLabel,
+  submitRef,
+  onSubmit = form.save,
+  children,
+}: {
+  form: Omit<ReturnType<typeof useReportForm>, "valid" | "invalid">;
+  title: string;
+  submitLabel: string;
+  /** 需要二次确认的表单改为先打开确认框，关闭后焦点回到 submitRef。 */
+  submitRef?: RefObject<HTMLButtonElement | null>;
+  onSubmit?: () => Promise<boolean>;
+  children: ReactNode;
+}) {
+  const id = useId();
+  const alert = useRef<HTMLParagraphElement>(null);
+  const { problem } = form;
+  // 保存时输入框会禁用而失去焦点，出错后要把人带回问题所在。
+  useEffect(() => {
+    if (!problem) return;
+    const field = problem.field && document.getElementById(problem.field);
+    (field || alert.current)?.focus();
+  }, [problem]);
+  useUnsavedChanges({
+    dirty: form.dirty,
+    busy: form.busy,
+    save: onSubmit,
+    discard: form.discard,
+  });
+  return (
+    <form
+      aria-labelledby={id}
+      noValidate
+      className="space-y-3 rounded-md border bg-muted/30 p-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void onSubmit();
+      }}
+    >
+      <p id={id} className="text-sm font-medium">
+        {title}
+      </p>
+      <fieldset disabled={form.busy} className="min-w-0 space-y-3">
+        {children}
+      </fieldset>
+      {problem && !problem.field && (
+        <p
+          ref={alert}
+          tabIndex={-1}
+          role="alert"
+          className="rounded-sm text-sm text-destructive outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {problem.message}
+        </p>
+      )}
+      <div className="flex gap-2">
+        <Button
+          ref={submitRef}
+          type="submit"
+          size="sm"
+          aria-disabled={form.busy}
+        >
+          {form.busy ? "正在处理…" : submitLabel}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={form.busy}
+          onClick={form.discard}
+        >
+          取消
+        </Button>
+      </div>
+    </form>
+  );
+}

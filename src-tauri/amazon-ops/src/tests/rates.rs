@@ -450,6 +450,7 @@ fn upgrade_schema16<const N: usize>(rows: [(&str, &str, &str); N]) -> (Connectio
     migrate_usage_runs(&tx).unwrap();
     migrate_workflow(&tx).unwrap();
     migrate_products(&tx).unwrap();
+    migrate_reports(&tx).unwrap();
     tx.commit().unwrap();
     (db, revisions)
 }

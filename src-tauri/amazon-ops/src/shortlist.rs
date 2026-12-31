@@ -12,10 +12,10 @@ mod legacy;
 mod product;
 mod review;
 pub use cost::{Options, Preview as CostPreview};
-pub(crate) use finance::planned_ad_cost;
+pub(crate) use finance::{plan_key, planned_ad_cost, sensitivity_input};
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
-pub(crate) use review::{report_exclusions, risk_reviews};
+pub(crate) use review::{report_exclusions, risk_reviews, risk_reviews_on, RiskReview};
 
 use std::collections::BTreeMap;
 
@@ -117,7 +117,7 @@ fn check_row(r: &Row<'_>) -> rusqlite::Result<Check> {
 
 const CHECK_COLUMNS: &str = "uid, code, passed, reason, version, updated_by, updated_at";
 
-fn review_reason(reason: &str, label: &str) -> Result<String, String> {
+pub(crate) fn review_reason(reason: &str, label: &str) -> Result<String, String> {
     let reason = required(reason, label)?;
     if !crate::tools::text_ok(&reason, 1000) {
         return Err(format!("{label}不能超过 1000 字或包含凭据。"));
@@ -206,7 +206,7 @@ pub struct NewRisk {
     pub note: Option<String>,
 }
 
-fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
+pub(crate) fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
     conn.query_row(
         "SELECT c.task_id FROM ops_candidates c JOIN ops_tasks t ON t.uid = c.task_id
          WHERE c.uid = ?1 AND c.deleted = 0 AND t.deleted = 0 AND t.module = 'selection'",
@@ -332,7 +332,7 @@ pub struct Override {
 }
 
 // 只比较放行所依据的输入和规则，避免其他列的刷新影响人工决定。
-fn review_key(basis: Value) -> String {
+pub(crate) fn review_key(basis: Value) -> String {
     format!("{:x}", Sha256::digest(basis.to_string()))
 }
 
@@ -456,6 +456,9 @@ pub fn override_with_options(
             "released": released,
         });
         audit::created_with(tx, actor, ("ops_rule_overrides", &id, 1), &detail)?;
+        if input.rule == "risk" {
+            crate::reports::recheck_stage(tx, actor, &task_id)?;
+        }
         read_override(tx, &id).map(|(_, o, _)| o)
     })
 }
@@ -490,7 +493,7 @@ pub fn revoke_override(
         return Err("放行版本无效，请刷新后重试。".into());
     }
     write(conn, |tx| {
-        let (_, before, _) = read_override(tx, &input.id)?;
+        let (candidate_id, before, _) = read_override(tx, &input.id)?;
         let changed = tx
             .execute(
                 "UPDATE ops_rule_overrides SET deleted = 1, version = version + 1,
@@ -502,7 +505,11 @@ pub fn revoke_override(
         expect_current(changed)?;
         let (_, after, _) = read_override(tx, &input.id)?;
         let entity = ("ops_rule_overrides", after.id.as_str(), after.version);
-        audit::updated(tx, actor, entity, &before, &after)
+        audit::updated(tx, actor, entity, &before, &after)?;
+        if before.rule == "risk" {
+            crate::reports::recheck_stage(tx, actor, &candidate_task(tx, &candidate_id)?)?;
+        }
+        Ok(())
     })
 }
 
@@ -589,7 +596,7 @@ pub fn decide_p2(
                 tx,
                 actor,
                 NewSuggestion {
-                    task_id: Some(task_id),
+                    task_id: Some(task_id.clone()),
                     kind: P2_REVIEW_KIND.into(),
                     params: json!({ "candidateId": before.candidate_id, "code": before.code }),
                     basis: Basis {
@@ -628,6 +635,7 @@ pub fn decide_p2(
         let after = read_risk(tx, &input.risk_id)?;
         let entity = ("ops_candidate_risks", after.id.as_str(), after.version);
         audit::updated(tx, actor, entity, &before, &after)?;
+        crate::reports::recheck_stage(tx, actor, &task_id)?;
         Ok(decided)
     })
 }
@@ -809,7 +817,7 @@ impl RuleCell {
 
     /// 放行后的结论。失效的放行不算。风险的放行只解除放行时的 P0/P1，已在规则里按放行
     /// 计算，新标记的风险和 P2 仍须处理，所以不再整体按通过计。
-    fn effective(&self, rule: &str) -> &'static str {
+    pub(crate) fn effective(&self, rule: &str) -> &'static str {
         match self.status {
             "review" | "exclude"
                 if rule != "risk" && self.override_.as_ref().is_some_and(|o| !o.stale) =>
@@ -961,7 +969,7 @@ pub struct ShortlistView {
     pub rows: Vec<ShortlistRow>,
 }
 
-const RULE_LABELS: [(&str, &str); 6] = [
+pub(crate) const RULE_LABELS: [(&str, &str); 6] = [
     ("market", "市场分层"),
     ("concentration", "垄断系数"),
     ("cpc", "CPC"),
@@ -1009,6 +1017,18 @@ impl Metrics<'_> {
     }
 }
 
+/// 参数缺失、过期、未生效或内容不可用时没有计算，与数据本身有误分开。
+pub(crate) fn error_status(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::MissingParam { .. }
+        | CoreError::ExpiredParam { .. }
+        | CoreError::NotYetEffective { .. }
+        | CoreError::ConflictingParams { .. }
+        | CoreError::InvalidParamValue { .. } => "unavailable",
+        _ => "error",
+    }
+}
+
 fn evaluated<T>(
     calc: Result<Calculation<T>, CoreError>,
     status: impl Fn(&T) -> RuleStatus,
@@ -1026,17 +1046,7 @@ fn evaluated<T>(
             inputs: Vec::new(),
             override_: None,
         },
-        Err(error) => {
-            let status = match error {
-                CoreError::MissingParam { .. }
-                | CoreError::ExpiredParam { .. }
-                | CoreError::NotYetEffective { .. }
-                | CoreError::ConflictingParams { .. }
-                | CoreError::InvalidParamValue { .. } => "unavailable",
-                _ => "error",
-            };
-            RuleCell::bare(status, vec![error.to_string()])
-        }
+        Err(error) => RuleCell::bare(error_status(&error), vec![error.to_string()]),
     }
 }
 
@@ -1073,7 +1083,7 @@ fn usd(amount: Decimal) -> Money {
     Money::new(amount, Currency::Usd)
 }
 
-fn d(value: Decimal) -> String {
+pub(crate) fn d(value: Decimal) -> String {
     value.normalize().to_string()
 }
 

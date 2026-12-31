@@ -205,6 +205,29 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it("starts from the plan of the report it was opened from", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([
+    { ...task, id: "t0" },
+    { ...task, status: "reviewing" },
+  ]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view({ asOf: "2026-12-20" }));
+  render(
+    <Shortlist
+      preset={{
+        taskId: "t1",
+        asOf: "2026-12-20",
+        channel: "示例海运",
+        dailySales: "20",
+      }}
+    />,
+  );
+  expect(await screen.findByText("B0TEST0001")).toBeInTheDocument();
+  expect(api.getShortlist).toHaveBeenLastCalledWith("t1", "2026-12-20", {
+    channel: "示例海运",
+    dailySales: "20",
+  });
+});
+
 it("explains the empty state when no task has candidates", async () => {
   vi.mocked(api.listBoard).mockResolvedValue([{ ...task, candidates: 0 }]);
   render(<Shortlist />);

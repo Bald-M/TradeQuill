@@ -1,0 +1,1640 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as ops from "@/lib/amazon-ops";
+import * as api from "@/lib/amazon-reports";
+import type { Figure, ReportView } from "@/lib/amazon-reports";
+import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
+import * as sample from "@/test/report-fixtures";
+import { chooseSelectOption } from "@/test/select";
+import { Reports } from "./Reports";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@/lib/amazon-ops", async (original) => ({
+  ...(await original<typeof import("@/lib/amazon-ops")>()),
+  listBoard: vi.fn(),
+  getEvidence: vi.fn(),
+  getCalculationSource: vi.fn(),
+}));
+vi.mock("@/lib/amazon-reports", async (original) => ({
+  ...(await original<typeof import("@/lib/amazon-reports")>()),
+  getReportOverview: vi.fn(),
+  getReport: vi.fn(),
+  compareReports: vi.fn(),
+  generateReport: vi.fn(),
+  scoreReport: vi.fn(),
+  reviewReport: vi.fn(),
+  concludeReport: vi.fn(),
+  updateVettingItem: vi.fn(),
+  finalizeCandidate: vi.fn(),
+}));
+
+const openShortlist = vi.fn();
+
+function renderPage(taskId?: string) {
+  return render(
+    <UnsavedChangesProvider>
+      <Reports initialTaskId={taskId} onOpenShortlist={openShortlist} />
+    </UnsavedChangesProvider>,
+  );
+}
+
+/** 打开一份报告并等它显示。 */
+async function show(view: ReportView = sample.report()) {
+  // 每次读取都是新对象，与真实接口一样。
+  vi.mocked(api.getReport).mockImplementation(async () => ({ ...view }));
+  const user = userEvent.setup({ delay: null });
+  renderPage();
+  await screen.findByRole("heading", { name: "综合评分" });
+  return user;
+}
+
+const region = (name: string) => screen.getByRole("region", { name });
+/** 整页有近百个数字按钮，逐个算名称很慢，知道在哪一部分时只在那里找。 */
+const press = (name: string | RegExp, part?: string) =>
+  (part ? within(region(part)) : screen).getByRole("button", { name });
+/** 等写入后的重读结束，按钮重新可用。 */
+const ready = (name: string, part: string) =>
+  waitFor(() =>
+    expect(press(name, part)).toHaveAttribute("aria-disabled", "false"),
+  );
+
+beforeEach(() => {
+  vi.mocked(ops.listBoard).mockResolvedValue([sample.card()]);
+  vi.mocked(api.getReportOverview).mockResolvedValue(sample.overview());
+  vi.mocked(api.getReport).mockResolvedValue(sample.report());
+  vi.mocked(ops.getCalculationSource).mockResolvedValue({
+    id: "calc-cost",
+    kind: "cost.estimate",
+    asOf: "2026-12-20",
+    paramRefs: [],
+    calculatedBy: "platform",
+    calculatedAt: "2026-12-14T08:00:00.000Z",
+  });
+  vi.mocked(ops.getEvidence).mockResolvedValue({
+    id: "evidence-1",
+    source: "sellersprite",
+    tool: "asin_detail",
+    fetchedAt: "2026-12-10T08:00:00.000Z",
+    device: "mac",
+    requestedBy: "agent:codex",
+    quotaUsed: 1,
+  });
+});
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+  vi.useRealTimers();
+});
+
+/** 固定今天，只替换 Date，不影响异步等待。 */
+function setToday(day: string) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(`${day}T10:00:00`));
+}
+
+it("shows loading, a failure with retry, then the empty state", async () => {
+  const user = userEvent.setup({ delay: null });
+  vi.mocked(ops.listBoard)
+    .mockRejectedValueOnce("运营数据操作失败，请重试。")
+    .mockResolvedValueOnce([sample.card({ candidates: 0 })]);
+  renderPage();
+  expect(screen.getByRole("status")).toHaveTextContent("正在读取选品任务");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "读取选品任务失败：运营数据操作失败",
+  );
+  await user.click(press("重试"));
+  expect(await screen.findByText(/还没有带候选产品的选品任务/)).toBeVisible();
+  expect(api.getReportOverview).not.toHaveBeenCalled();
+});
+
+it("opens the newest report of the first task that reached review", async () => {
+  vi.mocked(ops.listBoard).mockResolvedValue([
+    sample.card({ id: "t0", title: "初筛任务", status: "screening" }),
+    sample.card(),
+  ]);
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({
+      candidates: [
+        {
+          ...sample.overview().candidates[0],
+          versions: [
+            sample.version({ id: "report-2", reportNo: 2 }),
+            sample.version(),
+          ],
+        },
+      ],
+    }),
+  );
+  await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  expect(api.getReportOverview).toHaveBeenCalledWith("t1");
+  expect(api.getReport).toHaveBeenCalledWith("report-2");
+  expect(
+    screen
+      .getAllByRole("heading", { level: 2 })
+      .map((heading) => heading.textContent)
+      .filter((text) => /^\d\. /.test(text ?? "")),
+  ).toEqual([
+    "1. 产品基本情况",
+    "2. 成本结构",
+    "3. 需求与竞争",
+    "4. 生命周期",
+    "5. 专利与商标",
+    "6. 评论分析",
+  ]);
+  expect(region("6. 评论分析")).toHaveTextContent("评论分析的分析文字。");
+});
+
+it("opens the task that the board asked for", async () => {
+  vi.mocked(ops.listBoard).mockResolvedValue([
+    sample.card(),
+    sample.card({ id: "t2", title: "关键词：mat" }),
+  ]);
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({ task: { ...sample.task, id: "t2" } }),
+  );
+  renderPage("t2");
+  await screen.findByRole("heading", { name: "综合评分" });
+  expect(api.getReportOverview).toHaveBeenCalledTimes(1);
+  expect(api.getReportOverview).toHaveBeenCalledWith("t2");
+});
+
+it("keeps the last report readable and stops writes when a refresh fails", async () => {
+  const user = await show();
+  vi.mocked(api.getReportOverview).mockRejectedValueOnce({
+    code: "OPS_REPORT_UNAVAILABLE",
+    message: "运营数据操作失败，请重试。",
+  });
+  await user.click(press("刷新"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "刷新失败：运营数据操作失败，请重试。下面是上次读取的内容。",
+  );
+  expect(region("6. 评论分析")).toBeVisible();
+  const add = press("添加评分", "团队评审");
+  expect(add).toHaveAttribute("aria-disabled", "true");
+  await user.click(add);
+  expect(screen.queryByLabelText("评审人姓名（自填）")).not.toBeInTheDocument();
+});
+
+it("ignores a report that arrives after another candidate was chosen", async () => {
+  const [first] = sample.overview().candidates;
+  const second = {
+    ...first,
+    candidateId: "c2",
+    asin: "B0TEST0002",
+    title: "硅胶刮刀",
+    versions: [sample.version({ id: "report-c2" })],
+  };
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({ candidates: [first, second] }),
+  );
+  let answer!: (view: ReportView) => void;
+  const late = new Promise<ReportView>((resolve) => (answer = resolve));
+  const reply = {
+    "report-1": late,
+    "report-c2": Promise.resolve(
+      sample.report({
+        candidateId: "c2",
+        version: sample.version({ id: "report-c2" }),
+        content: sample.content({
+          candidate: {
+            asin: "B0TEST0002",
+            marketplace: "US",
+            title: "硅胶刮刀",
+          },
+          product: { ...sample.content().product, titleZh: "硅胶刮刀" },
+        }),
+      }),
+    ),
+  } as Record<string, Promise<ReportView>>;
+  await show();
+  vi.mocked(api.getReport).mockImplementation((id) => reply[id]);
+  await userEvent.click(press("刷新"));
+  await chooseSelectOption("候选产品", "硅胶刮刀 · B0TEST0002");
+  expect(
+    await screen.findByRole("heading", { name: /硅胶刮刀/ }),
+  ).toBeVisible();
+  await act(async () => answer(sample.report()));
+  expect(screen.getByRole("heading", { name: /硅胶刮刀/ })).toBeVisible();
+  expect(
+    screen.queryByRole("heading", { name: /硅胶烘焙垫/ }),
+  ).not.toBeInTheDocument();
+});
+
+it("explains why a candidate has no report and only offers one in review", async () => {
+  const [candidate] = sample.overview().candidates;
+  const waiting = { ...candidate, versions: [] };
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({
+      task: { ...sample.task, stage: "reporting" },
+      candidates: [waiting],
+    }),
+  );
+  const user = userEvent.setup({ delay: null });
+  renderPage();
+  expect(await screen.findByText(/任务还在「报告生成中」/)).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "生成报告" }),
+  ).not.toBeInTheDocument();
+  expect(api.getReport).not.toHaveBeenCalled();
+
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({ candidates: [{ ...waiting, excluded: true }] }),
+  );
+  await user.click(press("刷新"));
+  expect(await screen.findByText(/被风险规则排除，不生成报告/)).toBeVisible();
+
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({ candidates: [waiting] }),
+  );
+  await user.click(press("刷新"));
+  await user.click(await screen.findByRole("button", { name: "生成报告" }));
+  vi.mocked(api.generateReport).mockResolvedValue({
+    id: "report-1",
+    reportNo: 1,
+    created: true,
+  });
+  vi.mocked(api.getReportOverview).mockResolvedValue(sample.overview());
+  const date = screen.getByRole("textbox", { name: "计划发货日期" });
+  await user.clear(date);
+  await user.type(date, "2026-12-20");
+  await user.click(press("生成"));
+  expect(api.generateReport).toHaveBeenCalledWith("c1", {
+    shipOn: "2026-12-20",
+    channel: null,
+    dailySales: null,
+    peakStartOn: null,
+  });
+  // 原来的按钮已经不在，焦点落到新报告的标题上。
+  expect(
+    await screen.findByRole("heading", { name: /硅胶烘焙垫/ }),
+  ).toHaveFocus();
+  expect(screen.getByText("已生成第 1 版。")).toBeVisible();
+});
+
+it("makes every ready number open its source and never shows a gap as zero", async () => {
+  const user = await show();
+  const content = sample.content();
+  const figures: Figure[] = [
+    ...content.sections.flatMap((section) => section.figures),
+    ...content.cost.rows.flatMap((row) => [
+      ...row.offPeak.figures,
+      ...row.peak.figures,
+    ]),
+    ...content.scenarios.shocks,
+    ...content.scenarios.rows.flatMap((row) => [
+      row.units,
+      ...row.base,
+      ...row.stressed,
+    ]),
+    ...content.sample.prices,
+    ...content.sample.competitors.flatMap((item) => [
+      item.price,
+      item.monthlySales,
+    ]),
+  ];
+  const ready = figures.filter((figure) => figure.state === "ready");
+  const body = screen.getByTestId("report-sections");
+  expect(body.querySelectorAll("[data-figure]")).toHaveLength(figures.length);
+  expect(body.querySelectorAll("[data-figure] button")).toHaveLength(
+    ready.length,
+  );
+  // 首批方案不在快照里，没有方案时写明原因。
+  expect(region("2. 成本结构")).toHaveTextContent(
+    "首批分批方案的单件完整成本缺数据：尚未保存首批备货方案。",
+  );
+  const gap = within(region("3. 需求与竞争"))
+    .getByText("核心词月搜索量")
+    .closest("div")!;
+  expect(gap).toHaveTextContent("缺数据");
+  expect(gap).toHaveTextContent("关键词数据还没有接入");
+  expect(gap).not.toHaveTextContent("0");
+
+  const price = press(
+    "产品基本情况 售价 7.99 USD：查看出处",
+    "1. 产品基本情况",
+  );
+  await user.click(price);
+  expect(
+    await screen.findByText(/sellersprite · asin_detail/),
+  ).toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  expect(price).toHaveFocus();
+});
+
+it("compares one cost item across channels and seasons in a row", async () => {
+  const { cost } = sample.content();
+  const [air, sea] = cost.rows;
+  await show(
+    sample.report({
+      content: sample.content({
+        cost: {
+          ...cost,
+          rows: [
+            {
+              ...air,
+              offPeak: sample.costCell("示例空运", "offPeak", "5.42", true),
+              peak: sample.costCell("示例空运", "peak", "5.88", true),
+            },
+            {
+              ...sea,
+              offPeak: sample.costCell("示例海运", "offPeak", "4.61", true),
+            },
+          ],
+        },
+      }),
+    }),
+  );
+  const matrix = within(region("各渠道淡旺季成本与利润"));
+  // 费用项有 17 个，放在行上，窄窗口里也能并排看各渠道。
+  expect(matrix.getAllByRole("row")).toHaveLength(2 + 17);
+  const complete = matrix.getByRole("row", { name: /^单件完整成本/ });
+  expect(
+    within(complete)
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+  ).toEqual(["5.42 USD", "5.88 USD", "4.61 USD"]);
+  expect(
+    matrix.getAllByRole("columnheader").map((header) => header.textContent),
+  ).toEqual([
+    "费用项",
+    "示例空运",
+    "示例海运",
+    "淡季",
+    "旺季（计划）",
+    "淡季",
+    "旺季",
+  ]);
+  expect(matrix.getByText("旺季报价已过期")).toBeVisible();
+});
+
+it("keeps every reason when no channel can be priced", async () => {
+  const failed = (error: string) => ({ error, figures: [], lines: [] });
+  const { cost } = sample.content();
+  await show(
+    sample.report({
+      content: sample.content({
+        cost: {
+          ...cost,
+          rows: [
+            {
+              channel: "示例空运",
+              offPeak: failed("缺少空运报价"),
+              peak: failed("旺季报价已过期"),
+            },
+          ],
+        },
+      }),
+    }),
+  );
+  const matrix = region("各渠道淡旺季成本与利润");
+  expect(matrix).toHaveTextContent("缺少空运报价");
+  expect(matrix).toHaveTextContent("旺季报价已过期");
+});
+
+it("groups the price gap with the competitor price range", async () => {
+  await show();
+  const prices = screen
+    .getByRole("heading", { name: "竞品价格区间" })
+    .closest("div")!;
+  expect(prices).toHaveTextContent("Top100 最低售价5.99 USD");
+  expect(prices).toHaveTextContent(
+    "搜索结果前几页的售价区间缺数据当前数据源未提供",
+  );
+});
+
+it("opens the calculation lines and parameter versions behind a cost", async () => {
+  const user = await show();
+  const cost = region("2. 成本结构");
+  await user.click(
+    within(cost).getByRole("button", {
+      name: "示例空运 旺季 单件完整成本 5.88 USD：查看出处",
+    }),
+  );
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("5.88 USD");
+  expect(dialog).toHaveTextContent("示例空运/peak/单件完整成本：5.88 USD");
+  expect(dialog).toHaveTextContent("screen_rule/cost_rule 第 3 版");
+  expect(
+    await within(dialog).findByText(/平台计算（cost\.estimate/),
+  ).toBeVisible();
+  expect(ops.getCalculationSource).toHaveBeenCalledWith("calc-cost");
+});
+
+it("shows three scenarios with all seven shocks applied at once", async () => {
+  await show();
+  const table = region("三档销售情景");
+  const row = (name: RegExp) => within(table).getByRole("row", { name });
+  expect(row(/目标 基准/)).toHaveTextContent("4,095 件");
+  expect(row(/目标 基准/)).toHaveTextContent("26.3%");
+  expect(row(/上行 七项同时冲击/)).toHaveTextContent("0.71 USD");
+  const cost = region("2. 成本结构");
+  expect(cost).toHaveTextContent("售价 -5%");
+  expect(cost).toHaveTextContent("退货率 +2 个百分点");
+});
+
+it("names every gate status and opens the rules behind a gate", async () => {
+  const user = await show();
+  const gates = within(region("门禁 G1–G9")).getAllByRole("listitem");
+  expect(gates).toHaveLength(9);
+  expect(gates[3]).toHaveTextContent("G4竞品未通过");
+  expect(gates[7]).toHaveTextContent("G8综合评分待处理");
+  expect(gates[8]).toHaveTextContent("G9测品未开始");
+  await user.click(press("G4 竞品 未通过：查看依据", "门禁 G1–G9"));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("垄断系数：品牌口径超过上限");
+  expect(dialog).toHaveTextContent("品牌垄断系数：0.63 比例");
+  expect(dialog).toHaveTextContent("Amazon 自营");
+  await user.keyboard("{Escape}");
+  expect(press("G4 竞品 未通过：查看依据", "门禁 G1–G9")).toHaveFocus();
+  // 同一条风险规则支撑 G2 和 G6，G6 看的是 P2，不能写成 P0/P1。
+  await user.click(press("G6 准入与实现 通过：查看依据", "门禁 G1–G9"));
+  expect(
+    within(screen.getByRole("dialog")).getByRole("heading", {
+      name: "风险分级",
+    }),
+  ).toBeVisible();
+});
+
+it("shows six dimensions with minimums, the total and the band", async () => {
+  await show(sample.scored());
+  const card = region("综合评分");
+  const rows = within(card).getAllByRole("row").slice(1);
+  expect(rows).toHaveLength(6);
+  expect(rows[0]).toHaveTextContent("市场与 Top518 / 20");
+  expect(rows[0]).toHaveTextContent("达标");
+  expect(rows[5]).toHaveTextContent("执行与合规6 / 10");
+  expect(rows[5]).toHaveTextContent("低于最低分");
+  // 硬门槛失败，82 分也判淘汰。
+  expect(card).toHaveTextContent("淘汰");
+  expect(card).toHaveTextContent("82 分");
+  expect(card).toHaveTextContent("未通过：G4 竞品");
+  expect(card).toHaveTextContent("不能抵消");
+  expect(card).toHaveTextContent("还没有通过：G8 综合评分");
+  // 评分卡和门禁条写同一个状态。
+  expect(card).toHaveTextContent("G8 需人工判断");
+  expect(press("G8 综合评分 需人工判断：查看依据", "门禁 G1–G9")).toBeVisible();
+  // 测品在采购之后，不算这里的待办。
+  expect(card).not.toHaveTextContent("G9");
+});
+
+it("keeps a saved score readable with its own limits after the rule changed", async () => {
+  const changed = "评分规则已变化，请重新评分。";
+  const kept = sample.kept();
+  await show({
+    ...kept,
+    // 新一版规则把执行与合规的最低分提到 9。
+    dimensions: sample.dimensions.map((dimension) =>
+      dimension.code === "execution_compliance"
+        ? { ...dimension, min: "9", param: sample.param("score_dimensions", 2) }
+        : dimension,
+    ),
+    gates: sample.gates({
+      G4: { status: "pass", reasons: [] },
+      G8: { status: "pending", reasons: [changed] },
+    }),
+    conclusion: null,
+    keepBlockers: [{ code: "score", message: changed }],
+  });
+  const card = region("综合评分");
+  expect(card).toHaveTextContent("待重新评分");
+  expect(card).not.toHaveTextContent("未评分");
+  expect(card).toHaveTextContent("84 分");
+  expect(card).toHaveTextContent("G8 待处理");
+  expect(card).toHaveTextContent(changed);
+  const row = within(card).getByRole("row", { name: /执行与合规/ });
+  expect(row).toHaveTextContent("8 / 10");
+  expect(
+    within(row).getByRole("button", { name: /执行与合规 最低分 7/ }),
+  ).toBeVisible();
+  expect(row).toHaveTextContent("达标");
+});
+
+it("says where to load the scoring rules when none are in effect", async () => {
+  await show(
+    sample.report({
+      dimensions: [],
+      dimensionsReason:
+        "2026-12-20 没有已生效的参数 screen_rule/score_dimensions",
+    }),
+  );
+  const card = region("综合评分");
+  expect(within(card).getByRole("alert")).toHaveTextContent(
+    "评分规则不可用：2026-12-20 没有已生效的参数 screen_rule/score_dimensions。请在选品简化表载入默认规则，或核对参数的生效期。",
+  );
+  expect(press("评分", "综合评分")).toHaveAttribute("aria-disabled", "true");
+});
+
+it("does not call a low score a hard gate that can be released", async () => {
+  const user = await show(
+    sample.report({
+      gates: sample.gates({
+        G4: { status: "pass", reasons: [] },
+        G8: { status: "exclude", reasons: ["总分 52，落入淘汰档。"] },
+      }),
+      score: { ...sample.score(), total: "52", band: "eliminated" },
+      conclusion: {
+        band: "eliminated",
+        failedGates: ["G8"],
+        openGates: ["G9"],
+      },
+      keepBlockers: [
+        {
+          code: "gateFailed",
+          message: "门禁未通过，不能选「留」：G8 综合评分。",
+        },
+      ],
+    }),
+  );
+  const card = region("综合评分");
+  expect(card).toHaveTextContent("未通过：G8 综合评分");
+  expect(card).not.toHaveTextContent("硬门槛");
+  await user.click(press("给出结论", "负责人结论"));
+  const verdict = region("负责人结论");
+  expect(verdict).toHaveTextContent("门禁未通过，不能选「留」：G8 综合评分。");
+  // 评分低要重新评分，不能在简化表里放行。
+  expect(verdict).not.toHaveTextContent("放行");
+});
+
+it("validates six scores with reasons and leaves the total to the platform", async () => {
+  const user = await show();
+  const card = region("综合评分");
+  expect(card).toHaveTextContent("未评分");
+  await user.click(press("评分", "综合评分"));
+  expect(card).toHaveTextContent("得分最多两位小数，每项都要写理由");
+  await user.click(press("保存评分", "综合评分"));
+  const range = "「市场与 Top5」的得分须在 0–20 之间，最多两位小数。";
+  const field = screen.getByLabelText("市场与 Top5 得分（0–20）");
+  // 12 个输入框的表单比窗口高，原因写在出错的输入框下面才看得到。
+  expect(field.nextElementSibling).toBe(within(card).getByRole("alert"));
+  expect(field.nextElementSibling).toHaveTextContent(range);
+  expect(field).toHaveFocus();
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  expect(field).toHaveAccessibleDescription(range);
+  // 三位小数也在范围里，说明要讲清是哪里不对。
+  await user.type(field, "9.555");
+  await user.click(press("保存评分", "综合评分"));
+  expect(within(card).getByRole("alert")).toHaveTextContent(range);
+  expect(field).toHaveFocus();
+  await user.clear(field);
+  await user.type(field, "9");
+  await user.click(press("保存评分", "综合评分"));
+  const reason = screen.getByLabelText("市场与 Top5 理由");
+  expect(reason.nextElementSibling).toBe(within(card).getByRole("alert"));
+  expect(reason).toHaveAccessibleDescription("请填写「市场与 Top5」的理由。");
+  expect(reason).toHaveFocus();
+  expect(reason).toHaveAttribute("aria-invalid", "true");
+  expect(field).not.toHaveAttribute("aria-invalid");
+  await user.clear(field);
+  const max = [20, 15, 15, 20, 20, 10];
+  for (const [index, { label }] of sample.dimensions.entries()) {
+    await user.type(
+      screen.getByLabelText(`${label} 得分（0–${max[index]}）`),
+      index === 0 ? "21" : "9.5",
+    );
+    await user.type(screen.getByLabelText(`${label} 理由`), "有依据");
+  }
+  await user.click(press("保存评分", "综合评分"));
+  expect(within(card).getByRole("alert")).toHaveTextContent("市场与 Top5");
+  expect(api.scoreReport).not.toHaveBeenCalled();
+  const first = screen.getByLabelText("市场与 Top5 得分（0–20）");
+  await user.clear(first);
+  await user.type(first, "18");
+  await user.click(press("保存评分", "综合评分"));
+  expect(api.scoreReport).toHaveBeenCalledWith(
+    "report-1",
+    sample.dimensions.map(({ code }, index) => ({
+      code,
+      score: index === 0 ? "18" : "9.5",
+      reason: "有依据",
+    })),
+  );
+  expect(api.getReport).toHaveBeenCalledTimes(2);
+  expect(press("评分", "综合评分")).toHaveFocus();
+});
+
+it("prefills the previous version's scores without saving them", async () => {
+  const user = await show(
+    sample.report({
+      previousScore: {
+        reportNo: 1,
+        scores: sample.score().dimensions,
+      },
+    }),
+  );
+  await user.click(press("评分", "综合评分"));
+  expect(screen.getByLabelText("市场与 Top5 得分（0–20）")).toHaveValue("18");
+  expect(region("综合评分")).toHaveTextContent("已带入第 1 版的评分");
+  expect(api.scoreReport).not.toHaveBeenCalled();
+});
+
+function twoVersions() {
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({
+      candidates: [
+        {
+          ...sample.overview().candidates[0],
+          versions: [
+            sample.version({
+              id: "report-2",
+              reportNo: 2,
+              origin: "rateUpdate",
+            }),
+            sample.version(),
+          ],
+        },
+      ],
+    }),
+  );
+}
+
+it("compares two versions and names the parameter versions that changed", async () => {
+  twoVersions();
+  const latest = sample.report({
+    version: sample.version({ id: "report-2", reportNo: 2 }),
+    content: sample.content({}, "6.12"),
+  });
+  const user = await show(latest);
+  vi.mocked(api.getReport).mockResolvedValue(sample.report());
+  vi.mocked(api.compareReports)
+    .mockRejectedValueOnce("运营数据操作失败，请重试。")
+    .mockResolvedValue(sample.diff());
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "对比失败：运营数据操作失败",
+  );
+  await user.click(press("重新对比", "版本对比"));
+  const panel = region("版本对比");
+  expect(await within(panel).findByText("第 1 版 → 第 2 版")).toBeVisible();
+  // 点过的按钮已经不在，焦点留在面板标题上。
+  expect(
+    within(panel).getByRole("heading", { name: "版本对比" }),
+  ).toHaveFocus();
+  expect(api.compareReports).toHaveBeenLastCalledWith("report-1", "report-2");
+  const changed = within(panel).getByRole("row", { name: /单件完整成本/ });
+  expect(changed).toHaveTextContent("5.88 USD");
+  expect(changed).toHaveTextContent("6.12 USD");
+  expect(changed).toHaveTextContent(
+    "screen_rule/freight_air 第 1 版（2026-01-01 起） → 第 1 版（2027-01-10 起）",
+  );
+  expect(
+    within(panel).getByRole("row", { name: /核心词月搜索量/ }),
+  ).toHaveTextContent("本版没有这一项");
+  const gone = within(panel).getByRole("row", { name: /单件利润/ });
+  expect(gone).toHaveTextContent("本版没有这一项");
+  expect(gone).not.toHaveTextContent("未引用");
+  expect(panel).toHaveTextContent("G7 经济性：通过 → 需人工判断");
+  expect(panel).toHaveTextContent("第 2 版：压力下单件利润不为正。");
+  // 状态没变、放行理由变了也要列出来。
+  expect(panel).toHaveTextContent("G4 竞品：通过，原因有变化");
+  expect(panel).toHaveTextContent("第 1 版：垄断系数已放行：头部品牌即将退出");
+  expect(panel).toHaveTextContent(
+    "第 2 版：垄断系数已放行：已和新品牌谈好授权",
+  );
+  // 数字没变、参数换了版本的单独一组。
+  const others = within(panel)
+    .getByRole("heading", { name: "其他有变化的参数版本" })
+    .closest("div")!;
+  expect(others).toHaveTextContent(
+    "screen_rule/top5_target_factor 第 1 版（2026-01-01 起） → 第 2 版（2026-01-01 起）",
+  );
+  expect(panel).toHaveTextContent("另有 41 个数字没有变化");
+  expect(panel).toHaveTextContent("新的成本分析。");
+  expect(panel).toHaveTextContent("没有对应的文字");
+  const condition = within(panel).getByRole("row", { name: /计划发货日/ });
+  expect(condition).toHaveTextContent("2026-12-202027-01-10");
+  expect(within(condition).queryByRole("button")).not.toBeInTheDocument();
+  // 旧版的数字打开的是旧版自己的出处。
+  await user.click(
+    within(changed).getByRole("button", { name: /^第 1 版 .*5\.88 USD/ }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "示例空运/peak/单件完整成本：5.88 USD",
+  );
+  await user.keyboard("{Escape}");
+  // 不在正文里的财务数字打开那一版的财务规则。
+  await user.click(
+    within(panel).getByRole("button", {
+      name: "第 1 版 微小市场财务 回款周期 50 天：查看出处",
+    }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent("回款周期");
+});
+
+it("never calls two versions the same while their basis differs", async () => {
+  twoVersions();
+  const user = await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  const none = {
+    figures: [],
+    gates: [],
+    texts: [],
+    params: { before: [], after: [] },
+  };
+  vi.mocked(api.compareReports).mockResolvedValue(sample.diff(none));
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  const panel = region("版本对比");
+  expect(await within(panel).findByText(/两版的依据有变化/)).toBeVisible();
+  expect(panel).not.toHaveTextContent("都相同");
+  vi.mocked(api.compareReports).mockResolvedValue(
+    sample.diff({ ...none, identical: true }),
+  );
+  await user.click(press("刷新"));
+  expect(
+    await within(panel).findByText("两版的数字、门禁和文字都相同。"),
+  ).toBeVisible();
+});
+
+it("reads the comparison again once the open report changed", async () => {
+  twoVersions();
+  const version = sample.version({ id: "report-2", reportNo: 2 });
+  const user = await show(sample.report({ version }));
+  const g8 = (after: "pending" | "pass") =>
+    sample.diff({
+      gates: [
+        {
+          gate: "G8",
+          label: "综合评分",
+          before: "pass",
+          after,
+          beforeReasons: [],
+          afterReasons: after === "pass" ? [] : ["尚未综合评分。"],
+        },
+      ],
+    });
+  vi.mocked(api.compareReports).mockResolvedValueOnce(g8("pending"));
+  await user.click(press("与其他版本对比", "硅胶烘焙垫"));
+  const panel = region("版本对比");
+  expect(await within(panel).findByText(/通过 → 待处理/)).toBeVisible();
+
+  let answer!: (diff: api.ReportDiff) => void;
+  vi.mocked(api.compareReports).mockReturnValueOnce(
+    new Promise((resolve) => (answer = resolve)),
+  );
+  await user.click(press("刷新"));
+  // 重读期间留着旧内容，并说明正在更新。
+  expect(await within(panel).findByRole("status")).toHaveTextContent(
+    "正在更新对比",
+  );
+  expect(panel).toHaveTextContent("通过 → 待处理");
+  await act(async () => answer({ ...g8("pass"), gates: [] }));
+  expect(panel).not.toHaveTextContent("通过 → 待处理");
+  expect(within(panel).queryByRole("status")).not.toBeInTheDocument();
+  expect(api.compareReports).toHaveBeenCalledTimes(2);
+});
+
+it("generates a version for another plan and says when nothing changed", async () => {
+  setToday("2026-12-14");
+  const user = await show();
+  await user.click(press("生成新版本", "硅胶烘焙垫"));
+  expect(region("硅胶烘焙垫")).toHaveTextContent("计划发货日生效的参数");
+  await chooseSelectOption("头程渠道", "示例海运");
+  await user.type(screen.getByLabelText("目标日销"), "0");
+  await user.click(press("生成", "硅胶烘焙垫"));
+  expect(screen.getByRole("alert")).toHaveTextContent("目标日销应为正数");
+  await user.clear(screen.getByLabelText("目标日销"));
+  await user.type(screen.getByLabelText("目标日销"), "20");
+  vi.mocked(api.generateReport).mockResolvedValue({
+    id: "report-1",
+    reportNo: 1,
+    created: false,
+  });
+  await user.click(press("生成", "硅胶烘焙垫"));
+  expect(api.generateReport).toHaveBeenCalledWith("c1", {
+    shipOn: "2026-12-20",
+    channel: "示例海运",
+    dailySales: "20",
+    peakStartOn: null,
+  });
+  expect(
+    await screen.findByText("内容与第 1 版相同，没有新增版本。"),
+  ).toBeVisible();
+  expect(press("生成新版本", "硅胶烘焙垫")).toHaveFocus();
+});
+
+it.each([
+  ["2026-12-14", "2026-12-20"],
+  ["2026-12-21", "2026-12-21"],
+])(
+  "plans from an old version on %s with the ship date %s",
+  async (today, shipOn) => {
+    setToday(today);
+    twoVersions();
+    // 平台只给还在评审的最新版核对发货日，旧版的 shipPassed 恒为 false。
+    const reason = "这不是最新版，请在最新版上操作。";
+    const old = sample.report({ latest: false, lockedReason: reason });
+    const latest = sample.report({
+      version: sample.version({ id: "report-2", reportNo: 2 }),
+    });
+    vi.mocked(api.getReport).mockImplementation(async (id) =>
+      id === "report-1" ? old : latest,
+    );
+    vi.mocked(api.generateReport).mockResolvedValue({
+      id: "report-1",
+      reportNo: 1,
+      created: false,
+    });
+    const user = userEvent.setup({ delay: null });
+    renderPage();
+    await screen.findByRole("heading", { name: "综合评分" });
+    await chooseSelectOption("版本", "第 1 版 · 2026-12-20 发货");
+    await screen.findByText(/正在看第 1 版，最新是第 2 版/);
+    await user.click(press("生成新版本", "硅胶烘焙垫"));
+    expect(screen.getByRole("textbox", { name: "计划发货日期" })).toHaveValue(
+      shipOn,
+    );
+    await user.click(press("生成", "硅胶烘焙垫"));
+    expect(api.generateReport).toHaveBeenCalledWith(
+      "c1",
+      expect.objectContaining({ shipOn }),
+    );
+  },
+);
+
+it("flags stale and superseded versions and opens the shortlist with the same plan", async () => {
+  twoVersions();
+  const reason = "这不是最新版，请在最新版上操作。";
+  const old = sample.report({ latest: false, lockedReason: reason });
+  const latest = sample.report({
+    version: sample.version({ id: "report-2", reportNo: 2 }),
+    stale: true,
+  });
+  vi.mocked(api.getReport).mockImplementation(async (id) =>
+    id === "report-1" ? old : latest,
+  );
+  const user = userEvent.setup({ delay: null });
+  renderPage();
+  expect(await screen.findByText(/生成之后，数据或参数有变化/)).toBeVisible();
+  await user.click(press("打开选品简化表"));
+  expect(openShortlist).toHaveBeenCalledWith({
+    taskId: "t1",
+    asOf: "2026-12-20",
+    channel: null,
+    dailySales: null,
+  });
+  await chooseSelectOption("版本", "第 1 版 · 2026-12-20 发货");
+  expect(await screen.findByText(/正在看第 1 版，最新是第 2 版/)).toBeVisible();
+  expect(press("添加评分", "团队评审")).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  expect(press("评分", "综合评分")).toHaveAttribute("aria-disabled", "true");
+  await user.click(press("看最新版", "硅胶烘焙垫"));
+  expect(await screen.findByText(/生成之后，数据或参数有变化/)).toBeVisible();
+  // 点过的按钮已经不在，焦点落到报告标题。
+  expect(screen.getByRole("heading", { name: /硅胶烘焙垫/ })).toHaveFocus();
+});
+
+it("names the version that a verdict was given for", async () => {
+  const { decision } = sample.kept();
+  const list = (reportId: string) =>
+    sample.overview({
+      candidates: [
+        {
+          ...sample.overview().candidates[0],
+          versions: [
+            sample.version({ id: "report-2", reportNo: 2 }),
+            sample.version(),
+          ],
+          decision: { ...decision!, reportId },
+        },
+      ],
+    });
+  const version = sample.version({ id: "report-2", reportNo: 2 });
+  vi.mocked(api.getReportOverview).mockResolvedValue(list("report-1"));
+  const user = await show(sample.kept({ version, decision }));
+  expect(screen.getByText("结论：留（针对第 1 版）")).toBeVisible();
+  const picker = screen.getByRole("combobox", { name: "候选产品" });
+  expect(picker).toHaveTextContent("（留，待重新确认）");
+
+  vi.mocked(api.getReportOverview).mockResolvedValue(list("report-2"));
+  vi.mocked(api.getReport).mockResolvedValue(
+    sample.kept({
+      version,
+      decision: { ...decision!, reportId: "report-2", reportNo: 2 },
+    }),
+  );
+  await user.click(press("刷新"));
+  expect(await screen.findByText("结论：留")).toBeVisible();
+  expect(picker).toHaveTextContent("（留）");
+});
+
+const excludedReason = "该产品已被风险规则排除，不能选「留」。";
+
+/** 已经有报告、之后才被排除的产品。 */
+function excludedReport(overrides: Partial<ReportView> = {}) {
+  return sample.kept({
+    task: sample.task,
+    decision: null,
+    vetting: [],
+    keepBlockers: [{ code: "excluded", message: excludedReason }],
+    blockers: [
+      { code: "excluded", message: "该产品已被风险规则排除，不能定款。" },
+    ],
+    ...overrides,
+  });
+}
+
+it("explains a product that was excluded after its report was written", async () => {
+  const [candidate] = sample.overview().candidates;
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({
+      candidates: [
+        { ...candidate, excluded: true },
+        { ...candidate, candidateId: "c2", asin: "B0TEST0002" },
+      ],
+    }),
+  );
+  const user = await show(excludedReport({ stale: true }));
+  const header = region("硅胶烘焙垫");
+  expect(header).toHaveTextContent("这个产品已被风险规则排除，不能选「留」");
+  expect(header).toHaveTextContent("也不再生成新版本，原因见选品简化表");
+  // 不能叫人去生成新版本，这里没有那个按钮。
+  expect(header).not.toHaveTextContent("要生成新版本");
+  expect(
+    within(header).queryByRole("button", { name: "生成新版本" }),
+  ).not.toBeInTheDocument();
+  await user.click(press("给出结论", "负责人结论"));
+  expect(screen.getByRole("radio", { name: "留" })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: "砍" })).toBeEnabled();
+  expect(region("负责人结论")).toHaveTextContent(excludedReason);
+  expect(region("定款交接")).toHaveTextContent(
+    "该产品已被风险规则排除，不能定款",
+  );
+  expect(header).toHaveTextContent("确定不做就选「砍」");
+  // 已经选了「砍」，不用再提示。
+  const decision = { ...sample.kept().decision!, decision: "drop" as const };
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({
+      candidates: [
+        { ...candidate, excluded: true, decision },
+        { ...candidate, candidateId: "c2", asin: "B0TEST0002" },
+      ],
+    }),
+  );
+  vi.mocked(api.getReport).mockResolvedValue(excludedReport({ decision }));
+  await user.click(press("刷新"));
+  expect(await screen.findByText("结论：砍")).toBeVisible();
+  expect(header).toHaveTextContent("这个产品已被风险规则排除");
+  expect(header).not.toHaveTextContent("确定不做就选「砍」");
+});
+
+it("says what to do once every product was excluded", async () => {
+  const [candidate] = sample.overview().candidates;
+  const all = (task: api.TaskRef) =>
+    sample.overview({ task, candidates: [{ ...candidate, excluded: true }] });
+  vi.mocked(api.getReportOverview).mockResolvedValue(all(sample.task));
+  const user = await show(excludedReport());
+  const header = region("硅胶烘焙垫");
+  expect(header).toHaveTextContent("所有产品都已被风险规则排除");
+  expect(header).toHaveTextContent("任务不会自动结束");
+  expect(header).toHaveTextContent("选「砍」，或在任务看板取消任务");
+  // 离开待评审之后任务不能再取消。
+  const task = { ...sample.task, stage: "undecided" as const };
+  vi.mocked(api.getReportOverview).mockResolvedValue(all(task));
+  vi.mocked(api.getReport).mockResolvedValue(excludedReport({ task }));
+  await user.click(press("刷新"));
+  await waitFor(() => expect(header).toHaveTextContent("待定"));
+  expect(header).not.toHaveTextContent("取消任务");
+});
+
+it("keeps calling a finalized product finalized after it was excluded", async () => {
+  const task = { ...sample.task, stage: "vetting" as const };
+  const [candidate] = sample.overview().candidates;
+  vi.mocked(api.getReportOverview).mockResolvedValue(
+    sample.overview({
+      task,
+      candidates: [{ ...candidate, excluded: true, finalized: true }],
+    }),
+  );
+  await show(sample.kept({ task, lockedReason: "该产品已定款，不能再改。" }));
+  expect(screen.getByRole("combobox", { name: "候选产品" })).toHaveTextContent(
+    "（已定款）",
+  );
+  expect(region("硅胶烘焙垫")).not.toHaveTextContent("排除");
+});
+
+it("separates a ship date that has passed from changed data", async () => {
+  setToday("2026-12-21");
+  const passed = "计划发货日已过，请按新的发货日生成新版本。";
+  const user = await show(
+    sample.kept({
+      task: sample.task,
+      decision: null,
+      vetting: [],
+      shipPassed: true,
+      keepBlockers: [{ code: "shipPassed", message: passed }],
+      blockers: [{ code: "shipPassed", message: passed }],
+    }),
+  );
+  const header = region("硅胶烘焙垫");
+  expect(header).toHaveTextContent("计划发货日 2026-12-20 已过");
+  expect(header).not.toHaveTextContent("数据或参数有变化");
+  await user.click(press("给出结论", "负责人结论"));
+  expect(screen.getByRole("radio", { name: "留" })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: "待定" })).toBeEnabled();
+  expect(region("负责人结论")).toHaveTextContent(passed);
+  // 带入已过的日期只会得到同一版，所以先填今天。
+  await user.click(press("生成新版本", "硅胶烘焙垫"));
+  expect(screen.getByRole("textbox", { name: "计划发货日期" })).toHaveValue(
+    "2026-12-21",
+  );
+});
+
+it("updates the stage of a task after leaving it", async () => {
+  const user = userEvent.setup({ delay: null });
+  vi.mocked(ops.listBoard).mockResolvedValue([
+    sample.card(),
+    sample.card({ id: "t2", title: "关键词：mat" }),
+  ]);
+  vi.mocked(api.getReportOverview).mockImplementation(async (id) =>
+    sample.overview({
+      // 看板读到「待评审」之后，第一个任务已经进入排雷。
+      task: {
+        ...sample.task,
+        id,
+        stage: id === "t1" ? "vetting" : "reviewing",
+      },
+    }),
+  );
+  renderPage();
+  await screen.findByRole("heading", { name: "综合评分" });
+  await chooseSelectOption("选品任务", "关键词：mat（待评审）");
+  await screen.findByRole("heading", { name: "综合评分" });
+  await user.click(screen.getByRole("combobox", { name: "选品任务" }));
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["类目节点：Kitchen（排雷中）", "关键词：mat（待评审）"]);
+});
+
+it("tells a number that was not calculated from data that is wrong", async () => {
+  const { sections, ...rest } = sample.content();
+  const figure = (
+    key: string,
+    label: string,
+    state: "unavailable" | "error",
+    reason: string,
+  ): Figure => ({ ...sample.missing(key, label, reason), state }) as Figure;
+  await show(
+    sample.report({
+      content: {
+        ...rest,
+        sections: sections.map((section) =>
+          section.code === "lifecycle"
+            ? {
+                ...section,
+                figures: [
+                  figure(
+                    "lifecycle.示例海运.transitDays",
+                    "示例海运 时效",
+                    "unavailable",
+                    "旺季报价已过期",
+                  ),
+                  figure(
+                    "lifecycle.示例空运.transitDays",
+                    "示例空运 时效",
+                    "error",
+                    "时效的单位须为天",
+                  ),
+                ],
+              }
+            : section,
+        ),
+      },
+    }),
+  );
+  const value = (label: string) =>
+    within(region("4. 生命周期"))
+      .getByText(label)
+      .closest("div")!
+      .querySelector("[data-figure]")!;
+  expect(value("示例海运 时效")).toHaveTextContent("未计算旺季报价已过期");
+  expect(value("示例海运 时效")).not.toHaveClass("text-destructive");
+  expect(value("示例空运 时效")).toHaveTextContent("数据有误时效的单位须为天");
+  expect(value("示例空运 时效")).toHaveClass("text-destructive");
+});
+
+it("writes out how each risk stands instead of only colouring it", async () => {
+  const [risk] = sample.content().risks;
+  const user = await show(
+    sample.report({
+      content: sample.content({
+        risks: [
+          risk,
+          {
+            ...risk,
+            id: "risk-2",
+            label: "带电",
+            level: null,
+            decision: "undecided",
+            status: "pending",
+            decidedReason: null,
+          },
+          {
+            ...risk,
+            id: "risk-3",
+            label: "卡通形象",
+            level: "P0",
+            decision: "undecided",
+            status: "exclude",
+            decidedReason: null,
+          },
+          {
+            ...risk,
+            id: "risk-4",
+            label: "季节性",
+            level: "P1",
+            decision: "release",
+            status: "exclude",
+            decidedReason: "只在旺季前备货",
+          },
+        ],
+      }),
+    }),
+  );
+  const items = within(region("5. 专利与商标")).getAllByRole("listitem");
+  expect(items.map((item) => item.textContent)).toEqual([
+    "P2 高门槛认证或侵权风险 · 有条件继续：外观由工厂自有，保留授权文件",
+    "未分级 带电 · 待判定",
+    "P0 卡通形象 · 排除",
+    "P1 季节性 · 已放行：只在旺季前备货",
+  ]);
+  await user.click(
+    within(items[1]).getByRole("button", {
+      name: "风险 未分级 带电 · 待判定：查看出处",
+    }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent("状态：待判定");
+});
+
+it("asks to confirm an older verdict again only on the newest version", async () => {
+  twoVersions();
+  const { decision } = sample.kept();
+  const stale = "这个结论不是针对本版给出的";
+  await show(
+    sample.kept({
+      version: sample.version({ id: "report-2", reportNo: 2 }),
+      decision,
+    }),
+  );
+  expect(region("负责人结论")).toHaveTextContent("针对第 1 版");
+  expect(region("负责人结论")).toHaveTextContent(stale);
+  vi.mocked(api.getReport).mockResolvedValue(
+    sample.kept({
+      latest: false,
+      lockedReason: "这不是最新版，请在最新版上操作。",
+      decision: { ...decision!, reportId: "report-2", reportNo: 2 },
+    }),
+  );
+  await chooseSelectOption("版本", "第 1 版 · 2026-12-20 发货");
+  expect(await screen.findByText(/正在看第 1 版，最新是第 2 版/)).toBeVisible();
+  expect(region("负责人结论")).toHaveTextContent("针对第 2 版");
+  expect(region("负责人结论")).not.toHaveTextContent(stale);
+});
+
+it("collects self-declared ratings and edits one with its version", async () => {
+  const existing = {
+    id: "review-1",
+    version: 3,
+    reviewer: "评审人甲",
+    rating: 4,
+    comment: "价格有优势",
+    updatedAt: "2026-12-15T08:00:00.000Z",
+  };
+  const user = await show(
+    sample.report({ reviews: [existing], averageRating: "4" }),
+  );
+  const panel = region("团队评审");
+  expect(panel).toHaveTextContent("平均 4 分（1 人）");
+  expect(panel).toHaveTextContent("姓名由填写人自填，未经登录核实");
+  await user.click(press("添加评分", "团队评审"));
+  await user.click(press("保存", "团队评审"));
+  expect(within(panel).getByRole("alert")).toHaveTextContent("请填写评审人");
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(press("保存", "团队评审"));
+  expect(within(panel).getByRole("alert")).toHaveTextContent(
+    "请选择 1 到 5 分",
+  );
+  await user.click(screen.getByRole("radio", { name: "5" }));
+  await user.click(press("保存", "团队评审"));
+  expect(within(panel).getByRole("alert")).toHaveTextContent(
+    "「评审人甲」在本版已有评分",
+  );
+  const name = screen.getByLabelText("评审人姓名（自填）");
+  await user.clear(name);
+  await user.type(name, " 评审人乙 ");
+  await user.click(press("保存", "团队评审"));
+  expect(api.reviewReport).toHaveBeenLastCalledWith({
+    reportId: "report-1",
+    reviewer: "评审人乙",
+    rating: 5,
+    comment: "",
+    version: null,
+  });
+  await ready("修改评审人甲的评分", "团队评审");
+  await user.click(press("修改评审人甲的评分", "团队评审"));
+  expect(screen.getByLabelText("评审人姓名（自填）")).toHaveAttribute(
+    "readonly",
+  );
+  await user.click(screen.getByRole("radio", { name: "2" }));
+  await user.click(press("保存", "团队评审"));
+  expect(api.reviewReport).toHaveBeenLastCalledWith({
+    reportId: "report-1",
+    reviewer: "评审人甲",
+    rating: 2,
+    comment: "价格有优势",
+    version: 3,
+  });
+  expect(press("修改评审人甲的评分", "团队评审")).toHaveFocus();
+});
+
+it("asks before an unsaved rating is lost to another selection", async () => {
+  twoVersions();
+  const user = await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  await user.click(press("添加评分", "团队评审"));
+  await user.click(screen.getByRole("radio", { name: "3" }));
+  await chooseSelectOption("版本", "第 1 版 · 2026-12-20 发货");
+  expect(screen.getByRole("dialog")).toHaveTextContent("有未保存的内容");
+  await user.click(press("继续编辑"));
+  expect(screen.getByRole("radio", { name: "3" })).toBeChecked();
+  expect(api.getReport).toHaveBeenCalledTimes(1);
+});
+
+it("does not send a rating twice when only the refresh after it failed", async () => {
+  const user = await show();
+  await user.click(press("添加评分", "团队评审"));
+  await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审人甲");
+  await user.click(screen.getByRole("radio", { name: "4" }));
+  vi.mocked(api.reviewReport).mockRejectedValueOnce({
+    code: "OPS_REPORT_CHANGED",
+    message: "报告已有新版本，请刷新。",
+  });
+  await user.click(press("保存", "团队评审"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("请刷新");
+  expect(screen.getByLabelText("评审人姓名（自填）")).toHaveValue("评审人甲");
+  // 保存失败后焦点落到提示上，输入还在。
+  expect(screen.getByRole("alert")).toHaveFocus();
+  // 要说清已经写进去了，免得人再交一次。再刷新仍失败时也一样，直到读到新内容。
+  const saved =
+    "已保存，但刷新失败。点「刷新」重新读取，不用再次提交。下面是上次读取的内容。";
+  vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
+  await user.click(press("保存", "团队评审"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(saved);
+  expect(screen.queryByLabelText("评审人姓名（自填）")).not.toBeInTheDocument();
+  vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
+  await user.click(press("刷新"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(saved);
+  await user.click(press("刷新"));
+  await waitFor(() =>
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+  );
+  vi.mocked(api.getReport).mockRejectedValueOnce("读取失败。");
+  await user.click(press("刷新"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "刷新失败：读取失败。下面是上次读取的内容。",
+  );
+  expect(api.reviewReport).toHaveBeenCalledTimes(2);
+});
+
+it("moves focus to the problem every time a form cannot be saved", async () => {
+  twoVersions();
+  const user = await show(
+    sample.report({ version: sample.version({ id: "report-2", reportNo: 2 }) }),
+  );
+  await user.click(press("添加评分", "团队评审"));
+  const name = screen.getByLabelText("评审人姓名（自填）");
+  await user.type(name, "评审人甲");
+  await user.click(press("保存", "团队评审"));
+  const alert = within(region("团队评审")).getByRole("alert");
+  expect(alert).toHaveTextContent("请选择 1 到 5 分");
+  expect(alert).toHaveFocus();
+  // 同一句提示连续出现，也要把人带回来。
+  await user.click(name);
+  await user.keyboard("{Enter}");
+  expect(alert).toHaveTextContent("请选择 1 到 5 分");
+  expect(alert).toHaveFocus();
+  await chooseSelectOption("版本", "第 1 版 · 2026-12-20 发货");
+  await user.click(press("保存后离开"));
+  await waitFor(() => expect(alert).toHaveFocus());
+  expect(api.reviewReport).not.toHaveBeenCalled();
+});
+
+it("moves focus to the problem after a confirmed verdict was refused", async () => {
+  const user = await show();
+  await user.click(press("给出结论", "负责人结论"));
+  await user.click(screen.getByRole("radio", { name: "砍" }));
+  await user.type(screen.getByLabelText("理由（必填）"), "头部集中");
+  await user.click(press("保存结论", "负责人结论"));
+  // 平台的回答总在确认框关闭、焦点回到提交按钮之后才到。
+  vi.mocked(api.concludeReport).mockImplementation(
+    () =>
+      new Promise((_, reject) =>
+        setTimeout(
+          () =>
+            reject({
+              code: "OPS_REPORT_CHANGED",
+              message: "任务已被更新，请刷新后重试。",
+            }),
+          20,
+        ),
+      ),
+  );
+  await user.click(press("确认砍掉"));
+  const alert = await within(region("负责人结论")).findByRole("alert");
+  expect(alert).toHaveTextContent("任务已被更新，请刷新后重试。");
+  expect(alert).toHaveFocus();
+  expect(screen.getByLabelText("理由（必填）")).toHaveValue("头部集中");
+});
+
+it("says when a task can no longer be rerun", async () => {
+  await show();
+  const panel = region("负责人结论");
+  // 多产品任务里给了一个结论之后仍然可以重跑。
+  expect(panel).toHaveTextContent(
+    "任务里所有未被排除的产品都有结论之后，任务不能再重跑或取消",
+  );
+  expect(panel).not.toHaveTextContent("给出结论后任务不能重跑");
+});
+
+it("cannot keep a candidate while a hard gate failed", async () => {
+  const user = await show();
+  await user.click(press("给出结论", "负责人结论"));
+  expect(screen.getByRole("radio", { name: "留" })).toBeDisabled();
+  expect(region("负责人结论")).toHaveTextContent(
+    "门禁未通过，不能选「留」：G4 竞品。",
+  );
+  expect(region("负责人结论")).toHaveTextContent(
+    "硬门槛可在选品简化表写理由放行",
+  );
+  await user.click(screen.getByRole("radio", { name: "待定" }));
+  await user.click(press("保存结论", "负责人结论"));
+  expect(screen.getByRole("alert")).toHaveTextContent("请填写理由");
+  await user.type(screen.getByLabelText("理由（必填）"), "等放行复核");
+  await user.click(press("保存结论", "负责人结论"));
+  expect(api.concludeReport).toHaveBeenCalledWith({
+    reportId: "report-1",
+    decision: "undecided",
+    reason: "等放行复核",
+    taskVersion: 7,
+    ownerConfirmed: false,
+  });
+});
+
+it("asks an unbound person to confirm being the owner", async () => {
+  const user = await show(
+    sample.kept({ access: "unbound", decision: null, vetting: [] }),
+  );
+  await user.click(press("给出结论", "负责人结论"));
+  await user.click(screen.getByRole("radio", { name: "留" }));
+  await user.type(screen.getByLabelText("理由（必填）"), "差异化明显");
+  await user.click(press("保存结论", "负责人结论"));
+  expect(screen.getByRole("alert")).toHaveTextContent("请确认你是负责人");
+  await user.click(screen.getByRole("checkbox", { name: /我是负责人/ }));
+  await user.click(press("保存结论", "负责人结论"));
+  expect(api.concludeReport).toHaveBeenCalledWith(
+    expect.objectContaining({ decision: "keep", ownerConfirmed: true }),
+  );
+});
+
+it("confirms a drop with the safe choice focused", async () => {
+  const user = await show();
+  await user.click(press("给出结论", "负责人结论"));
+  await user.click(screen.getByRole("radio", { name: "砍" }));
+  await user.type(screen.getByLabelText("理由（必填）"), "头部集中");
+  await user.click(press("保存结论", "负责人结论"));
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "确认砍掉「硅胶烘焙垫」",
+  );
+  const cancel = within(screen.getByRole("dialog")).getByRole("button", {
+    name: "取消",
+  });
+  expect(cancel).toHaveFocus();
+  await user.click(cancel);
+  expect(api.concludeReport).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("理由（必填）")).toHaveValue("头部集中");
+  // 取消后焦点回到提交按钮，不能掉到页面开头。
+  await waitFor(() => expect(press("保存结论", "负责人结论")).toHaveFocus());
+  await user.click(press("保存结论", "负责人结论"));
+  await user.click(press("确认砍掉"));
+  expect(api.concludeReport).toHaveBeenCalledTimes(1);
+  expect(api.concludeReport).toHaveBeenCalledWith(
+    expect.objectContaining({ decision: "drop", reason: "头部集中" }),
+  );
+});
+
+it.each([
+  ["member", "本机不是绑定的负责人"],
+  ["unavailable", "读不到负责人身份"],
+] as const)("keeps verdicts from a %s machine", async (access, reason) => {
+  const user = await show(sample.kept({ access }));
+  expect(region("负责人结论")).toHaveTextContent(reason);
+  // 从「跳转到」直接过来的人也要看到按钮不可用的原因。
+  expect(region("定款交接")).toHaveTextContent(reason);
+  const change = press("修改结论", "负责人结论");
+  expect(change).toHaveAttribute("aria-disabled", "true");
+  await user.click(change);
+  expect(screen.queryByLabelText("理由（必填）")).not.toBeInTheDocument();
+  expect(press("定款", "定款交接")).toHaveAttribute("aria-disabled", "true");
+});
+
+it("shows the reason the platform locked a report and keeps it readable", async () => {
+  const user = await show(
+    sample.report({ lockedReason: "任务已暂停，恢复后再评审。" }),
+  );
+  expect(screen.getByText(/任务已暂停，恢复后再评审/)).toBeVisible();
+  await user.click(press("评分", "综合评分"));
+  expect(screen.queryByRole("button", { name: "保存评分" })).toBeNull();
+});
+
+it("updates checklist items and needs a note for the profit recalculation", async () => {
+  const [item] = sample.kept().vetting;
+  const user = await show(
+    sample.kept({
+      vetting: [
+        item,
+        {
+          ...item,
+          id: "vetting-2",
+          version: 2,
+          code: "recalculate",
+          label: "重算利润",
+        },
+      ],
+    }),
+  );
+  const list = region("定款前排雷清单");
+  expect(list).toHaveTextContent("已完成 0 / 2");
+  await user.click(press("更新「重算利润」", "定款前排雷清单"));
+  await user.click(screen.getByRole("checkbox", { name: "已完成" }));
+  await user.click(press("保存", "定款前排雷清单"));
+  expect(within(list).getByRole("alert")).toHaveTextContent("请填写备注");
+  await user.type(screen.getByLabelText("备注"), "按第 2 版核对");
+  await user.click(press("保存", "定款前排雷清单"));
+  expect(api.updateVettingItem).toHaveBeenCalledWith({
+    id: "vetting-2",
+    version: 2,
+    done: true,
+    note: "按第 2 版核对",
+  });
+  expect(press("更新「重算利润」", "定款前排雷清单")).toHaveFocus();
+});
+
+it("blocks finalizing over the cap and shows the peak and the cap", async () => {
+  await show(
+    sample.kept({
+      handoff: {
+        competitorMin: 3,
+        competitorMax: 7,
+        plan: sample.plan({
+          peak: { amount: "61200", currency: "CNY" },
+          finalizable: false,
+        }),
+        planReason: null,
+      },
+      blockers: [
+        {
+          code: "planOverCap",
+          message:
+            "首批资金占用最高点 61200 CNY 超过上限 50000 CNY，不能定款。",
+        },
+      ],
+    }),
+  );
+  const panel = region("定款交接");
+  expect(panel).toHaveTextContent("61200 CNY 超过上限 50000 CNY，不能定款");
+  expect(
+    within(panel).getByRole("button", {
+      name: "资金占用最高点 61200 CNY：查看出处",
+    }),
+  ).toBeVisible();
+  expect(
+    within(panel).getByRole("button", {
+      name: "资金上限 50000 CNY：查看出处",
+    }),
+  ).toBeVisible();
+  expect(press("定款", "定款交接")).toHaveAttribute("aria-disabled", "true");
+});
+
+it("shows the unit cost of the saved first batch in the cost section", async () => {
+  const user = await show(sample.kept());
+  await user.click(
+    within(region("2. 成本结构")).getByRole("button", {
+      name: "首批方案单件完整成本 5.31 USD：查看出处",
+    }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "screen_rule/funding_cap_cny 第 1 版",
+  );
+  expect(ops.getCalculationSource).toHaveBeenCalledWith("calc-plan");
+});
+
+it("finalizes with three to seven reasoned competitors after a confirmation", async () => {
+  const user = await show(sample.kept());
+  await user.click(press("定款", "定款交接"));
+  const panel = region("定款交接");
+  const pick = (rank: string) =>
+    screen.getByRole("checkbox", { name: new RegExp(`B0SAMPLE${rank}`) });
+  await user.click(pick("01"));
+  await user.click(pick("20"));
+  await user.type(screen.getByLabelText("定款理由（必填）"), "清单已完成");
+  await user.click(press("提交定款", "定款交接"));
+  expect(within(panel).getByRole("alert")).toHaveTextContent(
+    "请选 3 到 7 个对标竞品，现在是 2 个",
+  );
+  await user.click(pick("70"));
+  await user.click(press("提交定款", "定款交接"));
+  expect(within(panel).getByRole("alert")).toHaveTextContent(
+    "请填写 B0SAMPLE01 的入选理由",
+  );
+  for (const rank of ["01", "20", "70"])
+    await user.type(
+      screen.getByLabelText(`B0SAMPLE${rank} 入选理由`),
+      `参照 ${rank}`,
+    );
+  await user.click(press("提交定款", "定款交接"));
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "确认定款「硅胶烘焙垫」",
+  );
+  expect(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "取消" }),
+  ).toHaveFocus();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(press("提交定款", "定款交接")).toHaveFocus());
+  expect(api.finalizeCandidate).not.toHaveBeenCalled();
+  await user.click(press("提交定款", "定款交接"));
+  await user.click(press("确认定款"));
+  expect(api.finalizeCandidate).toHaveBeenCalledWith({
+    reportId: "report-1",
+    taskVersion: 9,
+    competitors: [
+      { asin: "B0SAMPLE01", reason: "参照 01" },
+      { asin: "B0SAMPLE20", reason: "参照 20" },
+      { asin: "B0SAMPLE70", reason: "参照 70" },
+    ],
+    reason: "清单已完成",
+    ownerConfirmed: false,
+  });
+});
+
+it("names the gates that the finalizing reason has to answer for", async () => {
+  const kept = sample.kept();
+  const user = await show({
+    ...kept,
+    gates: kept.gates.map((gate) =>
+      gate.gate === "G7"
+        ? { ...gate, status: "review", reasons: ["压力下单件利润不为正。"] }
+        : gate,
+    ),
+  });
+  await user.click(press("定款", "定款交接"));
+  // 需人工判断的门禁不阻止定款，但要让负责人看到并写进理由。
+  expect(region("定款交接")).toHaveTextContent(
+    "G7 经济性 需人工判断，请在理由里写明为什么可以定款",
+  );
+});
+
+it("shows the stored handoff after finalizing without claiming the next modules", async () => {
+  await show(
+    sample.kept({
+      task: { ...sample.task, stage: "finalized" },
+      lockedReason: "这个候选产品已定款。",
+      finalization: {
+        reportId: "report-1",
+        reportNo: 1,
+        reason: "清单已完成",
+        competitors: [
+          { asin: "B0SAMPLE01", title: "合成竞品 1", reason: "头部参照" },
+        ],
+        plan: sample.plan(),
+        finalizedBy: "human:local",
+        finalizedAt: "2026-12-18T08:00:00.000Z",
+      },
+    }),
+  );
+  const panel = region("定款交接");
+  expect(panel).toHaveTextContent("已定款");
+  expect(panel).toHaveTextContent("头部参照");
+  expect(panel).toHaveTextContent("竞品跟踪和补货模块尚未接入");
+  expect(screen.queryByRole("button", { name: "定款" })).toBeNull();
+});
+
+it("moves focus to a chosen part of the page", async () => {
+  const user = await show();
+  const jumps = screen.getByRole("group", { name: "跳转到" });
+  await user.click(within(jumps).getByRole("button", { name: "团队评审" }));
+  expect(screen.getByRole("heading", { name: "团队评审" })).toHaveFocus();
+});

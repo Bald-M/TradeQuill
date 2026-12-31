@@ -12,7 +12,7 @@ mod playbook;
 mod query;
 pub(crate) use query::{for_candidate, Metric};
 mod replenish;
-mod report;
+pub(crate) mod report;
 mod rules;
 pub(crate) mod submit;
 mod work;

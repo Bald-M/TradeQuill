@@ -9,6 +9,7 @@ mod product_commands;
 mod quote_pdf;
 mod rate_commands;
 mod reminder_notifications;
+mod report_commands;
 mod search;
 mod sources;
 mod storage;
@@ -1739,6 +1740,15 @@ pub fn run() {
             amazon_ops_commands::get_ops_first_batch,
             amazon_ops_commands::preview_ops_first_batch,
             amazon_ops_commands::save_ops_first_batch,
+            report_commands::get_ops_report_overview,
+            report_commands::get_ops_report,
+            report_commands::compare_ops_reports,
+            report_commands::generate_ops_report,
+            report_commands::score_ops_report,
+            report_commands::review_ops_report,
+            report_commands::conclude_ops_report,
+            report_commands::update_ops_vetting_item,
+            report_commands::finalize_ops_candidate,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TradeQuill");

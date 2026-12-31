@@ -13,7 +13,11 @@ const sections = [
 ] as const;
 
 /** 任务看板页：人建的选品任务和事件生成的流程任务分开看。 */
-export function OpsBoard() {
+export function OpsBoard({
+  onOpenReport,
+}: {
+  onOpenReport?: (taskId: string) => void;
+}) {
   const [section, setSection] =
     useState<(typeof sections)[number][0]>("selection");
   const guard = useGuardedNavigation();
@@ -35,7 +39,11 @@ export function OpsBoard() {
           </Button>
         ))}
       </nav>
-      {section === "selection" ? <TaskBoard /> : <WorkflowPanel />}
+      {section === "selection" ? (
+        <TaskBoard onOpenReport={onOpenReport} />
+      ) : (
+        <WorkflowPanel />
+      )}
     </div>
   );
 }

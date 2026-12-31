@@ -13,6 +13,7 @@ pub mod params;
 pub mod products;
 pub mod rates;
 pub mod replenish;
+pub mod reports;
 pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;
@@ -91,6 +92,45 @@ pub const PRODUCT_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_store_skus", "store_id", "ops_stores", "uid"),
     ("ops_store_skus", "variant_id", "ops_variants", "uid"),
     ("ops_store_skus", "replaces_id", "ops_store_skus", "uid"),
+];
+
+/// schema 24 新增的关联：选品报告、评审、排雷清单与定款。
+pub const REPORT_RELATIONS: &[(&str, &str, &str, &str)] = &[
+    ("ops_reports", "candidate_id", "ops_candidates", "uid"),
+    (
+        "ops_reports",
+        "cost_calculation_id",
+        "ops_calculations",
+        "uid",
+    ),
+    (
+        "ops_reports",
+        "scenario_calculation_id",
+        "ops_calculations",
+        "uid",
+    ),
+    ("ops_report_reviews", "report_id", "ops_reports", "uid"),
+    (
+        "ops_report_decisions",
+        "candidate_id",
+        "ops_candidates",
+        "uid",
+    ),
+    ("ops_report_decisions", "report_id", "ops_reports", "uid"),
+    (
+        "ops_vetting_items",
+        "decision_id",
+        "ops_report_decisions",
+        "uid",
+    ),
+    ("ops_finalizations", "candidate_id", "ops_candidates", "uid"),
+    ("ops_finalizations", "report_id", "ops_reports", "uid"),
+    (
+        "ops_finalizations",
+        "plan_calculation_id",
+        "ops_calculations",
+        "uid",
+    ),
 ];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
@@ -180,6 +220,11 @@ pub fn migrate_workflow(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 23：商品档案的款式、子款、店铺、厂家与编码映射（#170）。在 [`migrate_workflow`] 之后执行。
 pub fn migrate_products(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("products/schema.sql"))
+}
+
+/// schema 24：选品报告、评审、排雷清单与定款（#68）。在 [`migrate_products`] 之后执行。
+pub fn migrate_reports(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("reports/schema.sql"))
 }
 
 fn new_id() -> String {
