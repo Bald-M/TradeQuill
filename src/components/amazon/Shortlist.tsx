@@ -318,7 +318,16 @@ export function Shortlist({
                   />
                 </>
               )}
-              {focus && <Provenance focus={focus} onClose={closeFocus} />}
+              {focus && (
+                <Provenance
+                  focus={focus}
+                  closed={
+                    selected?.status === "finalized" ||
+                    selected?.status === "dropped"
+                  }
+                  onClose={closeFocus}
+                />
+              )}
             </>
           )}
         </>
