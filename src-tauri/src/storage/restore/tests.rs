@@ -207,7 +207,7 @@ fn orphan_originals_remain_until_explicit_cleanup_and_active_recovery_is_protect
     );
 }
 
-const fn amazon_ops_tables() -> [&'static str; 24] {
+const fn amazon_ops_tables() -> [&'static str; 25] {
     [
         "ops_audit_log",
         "ops_calculations",
@@ -228,6 +228,7 @@ const fn amazon_ops_tables() -> [&'static str; 24] {
         "ops_stores",
         "ops_styles",
         "ops_suggestions",
+        "ops_task_conversations",
         "ops_task_origins",
         "ops_task_runs",
         "ops_tasks",
@@ -360,17 +361,27 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
         [],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO chat_sessions(title,provider,model,created_at,updated_at)
-         VALUES('qa','deepseek','deepseek-chat','2026-12-07T00:00:00Z','2026-12-07T00:00:00Z')",
-        [],
+    db.execute_batch(
+        r#"INSERT INTO ops_candidates(uid,task_id,marketplace,asin,title,updated_by,updated_at)
+         VALUES('qa-candidate','qa-task','US','B0TEST0001','qa','human:local','2026-12-05T00:00:00Z');
+         INSERT INTO chat_sessions(id,title,provider,model,created_at,updated_at,task_id,candidate_id)
+         VALUES(7,'qa','deepseek','deepseek-chat','2026-12-07T00:00:00Z','2026-12-07T00:00:00Z',
+                'qa-task','qa-candidate');
+         INSERT INTO chat_messages(id,session_id,role,content,status,created_at,citations)
+         VALUES(8,7,'assistant','12.50','complete','2026-12-07T00:00:00Z',
+                '[{"start":0,"end":5,"text":"12.50","state":"unverified"}]');
+         INSERT INTO chat_tool_calls(message_id,position,tool,ok,error_code,called_at)
+         VALUES(8,0,'cost_estimate',0,'rate_unavailable','2026-12-07T00:00:00Z');
+         INSERT INTO ops_task_conversations(uid,task_id,title,messages,created_at,updated_by,updated_at)
+         VALUES('qa-conversation','qa-task','qa','[{"content":"12.50"}]','2026-12-07T00:00:00Z',
+                'human:local','2026-12-07T00:00:00Z');"#,
     )
     .unwrap();
     drop(db);
     let expected = business_tables(data.path());
     assert_eq!(
         expected.len(),
-        57,
+        59,
         "all tables except transient previews, including SQLite sequence and residue fixture"
     );
     assert_eq!(expected["competitor_reports"].len(), 1);
@@ -383,6 +394,9 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     assert_eq!(expected["ops_rate_entries"].len(), 1);
     assert_eq!(expected["ops_rate_owner"].len(), 1);
     assert_eq!(expected["chat_sessions"].len(), 1);
+    assert_eq!(expected["chat_messages"].len(), 1);
+    assert_eq!(expected["chat_tool_calls"].len(), 1);
+    assert_eq!(expected["ops_task_conversations"].len(), 1);
     let expected_files = attachment_hashes(&data.path().join(ATTACHMENTS));
     let output = tempfile::tempdir().unwrap();
     let archive = output
@@ -1265,6 +1279,7 @@ fn a_genuine_schema_five_archive_adds_answers_without_changing_saved_records() {
         "competitor_pages",
         "chat_sessions",
         "chat_messages",
+        "chat_tool_calls",
     ];
     assert_eq!(
         migrated.len(),

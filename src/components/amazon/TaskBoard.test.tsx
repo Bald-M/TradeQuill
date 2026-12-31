@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "@/lib/amazon-ops";
 import type { BoardCard } from "@/lib/amazon-ops";
+import { listTaskConversations } from "@/lib/chat";
 import { chooseSelectOption } from "@/test/select";
 import { TaskBoard } from "./TaskBoard";
 
@@ -14,6 +15,10 @@ vi.mock("@/lib/amazon-ops", async (original) => ({
   estimateQuota: vi.fn(),
   createSelectionTask: vi.fn(),
   actOnTask: vi.fn(),
+}));
+vi.mock("@/lib/chat", async (original) => ({
+  ...(await original<typeof import("@/lib/chat")>()),
+  listTaskConversations: vi.fn(),
 }));
 
 function card(overrides: Partial<BoardCard> = {}): BoardCard {
@@ -209,6 +214,31 @@ it("shows the quota estimate before creating a task and validates the ASIN field
   expect(screen.queryByRole("button", { name: "创建任务" })).toBeNull();
 });
 
+it("leaves what is being typed beside the board alone when creating is slow", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([card()]);
+  let created!: () => void;
+  vi.mocked(api.createSelectionTask).mockReturnValue(
+    new Promise((resolve) => {
+      created = () => resolve(undefined);
+    }),
+  );
+  const user = userEvent.setup();
+  render(
+    <>
+      <TaskBoard />
+      <input aria-label="旁边的输入框" />
+    </>,
+  );
+  await user.click(await screen.findByRole("button", { name: "新建任务" }));
+  await user.type(screen.getByRole("textbox", { name: "类目节点" }), "Kitchen");
+  await user.click(screen.getByRole("button", { name: "创建任务" }));
+  await user.type(screen.getByLabelText("旁边的输入框"), "甲");
+  await act(async () => created());
+  expect(screen.queryByRole("button", { name: "创建任务" })).toBeNull();
+  await user.keyboard("乙");
+  expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
+});
+
 it("keeps the form and shows the error when creating fails", async () => {
   vi.mocked(api.listBoard).mockResolvedValue([]);
   vi.mocked(api.createSelectionTask).mockRejectedValue(
@@ -298,4 +328,44 @@ it("assigns an owner and agent, and shows a stale-version error on the card", as
   expect(form.getByLabelText("指定 Agent")).toHaveValue("claude");
   await user.click(form.getByRole("button", { name: "取消" }));
   expect(screen.getByRole("button", { name: "指派" })).toHaveFocus();
+});
+
+it("hands a task to the chat, and opens the chats attached to it", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([card()]);
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
+  const onAsk = vi.fn();
+  const user = userEvent.setup();
+  render(<TaskBoard onAsk={onAsk} />);
+  const actions = within(
+    await screen.findByRole("group", {
+      name: "操作：类目节点：Kitchen（待领取）",
+    }),
+  );
+  const ask = actions.getByRole("button", { name: "在对话里问" });
+  await user.click(ask);
+  expect(onAsk).toHaveBeenCalledWith(
+    {
+      taskId: "t1",
+      taskTitle: "类目节点：Kitchen",
+      candidateId: null,
+      candidateAsin: null,
+      candidateTitle: null,
+    },
+    ask,
+  );
+
+  const attached = actions.getByRole("button", { name: "已附对话" });
+  await user.click(attached);
+  expect(
+    await screen.findByRole("dialog", { name: "已附对话：类目节点：Kitchen" }),
+  ).toBeVisible();
+  expect(listTaskConversations).toHaveBeenCalledWith("t1", 1);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(attached).toHaveFocus();
 });

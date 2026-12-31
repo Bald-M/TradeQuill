@@ -41,28 +41,43 @@ fn replay(db: &mut Connection, sample: &str) -> workflow::Receipt {
     workflow::replay_sample(db, &Actor::local_human(), input).unwrap()
 }
 
-/// 建一个款式和子款，各关联一条厂家款号和店铺 SKU，再补录 ASIN。返回店铺编号。
+/// 已升级到 schema 23 的库：再执行 #170 的迁移，写入商品档案。
+pub(super) fn archive_workspace() -> TempData {
+    let root = workflow_workspace();
+    let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
+    let tx = db.transaction().unwrap();
+    amazon_ops::migrate_products(&tx).unwrap();
+    tx.pragma_update(None, "user_version", 23).unwrap();
+    tx.commit().unwrap();
+    write_archive(&mut db);
+    root
+}
+
 pub(super) fn save_archive(root: &TempData) -> String {
-    let mut db = open(root.0.clone()).unwrap();
+    write_archive(&mut open(root.0.clone()).unwrap())
+}
+
+/// 建一个款式和子款，各关联一条厂家款号和店铺 SKU，再补录 ASIN。返回店铺编号。
+fn write_archive(db: &mut Connection) -> String {
     let human = Actor::local_human();
     let today = "2026-12-12".parse().unwrap();
     let mut owner = |kind: &str, name: &str| {
         let input = json!({ "kind": kind, "name": name });
-        products::save_owner(&mut db, &human, from_value(input).unwrap())
+        products::save_owner(db, &human, from_value(input).unwrap())
             .unwrap()
             .id
     };
     let store = owner("store", "示例一店");
     let factory = owner("factory", "示例厂甲");
     let input = json!({ "code": "SAMPLE-A", "name": "样品", "notes": "" });
-    let style = products::save_style(&mut db, &human, from_value(input).unwrap()).unwrap();
+    let style = products::save_style(db, &human, from_value(input).unwrap()).unwrap();
     let input = json!({ "styleId": style.id, "code": "SAMPLE-A-RED",
         "attributes": [{ "name": "颜色", "value": "红" }] });
-    let variant = products::save_variant(&mut db, &human, from_value(input).unwrap()).unwrap();
+    let variant = products::save_variant(db, &human, from_value(input).unwrap()).unwrap();
     let mut bind = |code: serde_json::Value| {
         let input = json!({ "variantId": variant.id, "code": code,
             "effectiveFrom": "2026-03-01", "source": "合成样例" });
-        products::bind_code(&mut db, &human, from_value(input).unwrap(), today).unwrap()
+        products::bind_code(db, &human, from_value(input).unwrap(), today).unwrap()
     };
     bind(json!({ "kind": "factory", "factoryId": factory, "articleNo": "F-100", "spec": "红" }));
     let old = bind(json!({ "kind": "storeSku", "storeId": store, "sku": "SAMPLE-1" }));
@@ -71,12 +86,12 @@ pub(super) fn save_archive(root: &TempData) -> String {
         "effectiveFrom": "2026-04-01",
         "code": { "kind": "storeSku", "storeId": store, "sku": "SAMPLE-1", "asin": "B0TEST0001" },
     });
-    products::correct_code(&mut db, &human, from_value(input).unwrap(), today).unwrap();
+    products::correct_code(db, &human, from_value(input).unwrap(), today).unwrap();
     store
 }
 
 /// before 里的每张运营表，在 after 里逐行逐列相同。
-fn assert_ops_unchanged(before: &Path, after: &Path) {
+pub(super) fn assert_ops_unchanged(before: &Path, after: &Path) {
     let db = Connection::open(after).unwrap();
     db.execute("ATTACH DATABASE ?1 AS old", [before.to_str().unwrap()])
         .unwrap();
@@ -92,14 +107,14 @@ fn assert_ops_unchanged(before: &Path, after: &Path) {
     }
 }
 
-fn user_version(path: &Path) -> i64 {
+pub(super) fn user_version(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap()
 }
 
-fn restored(archive: &Path) -> (TempData, i64) {
+pub(super) fn restored(archive: &Path) -> (TempData, i64) {
     let target = TempData::new();
     initialize(target.0.clone()).unwrap();
     let runtime = restore::RestoreRuntime::default();
@@ -179,7 +194,7 @@ fn workflow_data_is_kept_and_continues_after_product_tables_are_added() {
     assert_eq!(flows(&target)["pendingEvents"], 0);
 }
 
-/// 全新安装、从 v0.2.0 升级和从 schema 22 升级，运营表、索引和触发器都相同。
+/// 全新安装、从 v0.2.0 升级和从 schema 22、23 升级，运营表、对话表、索引和触发器都相同。
 #[test]
 fn every_starting_point_reaches_the_same_ops_schema() {
     let schema = |root: TempData| -> Vec<(String, String, Option<String>)> {
@@ -187,7 +202,7 @@ fn every_starting_point_reaches_the_same_ops_schema() {
         let mut objects = db
             .prepare(
                 "SELECT type, name, sql FROM sqlite_schema
-                 WHERE tbl_name GLOB 'ops_*' ORDER BY type, name",
+                 WHERE tbl_name GLOB 'ops_*' OR tbl_name GLOB 'chat_*' ORDER BY type, name",
             )
             .unwrap();
         let rows = objects.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
@@ -196,6 +211,7 @@ fn every_starting_point_reaches_the_same_ops_schema() {
     let installed = schema(TempData::new());
     assert_eq!(schema(released_workspace()), installed);
     assert_eq!(schema(workflow_workspace()), installed);
+    assert_eq!(schema(archive_workspace()), installed);
 }
 
 #[test]
