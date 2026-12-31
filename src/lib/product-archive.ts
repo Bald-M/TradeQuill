@@ -43,7 +43,12 @@ export type Variant = Revision & {
   attributes: Attribute[];
   codes: CodeRow[];
 };
-export type StyleDetail = Owners & { style: Style; variants: Variant[] };
+export type StyleDetail = Owners & {
+  style: Style;
+  variants: Variant[];
+  /** 更正过的当前映射，按编号列出它更正前的旧映射，由近到远，含其他款式的。 */
+  earlier: Record<string, CodeRow[]>;
+};
 export type ProductPage = Owners & {
   items: (Revision & {
     code: string;

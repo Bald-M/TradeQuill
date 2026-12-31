@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
 import { saveOwner, type Owner, type OwnerKind } from "@/lib/product-archive";
 import { ownerNames } from "./CodeFields";
-import { missing, TextField, useDraftForm } from "./common";
+import { focusOn, missing, TextField, useDraftForm } from "./common";
 
 const limits: Record<OwnerKind, number> = { store: 80, factory: 160 };
 
@@ -30,6 +30,10 @@ function OwnerForm({
     saved,
     fallback: `保存${label}失败，请重试。`,
   });
+  // 名单较长时，改名表单打开在窗口下方，聚焦后才看得见。
+  useEffect(() => {
+    if (owner) focusOn(ref.current?.querySelector("input"));
+  }, []);
   return (
     <form
       ref={ref}
@@ -43,6 +47,7 @@ function OwnerForm({
     >
       <fieldset disabled={busy} className="min-w-0">
         <TextField
+          name="name"
           label={label + "名称"}
           value={draft.name}
           change={(name) => set({ name })}
@@ -90,14 +95,25 @@ export function OwnerList({
 }) {
   const [editing, setEditing] = useState<Owner>();
   const [round, setRound] = useState(0);
+  const card = useRef<HTMLDivElement>(null);
+  const renamed = useRef<string>(undefined);
   const guard = useGuardedNavigation();
   const label = ownerNames[kind];
+  const focus = (selector: string) =>
+    focusOn(card.current?.querySelector<HTMLElement>(selector));
   function edit(owner?: Owner) {
+    renamed.current = owner ? undefined : editing?.id;
     setEditing(owner);
     setRound((n) => n + 1);
   }
+  // 取消或保存改名后回到原来的按钮。保存后的刷新期间按钮不可用，等它恢复再聚焦。
+  useEffect(() => {
+    if (disabled || !renamed.current) return;
+    focus(`[data-owner-id="${renamed.current}"]`);
+    renamed.current = undefined;
+  }, [disabled, round]);
   return (
-    <Card className="min-w-0">
+    <Card ref={card} className="min-w-0">
       <CardContent className="grid min-w-0 content-start gap-3">
         <h2 className="text-base font-medium">
           {label}（{owners.length}）
@@ -116,8 +132,13 @@ export function OwnerList({
                   variant="ghost"
                   size="sm"
                   disabled={disabled}
+                  data-owner-id={owner.id}
                   aria-label={"改名 " + owner.name}
-                  onClick={() => guard(() => edit(owner))}
+                  onClick={() => {
+                    // 正在改的就是这一个时回到输入框，不重新打开。
+                    if (editing?.id === owner.id) focus("input");
+                    else guard(() => edit(owner));
+                  }}
                 >
                   改名
                 </Button>

@@ -74,6 +74,13 @@ export const toCode = (kind: OwnerKind, text: CodeText): CodeInput =>
         articleNo: text.articleNo,
         spec: text.spec,
       };
+/** 是否同一编码。ASIN 和 FNSKU 只是附带登记，不算在内。 */
+export function sameCode(code: CodeInput, text: CodeText) {
+  const saved = toText(code);
+  return (["storeId", "sku", "factoryId", "articleNo", "spec"] as const).every(
+    (key) => saved[key] === text[key].trim(),
+  );
+}
 export const codeFields = (kind: OwnerKind) =>
   kind === "store"
     ? ["storeId", "sku", "asin", "fnsku"]
@@ -94,18 +101,20 @@ export function invalidDay(
 }
 
 export function DayField({
+  name,
   label,
   value,
   change,
   error,
 }: {
+  name: string;
   label: string;
   value: string;
   change: (value: string) => void;
   error?: ReactNode;
 }) {
   return (
-    <Field label={label} error={error}>
+    <Field name={name} label={label} error={error}>
       {(props) => (
         <DateTimeField
           {...props}
@@ -120,12 +129,14 @@ export function DayField({
 }
 
 function OwnerField({
+  name,
   kind,
   owners,
   value,
   change,
   error,
 }: {
+  name: string;
   kind: OwnerKind;
   owners: Owner[];
   value: string;
@@ -134,7 +145,7 @@ function OwnerField({
 }) {
   const label = ownerNames[kind];
   return (
-    <Field label={label} error={error}>
+    <Field name={name} label={label} error={error}>
       {(props) => (
         <SelectField
           {...props}
@@ -167,6 +178,7 @@ export function CodeFields({
   return kind === "store" ? (
     <>
       <OwnerField
+        name="storeId"
         kind="store"
         owners={owners.stores}
         value={text.storeId}
@@ -174,6 +186,7 @@ export function CodeFields({
         error={errorOf("storeId")}
       />
       <TextField
+        name="sku"
         label="SKU"
         hint="区分大小写，与店铺后台完全一致。"
         value={text.sku}
@@ -181,6 +194,7 @@ export function CodeFields({
         error={errorOf("sku")}
       />
       <TextField
+        name="asin"
         label="ASIN（选填）"
         hint="10 位字母或数字。还没有就留空。"
         value={text.asin}
@@ -188,6 +202,7 @@ export function CodeFields({
         error={errorOf("asin")}
       />
       <TextField
+        name="fnsku"
         label="FNSKU（选填）"
         hint="10 位字母或数字。"
         value={text.fnsku}
@@ -198,6 +213,7 @@ export function CodeFields({
   ) : (
     <>
       <OwnerField
+        name="factoryId"
         kind="factory"
         owners={owners.factories}
         value={text.factoryId}
@@ -205,6 +221,7 @@ export function CodeFields({
         error={errorOf("factoryId")}
       />
       <TextField
+        name="articleNo"
         label="厂家款号"
         hint="区分大小写，按厂家的写法填写。"
         value={text.articleNo}
@@ -212,6 +229,7 @@ export function CodeFields({
         error={errorOf("articleNo")}
       />
       <TextField
+        name="spec"
         label="厂家规格（选填）"
         hint="几个规格共用一个款号时填写，例如红色 / 大号。"
         value={text.spec}
