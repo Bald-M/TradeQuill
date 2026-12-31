@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -980,10 +981,115 @@ it("keeps a rejected style form and shows the message under its field", async ()
     ),
   );
   expect(screen.getByLabelText("款式名称")).toHaveValue("示例硅胶垫");
+  // Focus went to the field, which reads the error out; an alert would repeat it.
+  await waitFor(() => expect(screen.getByLabelText("款式编号")).toHaveFocus());
+  expect(screen.queryByRole("alert")).toBeNull();
   await fill(user, "款式编号", "B");
   expect(screen.queryByText("款式编号已存在。")).toBeNull();
   await user.click(button("返回商品列表"));
   expect(screen.getByRole("dialog")).toHaveTextContent("有未保存的内容");
+});
+
+// The chat is open beside the archive, so a save can return while a message is
+// being typed there.
+it.each<[string, string, string, string, (user: User) => Promise<void>]>([
+  [
+    "style",
+    "save_ops_style",
+    "name",
+    "保存款式",
+    async (user) => {
+      await openStyle(user);
+      await press(user, "编辑款式");
+      await fill(user, "款式名称", "新名称");
+    },
+  ],
+  [
+    "variant",
+    "save_ops_variant",
+    "code",
+    "保存子款",
+    async (user) => {
+      await openStyle(user);
+      await press(user, "编辑子款 SAMPLE-01-RED");
+      await fill(user, "子款编号", "SAMPLE-01-BLUE");
+    },
+  ],
+  [
+    "code",
+    "correct_ops_product_code",
+    "sku",
+    "保存更正",
+    async (user) => {
+      await openStyle(user);
+      await press(user, "更正 示例店铺 A SAMPLE-RED");
+      await fill(user, "SKU", "SAMPLE-RED-2");
+      await fill(user, "来源", "店铺后台");
+      await fill(user, "更正原因", "录错");
+      // A failed search in the same form is not part of what gets rejected.
+      backend.list_ops_products = reject({ code: "x", message: "查找失败。" });
+      await press(user, "改到其他款式");
+      await press(user, "查找");
+      expect(await screen.findByText("查找失败。")).toBeVisible();
+    },
+  ],
+  [
+    "end date",
+    "end_ops_product_code",
+    "effectiveTo",
+    "确认停用",
+    async (user) => {
+      await openStyle(user);
+      await press(user, "停用 示例店铺 A SAMPLE-RED");
+      await fill(user, "停用原因", "不再销售");
+    },
+  ],
+  [
+    "lookup",
+    "lookup_ops_product_code",
+    "sku",
+    "查询",
+    async (user) => {
+      await press(user, "编码查询");
+      await chooseSelectOption("店铺", "示例店铺 A");
+      await fill(user, "SKU", "SAMPLE-RED");
+    },
+  ],
+])(
+  "announces a rejected %s once when the user is typing outside the archive",
+  async (_, command, field, submit, prepare) => {
+    const message = "平台拒绝了这次请求。";
+    backend[command] = reject({ code: "x", message, field });
+    const user = mount();
+    render(<textarea aria-label="消息" />);
+    await prepare(user);
+    for (const typed of ["前", "后"]) {
+      const release = hold(command);
+      await press(user, submit);
+      await settled();
+      await user.type(screen.getByLabelText("消息"), typed);
+      await release();
+      await settled();
+      expect(screen.getByLabelText("消息")).toHaveFocus();
+      expect(screen.getAllByText(message)).toHaveLength(1);
+      expect(screen.getByRole("alert")).toHaveTextContent(message);
+    }
+    expect(screen.getByLabelText("消息")).toHaveValue("前后");
+  },
+);
+
+it("announces an error in the field that already has the focus", async () => {
+  const user = mount();
+  await press(user, "店铺与厂家");
+  await settled();
+  await user.type(screen.getByLabelText("店铺名称"), "{Enter}");
+  expect(screen.getByRole("alert")).toHaveTextContent("请填写店铺名称。");
+  await press(user, "商品");
+  await press(user, "新建款式");
+  await settled();
+  await user.type(screen.getByLabelText("款式编号"), "{Enter}");
+  expect(screen.getByRole("alert")).toHaveTextContent("请填写款式编号。");
+  expect(screen.getByLabelText("款式编号")).toHaveFocus();
 });
 
 it("edits a style with the version it read", async () => {
@@ -1332,6 +1438,25 @@ it("opens a rename after saving the name typed before it", async () => {
   ]);
 });
 
+it("does not take the focus when a rename opens after a slow save", async () => {
+  backend.save_ops_product_owner = () => ({ id: "x", version: 1 });
+  const user = mount();
+  render(<textarea aria-label="消息" />);
+  await press(user, "店铺与厂家");
+  await fill(user, "店铺名称", "示例店铺 C");
+  const release = hold("save_ops_product_owner");
+  await user.click(button("改名 示例店铺 B"));
+  await user.click(button("保存后离开"));
+  await waitFor(() => expect(calls("save_ops_product_owner")).toHaveLength(1));
+  await user.type(screen.getByLabelText("消息"), "前");
+  await release();
+  await screen.findByRole("form", { name: "修改店铺 示例店铺 B" });
+  await settled();
+  await user.keyboard("后");
+  expect(screen.getByLabelText("消息")).toHaveValue("前后");
+  expect(screen.getByLabelText("店铺名称")).toHaveValue("示例店铺 B");
+});
+
 it("moves focus into a rename and back to its button", async () => {
   backend.save_ops_product_owner = later(() => ({ id: "store-b", version: 4 }));
   const user = mount();
@@ -1395,6 +1520,79 @@ it.each([
     expect(other).toHaveValue("示例厂家 C");
   },
 );
+
+// Whatever is typed next would otherwise go into the rejected form, and Enter
+// would save it under a name nobody asked for.
+it.each([
+  ["a rename", "改名 示例店铺 B"],
+  ["a new store", ""],
+])(
+  "keeps focus in the other card when %s is rejected and announces the error",
+  async (_, open) => {
+    backend.save_ops_product_owner = ({ input }) => {
+      if (input.kind === "factory") return { id: "factory-2", version: 1 };
+      throw {
+        code: "product_duplicate",
+        message: "店铺名称已存在。",
+        field: "name",
+      };
+    };
+    const user = mount();
+    await press(user, "店铺与厂家");
+    if (open) await press(user, open);
+    await fill(user, "店铺名称", "示例店铺 A");
+    const release = hold("save_ops_product_owner");
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(calls("save_ops_product_owner")).toHaveLength(1),
+    );
+    await settled();
+    await user.type(screen.getByLabelText("厂家名称"), "示例厂家");
+    await release();
+    expect(screen.getByRole("alert")).toHaveTextContent("店铺名称已存在。");
+    await settled();
+    await user.keyboard(" C{Enter}");
+    await waitFor(() =>
+      expect(calls("save_ops_product_owner")).toHaveLength(2),
+    );
+    expect(calls("save_ops_product_owner")[1]).toEqual({
+      input: { kind: "factory", revision: null, name: "示例厂家 C" },
+    });
+    expect(screen.getByLabelText("店铺名称")).toHaveValue("示例店铺 A");
+  },
+);
+
+it("focuses the rejected name when it was saved from the leave dialog", async () => {
+  const user = mount();
+  await press(user, "店铺与厂家");
+  await fill(user, "店铺名称", "示例店铺 A");
+  await fill(user, "厂家名称", "示例厂家 C");
+  const store = screen.getByLabelText("店铺名称");
+  const factory = screen.getByLabelText("厂家名称");
+  for (const [field, message] of [
+    [undefined, "数据库写入失败。"],
+    ["name", "店铺名称已存在。"],
+  ]) {
+    backend.save_ops_product_owner = reject({ code: "x", message, field });
+    factory.focus();
+    // WebKit does not focus a clicked button, so the dialog puts focus back in
+    // the other card. The user has not gone there to type.
+    fireEvent.click(button("商品"));
+    await user.click(button("保存后离开"));
+    await waitFor(() => expect(store).toHaveAccessibleDescription(message));
+    await settled();
+    expect(store).toHaveFocus();
+  }
+  // Leaving is over; an ordinary save leaves the other card alone again.
+  const release = hold("save_ops_product_owner");
+  await user.keyboard("{Enter}");
+  await user.click(factory);
+  await release();
+  await settled();
+  expect(store).toHaveAccessibleDescription("店铺名称已存在。");
+  expect(factory).toHaveFocus();
+  expect(factory).toHaveValue("示例厂家 C");
+});
 
 it("goes back to the rename button from its own card and after giving up", async () => {
   backend.save_ops_product_owner = () => ({ id: "store-b", version: 4 });

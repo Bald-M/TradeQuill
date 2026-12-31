@@ -1,5 +1,7 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useRef,
@@ -21,6 +23,7 @@ import {
   type CodeRow,
   type ProductError,
 } from "@/lib/product-archive";
+import { fillingOutside } from "../focus";
 
 export const specText = (attributes: Attribute[]) =>
   attributes.map(({ name, value }) => name + "：" + value).join("，") ||
@@ -172,12 +175,16 @@ export function ReadButton({
 }
 
 let revealing = 0;
-/** 切换视图后，把焦点移到新内容。它的开头被滚出窗口时滚回来。 */
+/**
+ * 切换视图后，把焦点移到新内容。它的开头被滚出窗口时滚回来。
+ * 保存完成也会切换视图，那时用户可能已经在对话栏里输入，不移动。
+ */
 export function reveal(
   container: RefObject<HTMLElement | null>,
   variantId?: string,
 ) {
   cancelAnimationFrame(revealing);
+  if (fillingOutside(container.current)) return;
   revealing = requestAnimationFrame(() => {
     const variant =
       variantId &&
@@ -212,25 +219,40 @@ export function canMoveFocus(area: HTMLElement | null) {
   );
 }
 
+/** 为真时，表单里的字段错误由 role=alert 播报。取值来自 useErrorFocus。 */
+export const AnnounceErrors = createContext(false);
+
 /**
  * 错误显示出来、表单恢复可用之后，把焦点移到出错的字段；没有对应字段时移到错误说明。
  * 由错误本身触发，不能只等一帧：平台返回得快时，那一帧常早于错误的渲染。
+ * 焦点已经在另一张表单或对话栏的输入框里时不移动，否则接着输入的内容会进到出错的字段，按回车就存下去了。
+ * 选“保存后离开”（leaving）时，焦点可能是对话框放回另一张表单的，仍要移动。
+ * 没有移动焦点时返回 true，错误要播报；移到字段后，读屏会随字段读出错误，不再播报一次。
  */
 export function useErrorFocus(
   form: RefObject<HTMLElement | null>,
   error: ProductError | undefined,
   busy: boolean,
+  leaving?: RefObject<boolean>,
 ) {
+  const [unfocused, setUnfocused] = useState<ProductError>();
   useEffect(() => {
     if (!error || busy) return;
+    const other = document.activeElement?.closest("form");
+    const elsewhere =
+      (other && other !== form.current) || fillingOutside(form.current);
+    if (elsewhere && !leaving?.current) return setUnfocused(error);
     const find = (selector: string) =>
       form.current?.querySelector<HTMLElement>(selector);
-    focusOn(
+    const target =
       find(`[data-field="${error.field}"] [aria-invalid="true"]`) ??
-        find('[role="alert"]') ??
-        find('[aria-invalid="true"]'),
-    );
+      find('[role="alert"][tabindex]') ??
+      find('[aria-invalid="true"]');
+    // 焦点本来就在这个字段上，读屏不会重新读它。
+    if (target === document.activeElement) setUnfocused(error);
+    focusOn(target);
   }, [error, busy]);
+  return !!error && error === unfocused;
 }
 
 /** 按表单顺序找出第一个没填的字段。 */
@@ -262,8 +284,9 @@ export function useDraftForm<T extends object, R>({
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ProductError>();
+  const leaving = useRef(false);
   const dirty = useDraftChanged(draft);
-  useErrorFocus(ref, error, busy);
+  const announce = useErrorFocus(ref, error, busy, leaving);
   function set(fields: Partial<T>) {
     setDraft((current) => ({ ...current, ...fields }));
     setError(undefined);
@@ -272,8 +295,9 @@ export function useDraftForm<T extends object, R>({
     setError(problem);
     return false;
   }
-  async function save() {
+  async function save(leave = false) {
     if (busy) return false;
+    leaving.current = leave;
     const problem = check(draft);
     if (problem) return fail(problem);
     setBusy(true);
@@ -287,13 +311,19 @@ export function useDraftForm<T extends object, R>({
     }
   }
   // 选“放弃并离开”后，另一张卡片里的表单还在页面上，它的输入也要清掉。
-  useUnsavedChanges({ dirty, busy, save, discard: () => set(initial) });
+  useUnsavedChanges({
+    dirty,
+    busy,
+    save: () => save(true),
+    discard: () => set(initial),
+  });
   return {
     ref,
     draft,
     set,
     busy,
     error,
+    announce,
     save,
   };
 }
@@ -309,7 +339,7 @@ export function DraftForm({
 }: {
   form: Pick<
     ReturnType<typeof useDraftForm>,
-    "ref" | "busy" | "error" | "save"
+    "ref" | "busy" | "error" | "announce" | "save"
   >;
   title: string;
   back: { label: string; go: () => void };
@@ -345,9 +375,11 @@ export function DraftForm({
               {back.label}
             </Button>
           </div>
-          <fieldset disabled={busy} className="grid min-w-0 gap-4">
-            {children}
-          </fieldset>
+          <AnnounceErrors.Provider value={form.announce}>
+            <fieldset disabled={busy} className="grid min-w-0 gap-4">
+              {children}
+            </fieldset>
+          </AnnounceErrors.Provider>
           {error && !fields.includes(error.field ?? "") && (
             <p
               role="alert"
@@ -390,6 +422,8 @@ export function Field({
   children: (props: ControlProps) => ReactNode;
 }) {
   const id = useId();
+  // 没有 name 的字段不属于表单本身，它的错误与这次保存无关。
+  const announce = useContext(AnnounceErrors) && !!name;
   return (
     <div data-field={name} className="grid min-w-0 content-start gap-1.5">
       <label htmlFor={id}>{label}</label>
@@ -403,6 +437,9 @@ export function Field({
       })}
       {error && (
         <div
+          // 换成新节点，读屏才会播报。
+          key={announce ? "alert" : "text"}
+          role={announce ? "alert" : undefined}
           id={id + "-error"}
           className="flex flex-wrap items-center gap-2 text-destructive wrap-anywhere"
         >
