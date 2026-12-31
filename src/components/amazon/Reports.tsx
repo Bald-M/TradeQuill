@@ -469,59 +469,61 @@ function Selectors({
   };
   return (
     <Card className="shadow-none">
-      <CardContent className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_auto]">
-        <Picker
-          label="选品任务"
-          value={selection.taskId}
-          options={tasks.map((task) => ({
-            value: task.id,
-            label: `${task.title}（${stageLabels[task.status]}）`,
-          }))}
-          onChange={(taskId) =>
-            onSelect({ taskId, candidateId: null, reportId: null })
-          }
-        />
-        <Picker
-          label="候选产品"
-          value={candidate?.candidateId ?? ""}
-          options={(overview?.candidates ?? []).map((item) => ({
-            value: item.candidateId,
-            label: `${item.title} · ${item.asin}${state(item)}`,
-          }))}
-          onChange={(candidateId) =>
-            onSelect({ ...selection, candidateId, reportId: null })
-          }
-        />
-        <div className="col-span-2 lg:col-span-1">
+      <CardContent className="@container">
+        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-3 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_auto]">
           <Picker
-            label="版本"
-            value={reportId ?? ""}
-            options={(candidate?.versions ?? []).map((version, index) => ({
-              value: version.id,
-              label: `第 ${version.reportNo} 版 · ${version.shipOn} 发货${index === 0 ? "（最新）" : ""}`,
+            label="选品任务"
+            value={selection.taskId}
+            options={tasks.map((task) => ({
+              value: task.id,
+              label: `${task.title}（${stageLabels[task.status]}）`,
             }))}
-            onChange={(id) =>
-              onSelect({
-                ...selection,
-                candidateId: candidate!.candidateId,
-                reportId: id,
-              })
+            onChange={(taskId) =>
+              onSelect({ taskId, candidateId: null, reportId: null })
             }
           />
-        </div>
-        <Button
-          variant="outline"
-          aria-disabled={loading}
-          onClick={() => {
-            if (!loading) onRefresh();
-          }}
-        >
-          <RefreshCw
-            aria-hidden="true"
-            className={loading ? "animate-spin" : ""}
+          <Picker
+            label="候选产品"
+            value={candidate?.candidateId ?? ""}
+            options={(overview?.candidates ?? []).map((item) => ({
+              value: item.candidateId,
+              label: `${item.title} · ${item.asin}${state(item)}`,
+            }))}
+            onChange={(candidateId) =>
+              onSelect({ ...selection, candidateId, reportId: null })
+            }
           />
-          刷新
-        </Button>
+          <div className="col-span-2 @2xl:col-span-1">
+            <Picker
+              label="版本"
+              value={reportId ?? ""}
+              options={(candidate?.versions ?? []).map((version, index) => ({
+                value: version.id,
+                label: `第 ${version.reportNo} 版 · ${version.shipOn} 发货${index === 0 ? "（最新）" : ""}`,
+              }))}
+              onChange={(id) =>
+                onSelect({
+                  ...selection,
+                  candidateId: candidate!.candidateId,
+                  reportId: id,
+                })
+              }
+            />
+          </div>
+          <Button
+            variant="outline"
+            aria-disabled={loading}
+            onClick={() => {
+              if (!loading) onRefresh();
+            }}
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={loading ? "animate-spin" : ""}
+            />
+            刷新
+          </Button>
+        </div>
       </CardContent>
     </Card>
   );

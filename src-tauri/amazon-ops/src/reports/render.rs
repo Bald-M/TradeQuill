@@ -36,7 +36,7 @@ use crate::tools::{
 use crate::{params, Actor};
 
 /// 报告模板的版本。段落、字段或摘要口径变化时加大。
-pub(super) const TEMPLATE_VERSION: i64 = 1;
+pub(super) const TEMPLATE_VERSION: i64 = 2;
 
 pub(super) const SECTIONS: [(&str, &str); 6] = [
     ("product", "产品基本情况"),
@@ -270,6 +270,8 @@ struct Scenarios {
     /// 单件经济算不出的原因。七项冲击和三档销量不受影响。
     reason: Option<String>,
     shocks: Vec<Shock>,
+    /// 单件成本在成本试算里的明细，见 [`unit_cost_lines`]。
+    unit_cost: Vec<BreakdownLine>,
     assumptions: Vec<BreakdownLine>,
     basis: Option<SensitivityInput>,
     rows: Vec<ScenarioRow>,
@@ -317,6 +319,7 @@ impl Scenarios {
         let mut scenarios = Self {
             reason: None,
             shocks,
+            unit_cost: Vec::new(),
             assumptions: Vec::new(),
             basis: None,
             rows: Vec::new(),
@@ -341,10 +344,12 @@ impl Scenarios {
             let (_, reference) = snapshot
                 .json(&shortlist::plan_key(&row.asin))
                 .map_err(assumption_error)?;
-            Ok((input, reference))
+            let channel = row.cost.channel.as_deref().unwrap_or_default();
+            Ok((input, reference, unit_cost_lines(trial, channel)))
         });
         match basis {
-            Ok((input, reference)) => {
+            Ok((input, reference, unit_cost)) => {
+                scenarios.unit_cost = unit_cost;
                 scenarios.assumptions = [
                     ("单件广告费", input.ad_cost_per_unit.amount, "USD"),
                     ("退货率", input.return_rate, "比例"),
@@ -369,7 +374,16 @@ impl Scenarios {
                     ..basis.clone()
                 };
                 match sensitivity(&input, snapshot) {
-                    Ok(calculation) => Some(calculation),
+                    Ok(mut calculation) => {
+                        // 敏感性测试只收到销量的数值，销量用的系数取自市场门槛的明细。
+                        let factor = units_params(&row.rules.market, label);
+                        for line in &mut calculation.breakdown.lines {
+                            if line.item.ends_with("月销量") {
+                                line.params.extend(factor.iter().cloned());
+                            }
+                        }
+                        Some(calculation)
+                    }
                     Err(error) => {
                         scenarios.reason = Some(error.to_string());
                         None
@@ -406,6 +420,7 @@ impl Scenarios {
             })
         });
         shocks
+            .chain(self.unit_cost.iter().cloned())
             .chain(self.assumptions.iter().cloned())
             .chain(rows)
             .collect()
@@ -435,7 +450,8 @@ impl Scenarios {
         })
     }
 
-    fn view(&self, id: Option<&str>, snapshot: &ParamSnapshot) -> Value {
+    /// `cost_id` 是单件成本取自的成本试算。
+    fn view(&self, id: Option<&str>, cost_id: Option<&str>, snapshot: &ParamSnapshot) -> Value {
         let all = lines(&Breakdown {
             as_of: snapshot.as_of(),
             lines: self.breakdown(),
@@ -460,6 +476,8 @@ impl Scenarios {
                 }
             })
             .collect();
+        let mut shared = pick(UNIT_COST);
+        shared.extend(pick("财务假设："));
         let rows: Vec<Value> = self
             .rows
             .iter()
@@ -467,11 +485,23 @@ impl Scenarios {
                 let key = format!("scenario.{}", row.code);
                 // `own` 是敏感性测试明细里这一侧各行的开头。
                 let side = |name: &str, own: &str, economics: &UnitEconomics| -> Vec<Figure> {
-                    let mut detail = pick(&format!("{}/{own}", row.label));
-                    detail.extend(pick("财务假设："));
+                    let own = pick(&format!("{}/{own}", row.label));
                     economics_values(economics)
                         .map(|(field, label, value, unit)| {
-                            let source = from_calculation(id, detail.clone());
+                            // 只列这个数字用到的算式：销量和销量冲击不进单件利润和净利率。
+                            let unused: &[&str] = match field {
+                                "unitProfit" => &["净利率", "月销量", "月利润"],
+                                "netMargin" => &["月销量", "月利润"],
+                                _ => &["净利率"],
+                            };
+                            let detail = own
+                                .iter()
+                                .filter(|line| !unused.iter().any(|end| line.item.ends_with(end)))
+                                .chain(&shared)
+                                .cloned()
+                                .collect();
+                            let mut source = from_calculation(id, detail);
+                            source["costCalculationId"] = json!(cost_id);
                             let key = format!("{key}.{name}.{field}");
                             let figure = Figure::ready(key, label, value, unit, source);
                             if field == "monthlyProfit" {
@@ -518,6 +548,43 @@ fn economics_values(
         ),
     ]
     .into_iter()
+}
+
+/// 情景明细里取自成本试算的几行的开头。
+const UNIT_COST: &str = "成本试算：";
+
+/// 计划渠道和时段的单件成本在成本试算里的三行：按哪个时段、单件完整成本、装箱和日销方案。
+/// 单件完整成本那一行带着各项费率的版本，三行合起来就是单件成本用到的全部参数。
+fn unit_cost_lines(trial: &Trial, channel: &str) -> Vec<BreakdownLine> {
+    let season = match trial.matrix.planned_season {
+        Season::OffPeak => "off_peak",
+        Season::Peak => "peak",
+    };
+    let complete = format!("{channel}/{season}/单件完整成本 =");
+    let planned = |param: &ParamRef| {
+        param.key.table == "selection.costPlan" || param.key == ParamKey::new("cost_rule", "season")
+    };
+    let lines = trial.calculation.breakdown.lines.iter();
+    lines
+        .filter(|line| {
+            (line.item.starts_with(&complete) && line.unit == "USD")
+                || line.params.iter().any(planned)
+        })
+        .map(|line| BreakdownLine {
+            item: format!("{UNIT_COST}{}", line.item),
+            ..line.clone()
+        })
+        .collect()
+}
+
+/// 某一档月销量用到的参数，取自市场门槛的明细。
+fn units_params(market: &RuleCell, label: &str) -> Vec<ParamRef> {
+    let item = format!("{label}情景月销量");
+    let lines = market.lines.iter().filter(|line| line.item == item);
+    lines
+        .flat_map(|line| &line.params)
+        .filter_map(|param| param.try_into().ok())
+        .collect()
 }
 
 fn assumption_error(error: CoreError) -> String {
@@ -867,7 +934,7 @@ impl<'a> Draft<'a> {
             "checks": self.checks,
             "risks": row.risks,
             "cost": cost,
-            "scenarios": self.scenarios.view(scenario_id, &self.board.snapshot),
+            "scenarios": self.scenarios.view(scenario_id, cost_id, &self.board.snapshot),
             "sample": self.sample.view(&self.board.template),
             "rules": row.rules,
             "metrics": row.metrics,
@@ -1393,8 +1460,9 @@ fn comparable(value: &Value, in_params: bool) -> Value {
         Value::Object(fields) => fields
             .iter()
             .filter(|(key, _)| match key.as_str() {
-                "calculationId" | "calculationIds" | "evidenceId" | "evidenceIds"
-                | "suggestionId" | "updatedAt" | "updatedBy" | "reviewKey" | "released" => false,
+                "calculationId" | "calculationIds" | "costCalculationId" | "evidenceId"
+                | "evidenceIds" | "suggestionId" | "updatedAt" | "updatedBy" | "reviewKey"
+                | "released" => false,
                 "id" | "version" => in_params,
                 _ => true,
             })

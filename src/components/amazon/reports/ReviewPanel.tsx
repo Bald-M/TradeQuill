@@ -23,6 +23,10 @@ import {
   type Editor,
 } from "./common";
 
+/** 焦点框用 focus 画：方向键移来的焦点在 WebKit 里不算 :focus-visible，没有自带的焦点框。 */
+const radio =
+  "size-4 rounded-full accent-primary outline-offset-2 focus:outline-2 focus:outline-ring dark:scheme-dark";
+
 /** 这台电脑不能给结论的原因；可以时为空。沿用费率库的负责人绑定。 */
 export const accessReasons: Record<Access, string> = {
   owner: "",
@@ -183,7 +187,7 @@ function ReviewForm({
                 type="radio"
                 name={`${id}-rating`}
                 autoFocus={form.autoFocus && value === review?.rating}
-                className="size-4 accent-primary dark:scheme-dark"
+                className={radio}
                 checked={rating === value}
                 onChange={() => setRating(value)}
               />
@@ -348,7 +352,7 @@ function VerdictForm({
                   form.autoFocus &&
                   value === (keepBlockers.length ? "undecided" : "keep")
                 }
-                className="size-4 accent-primary dark:scheme-dark"
+                className={radio}
                 disabled={value === "keep" && keepBlockers.length > 0}
                 checked={verdict === value}
                 onChange={() => setVerdict(value)}
