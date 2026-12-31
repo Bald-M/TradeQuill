@@ -58,6 +58,14 @@ pub(crate) trait ToolHost {
     async fn before_round(&self, _completed: u32) -> Result<(), ToolError> {
         Ok(())
     }
+    /// 模型一轮要求了几个调用。返回错误就一个都不执行，每个都答复这个错误。
+    fn accepts(&self, _calls: usize) -> Result<(), ToolError> {
+        Ok(())
+    }
+    /// 刚才的调用失败时，随错误一起交给模型的补充说明。
+    fn detail(&self) -> Option<Value> {
+        None
+    }
     /// 每次调用之后检查。已经有了结果就停下，同一轮剩下的调用也不执行。
     fn finished(&self) -> bool {
         false
@@ -320,6 +328,7 @@ impl Calls {
         if let Some(reason) = interrupt.check() {
             return Err(halt(reason));
         }
+        let refused = host.accepts(calls.len()).err();
         for (index, call) in calls.into_iter().enumerate() {
             let name: String = call.name.chars().take(MAX_NAME).collect();
             let event = |state, code| Event::Tool {
@@ -329,14 +338,15 @@ impl Calls {
             };
             on_event(event(ToolState::Running, None));
             let called_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let outcome = match call.arguments {
+            let outcome = match (&refused, call.arguments) {
+                (Some(error), _) => Err(ToolError::new(error.code, error.message)),
                 _ if index >= MAX_CALLS => Err(ToolError::new(
                     "too_many_calls",
                     "一轮最多执行 8 个工具调用，这个没有执行，请在下一轮重新调用。",
                 )),
-                Err(message) => Err(ToolError::new("invalid_arguments", message)),
+                (None, Err(message)) => Err(ToolError::new("invalid_arguments", message)),
                 // 中途停止也等它执行完，审计才完整。
-                Ok(arguments) => host.call(&call.name, arguments).await,
+                (None, Ok(arguments)) => host.call(&call.name, arguments).await,
             };
             let stopped = interrupt.check();
             let outcome = outcome.and_then(|data| self.admit(data, total));
@@ -375,7 +385,11 @@ impl Calls {
                         );
                         return Err((End::Repeated(error.code), Some(reason)));
                     }
-                    json!({ "ok": false, "error": error })
+                    let mut content = json!({ "ok": false, "error": error });
+                    if let Some(detail) = host.detail() {
+                        content["detail"] = detail;
+                    }
+                    content
                 }
             };
             results.push(ToolResult {

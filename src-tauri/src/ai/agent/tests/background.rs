@@ -1,4 +1,5 @@
-//! 后台任务对循环的要求：轮数由宿主给，不需要收尾的正文，每轮开始前问宿主，有了结果就停。
+//! 后台任务对循环的要求：轮数由宿主给，不需要收尾的正文，每轮开始前问宿主，有了结果就停；
+//! 宿主可以整轮不执行，也可以给失败补充说明。
 
 use super::*;
 
@@ -12,6 +13,10 @@ struct Background<F> {
     refuse_after: Option<u32>,
     /// 这个工具成功后就有了结果。
     last: &'static str,
+    /// 一轮只许一个调用。
+    single: bool,
+    /// 给每次失败补充的说明。
+    detail: Option<Value>,
 }
 
 impl<F: Fn(&str) -> Result<Value, ToolError>> ToolHost for Background<F> {
@@ -43,6 +48,17 @@ impl<F: Fn(&str) -> Result<Value, ToolError>> ToolHost for Background<F> {
         }
     }
 
+    fn accepts(&self, calls: usize) -> Result<(), ToolError> {
+        if self.single && calls > 1 {
+            return Err(ToolError::new("too_many_calls", "一轮只能调用一次。"));
+        }
+        Ok(())
+    }
+
+    fn detail(&self) -> Option<Value> {
+        self.detail.clone()
+    }
+
     fn finished(&self) -> bool {
         let calls = self.inner.calls.borrow();
         calls.last().is_some_and(|(name, _)| name == self.last)
@@ -63,6 +79,8 @@ where
         asked: RefCell::default(),
         refuse_after: None,
         last: "",
+        single: false,
+        detail: None,
     }
 }
 
@@ -148,6 +166,38 @@ fn the_host_can_stop_before_a_request_or_after_a_call() {
     assert_eq!((answer.end, answer.rounds), (End::Interrupted, 1));
     assert_eq!(host.inner.calls.borrow().len(), 2);
     assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn the_host_can_refuse_a_whole_round_and_say_more_about_a_failure() {
+    let host = Background {
+        single: true,
+        detail: Some(json!(["合成的补充说明"])),
+        ..background(4, |_| failure("rate_invalid"))
+    };
+    let ask = |calls: usize| round("", &vec![("rules_get", "{}"); calls]);
+    let (answer, requests) = drive(&host, vec![ask(2), ask(1), round("停下", &[])]);
+    assert_eq!((answer.end, answer.rounds), (End::Answered, 3));
+    // 第一轮的两个都没有执行，都收到了原因。
+    assert_eq!(host.inner.calls.borrow().len(), 1);
+    let codes: Vec<_> = answer.tools.iter().map(|run| run.error_code).collect();
+    let refused = Some("too_many_calls");
+    assert_eq!(codes, [refused, refused, Some("rate_invalid")]);
+    let results = requests[2]["messages"].as_array().unwrap().iter();
+    let results = results.filter(|message| message["role"] == "tool");
+    let results: Vec<Value> = results
+        .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["error"]["message"], "一轮只能调用一次。");
+    let explained = json!({ "ok": false, "detail": ["合成的补充说明"],
+        "error": { "code": "rate_invalid", "message": "合成的失败说明。" } });
+    assert_eq!(results[2], explained);
+
+    // 没有补充说明时，结果里没有这一项。
+    let host = background(2, |_| failure("rate_invalid"));
+    let (_, requests) = drive(&host, vec![ask(1), round("停下", &[])]);
+    assert!(!requests[1].to_string().contains("detail"));
 }
 
 #[test]
