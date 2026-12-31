@@ -1115,22 +1115,24 @@ async function builtinAgent() {
 
   await press(agent(BUILTIN));
   await wait(() => button("停用"), "builtin-selected");
+  // 徽标只写启用状态，身份写在名称下面一行。
+  const badge = () => clean(agent(BUILTIN).lastElementChild.textContent);
   await check(
     !button("测试连接") &&
       !button("重置令牌") &&
-      clean(agent(BUILTIN).lastElementChild.textContent) === "内置",
+      visible("应用自带 · 对话中只读，后台任务可提交", agent(BUILTIN)) &&
+      badge() === "已启用",
     "builtin-has-no-token",
   );
   await views("builtin-active", () => part("agents-heading"));
   await click("停用", "builtin-disable");
-  const badge = () => clean(agent(BUILTIN).lastElementChild.textContent);
-  await wait(() => badge() === "内置 · 已停用", "builtin-disabled");
+  await wait(() => badge() === "已停用", "builtin-disabled");
   await views("builtin-disabled", () => part("agents-heading"));
   await chatWorks("chat-while-disabled");
   await tokenWorks("token-while-disabled");
   await press(agent(BUILTIN));
   await click("启用", "builtin-enable");
-  await wait(() => badge() === "内置", "builtin-enabled");
+  await wait(() => badge() === "已启用", "builtin-enabled");
   await chatWorks("chat-after-enabling");
   await tokenWorks("token-after-enabling");
 }
