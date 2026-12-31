@@ -138,6 +138,7 @@ function Workspace() {
   const [chatSuggestion, setChatSuggestion] = useState<ChatContext | null>(
     null,
   );
+  const contentRef = useRef<HTMLDivElement>(null);
   const chatRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
   const chatOpener = useRef<HTMLElement | null>(null);
@@ -321,6 +322,52 @@ function Workspace() {
     const panel = chatRef.current;
     (panel?.querySelector("textarea") ?? panel)?.focus();
   });
+  // Below `xl` the panel lies over the page, which stays usable: the panel closes once a control
+  // it hides has the focus, and with Escape from the page. Neither stops a reply.
+  useEffect(() => {
+    if (!panelShown) return;
+    const panel = chatRef.current!;
+    const edge = () => panel.getBoundingClientRect().left;
+    let frame = 0;
+    const onFocusIn = ({ target }: FocusEvent) => {
+      // Dialogs and lists are outside the page content and open above the panel.
+      if (
+        !(target instanceof Element) ||
+        !contentRef.current?.contains(target) ||
+        panel.contains(target)
+      )
+        return;
+      cancelAnimationFrame(frame);
+      // By then the browser has scrolled the control into view.
+      frame = requestAnimationFrame(() => {
+        const { left, right } = target.getBoundingClientRect();
+        if (target === document.activeElement && left >= edge() && right > left)
+          setChatPanel(false);
+      });
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        panel.contains(event.target as Node)
+      )
+        return;
+      // Beside the page it only closes from within.
+      if (panel.closest("main")!.getBoundingClientRect().right <= edge() + 1)
+        return;
+      if (document.activeElement === document.body) closeChat();
+      else setChatPanel(false);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [panelShown]);
 
   const refreshWorkspaceStatus = async () => {
     const data = await getWorkspaceStatus();
@@ -428,7 +475,10 @@ function Workspace() {
         </div>
       </aside>
 
-      <div className={`min-w-0 flex-1 ${panelShown ? "xl:pr-96" : ""}`}>
+      <div
+        ref={contentRef}
+        className={`min-w-0 flex-1 ${panelShown ? "xl:pr-96" : ""}`}
+      >
         <header className="flex h-16 items-center justify-between border-b px-8">
           <div className="flex items-center gap-2 text-sm">
             <span className="text-muted-foreground">

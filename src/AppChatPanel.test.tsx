@@ -18,6 +18,7 @@ import {
   chatReplyRunning,
   listChatMessages,
   listChatSessions,
+  listTaskConversations,
   sendChatMessage,
   setChatContext,
   stopChatReply,
@@ -59,6 +60,7 @@ vi.mock("@/lib/chat", async (original) => ({
   chatReplyRunning: vi.fn(),
   listChatMessages: vi.fn(),
   listChatSessions: vi.fn(),
+  listTaskConversations: vi.fn(),
   sendChatMessage: vi.fn(),
   setChatContext: vi.fn(),
   stopChatReply: vi.fn(),
@@ -149,6 +151,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  vi.restoreAllMocks();
 });
 
 const nav = (name: string) =>
@@ -159,6 +162,22 @@ const nav = (name: string) =>
 const toggle = () =>
   within(screen.getByRole("banner")).getByRole("button", { name: "对话" });
 const input = () => screen.findByRole("textbox", { name: "消息" });
+
+/** jsdom has no layout: puts the page and the panel in a window of this width. */
+function layOut(width: number, covered: () => HTMLElement[]) {
+  const docked = width >= 1280;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      if (this.id === "chat-panel")
+        return new DOMRect(width - 384, 0, 384, 600);
+      if (this.id === "main-content")
+        return new DOMRect(224, 64, width - 224 - (docked ? 384 : 0), 900);
+      return covered().includes(this as HTMLElement)
+        ? new DOMRect(width - 300, 100, 80, 28)
+        : new DOMRect(256, 100, 80, 28);
+    },
+  );
+}
 
 async function openBoard() {
   const user = userEvent.setup();
@@ -240,6 +259,79 @@ it("stops the reply with the first Escape and closes the panel with the next", a
   await user.click(screen.getByRole("button", { name: "关闭对话" }));
   expect(box).not.toBeVisible();
   expect(toggle()).toHaveFocus();
+});
+
+it("gives way to a control it covers once that has the focus, without stopping the reply", async () => {
+  const user = await openBoard();
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  const ask = screen.getByRole("button", { name: "在对话里问" });
+  layOut(900, () => [ask]);
+  await user.click(toggle());
+  await user.type(await input(), "你好{Enter}");
+  const panel = screen.getByRole("region", { name: "对话" });
+
+  // A control beside the panel can be used while it stays open.
+  act(() => refresh.focus());
+  await new Promise(requestAnimationFrame);
+  expect(panel).toBeVisible();
+
+  act(() => ask.focus());
+  await waitFor(() => expect(panel).not.toBeVisible());
+  expect(ask).toHaveFocus();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("closes with Escape from the page it covers, and leaves the focus there", async () => {
+  const user = await openBoard();
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
+  // A dialog of the page opens above the panel, wherever its controls are.
+  layOut(900, () => [
+    ...document.querySelectorAll<HTMLElement>("[role=dialog], [role=dialog] *"),
+  ]);
+  await user.click(toggle());
+  await user.type(await input(), "你好{Enter}");
+  const panel = screen.getByRole("region", { name: "对话" });
+  await user.click(screen.getByRole("button", { name: "已附对话" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  await new Promise(requestAnimationFrame);
+  // It also uses the first Escape.
+  await user.keyboard("{Escape}");
+  expect(dialog).not.toBeInTheDocument();
+  expect(panel).toBeVisible();
+
+  act(() => refresh.focus());
+  await user.keyboard("{Escape}");
+  expect(panel).not.toBeVisible();
+  expect(refresh).toHaveFocus();
+
+  // Without a focus of its own the page has nowhere to keep it.
+  await user.click(toggle());
+  act(() => (document.activeElement as HTMLElement).blur());
+  await user.keyboard("{Escape}");
+  expect(panel).not.toBeVisible();
+  expect(toggle()).toHaveFocus();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("stays open beside the page, whatever has the focus there", async () => {
+  const user = await openBoard();
+  const ask = screen.getByRole("button", { name: "在对话里问" });
+  layOut(1280, () => []);
+  await user.click(toggle());
+  await input();
+  const panel = screen.getByRole("region", { name: "对话" });
+  act(() => ask.focus());
+  await new Promise(requestAnimationFrame);
+  await user.keyboard("{Escape}");
+  expect(panel).toBeVisible();
+  expect(ask).toHaveFocus();
 });
 
 it("offers the task asked about without attaching it, and returns to its card", async () => {
