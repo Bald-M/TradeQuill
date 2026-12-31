@@ -38,8 +38,12 @@ const STUCK =
 const STALE = "下面是上次读取的内容。";
 const EXPIRED = "现在显示的内容可能已过期，请先刷新。";
 const REFUSED_NOTE = "失败说明不能超过 500 字或包含凭据。";
-/** 失败说明没有保存成功时，错误前面写明是哪个任务的。 */
-const unsaved = (label) => `「${label}」的失败说明没有保存：`;
+/** 失败说明没有保存成功时，错误前面写明是哪条流程的哪个任务，写法与卡片标题一致。 */
+const unsaved = (card, label) => {
+  const title = present(card()).querySelector("h2");
+  const scope = title.nextElementSibling;
+  return `${clean(title.textContent)}（${clean(scope.textContent)}）的「${label}」失败说明没有保存：`;
+};
 
 /**
  * 锁屏或窗口被挡住时 WebKit 不触发 requestAnimationFrame，「保存后离开」会一直等它。
@@ -506,7 +510,7 @@ async function failedCopy() {
   fill(note(form), "Authorization: Bearer qa-synthetic-value");
   await click("确认失败", "fail-credential", form);
   await wait(
-    () => alertText(form) === unsaved(COPY) + REFUSED_NOTE,
+    () => alertText(form) === unsaved(FIRST, COPY) + REFUSED_NOTE,
     "fail-credential-refused",
   );
   await check(
@@ -878,7 +882,7 @@ async function reviewedDrafts() {
   );
   await check(
     current("流程任务") &&
-      alertText(task(lot(29), COPY)) === unsaved(COPY) + REFUSED_NOTE &&
+      alertText(task(lot(29), COPY)) === unsaved(lot(29), COPY) + REFUSED_NOTE &&
       drafted(lot(29), COPY, "api_key: x-api-key qa-synthetic") &&
       task(lot(29), COPY).contains(document.activeElement) &&
       (await failure(29, COPY)) === null &&
@@ -946,7 +950,7 @@ async function reviewedDrafts() {
   await wait(() => visible(EXPIRED) && tab("流程任务"), "expired-message");
   await check(
     current("流程任务") &&
-      notice() === unsaved(IMAGES) + EXPIRED &&
+      notice() === unsaved(lot(32), IMAGES) + EXPIRED &&
       focused(document.getElementById("flow-notice")) &&
       drafted(lot(32), IMAGES, "过期时填写"),
     "expired-content-cannot-be-saved",
@@ -1028,7 +1032,7 @@ async function refusedFirst() {
   await pause(500);
   await check(
     current("流程任务") &&
-      alertText(task(refused, COPY)) === unsaved(COPY) + REFUSED_NOTE &&
+      alertText(task(refused, COPY)) === unsaved(refused, COPY) + REFUSED_NOTE &&
       focused(task(refused, COPY)),
     "refused-first-draft-takes-focus",
   );
