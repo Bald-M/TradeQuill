@@ -39,6 +39,7 @@ import { emptyConversation, rememberConversation } from "@/lib/conversation";
 import { FollowUpWorkspace } from "@/components/business/FollowUpWorkspace";
 import { CatalogWorkspace } from "@/components/catalog/CatalogWorkspace";
 import { AiSettingsCard } from "@/components/settings/AiSettingsCard";
+import { ModelUsageCard } from "@/components/settings/ModelUsageCard";
 import { ChatWorkspace } from "@/components/chat/ChatWorkspace";
 import { BackupWorkspace } from "@/components/backup/BackupWorkspace";
 import { SafetyBackupsCard } from "@/components/backup/SafetyBackupsCard";
@@ -67,7 +68,7 @@ import { AmazonOpsOverview } from "@/components/amazon/AmazonOpsOverview";
 import { ProductArchive } from "@/components/amazon/products/ProductArchive";
 import { Shortlist } from "@/components/amazon/Shortlist";
 import { RateLibrary } from "@/components/amazon/rates/RateLibrary";
-import { TaskBoard } from "@/components/amazon/TaskBoard";
+import { OpsBoard } from "@/components/amazon/OpsBoard";
 import { amazonPages } from "@/components/amazon/pages";
 import { CommerceWorkspace } from "@/components/commerce/CommerceWorkspace";
 import {
@@ -468,7 +469,7 @@ function Workspace() {
                           ? page === "ops-overview"
                             ? "每一步里，人、Agent、平台和数据源各自负责什么。"
                             : page === "ops-board"
-                              ? "建选品任务，按状态跟进进度，处理暂停、异常和重跑。"
+                              ? "跟进选品任务和事件生成的流程任务，处理暂停、异常和重跑。"
                               : page === "ops-shortlist"
                                 ? "看候选产品是否过市场与竞争硬门槛，判定 P2 风险，必要时写理由放行。"
                                 : page === "ops-products"
@@ -821,7 +822,7 @@ function Workspace() {
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <TaskBoard key={attempt} />
+            <OpsBoard key={attempt} />
           )}
 
           {page === "ops-shortlist" && storage.kind === "ready" && (
@@ -994,6 +995,7 @@ function Workspace() {
           {page === "settings" && storage.kind === "ready" && (
             <>
               <AiSettingsCard />
+              <ModelUsageCard />
               <SearchSettingsCard />
             </>
           )}

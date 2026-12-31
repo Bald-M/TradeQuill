@@ -75,9 +75,11 @@ export function useReading<T>(
         return true;
       } catch (e) {
         if (request === seq.current)
+          // 已经保存时只说刷新失败，不接后台的「读取或写入失败」，以免误以为没有保存。
           setError(
-            (message ? message + " 刷新失败，请重试读取。" : "") +
-              productError(e, fallback).message,
+            message
+              ? `${message}刷新失败，请重试。`
+              : productError(e, fallback).message,
           );
         return false;
       } finally {
@@ -118,7 +120,7 @@ export function ReadingStatus({
     return (
       <div
         role="alert"
-        className="flex flex-wrap items-center gap-3 rounded-md bg-destructive/10 p-4 text-destructive"
+        className="flex flex-wrap items-center gap-3 rounded-md bg-destructive/10 p-4"
       >
         {error}
         <Button
@@ -362,7 +364,7 @@ export function DraftForm({
             <p
               role="alert"
               tabIndex={-1}
-              className="rounded-md bg-destructive/10 p-3 text-destructive"
+              className="rounded-md bg-destructive/10 p-3"
             >
               {error.message}
             </p>

@@ -1,4 +1,4 @@
--- schema 22：商品档案（#170）。店铺与厂家是团队资料，不引用个人业务表的产品和供应商。
+-- schema 23：商品档案（#170）。店铺与厂家是团队资料，不引用个人业务表的产品和供应商。
 -- 关联列存父记录的 uid，在写事务内校验。名称和编号忽略英文大小写判重。
 CREATE TABLE ops_stores (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

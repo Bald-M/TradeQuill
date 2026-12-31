@@ -207,13 +207,14 @@ fn orphan_originals_remain_until_explicit_cleanup_and_active_recovery_is_protect
     );
 }
 
-const fn amazon_ops_tables() -> [&'static str; 22] {
+const fn amazon_ops_tables() -> [&'static str; 24] {
     [
         "ops_audit_log",
         "ops_calculations",
         "ops_candidate_checks",
         "ops_candidate_risks",
         "ops_candidates",
+        "ops_events",
         "ops_evidence",
         "ops_factories",
         "ops_factory_codes",
@@ -227,6 +228,7 @@ const fn amazon_ops_tables() -> [&'static str; 22] {
         "ops_stores",
         "ops_styles",
         "ops_suggestions",
+        "ops_task_origins",
         "ops_task_runs",
         "ops_tasks",
         "ops_usage",
@@ -340,6 +342,18 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
         [],
     )
     .unwrap();
+    db.execute_batch(
+        "INSERT INTO ops_events(uid,team_id,scope_kind,scope_id,source_kind,source_key,event_type,
+            object_type,object_id,object_version,rule_version,payload,occurred_at,received_at,
+            updated_by,updated_at)
+         VALUES('qa-event','local','store','qa','manual','qa','qa','qa','qa','1',1,'{}',
+            '2026-12-05T00:00:00Z','2026-12-05T00:00:00Z','human:local','2026-12-05T00:00:00Z');
+         INSERT INTO ops_task_origins(uid,task_id,event_id,team_id,scope_kind,scope_id,object_type,
+            object_id,object_version,rule_version,step,updated_by,updated_at)
+         VALUES('qa-origin','qa-task','qa-event','local','store','qa','qa','qa','1',1,'qa',
+            'platform','2026-12-05T00:00:00Z');",
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO competitor_pages(name,model,company,url,title,text,truncated,retrieved_at)
          VALUES('qa','','','https://example.com/','t','x',0,'2026-12-02T00:00:00Z')",
@@ -356,13 +370,15 @@ fn restores_all_business_tables_pdf_versions_history_and_attachment_hashes() {
     let expected = business_tables(data.path());
     assert_eq!(
         expected.len(),
-        55,
+        57,
         "all tables except transient previews, including SQLite sequence and residue fixture"
     );
     assert_eq!(expected["competitor_reports"].len(), 1);
     assert_eq!(expected["knowledge_answers"].len(), 1);
     assert_eq!(expected["competitor_pages"].len(), 1);
     assert_eq!(expected["ops_tasks"].len(), 1);
+    assert_eq!(expected["ops_events"].len(), 1);
+    assert_eq!(expected["ops_task_origins"].len(), 1);
     assert_eq!(expected["ops_rate_sources"].len(), 1);
     assert_eq!(expected["ops_rate_entries"].len(), 1);
     assert_eq!(expected["ops_rate_owner"].len(), 1);
@@ -1875,4 +1891,51 @@ fn a_source_request_in_another_instance_prevents_import_or_restore_before_backup
         "Only in backup"
     );
     import_database(target.path().into(), &source.path().join(DATABASE)).unwrap();
+}
+
+#[test]
+fn a_write_in_progress_in_another_window_stops_the_restore_instead_of_being_lost() {
+    let _serial = crate::storage::tests::gate_serial();
+    let source = named_data("Remote contact");
+    let output = tempfile::tempdir().unwrap();
+    let archive = output.path().join("source.tqbackup");
+    backup::create_backup(source.path(), &archive).unwrap();
+    let target = named_data("Local contact");
+    let safety = target.path().join(backup::SAFETY_BACKUPS);
+    let runtime = RestoreRuntime::default();
+
+    let prepared = runtime.prepare_restore(target.path(), &archive).unwrap();
+    let other = configured_connection(&target.path().join(DATABASE)).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; UPDATE customers SET name = 'Saved elsewhere';")
+        .unwrap();
+    // 日志首字节是 0，只看日志分辨不出对方还在写。
+    assert!(!backup::unfinished_write(target.path()));
+    let error = runtime
+        .confirm_restore(target.path(), &prepared.token)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        "无法生成恢复前安全备份：另一个窗口正在写入本机数据，请稍后重试。本机数据未改动。"
+    );
+    assert!(!safety.exists());
+    // 安全备份之后对方才开始写，同样不能换库。
+    let staged = tempfile::tempdir().unwrap();
+    let error = replace_with(target.path(), staged.path(), "busy", &|_| Ok(())).unwrap_err();
+    assert_eq!(error, "另一个窗口正在写入本机数据，请稍后重试");
+    assert!(!target.path().join(JOURNAL).exists());
+    other.execute_batch("COMMIT").unwrap();
+    drop(other);
+
+    let prepared = runtime.prepare_restore(target.path(), &archive).unwrap();
+    let restored = runtime
+        .confirm_restore(target.path(), &prepared.token)
+        .unwrap();
+    assert_eq!(
+        crate::storage::tests::backup_customer_names(
+            &safety.join(restored.safety_backup_file_name)
+        ),
+        ["Saved elsewhere"]
+    );
 }

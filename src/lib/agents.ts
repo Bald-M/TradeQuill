@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+/** 用户可以新建的外部客户端；内置 Agent 由平台登记，不在其中。 */
 export type Client = "claude-code" | "codex" | "dsh";
 export type Permission = "read" | "read-submit";
 export type AgentStatus = "active" | "disabled";
@@ -14,7 +15,7 @@ export type ServiceState =
 export interface AgentRecord {
   id: string;
   name: string;
-  client: Client;
+  client: Client | "builtin";
   platform: Platform;
   permission: Permission;
   status: AgentStatus;

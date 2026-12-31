@@ -4,7 +4,7 @@
 
 “加载数据库文件”（#75）与完整恢复共用读写门、恢复前安全备份、日志化替换和启动恢复管线。单独加载数据库仍把附件替换为空目录；完整备份恢复则保留归档中的附件。
 
-规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 22，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。[schema 22](amazon-ops-storage.md#商品档案schema-22170) 新增商品档案的六张表，不改动已有的表。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
+规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 23，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。[schema 22](../src-tauri/amazon-ops/src/workflow/schema.sql) 新增事件与流程任务的两张表，原有任务的内容和编号不变。[schema 23](amazon-ops-storage.md#商品档案schema-23170) 新增商品档案的六张表，不改动已有的表。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
 
 ## 1. 现状
 
@@ -29,7 +29,7 @@
 | 亚马逊运营本机表（`ops_*`，schema 12 起）     | 纳入     | 团队同步（#71）上线前本机是唯一一份；上线后再改为不纳入                                                                 |
 | 以后的亚马逊运营团队缓存与离线待发队列        | 不纳入   | 团队数据以服务器为权威来源，恢复后重新同步；该模块实现时再在本表登记具体表名                                            |
 | 钥匙串中的模型、数据源、团队账号密钥          | 不纳入   | 密钥只存系统钥匙串；恢复到新电脑后需在本机重新录入                                                                      |
-| `agent-access.sqlite3`、`agent-settings.json` | 不纳入   | 本机 Agent 接入状态（身份、审计、端口、联网授权开关、查询预算及预留）；令牌只在本机钥匙串，恢复到新电脑后重新登记 Agent |
+| `agent-access.sqlite3`、`agent-settings.json` | 不纳入   | 本机 Agent 接入状态（身份、审计、端口、联网开关、查询预算、模型用量）；令牌只在本机钥匙串，恢复到新电脑后重新登记 Agent |
 
 以后新增的表默认纳入；需要排除的表必须在本表登记，并在快照步骤里清空。CSV/Excel 业务表格导出不是完整备份，界面和文档不得混称。
 
@@ -41,7 +41,7 @@
 
 手动创建备份时，快照按以下步骤生成。
 
-1. 取独占锁，打开一条连接，确认没有遗留的热日志（打开并读取一次，让 SQLite 自行回滚；之后同目录不应存在 `tradequill.sqlite3-journal`）。
+1. 取独占锁，打开一条连接，确认没有遗留的热日志。先读取一次，让 SQLite 自行回滚。之后同目录的 `tradequill.sqlite3-journal` 如果首字节不为 0，说明还有未完成的写入，停止备份。首字节为 0 或空的日志还没有同步，数据库没有改动，不影响生成快照（#168）。写到一半被强制结束时会留下这种日志，SQLite 读取时忽略它，下一次写入时清掉。
 2. 执行 `VACUUM INTO '<数据目录>/.backup-staging/<id>/data/tradequill.sqlite3'`，得到一致、紧凑、不含空闲页的副本。
 3. 读取副本的 `user_version`。从 schema 3 起，在副本上执行 `DELETE FROM knowledge_import_previews` 和 `VACUUM`。随后由 [`check_clean`](../src-tauri/src/storage/backup.rs) 检查 `PRAGMA integrity_check` 是否返回 `ok`，并按该版本的[逻辑关联清单](../src-tauri/src/storage/relations.rs)查找孤儿数据。非空关联字段找不到对应父记录时中止备份。
 4. 把副本的版本、`app_metadata` 中的 `product` 值和记录计数写入清单。
@@ -94,7 +94,7 @@ attachments/<相对路径>
 
 升级前和恢复前（含手动加载）的安全备份**合计保留最近 3 份**。迁移结束后，[`finish_upgrade_backup`](../src-tauri/src/storage/backup.rs) 在确认失败的迁移已回滚、原库版本和完整性均正常时，只删除本次生成的归档，避免反复重试挤掉旧备份。升级成功或无法确认回滚时，保留新归档并按上述规则轮换。
 
-独立的 [Agent 接入库](../src-tauri/src/agents/store.rs) 从版本 1 或 2 升至 3 前，另在 `agent-access-backups/` 创建并校验本机 SQLite 快照。该快照不进入 `.tqbackup`，不参与上述轮换。恢复业务备份不会替换本机 Agent 身份、审计或查询预算，也不会退回已消耗的额度。
+独立的 [Agent 接入库](../src-tauri/src/agents/store.rs) 从版本 1 至 3 升至 4 前，另在 `agent-access-backups/` 创建并校验本机 SQLite 快照。该快照不进入 `.tqbackup`，不参与上述轮换。恢复业务备份不会替换本机 Agent 身份、审计、查询预算或模型用量，也不会退回已消耗的额度和费用。
 
 ## 4. 恢复
 
@@ -120,6 +120,7 @@ attachments/<相对路径>
 
 - 确认页明确写出“当前全部客户、交易与资料将被备份内容替换”，主按钮为“替换为此备份”，默认焦点在“取消”。
 - 恢复与手动加载数据库时，在生成安全备份前取得同一数据目录的查询锁，直到替换结束。若另一窗口正在查询卖家精灵，保留当前库并提示稍后重新选择文件，避免在途回执写回旧库。
+- 另一个窗口正写到一半时，日志首字节同样是 0，只有写锁能分辨。生成恢复前安全备份之前和替换之前各检查一次写锁，被占用就停止，保留当前库，提示稍后重试，不等对方写完（#168）。两次检查之间另一个窗口保存的内容仍可能不在恢复前安全备份里，恢复时最好只开一个窗口。
 - 用户确认后，先按第 3 节流程为当前数据创建**恢复前安全备份**，写入 `<数据目录>/safety-backups/恢复前-YYYYMMDD-HHmmss.tqbackup`，并完成校验。安全备份失败则终止恢复。
 - `safety-backups/` 按第 3.4 节的规则轮换。设置页显示该目录，并可直接用“恢复”选择其中的文件。
 - 从 `safety-backups/` 选择较早的备份时，先完成暂存校验，再创建恢复前安全备份；旧归档可能按最近 3 份的规则轮换删除，本次恢复继续使用已校验的暂存副本。该目录之外的来源归档只读、不修改。
@@ -160,7 +161,7 @@ attachments/<相对路径>
 ```text
 tradequill.sqlite3
 attachments/
-agent-access.sqlite3   本机 Agent 身份、审计和查询预算，不进入业务备份
+agent-access.sqlite3   本机 Agent 身份、审计、查询预算和模型用量，不进入业务备份
 agent-access-backups/  Agent 接入库升级前的本机快照，不进入业务备份
 agent-settings.json    本机 MCP 端口设置，不进入业务备份
 source-query.lock      本机卖家精灵查询和业务库替换共用的锁，不进入备份

@@ -715,7 +715,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 22);
+        assert_eq!(count(ops), 24);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -918,7 +918,7 @@ fn customer_names(root: &TempData) -> Vec<String> {
         .collect()
 }
 
-fn backup_customer_names(backup: &Path) -> Vec<String> {
+pub(super) fn backup_customer_names(backup: &Path) -> Vec<String> {
     let manifest = backup::verify_archive(backup).expect("safety backup verifies");
     assert_eq!(manifest.schema_version, SCHEMA_VERSION);
     let extracted = TempData::new();
@@ -1137,6 +1137,144 @@ fn failed_replacement_rolls_back_at_every_step() {
             .count();
         assert_eq!(backups, 1, "{step:?}");
     }
+}
+
+/// 写到一半被强制结束后留在磁盘上的日志。SQLite 还没有同步，首字节是 0。
+fn leave_unsynced_journal(root: &TempData) {
+    let journal = root.0.join("tradequill.sqlite3-journal");
+    let db = configured_connection(&root.0.join(DATABASE)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE customers SET name = 'Unsaved';")
+        .unwrap();
+    let left = fs::read(&journal).unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+    assert_eq!(left[0], 0);
+    fs::write(journal, left).unwrap();
+}
+
+#[test]
+fn a_write_killed_before_sync_does_not_block_backup_or_replacement() {
+    let _serial = gate_serial();
+    let target = local_target();
+    let output = TempData::new();
+    fs::create_dir_all(&output.0).unwrap();
+    let archive = output.0.join("local.tqbackup");
+    leave_unsynced_journal(&target);
+    backup::create_backup(&target.0, &archive).unwrap();
+    assert_eq!(backup_customer_names(&archive), ["Local contact"]);
+
+    let source = current_source("Remote contact");
+    let source_file = source.0.join(DATABASE);
+    for step in [
+        restore::Step::MovedAside,
+        restore::Step::MovedIn,
+        restore::Step::Opened,
+    ] {
+        leave_unsynced_journal(&target);
+        let error = restore::import_with(target.0.clone(), &source_file, &|at| {
+            if at == step {
+                Err("模拟故障".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains("已保留原有数据"), "{error}");
+        assert_eq!(customer_names(&target), ["Local contact"], "{step:?}");
+    }
+
+    leave_unsynced_journal(&target);
+    import_database(target.0.clone(), &source_file).unwrap();
+    assert_eq!(customer_names(&target), ["Remote contact"]);
+    save_customer(target.0.clone(), customer("New contact")).unwrap();
+    assert_eq!(customer_names(&target).len(), 2);
+
+    leave_unsynced_journal(&target);
+    let runtime = restore::RestoreRuntime::default();
+    let prepared = runtime.prepare_restore(&target.0, &archive).unwrap();
+    runtime.confirm_restore(&target.0, &prepared.token).unwrap();
+    assert_eq!(customer_names(&target), ["Local contact"]);
+    assert!(restore::leftovers(&target.0).is_empty());
+}
+
+#[test]
+fn a_write_killed_before_sync_does_not_block_upgrade() {
+    let root = schema_fifteen_workspace();
+    let directory = root.0.join(backup::SAFETY_BACKUPS);
+    leave_unsynced_journal(&root);
+    for _ in 0..2 {
+        assert_eq!(
+            initialize(root.0.clone()).unwrap().schema_version,
+            SCHEMA_VERSION
+        );
+        assert_eq!(customer_names(&root), ["Local contact"]);
+        let archives = folder_listing(&directory);
+        assert_eq!(archives.len(), 1);
+        let manifest = backup::verify_archive(&directory.join(&archives[0])).unwrap();
+        assert_eq!(
+            (manifest.schema_version, manifest.counts.customers),
+            (15, 1)
+        );
+    }
+}
+
+#[test]
+fn backup_first_rolls_back_a_write_killed_after_it_reached_the_database() {
+    let _serial = gate_serial();
+    let root = local_target();
+    let files = [DATABASE, "tradequill.sqlite3-journal"].map(|name| root.0.join(name));
+    let before = fs::read(&files[0]).unwrap();
+    let db = configured_connection(&files[0]).unwrap();
+    // 缓存放不下时，SQLite 先同步日志，再把没有提交的内容写进数据库。
+    db.execute_batch(
+        "PRAGMA cache_size = 1; BEGIN IMMEDIATE;
+         UPDATE customers SET name = 'Unsaved', notes = hex(zeroblob(1000000));",
+    )
+    .unwrap();
+    let killed = files.each_ref().map(|file| fs::read(file).unwrap());
+    drop(db);
+    let leave_killed = || {
+        for (file, bytes) in files.iter().zip(&killed) {
+            fs::write(file, bytes).unwrap();
+        }
+    };
+    leave_killed();
+    assert!(killed[0] != before && killed[1][0] != 0);
+    assert!(backup::unfinished_write(&root.0));
+
+    let output = TempData::new();
+    fs::create_dir_all(&output.0).unwrap();
+    let archive = output.0.join("local.tqbackup");
+    backup::create_backup(&root.0, &archive).unwrap();
+    assert_eq!(backup_customer_names(&archive), ["Local contact"]);
+    assert!(fs::read(&files[0]).unwrap() == before);
+
+    // 确认恢复之前不会重新初始化数据库，也要先回滚再判断。
+    let runtime = restore::RestoreRuntime::default();
+    let prepared = runtime.prepare_restore(&root.0, &archive).unwrap();
+    leave_killed();
+    let restored = runtime.confirm_restore(&root.0, &prepared.token).unwrap();
+    let safety = root.0.join(backup::SAFETY_BACKUPS);
+    assert_eq!(
+        backup_customer_names(&safety.join(restored.safety_backup_file_name)),
+        ["Local contact"]
+    );
+}
+
+#[test]
+fn only_a_synced_journal_counts_as_an_unfinished_write() {
+    let root = TempData::new();
+    let journal = root.0.join("tradequill.sqlite3-journal");
+    fs::create_dir_all(&root.0).unwrap();
+    assert!(!backup::unfinished_write(&root.0));
+    for (bytes, unfinished) in [("", false), ("\0left", false), ("synced", true)] {
+        fs::write(&journal, bytes).unwrap();
+        assert_eq!(backup::unfinished_write(&root.0), unfinished, "{bytes:?}");
+    }
+    // 读不到内容时不能放行。
+    fs::remove_file(&journal).unwrap();
+    fs::create_dir(&journal).unwrap();
+    assert!(backup::unfinished_write(&root.0));
 }
 
 #[test]
@@ -1358,7 +1496,8 @@ fn rejects_the_working_database_and_its_symlink_without_writing() {
 mod commerce;
 pub(super) mod schema_19;
 mod schema_20;
-mod schema_22;
+mod schema_23;
+mod workflow;
 
 #[test]
 fn unpadded_dates_are_normalized_and_reminder_does_not_panic() {

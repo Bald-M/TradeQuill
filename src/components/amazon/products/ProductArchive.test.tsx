@@ -949,7 +949,7 @@ it("retries only the read when the refresh after a saved write fails", async () 
   await fill(user, "子款编号", "SAMPLE-01-BLUE");
   await user.click(button("保存子款"));
   const alert = await screen.findByRole("alert");
-  expect(alert).toHaveTextContent("已新建子款。 刷新失败，请重试读取。");
+  expect(alert).toHaveTextContent("已新建子款。刷新失败，请重试。");
   expect(alert).not.toHaveTextContent("private");
   // The stale detail must not be offered for another edit.
   expect(screen.queryByRole("button", { name: "新建子款" })).toBeNull();
@@ -1278,7 +1278,7 @@ it("keeps the other card's input while a saved store is being reread", async () 
   await fill(user, "店铺名称", "示例店铺 D");
   await press(user, "添加店铺");
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "已添加店铺。 刷新失败，请重试读取。",
+    "已添加店铺。刷新失败，请重试。",
   );
   kept();
   backend.list_ops_products = later(list);
