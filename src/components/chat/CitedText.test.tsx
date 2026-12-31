@@ -267,17 +267,25 @@ it.each([
     { kind: "parameter", id: "p1", version: 2, table: "t", key: "k" },
   ],
   ["tool", { kind: "tool" }],
+  ["percent", { kind: "tool" }],
+  ["bracket", { kind: "tool" }],
 ] as const)(
   "shows the original value for a number from a stored %s or the tool itself",
-  async (_, source) => {
+  async (kind, source) => {
+    const written =
+      kind === "percent"
+        ? "40.1 percent"
+        : kind === "bracket"
+          ? "40.1（％）"
+          : "40.1%";
     vi.mocked(ops.getEvidence).mockReturnValue(new Promise(() => {}));
     vi.mocked(ops.listParams).mockReturnValue(new Promise(() => {}));
     const user = userEvent.setup();
     render(
       <CitedText
-        content="毛利率 40.1%"
+        content={`毛利率 ${written}`}
         citations={[
-          cite("毛利率 40.1%", "40.1%", {
+          cite(`毛利率 ${written}`, written, {
             ...fromCalculation,
             source,
             value: "0.4014816095929897382681886314",
@@ -288,7 +296,9 @@ it.each([
         ]}
       />,
     );
-    await user.click(screen.getByRole("button", { name: "40.1%：查看出处" }));
+    await user.click(
+      screen.getByRole("button", { name: `${written}：查看出处` }),
+    );
     expect(detail("平台原值")).toHaveTextContent(
       "0.4014816095929897382681886314（比率）",
     );

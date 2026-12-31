@@ -105,7 +105,9 @@ impl Desk {
     }
 
     fn attach(&mut self, ids: &[i64]) -> Result<TaskConversation> {
-        let title = found(&self.db, self.session)?.title;
+        let title = find(&self.db, self.session)?
+            .map(|session| session.title)
+            .unwrap_or_default();
         attach(&mut self.db, self.session, &self.task, ids, &title)
     }
 
