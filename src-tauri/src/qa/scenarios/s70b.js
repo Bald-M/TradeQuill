@@ -400,6 +400,8 @@ async function panelFits(tag) {
     "panel-fits-" + tag,
   );
   composer.scrollTop = 0;
+  // 停在回复开头，截图能看到消息。
+  toReply(last)();
 }
 /** 消息区滚到这条回复的开头。 */
 const toReply = (reply) => () => {
@@ -1538,13 +1540,22 @@ async function inTheBackground() {
   await click("停止", "background-stop", chat());
   await reply;
   await wait(() => button("发送", chat()), "background-stopped");
+  // 产品在停止后马上重读，这时中断的回复可能还没写完。先记下看到几条，再重新打开会话核对。
   await pause(1000);
-  await mark("background-after-stop", log().innerText);
-  await check(
-    !waiting() && replies().length === 2 && has(last(), "已中断"),
-    "stopped-background-reply-is-shown",
+  await mark(
+    "background-after-stop",
+    `停止 1 秒后显示 ${replies().length} 条回复，应当是 2 条`,
   );
+  await snap("background-stopped", false);
   fill(box(), "");
+  await switchTo(ASKED.escape);
+  await switchTo(ASKED.second);
+  await wait(() => replies().length === 2, "background-reopened");
+  await check(
+    !waiting() &&
+      has(last(), "先试算成本。", "已中断", "平台工具：试算成本完成"),
+    "stopped-background-reply-is-kept",
+  );
 }
 
 async function copyAfterRestart() {
@@ -1717,6 +1728,10 @@ async function flowsStayApart() {
   fill(await wait(note, "flow-note"), "合成的失败说明，还没有提交");
   await openPanel("flows");
   await check(kept(), "opening-the-panel-keeps-the-note");
+  // 这里没有可附带的内容，记下对话栏仍提示了什么。
+  await newChat();
+  const names = offers().map((el) => clean(el.textContent));
+  await mark("flows-offers", names.join("\n"));
   await pair("flows", () => note().scrollIntoView({ block: "center" }));
   await click("关闭对话", "flows-panel-close", chat());
   await wait(() => !panel(), "flows-panel-closed");
