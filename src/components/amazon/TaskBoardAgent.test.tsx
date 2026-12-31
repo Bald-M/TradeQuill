@@ -241,7 +241,7 @@ it("shows vendor, budget, network cost and what is sent, and starts on cancel", 
     "DeepSeek · sample-chat",
   );
   expect(box.getByText(/将发送给 DeepSeek/)).toHaveTextContent(
-    /类目节点：Kitchen.*证据原文.*补充资料.*不发送客户、询盘、客户报价、样品和订单/,
+    /类目节点：Kitchen.*证据原文.*首批方案.*补充资料.*不发送客户、询盘、客户报价、样品和订单/,
   );
   const network = box.getByRole("checkbox", { name: "允许联网查询卖家精灵" });
   expect(network).not.toBeChecked();
