@@ -15,6 +15,9 @@ pub struct JobRecord {
     pub kind: JobKind,
     /// 报价识别没有任务。
     pub task_id: Option<String>,
+    /// 仅供本机核对任务的完成记录，不向界面提供租约。
+    #[serde(skip)]
+    pub lease_id: Option<String>,
     pub provider: String,
     pub model: String,
     pub status: JobStatus,
@@ -40,7 +43,7 @@ pub struct NewJob<'a> {
 }
 
 const COLUMNS: &str = "uid,kind,task_id,provider,model,status,rounds,last_tool,error_code,
-    started_at,finished_at,records";
+    started_at,finished_at,records,lease_id";
 
 fn db_error(_: rusqlite::Error) -> String {
     "后台任务记录暂不可用，请重试。".into()
@@ -58,6 +61,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<JobRecord> {
         id: row.get(0)?,
         kind: JobKind::parse(&kind).ok_or_else(unknown)?,
         task_id: row.get(2)?,
+        lease_id: row.get(12)?,
         provider: row.get(3)?,
         model: row.get(4)?,
         status: JobStatus::parse(&status).ok_or_else(unknown)?,

@@ -97,6 +97,11 @@ impl JobRuntime {
         self.halt(None, "SETTINGS_CHANGED");
     }
 
+    /// 同一进程停用内置 Agent 时立即中止在途请求。
+    pub fn agent_disabled(&self) {
+        self.halt(None, super::AGENT_DISABLED);
+    }
+
     /// 要求停止，返回是否正在运行。原因以第一次为准。
     fn halt(&self, id: Option<&str>, reason: &'static str) -> bool {
         let mut active = self.active();
@@ -122,6 +127,7 @@ impl JobRuntime {
         })?;
         let local = store::open(dir).map_err(unavailable)?;
         jobs::interrupt_stale(&local, &lock).map_err(unavailable)?;
+        let (_, revision) = super::host::checked_identity(dir, true)?;
         let id = uuid::Uuid::now_v7().to_string();
         let (stop, stopped) = oneshot::channel();
         *self.active() = Some(Active {
@@ -137,6 +143,7 @@ impl JobRuntime {
                 runtime,
                 id,
                 workspace,
+                revision,
             },
             stopped,
         ))
@@ -155,17 +162,26 @@ impl JobRuntime {
 
     /// 工具因本机存储出错而失败，模型改不了，不必再请求。加载数据库和恢复备份会先要求停止
     /// 再占用数据，那时失败的原因是停止。
-    fn storage_failed(&self, code: &str) -> bool {
+    fn storage_failure(&self, code: &str) -> Option<&'static str> {
         if code == "workspace_changed" {
             self.cancel();
         }
-        code == "storage_unavailable" && self.reason().is_none()
+        if self.reason().is_some() {
+            return None;
+        }
+        match code {
+            // 接入记录和模型账本在同一份库里，读不到时不能继续计费。
+            "AGENT_UNAVAILABLE" => Some("MODEL_USAGE_UNAVAILABLE"),
+            "storage_unavailable" => Some("STORAGE_FAILED"),
+            _ => None,
+        }
     }
 }
 
 /// 占用中的名额，丢弃时让出。
 struct Slot {
     workspace: Workspace,
+    revision: i64,
     runtime: JobRuntime,
     id: String,
 }
@@ -220,10 +236,73 @@ pub(crate) fn list(runtime: &JobRuntime, dir: &Path, tasks: &[String]) -> Result
     let running = jobs::running(&db).map_err(unavailable)?;
     let latest = jobs::latest(&db, tasks).map_err(unavailable)?;
     let view = |record| view(runtime, &db, record);
-    Ok(AgentJobs {
+    let mut jobs = AgentJobs {
         running: running.map(view).transpose()?,
         latest: latest.into_iter().map(view).collect::<Result<_>>()?,
-    })
+    };
+    // 领取时先写业务库再读账本，这里先结束账本事务，避免交叉等待。
+    db.commit()?;
+    hide_missing_results(dir, &mut jobs.latest)?;
+    Ok(jobs)
+}
+
+/// 本机运行历史不随业务库恢复。只有当前库里确实存在本次提交时，才显示成功并提供入口。
+/// 历史和收费记录照常保留，不能仅凭同一个任务编号或较早的更新时间判断。
+fn hide_missing_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
+    let successful = latest
+        .iter()
+        .filter(|job| job.record.status == JobStatus::Succeeded);
+    let mut claims = Vec::new();
+    let mut drafts = None;
+    for job in successful {
+        let record = &job.record;
+        match record.kind {
+            JobKind::Task => claims.push((&record.task_id, &record.lease_id)),
+            JobKind::Quote => drafts = Some(&record.records),
+        }
+    }
+    if claims.is_empty() && drafts.is_none() {
+        return Ok(());
+    }
+    let _access = crate::storage::shared_access().map_err(unavailable)?;
+    let (_, _guard) = Workspace::read(dir).map_err(unavailable)?;
+    let mut business = crate::storage::open(dir.into()).map_err(unavailable)?;
+    let db = business.transaction()?;
+    let mut completed = std::collections::HashSet::new();
+    if !claims.is_empty() {
+        let mut found = db.prepare(
+            "SELECT r.uid FROM json_each(?1) j
+             JOIN ops_task_runs r ON r.uid = json_extract(j.value, '$[1]')
+                AND r.task_id = json_extract(j.value, '$[0]')
+             JOIN ops_tasks t ON t.uid = r.task_id
+             WHERE r.outcome='succeeded' AND r.deleted=0 AND t.status='reviewing' AND t.deleted=0",
+        )?;
+        for id in found.query_map([json!(claims).to_string()], |row| row.get::<_, String>(0))? {
+            completed.insert(id?);
+        }
+    }
+    let mut has_drafts = false;
+    if let Some(records) = drafts {
+        has_drafts = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM json_each(?1) j
+             JOIN ops_rate_entries e ON e.uid = json_extract(j.value, '$.id')
+             WHERE e.deleted=0 AND e.status='pending')",
+            [records.to_string()],
+            |row| row.get(0),
+        )?;
+    }
+    latest.retain(|job| {
+        let record = &job.record;
+        record.status != JobStatus::Succeeded
+            || match record.kind {
+                JobKind::Task => record
+                    .lease_id
+                    .as_ref()
+                    .is_some_and(|id| completed.contains(id)),
+                JobKind::Quote => has_drafts,
+            }
+    });
+    Ok(())
 }
 
 /// 用户停止。已经结束时也算成功。
@@ -314,7 +393,7 @@ impl Ready {
         if let Some(reason) = runtime.reason() {
             return Err(Error::new(reason, "后台任务已停止，请核对设置后重试。"));
         }
-        let identity = super::host::identity(dir, true)?;
+        let identity = super::host::job_identity(dir, slot.revision)?;
         Ok(Self {
             slot,
             stopped,
@@ -405,6 +484,7 @@ pub(crate) async fn start(
                 if let Some(reason) = ready.slot.runtime.reason() {
                     return Err(Error::new(reason, "后台任务已停止。"));
                 }
+                super::host::job_identity(&dir, ready.slot.revision)?;
                 Ok(briefing)
             };
             let (claim, briefing) = dispatch::claim(

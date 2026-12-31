@@ -193,6 +193,29 @@ fn a_change_made_before_the_first_request_stops_it_from_being_sent() {
 }
 
 #[test]
+fn re_enabling_in_another_window_cannot_revive_the_old_job() {
+    let desk = Desk::new();
+    let dir = desk.path().to_owned();
+    let toggle = move || {
+        disable(&dir);
+        let local = store::open(&dir).unwrap();
+        let id = registry::builtin(&local).unwrap().id;
+        store::set_status(&local, &id, AgentStatus::Active).unwrap();
+    };
+    let done = desk.run(
+        Deepseek,
+        desk.input(),
+        first(toggle, || Say::Calls(vec![cached()])),
+    );
+    assert_eq!(done.end(), "cancelled AGENT_DISABLED");
+    assert_eq!(done.requests.len(), 1);
+    assert_eq!(
+        desk.audit(),
+        ["task_claim ok", "cache_lookup denied AGENT_DISABLED"]
+    );
+}
+
+#[test]
 fn disabling_the_built_in_agent_stops_the_job_before_the_next_call() {
     // 模型正在回复时停用：它要求的调用不执行。
     let desk = Desk::new();

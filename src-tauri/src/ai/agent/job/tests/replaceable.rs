@@ -270,6 +270,26 @@ fn a_stop_that_comes_after_the_handover_does_not_undo_it() {
 }
 
 #[test]
+fn restoring_a_pending_task_hides_the_local_success_from_the_other_copy() {
+    let mut desk = Desk::new();
+    let before = desk.twin();
+    let done = desk.run(Anthropic, online(&desk), in_batches);
+    assert_eq!(done.end(), "succeeded -");
+    let source = before.path().join("tradequill.sqlite3");
+    drop(before.db);
+    desk.db = Connection::open_in_memory().unwrap();
+    storage::import_database(desk.path().into(), &source).unwrap();
+    desk.db = storage::open(desk.path().into()).unwrap();
+    assert_eq!(desk.task().status, Stage::Pending);
+    assert_eq!(desk.jobs()["latest"], json!([]));
+    assert!(jobs::get(&desk.local(), done.job["id"].as_str().unwrap())
+        .unwrap()
+        .is_some());
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    assert!(desk.start(Deepseek, &vendor.url, desk.input()).is_ok());
+}
+
+#[test]
 fn two_vendors_give_the_same_platform_numbers() {
     let first = Desk::new();
     let second = first.twin();

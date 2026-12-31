@@ -23,7 +23,7 @@ use crate::{
     agents::{dispatch, jobs, store, JobKind, JobStatus},
     ai::{
         agent::{
-            host::{identity, optional},
+            host::{job_identity, optional},
             protocol::ToolSpec,
             Limits, ToolHost, AGENT_DISABLED,
         },
@@ -125,6 +125,7 @@ pub(crate) async fn start(
             dir: dir.clone(),
             runtime,
             workspace: slot.workspace,
+            revision: slot.revision,
             job: slot.id.clone(),
             agent: identity.ops.id,
             previews,
@@ -160,7 +161,7 @@ enum Outcome {
     /// 内置 Agent 被停用。
     Disabled,
     /// 写不进本机数据库。
-    StorageFailed,
+    StorageFailed(&'static str),
 }
 
 #[derive(Default)]
@@ -176,6 +177,7 @@ pub(crate) struct QuoteHost {
     dir: Arc<PathBuf>,
     runtime: JobRuntime,
     workspace: storage::Workspace,
+    revision: i64,
     /// 这次运行的编号。
     job: String,
     agent: String,
@@ -287,7 +289,7 @@ impl QuoteHost {
     async fn save(&self, drafts: Vec<Draft>) -> Result<Vec<Revision>> {
         let (dir, runtime, agent) = (self.dir.clone(), self.runtime.clone(), self.agent.clone());
         let (previews, original) = (self.previews.clone(), self.original.clone());
-        let workspace = self.workspace;
+        let (workspace, revision) = (self.workspace, self.revision);
         blocking(move || {
             let _access = storage::shared_access().map_err(ToolError::from)?;
             let _guard = dispatch::workspace_guard(&dir, workspace)?;
@@ -296,6 +298,7 @@ impl QuoteHost {
                 return Err(Error::new("stopped", "已要求停止。"));
             }
             let mut db = storage::open((*dir).clone()).map_err(ToolError::from)?;
+            job_identity(&dir, revision)?;
             let saved = previews.with_original(original, |source| {
                 rates::submit(&mut db, &Actor::Agent(agent), source, drafts)
             });
@@ -307,10 +310,11 @@ impl QuoteHost {
     /// 每次调用都重新读启用状态。
     async fn submit(&self, arguments: Map<String, Value>) -> std::result::Result<Value, ToolError> {
         let (dir, job) = (self.dir.clone(), self.job.clone());
+        let revision = self.revision;
         blocking(move || {
             // 只用来显示进度，写不进去不影响识别。
             let _ = store::open(&dir).and_then(|local| jobs::set_tool(&local, &job, TOOL));
-            identity(&dir, true)
+            job_identity(&dir, revision)
         })
         .await?;
         let drafts = self.check(arguments)?;
@@ -329,6 +333,10 @@ impl QuoteHost {
                 json!(error.message),
             ),
             "preview_expired" => ToolError::new("preview_expired", "原件预览已失效，没有写入。"),
+            AGENT_DISABLED | "AGENT_UNAVAILABLE" => ToolError::new(
+                error.code,
+                "内置 Agent 的授权已变更或暂时无法读取，没有写入。",
+            ),
             "stopped" => ToolError::new("stopped", "已要求停止，没有写入。"),
             "workspace_changed" => {
                 ToolError::new("workspace_changed", "本地数据已被替换，没有写入。")
@@ -342,8 +350,10 @@ impl QuoteHost {
         let outcome = match code {
             AGENT_DISABLED => Outcome::Disabled,
             "preview_expired" => Outcome::Expired,
-            _ if self.runtime.storage_failed(code) => Outcome::StorageFailed,
-            _ => return,
+            _ => match self.runtime.storage_failure(code) {
+                Some(reason) => Outcome::StorageFailed(reason),
+                None => return,
+            },
         };
         self.state().outcome = Some(outcome);
     }
@@ -391,11 +401,11 @@ impl ToolHost for QuoteHost {
     async fn before_round(&self, completed: u32) -> std::result::Result<(), ToolError> {
         let (dir, job) = (self.dir.clone(), self.job.clone());
         let (previews, original) = (self.previews.clone(), self.original.clone());
-        let workspace = self.workspace;
+        let (workspace, revision) = (self.workspace, self.revision);
         let ready = blocking(move || {
             let _guard = dispatch::workspace_guard(&dir, workspace)?;
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
-            identity(&dir, true)?;
+            job_identity(&dir, revision)?;
             match previews.text(&original) {
                 Err(error) if error.code == "preview_expired" => {
                     Err(ToolError::new(error.code, "原件预览已失效。"))
@@ -443,7 +453,7 @@ impl Background for QuoteHost {
             Outcome::Invented => (JobStatus::Failed, Some("VALUE_NOT_IN_TEXT")),
             Outcome::Expired => (JobStatus::Failed, Some("PREVIEW_EXPIRED")),
             Outcome::Disabled => (JobStatus::Cancelled, Some(AGENT_DISABLED)),
-            Outcome::StorageFailed => (JobStatus::Failed, Some("STORAGE_FAILED")),
+            Outcome::StorageFailed(reason) => (JobStatus::Failed, Some(reason)),
         })
     }
 

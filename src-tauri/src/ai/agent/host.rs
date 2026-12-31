@@ -78,10 +78,26 @@ pub(crate) struct ScopedHost {
 /// 取得内置 Agent 的身份，停用时返回错误。对话只读，后台任务可以提交，两者都在开始前和
 /// 每次调用工具前用它判断。
 pub(in crate::ai) fn identity(dir: &Path, can_submit: bool) -> Result<Identity, ToolError> {
+    checked_identity(dir, can_submit).map(|(identity, _)| identity)
+}
+
+/// 后台任务只能使用启动时的授权，停用再启用后需由用户重新发起。
+pub(super) fn job_identity(dir: &Path, revision: i64) -> Result<Identity, ToolError> {
+    let (identity, current) = checked_identity(dir, true)?;
+    if current != revision {
+        return Err(ToolError::new(
+            AGENT_DISABLED,
+            "内置 Agent 的授权已变更，请重新发起任务。",
+        ));
+    }
+    Ok(identity)
+}
+
+pub(super) fn checked_identity(dir: &Path, can_submit: bool) -> Result<(Identity, i64), ToolError> {
     let read = || {
         let local = store::open(dir)?;
         let agent = registry::builtin(&local)?;
-        let auth = store::agent_auth(&local, &agent.id)?;
+        let auth = store::agent_auth_version(&local, &agent.id)?;
         // 看板可以按名称指派。有别的 Agent 同名时不认名称，只认编号。
         let mut others = store::list_agents(&local)?.into_iter();
         let shared = others.any(|other| other.id != agent.id && other.name == agent.name);
@@ -89,7 +105,7 @@ pub(in crate::ai) fn identity(dir: &Path, can_submit: bool) -> Result<Identity, 
     };
     let (id, unique_name, auth) = read()
         .map_err(|_| ToolError::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
-    let Some((AgentStatus::Active, token_hash)) = auth else {
+    let Some((AgentStatus::Active, token_hash, revision)) = auth else {
         return Err(ToolError::new(
             AGENT_DISABLED,
             if can_submit {
@@ -99,14 +115,17 @@ pub(in crate::ai) fn identity(dir: &Path, can_submit: bool) -> Result<Identity, 
             },
         ));
     };
-    Ok(Identity {
-        ops: Caller {
-            id,
-            unique_name,
-            can_submit,
+    Ok((
+        Identity {
+            ops: Caller {
+                id,
+                unique_name,
+                can_submit,
+            },
+            token_hash,
         },
-        token_hash,
-    })
+        revision,
+    ))
 }
 
 impl ScopedHost {

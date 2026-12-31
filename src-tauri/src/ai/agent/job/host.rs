@@ -88,7 +88,7 @@ pub(super) enum Outcome {
     /// 内置 Agent 被停用，任务还在手里。
     Disabled,
     /// 读写不了本机数据库，任务还在手里。
-    StorageFailed,
+    StorageFailed(&'static str),
     /// 任务已不归这次运行：被人暂停、改派、重跑或取消，或租约到期。
     Lost,
 }
@@ -135,6 +135,7 @@ pub(crate) struct JobHost {
     dir: Arc<PathBuf>,
     runtime: JobRuntime,
     workspace: storage::Workspace,
+    revision: i64,
     /// 这次运行的编号。
     job: String,
     caller: Caller,
@@ -169,6 +170,7 @@ impl JobHost {
             dir,
             runtime: slot.runtime.clone(),
             workspace: slot.workspace,
+            revision: slot.revision,
             job: slot.id.clone(),
             caller,
             task: text("taskId"),
@@ -236,13 +238,14 @@ impl JobHost {
         // 只留平台认识的名称，模型编出来的不显示。
         let tool = self.declares(name).then(|| name.to_owned());
         let (workspace, lease) = (self.workspace, self.lease.clone());
+        let revision = self.revision;
         let reads = host::reads(name);
         let admitted = blocking(move || {
             if let Some(tool) = tool {
                 // 只用来显示进度，写不进去不影响任务。
                 let _ = store::open(&dir).and_then(|local| jobs::set_tool(&local, &job, &tool));
             }
-            let identity = host::identity(&dir, true)?;
+            let identity = host::job_identity(&dir, revision)?;
             // 候选会在运行中增加，范围每次重新读取。
             let scope = reads.then(|| ScopedHost::for_job(&dir, &task, lease, workspace));
             Ok::<_, ToolError>((identity, scope.transpose()?))
@@ -268,7 +271,13 @@ impl JobHost {
             (_, Err(error)) => match error.code {
                 AGENT_DISABLED => state.outcome = Some(Outcome::Disabled),
                 "lease_invalid" => state.outcome = Some(Outcome::Lost),
-                code => state.blocked = blocker(code).or(state.blocked),
+                code => {
+                    if let Some(reason) = self.runtime.storage_failure(code) {
+                        state.outcome = Some(Outcome::StorageFailed(reason));
+                    } else {
+                        state.blocked = blocker(code).or(state.blocked);
+                    }
+                }
             },
             _ => {}
         }
@@ -332,7 +341,7 @@ impl Background for JobHost {
             Outcome::Failed => (JobStatus::Failed, Some("TASK_FAILED")),
             Outcome::Lost => (JobStatus::Failed, Some(self.lost())),
             Outcome::Disabled => (JobStatus::Cancelled, Some(AGENT_DISABLED)),
-            Outcome::StorageFailed => (JobStatus::Failed, Some("STORAGE_FAILED")),
+            Outcome::StorageFailed(reason) => (JobStatus::Failed, Some(reason)),
         })
     }
 
@@ -340,7 +349,7 @@ impl Background for JobHost {
     fn close(&self, status: JobStatus, error: Option<&'static str>) -> Option<&'static str> {
         let holding = matches!(
             self.outcome(),
-            None | Some(Outcome::Disabled | Outcome::StorageFailed)
+            None | Some(Outcome::Disabled | Outcome::StorageFailed(_))
         );
         let Some(reason) = error.filter(|_| holding) else {
             return error;
@@ -425,10 +434,6 @@ impl ToolHost for JobHost {
             }
         };
         self.observe(name, &result);
-        let error = result.as_ref().err();
-        if error.is_some_and(|error| self.runtime.storage_failed(error.code)) {
-            self.state().outcome = Some(Outcome::StorageFailed);
-        }
         result.and_then(|data| self.deliver(name, data))
     }
 
@@ -444,10 +449,10 @@ impl ToolHost for JobHost {
     async fn before_round(&self, completed: u32) -> Result<(), ToolError> {
         let (dir, job) = (self.dir.clone(), self.job.clone());
         let (task, lease) = (self.task.clone(), self.lease.clone());
-        let workspace = self.workspace;
+        let (workspace, revision) = (self.workspace, self.revision);
         let held = blocking(move || {
             let _ = store::open(&dir).and_then(|local| jobs::set_rounds(&local, &job, completed));
-            let identity = host::identity(&dir, true)?;
+            let identity = host::job_identity(&dir, revision)?;
             let _access = storage::shared_access()?;
             let _guard = dispatch::workspace_guard(&dir, workspace)?;
             let mut db = storage::open((*dir).clone())?;
@@ -475,11 +480,6 @@ impl ToolHost for JobHost {
             Err(error) => Err(error),
         };
         self.observe("task_progress", &result);
-        if let Err(error) = &result {
-            if self.runtime.storage_failed(error.code) {
-                self.state().outcome = Some(Outcome::StorageFailed);
-            }
-        }
         result.map(drop)
     }
 

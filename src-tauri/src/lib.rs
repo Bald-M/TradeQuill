@@ -1469,7 +1469,11 @@ async fn set_agent_status(
     settings_blocking(&app, move |dir| {
         let conn = agents::store::open(&dir)?;
         let runtime = handle.state::<agents::server::AgentRuntime>();
-        agents::registry::set_status(&conn, runtime.index(), &id, status)
+        let agent = agents::registry::set_status(&conn, runtime.index(), &id, status)?;
+        if agent.client == agents::Client::Builtin && status == agents::AgentStatus::Disabled {
+            handle.state::<ai::job::JobRuntime>().agent_disabled();
+        }
+        Ok(agent)
     })
     .await
 }

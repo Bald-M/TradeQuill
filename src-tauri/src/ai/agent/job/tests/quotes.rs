@@ -194,6 +194,36 @@ fn a_quote_from_the_old_workspace_cannot_be_saved_after_replacement() {
 }
 
 #[test]
+fn a_re_enabled_agent_cannot_save_an_earlier_quote_reply() {
+    let desk = Desk::new();
+    let run = desk.hold_quote(&Previews::default(), pasted());
+    disable(desk.path());
+    let local = desk.local();
+    let id = registry::builtin(&local).unwrap().id;
+    store::set_status(&local, &id, AgentStatus::Active).unwrap();
+    assert_eq!(refused(&run, drafts(&[west()])), "AGENT_DISABLED");
+    desk.assert_nothing_saved();
+}
+
+#[test]
+fn restoring_a_copy_before_recognition_does_not_offer_missing_drafts() {
+    let mut desk = Desk::new();
+    let before = desk.twin();
+    let done = desk.recognize(Deepseek, &Previews::default(), pasted(), |_, _| {
+        Say::Calls(vec![drafts(&[west(), east()])])
+    });
+    assert_eq!(done.end(), "succeeded -");
+    let source = before.path().join("tradequill.sqlite3");
+    drop(before.db);
+    desk.db = Connection::open_in_memory().unwrap();
+    storage::import_database(desk.path().into(), &source).unwrap();
+    assert_eq!(desk.jobs()["latest"], json!([]));
+    assert!(jobs::get(&desk.local(), done.job["id"].as_str().unwrap())
+        .unwrap()
+        .is_some());
+}
+
+#[test]
 fn no_tax_terms_always_defaults_to_tax_excluded() {
     for (suffix, expected) in [
         ("", false),
