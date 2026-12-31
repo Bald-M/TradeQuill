@@ -271,9 +271,14 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             let (x, y) = point.ok_or(fault("QA_MOUSE", "点击位置不合法。"))?;
             native::click(&window, x.into(), y.into())?;
         }
+        // hold 连读取也挡住；hold-writes 只占写锁，和外部工具执行 BEGIN IMMEDIATE 一样。
         "hold" => {
             let db = connect(dir, DATABASES[0])?;
-            db.execute_batch("BEGIN EXCLUSIVE")?;
+            db.execute_batch(if rest == "writes" {
+                "BEGIN IMMEDIATE"
+            } else {
+                "BEGIN EXCLUSIVE"
+            })?;
             *locked(&HOLD) = Some(db);
         }
         "release" => drop(locked(&HOLD).take()),

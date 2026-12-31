@@ -947,6 +947,7 @@ async function reviewedDrafts() {
   await check(
     current("流程任务") &&
       notice() === unsaved(IMAGES) + EXPIRED &&
+      focused(document.getElementById("flow-notice")) &&
       drafted(lot(32), IMAGES, "过期时填写"),
     "expired-content-cannot-be-saved",
   );
@@ -1005,6 +1006,107 @@ async function reviewedDrafts() {
     "page-follows-the-completed-task",
   );
   await snap("completed-last-flow", false);
+}
+
+/**
+ * 第一份没写入，第二份还没轮到保存。用鼠标离开时，WebKit 会把焦点还给第二份的说明框，
+ * 这不代表用户在填写，页面仍要停在第一份上。
+ */
+async function refusedFirst() {
+  const [refused, waiting] = [lot(28), lot(26)];
+  const [bad, good] = ["api_key: x-api-key qa-synthetic", "还没轮到的草稿"];
+  const written = await runs();
+  await draft(refused, COPY, bad);
+  await draft(waiting, IMAGES, good);
+  await mouse(navButton("overview"), "refused-first-leave");
+  await asks("refused-first");
+  await mouse(button("保存后离开", dialog()), "refused-first-save");
+  await wait(
+    () => !dialog() && alertText(task(refused, COPY)) && button("刷新"),
+    "refused-first-error",
+  );
+  await pause(500);
+  await check(
+    current("流程任务") &&
+      alertText(task(refused, COPY)) === unsaved(COPY) + REFUSED_NOTE &&
+      focused(task(refused, COPY)),
+    "refused-first-draft-takes-focus",
+  );
+  await check(
+    seen(find('[role="alert"]', task(refused, COPY))[0]),
+    "refused-first-error-is-in-view",
+  );
+  await check(
+    drafted(refused, COPY, bad) &&
+      drafted(waiting, IMAGES, good) &&
+      (await failure(28, COPY)) === null &&
+      (await failure(26, IMAGES)) === null &&
+      (await runs()) === written,
+    "refused-first-keeps-both-drafts",
+  );
+  await snap("refused-first-draft", false);
+  for (const [card, label] of [
+    [refused, COPY],
+    [waiting, IMAGES],
+  ])
+    await click("取消", "refused-first-close", task(card, label));
+}
+
+/**
+ * 在最下面的任务写说明时，最上面的「标记完成」等不到写锁，约 5 秒后失败：
+ * 错误留在最上面的任务里，说明框还在原处，焦点和输入都在，可以接着写。
+ */
+async function writingElsewhere() {
+  const [top, low] = [lot(9), lot(10)];
+  const open = find('main li[id^="flow-task-"]').filter((el) =>
+    button("标记完成", el),
+  );
+  await check(
+    open[0] === task(top, COPY) && open.at(-1) === task(low, COPY),
+    "writing-tasks-are-at-both-ends",
+  );
+  const text = note(await openFailure(low, COPY));
+  await mouse(text, "writing-note");
+  await key("1");
+  await key("6");
+  await mark("keep-writing");
+  await mark("hold-writes");
+  await mouse(button("标记完成", task(top, COPY)), "writing-complete");
+  await mouse(text, "writing-back");
+  await key("8");
+  await check(
+    focused(text) &&
+      text.value === "168" &&
+      !button("标记完成", task(top, COPY)) &&
+      !alertText(task(top, COPY)),
+    "writing-while-the-completion-waits",
+  );
+  const place = () => text.getBoundingClientRect().top;
+  const [before, scrolled] = [place(), scrollY];
+  await wait(() => alertText(task(top, COPY)), "writing-error", 12000);
+  await pause(500);
+  const moved = Math.round(Math.abs(place() - before));
+  await mark(
+    `writing-note-moved-${moved}-page-scrolled-${Math.round(Math.abs(scrollY - scrolled))}`,
+  );
+  // 上方多出一行错误，WebKit 不会因此调整滚动位置，说明框最多下移这一行。
+  await check(moved <= 40 && seen(text), "writing-note-stays-in-place");
+  await key("0");
+  await check(
+    focused(text) && text.value === "1680",
+    "writing-keeps-focus-and-text",
+  );
+  await snap("writing-elsewhere", false);
+  await mark("release");
+  await check(
+    alertText(task(top, COPY)) === "运营数据操作失败，请重试。" &&
+      status(top, COPY) === "待处理" &&
+      !(await changed("writing")).length,
+    "failed-completion-is-shown-on-its-own-task",
+  );
+  task(top, COPY).scrollIntoView({ block: "center" });
+  await snap("writing-elsewhere-error", false);
+  await click("取消", "writing-close", task(low, COPY));
 }
 
 /**
@@ -1704,6 +1806,8 @@ const phases = {
     await paging();
     await unsavedDraft();
     await reviewedDrafts();
+    await refusedFirst();
+    await writingElsewhere();
     await unfinishedDraft(9, COPY, 10, "reason");
     await size(true);
     await theme(true);
