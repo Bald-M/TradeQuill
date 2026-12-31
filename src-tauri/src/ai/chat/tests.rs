@@ -25,6 +25,7 @@ fn plan(provider: Provider, endpoint: &str) -> TestPlan {
         endpoint: endpoint.into(),
         model: "test-model".into(),
         key: "sk-chat-secret".into(),
+        ledger: Ledger::untracked(),
     }
 }
 
@@ -40,6 +41,7 @@ fn reply(text: &str, status: Status) -> Outcome {
             output_tokens: None,
         }),
         error: None,
+        request: None,
     }
 }
 
@@ -199,6 +201,7 @@ fn history_merges_same_role_turns_and_regenerate_replaces_the_last_reply() {
         Outcome {
             reply: None,
             error: Some("凭据无效".into()),
+            request: None,
         },
     )
     .unwrap();
@@ -280,6 +283,16 @@ data: {"type":"message_stop"}"#;
         (reply.input_tokens, reply.output_tokens),
         (Some(21), Some(7))
     );
+
+    // Cached input is billed too, but Anthropic reports it separately.
+    let (outcome, _) = feed_all(
+        &plan,
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":21,"cache_creation_input_tokens":4,"cache_read_input_tokens":5}}}
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}
+data: {"type":"message_stop"}"#,
+    );
+    assert_eq!(outcome.reply.unwrap().input_tokens, Some(30));
 
     let (outcome, _) = feed_all(
         &plan,
@@ -397,8 +410,27 @@ fn sends_only_session_turns_and_streams_the_reply() {
             {"role":"user","content":"again"}
         ])
     );
+    assert_eq!(body["max_completion_tokens"], 8192);
     // Only the turns go out: no system prompt, tools or other data.
-    assert_eq!(body.as_object().unwrap().len(), 4);
+    assert_eq!(body.as_object().unwrap().len(), 5);
+}
+
+#[test]
+fn every_vendor_gets_an_explicit_output_limit() {
+    for (provider, field) in [
+        (Provider::Deepseek, "max_tokens"),
+        (Provider::Openai, "max_completion_tokens"),
+        (Provider::Anthropic, "max_tokens"),
+    ] {
+        let body = request_body(&plan(provider, "http://127.0.0.1:1"), &[]);
+        let limits: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name.starts_with("max_"))
+            .collect();
+        assert_eq!(limits, [(&field.to_string(), &serde_json::json!(8192))]);
+    }
 }
 
 #[test]
