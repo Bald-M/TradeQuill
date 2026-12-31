@@ -56,12 +56,12 @@ fn open(dir: &Path) -> Outcome<Connection> {
     connect(dir, DATABASES[0]).map_err(|error| format!("{error:?}").into())
 }
 
-/// 场景里登记的第一个 Agent 和它的令牌。
+/// 场景里登记的 Agent 和它的令牌。平台自带的内置 Agent 没有令牌，不能用来连接。
 fn agent(dir: &Path) -> Outcome<(String, String)> {
     let db = crate::agents::store::open(dir)?;
     let agent = crate::agents::store::list_agents(&db)?
         .into_iter()
-        .next()
+        .find(|agent| agent.client == crate::agents::Client::Codex)
         .ok_or("还没有登记 Agent。")?;
     let token = crate::agents::registry::get_token(&crate::agent_keys(), &agent.id)?
         .ok_or("Agent 没有令牌。")?;
