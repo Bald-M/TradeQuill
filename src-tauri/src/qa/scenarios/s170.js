@@ -406,6 +406,7 @@ async function ownerDrafts() {
   );
 
   // 两张都没保存时选“保存后离开”，两张都要保存。
+  await enter("添加厂家", { 厂家名称: typed });
   await enter("添加店铺", { 店铺名称: "示例丙店" });
   await section("商品", "owners-both");
   await leave("保存后离开", "owners-save-both");
@@ -467,6 +468,7 @@ async function refreshKeepsFocus() {
 
 /** 表单里别处还留着错误时，焦点要去这次出错的字段，不是第一个有错误的字段。 */
 async function blamedField() {
+  await openStyle();
   await click(`更正 ${STORE} ${SKU}`, "blame-open");
   const form = await wait(() => region("更正店铺 SKU"), "blame-form");
   await click("改到其他款式", "blame-find", form);
