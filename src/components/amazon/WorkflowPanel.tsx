@@ -205,7 +205,8 @@ export function WorkflowPanel() {
   }
 
   async function retry() {
-    if (await load(1)) container.current?.focus();
+    if ((await load(1)) && !fillingOutside(container.current))
+      container.current?.focus();
   }
 
   function turn(next: number) {

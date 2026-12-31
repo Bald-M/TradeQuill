@@ -1013,6 +1013,38 @@ it("leaves what is being typed beside the page alone when an override is slow to
   expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
 });
 
+it.each(["放行", "判定"])(
+  "opens the %s form without taking over what is being typed beside the page",
+  async (next) => {
+    vi.mocked(api.listBoard).mockResolvedValue([task]);
+    vi.mocked(api.getShortlist).mockResolvedValue(view());
+    let saved!: () => void;
+    const slow = new Promise<never>((resolve) => {
+      saved = () => resolve(undefined as never);
+    });
+    vi.mocked(api.overrideRule).mockReturnValue(slow);
+    vi.mocked(api.decideP2).mockReturnValue(slow);
+    const user = userEvent.setup();
+    renderGuardedPage();
+    render(<input aria-label="旁边的输入框" />);
+    const override = await screen.findByRole("button", { name: "放行" });
+    const decide = screen.getByRole("button", { name: /去判定.*液体/ });
+    await user.click(next === "放行" ? decide : override);
+    if (next === "放行") await user.click(screen.getByLabelText("有条件继续"));
+    await user.type(screen.getByLabelText(/(放行|判定)理由/), "已复核");
+    await user.click(next === "放行" ? override : decide);
+    await user.click(screen.getByRole("button", { name: "保存后离开" }));
+    const beside = screen.getByLabelText("旁边的输入框");
+    await user.type(beside, "甲");
+    await act(async () => saved());
+    expect(
+      await screen.findByLabelText(`${next}理由`, { exact: false }),
+    ).toHaveValue("");
+    await user.keyboard("乙");
+    expect(beside).toHaveValue("甲乙");
+  },
+);
+
 it("preserves the newest calculation when an older daily sales request finishes last", async () => {
   const user = userEvent.setup();
   vi.mocked(api.listBoard).mockResolvedValue([task]);
