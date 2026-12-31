@@ -60,7 +60,9 @@ async function oldBoard(tag) {
   }
   await check(runs === 5, tag + "-has-old-runs");
 
+  // 停在流程任务时，再点一次导航不会换回选品任务。
   await nav("ops-board");
+  await click("选品任务", tag + "-tab", region("任务类型"));
   await wait(board, tag + "-board");
   await check(
     find("h3", board()).length === CARDS.length &&

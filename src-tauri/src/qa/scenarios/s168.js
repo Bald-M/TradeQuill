@@ -461,7 +461,7 @@ async function failedCopy() {
       !(await changed("unfailed")).length,
     "failed-save-keeps-input-and-writes-nothing",
   );
-  await mark("fail-save-text", alertText(form));
+  await mark("unsaved-error-text", alertText(form));
   await views("failure-form", () => form);
   await mark("savesok-ops_tasks");
   await click("确认失败", "fail-save", form);
