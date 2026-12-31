@@ -66,6 +66,7 @@ export function Replenishment() {
         <PlanDetail
           key={open.candidateId}
           entry={open}
+          onRetry={() => container.current?.focus()}
           onBack={() =>
             guard(() => {
               show(null);
@@ -80,7 +81,14 @@ export function Replenishment() {
             className="space-y-3 rounded-md border border-destructive/30 bg-destructive/10 p-4"
           >
             <p>读取候选产品失败：{error}</p>
-            <Button variant="outline" onClick={() => void load()}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                // 按钮随提示移除，先把焦点交给当前视图。再次失败时不会丢，用户中途移开也不会被拉回来。
+                container.current?.focus();
+                void load();
+              }}
+            >
               重试
             </Button>
           </div>

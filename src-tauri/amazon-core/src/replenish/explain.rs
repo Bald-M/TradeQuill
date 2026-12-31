@@ -5,6 +5,7 @@ use std::rc::Rc;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
+use super::plan::grouped;
 use super::schedule::{Planner, Step, CONSERVATIVE, EXPECTED};
 use super::{Batch, Candidate, CashEvent, FirstBatch};
 use crate::cost::detail::{Detail, Figure, Result};
@@ -96,7 +97,8 @@ impl Planner<'_> {
         }
         let prefix = format!(
             "对比/{} 件一次发出（{}）/",
-            baseline.plan.units, baseline.plan.batches[0].channel
+            grouped(&baseline.plan.units.to_string()),
+            baseline.plan.batches[0].channel
         );
         self.summary(&prefix, baseline, &self.cost_lines(baseline)?, &mut detail)?;
         self.compared(until, &mut detail)?;

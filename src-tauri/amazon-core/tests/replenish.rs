@@ -945,7 +945,7 @@ fn suggestions_offer_more_batches_or_cheaper_channels_only_when_the_peak_drops()
         .find(|s| s.starts_with("增加批次"))
         .unwrap();
     assert!(more.starts_with(
-        "增加批次：2000 件分 3 批（air→air→air），资金占用最高 42,660 元，但仍不能定款："
+        "增加批次：2,000 件分 3 批（air→air→air），资金占用最高 42,660 元，但仍不能定款："
     ));
 
     // 07-10 下单 1,230 件，分 480 和 750。海运首批 09-07 上架，第 2 批为避开 10 月要提前到 10-07
@@ -962,7 +962,7 @@ fn suggestions_offer_more_batches_or_cheaper_channels_only_when_the_peak_drops()
     // 全海运：12,300 + 480 × 14.5 + 750 × 11，在 08-31。
     assert_eq!(
         out.suggestions.last().unwrap(),
-        "改用更便宜渠道：1230 件分 2 批（sea→sea），资金占用最高 27,510 元，但仍不能定款：\
+        "改用更便宜渠道：1,230 件分 2 批（sea→sea），资金占用最高 27,510 元，但仍不能定款：\
          资金占用最高 27,510 元，超过上限 27,000 元，超出 510 元；第 2 批上架后 93 天才卖完，超过 90 天"
     );
     assert!(!out.suggestions.iter().any(|s| s.starts_with("增加批次")));
@@ -1793,11 +1793,11 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
         ("第 2 批/单件在库成本", out.plan.batches[1].storage.amount),
         ("第 2 批/上架后卖完天数", d("73")),
         (
-            "对比/1000 件一次发出（sea）/单件完整成本",
+            "对比/1,000 件一次发出（sea）/单件完整成本",
             out.baseline.complete.amount,
         ),
         (
-            "对比/1000 件一次发出（sea）/资金占用最高点",
+            "对比/1,000 件一次发出（sea）/资金占用最高点",
             out.baseline.peak.amount,
         ),
     ] {
@@ -1845,7 +1845,7 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
         ("单件完整成本", "inbound_placement/box/optimized_usd"),
         ("单件在库成本", "storage_monthly/standard"),
         (
-            "对比/1000 件一次发出（sea）/单件在库成本",
+            "对比/1,000 件一次发出（sea）/单件在库成本",
             "storage_monthly/standard",
         ),
     ] {
