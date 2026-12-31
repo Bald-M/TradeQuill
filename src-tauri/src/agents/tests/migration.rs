@@ -464,6 +464,52 @@ fn failed_v5_upgrade_keeps_the_original_v4_file() {
     assert_eq!(v4_snapshot(&db), before);
 }
 
+/// 从 v0.2.0 直接升级会一次经过 4 和 5。最后一步失败时，4 的改动也要回滚。
+#[test]
+fn a_v3_file_is_untouched_when_the_v5_step_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-access.sqlite3");
+    let db = v3(dir.path());
+    let before = snapshot(&db);
+    db.execute("CREATE TABLE agent_jobs_task(blocker TEXT)", [])
+        .unwrap();
+    drop(db);
+    let bytes = fs::read(&path).unwrap();
+    assert!(store::open(dir.path()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(user_version(&db), 3);
+    assert_eq!(snapshot(&db), before);
+    for table in ["model_policy", "agent_jobs"] {
+        assert!(db.prepare(&format!("SELECT 1 FROM {table}")).is_err());
+    }
+}
+
+#[test]
+fn a_new_install_and_every_upgrade_end_with_the_same_structure() {
+    let schema = |prepare: fn(&Path)| {
+        let dir = tempfile::tempdir().unwrap();
+        prepare(dir.path());
+        let db = store::open(dir.path()).unwrap();
+        assert_eq!(user_version(&db), 5);
+        let mut stmt = db
+            .prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+            .unwrap();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        });
+        rows.unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let new = schema(|_| {});
+    assert!(new.iter().any(|(_, name, _)| name == "agent_jobs"));
+    assert_eq!(schema(|dir| drop(v3(dir))), new);
+    assert_eq!(schema(|dir| drop(v4(dir))), new);
+}
+
 /// 运行记录按本项目的建表规则：自增主键、唯一业务编号、无物理外键，关联字段和任务编号有索引。
 #[test]
 fn the_job_table_follows_the_key_and_relation_rules() {
