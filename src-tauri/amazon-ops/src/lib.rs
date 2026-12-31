@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod candidates;
+pub mod conversations;
 pub mod evidence;
 pub mod model_prices;
 pub mod params;
@@ -67,6 +68,10 @@ pub const SHORTLIST_RELATIONS: &[(&str, &str, &str, &str)] = &[
         "uid",
     ),
 ];
+
+/// schema 25 新增的关联：附到任务的对话（#70）。
+pub const CONVERSATION_RELATIONS: &[(&str, &str, &str, &str)] =
+    &[("ops_task_conversations", "task_id", "ops_tasks", "uid")];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +150,11 @@ pub fn migrate_uids(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 21：按请求发起时的运行编号结算。旧记录保留原值，不推测所属运行。
 pub fn migrate_usage_runs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("schema_21.sql"))
+}
+
+/// schema 25：附到任务的对话（#70）。在 [`migrate_usage_runs`] 之后执行。
+pub fn migrate_conversations(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("conversations.sql"))
 }
 
 fn new_id() -> String {

@@ -1,10 +1,10 @@
 # 亚马逊运营本机存储
 
-需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库和简化表通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
+需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#70](https://github.com/Bald-M/TradeQuill/issues/70) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库和简化表通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
-当前业务库有 16 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，见下文。
+当前业务库有 17 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，附到任务的对话增加 1 张，见下文。
 
 | 表                              | 内容                                                                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------ |
@@ -27,8 +27,8 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - 每次写入都在同一事务里追加一条审计，记录操作人（`human:` / `agent:` / `platform`）；修改会保留前后内容。写入失败则审计一并回滚。
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
 - 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
-- 运营表不引用客户、询盘、报价、样品、订单等个人业务表。
-- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算。证据、指标、计算记录、用量和审计只由 Rust 端写入。
+- 运营表不引用客户、询盘、报价、样品、订单等个人业务表，也不引用私有对话的 `chat_sessions`、`chat_messages`、`chat_tool_calls`。这三张表只留在本机，团队同步（#71）的清单不得包含它们。
+- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、附上和撤回对话。证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
 ## 选品任务看板（schema 16，#66）
 
@@ -85,6 +85,16 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - 升级前已有的独立 P2 单没有关联的风险行。简化表单独列出历史单与依据。`decide_ops_p2` 仅对这类旧单接受 `legacyCandidateId`，已有候选的不能改指其他商品。缺少编号、编号为空白或非文本时，须人工选择同任务的候选。导入库中已指定的候选不存在、终判归属冲突或缺少人审依据时，只提示核对原始数据，阻止进入报告。补资料保留历史并生成后续待判定单，排除和有条件继续为终判。关联风险行的单据不可借此入口绕过分级和版本检查。
 - `override_ops_rule(input, asOf, options)` 依据同一组试算参数核验后放行。`revoke_ops_override(input)` 按放行编号和版本撤销。以上写操作均以本机用户身份执行。简化表 IPC 失败时返回 `{ code, message }`，保留上次可读结果，恢复后再允许提交。
 - 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
+
+## 附到任务的对话（schema 25，#70）
+
+`ops_task_conversations` 保存成员从自己的「AI 对话」里选定并确认附到任务的消息，`task_id` 指向 `ops_tasks.uid`。存的是副本：附上时的会话名称，以及每条消息的角色、正文、状态、厂商、模型、时间和数字核对结果。之后会话改名、重新生成或删除都不影响它。
+
+- 附上（`attach_chat`）只接收会话、任务和消息的编号，以及确认标记，不接收正文。Rust 在同一事务里从会话重新读取所选消息。任务已删除、消息不在该会话，或内容、会话名称里有疑似密钥、令牌的文字时整次拒绝。存入的 JSON 不超过 256 KiB。
+- 撤回（`detach_task_conversation`）是带版本检查的软删除。`list_task_conversations` 只返回未撤回的，新附的在前。附上和撤回只能由人操作，各记一条审计，审计里没有正文。
+- 会话附带的任务和候选存在 `chat_sessions.task_id`、`candidate_id`，由 `set_chat_context` 更换或移除，生成回复期间拒绝。任务或候选之后被删除时，会话仍能打开，`contextMissing` 为 `true`。此时发送返回 `CONTEXT_NOT_FOUND`，消息不保存也不发出，重新选择或移除后才能继续。内置 Agent 停用时返回 `AGENT_DISABLED`，没有附带资料的会话不受影响。
+- 回复中数字的核对结果存在 `chat_messages.citations`，工具调用的次序、名称、成败、错误码和时间存在 `chat_tool_calls`，与回复在同一事务里写入。重新生成会一起替换，删除会话会一起删除。升级前的消息读取时为空数组。
+- 以上 IPC 失败时返回 `{ code, message }`。
 
 ## 备份与回退
 

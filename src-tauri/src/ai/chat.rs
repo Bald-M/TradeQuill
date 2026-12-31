@@ -8,6 +8,8 @@
 use super::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+pub mod context;
+
 pub const DEFAULT_TITLE: &str = "新对话";
 const MAX_TITLE: usize = 80;
 const AUTO_TITLE: usize = 30;
@@ -79,6 +81,16 @@ pub struct Session {
     pub title: String,
     pub provider: Provider,
     pub model: String,
+    /// The task whose data goes with new messages, or one candidate of it. Names are read
+    /// from the current records.
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+    pub candidate_id: Option<String>,
+    pub candidate_asin: Option<String>,
+    pub candidate_title: Option<String>,
+    /// The task or candidate is gone. The session still opens, but nothing can be sent until
+    /// it is replaced or removed.
+    pub context_missing: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -128,7 +140,29 @@ pub struct Message {
     /// entered, absent when the ledger has no entry or the vendor returned no usage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<Option<String>>,
+    /// Where the numbers in the reply come from, as checked when it was saved.
+    pub citations: Vec<serde_json::Value>,
+    pub tools: Vec<ToolCall>,
     pub created_at: String,
+}
+
+/// One platform tool call made for a reply. Arguments and results are never kept here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub tool: String,
+    pub ok: bool,
+    pub error_code: Option<String>,
+    #[serde(skip)]
+    pub called_at: String,
+}
+
+/// What is stored with a reply besides its text; empty for a plain chat.
+#[derive(Debug, Default)]
+pub struct Trail {
+    pub citations: Vec<serde_json::Value>,
+    /// In the order they ran.
+    pub tools: Vec<ToolCall>,
 }
 
 /// What the command reports once the user message is stored: the saved reply, if any
@@ -169,16 +203,46 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         model: row.get(3)?,
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
+        task_id: row.get(6)?,
+        task_title: row.get(7)?,
+        candidate_id: row.get(8)?,
+        candidate_asin: row.get(9)?,
+        candidate_title: row.get(10)?,
+        context_missing: row.get(11)?,
     })
 }
 
-const SESSION_COLUMNS: &str = "id, title, provider, model, created_at, updated_at";
+const SESSIONS: &str = "SELECT s.id, s.title, s.provider, s.model, s.created_at, s.updated_at,
+        s.task_id, t.title, s.candidate_id, c.asin, c.title,
+        (s.task_id IS NOT NULL AND t.deleted IS NOT 0) OR (s.candidate_id IS NOT NULL
+            AND (c.deleted IS NOT 0 OR c.task_id IS NOT s.task_id))
+     FROM chat_sessions s
+     LEFT JOIN ops_tasks t ON t.uid = s.task_id
+     LEFT JOIN ops_candidates c ON c.uid = s.candidate_id";
 const MESSAGE_COLUMNS: &str = "id, session_id, role, content, status, provider, model, \
-     reported_model, input_tokens, output_tokens, created_at";
+     reported_model, input_tokens, output_tokens, created_at, citations";
 
-fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+fn tool_calls(connection: &Connection, message_id: i64) -> rusqlite::Result<Vec<ToolCall>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT tool, ok, error_code, called_at FROM chat_tool_calls
+         WHERE message_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([message_id], |row| {
+        Ok(ToolCall {
+            tool: row.get(0)?,
+            ok: row.get(1)?,
+            error_code: row.get(2)?,
+            called_at: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn message_row(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let id = row.get(0)?;
+    let citations: String = row.get(11)?;
     Ok(Message {
-        id: row.get(0)?,
+        id,
         session_id: row.get(1)?,
         role: row.get(2)?,
         content: row.get(3)?,
@@ -192,27 +256,30 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         input_tokens: row.get(8)?,
         output_tokens: row.get(9)?,
         cost_usd: None,
+        citations: serde_json::from_str(&citations).map_err(|error| {
+            let kind = rusqlite::types::Type::Text;
+            rusqlite::Error::FromSqlConversionFailure(11, kind, error.into())
+        })?,
+        tools: tool_calls(connection, id)?,
         created_at: row.get(10)?,
     })
 }
 
-fn session(connection: &Connection, id: i64) -> Result<Session, String> {
+fn find(connection: &Connection, id: i64) -> rusqlite::Result<Option<Session>> {
     connection
-        .query_row(
-            &format!("SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE id = ?1"),
-            [id],
-            session_row,
-        )
+        .query_row(&format!("{SESSIONS} WHERE s.id = ?1"), [id], session_row)
         .optional()
+}
+
+fn session(connection: &Connection, id: i64) -> Result<Session, String> {
+    find(connection, id)
         .map_err(db_error)?
         .ok_or_else(|| "该会话不存在或已删除，请刷新会话列表。".to_string())
 }
 
 pub fn list_sessions(connection: &Connection) -> Result<Vec<Session>, String> {
     let mut statement = connection
-        .prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM chat_sessions ORDER BY updated_at DESC, id DESC"
-        ))
+        .prepare(&format!("{SESSIONS} ORDER BY s.updated_at DESC, s.id DESC"))
         .map_err(db_error)?;
     let rows = statement.query_map([], session_row).map_err(db_error)?;
     rows.collect::<Result<_, _>>().map_err(db_error)
@@ -258,10 +325,18 @@ pub fn rename_session(connection: &Connection, id: i64, title: &str) -> Result<S
     session(connection, id)
 }
 
-/// Deleting a session removes its messages with it.
+/// Deleting a session removes its messages and their tool records with it. Copies attached
+/// to a task stay.
 pub fn delete_session(connection: &mut Connection, id: i64) -> Result<(), String> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    transaction
+        .execute(
+            "DELETE FROM chat_tool_calls WHERE message_id IN
+                (SELECT id FROM chat_messages WHERE session_id = ?1)",
+            [id],
+        )
         .map_err(db_error)?;
     transaction
         .execute("DELETE FROM chat_messages WHERE session_id = ?1", [id])
@@ -299,7 +374,7 @@ pub fn messages(connection: &Connection, session_id: i64) -> Result<Vec<Message>
         ))
         .map_err(db_error)?;
     let rows = statement
-        .query_map([session_id], message_row)
+        .query_map([session_id], |row| message_row(connection, row))
         .map_err(db_error)?;
     rows.collect::<Result<_, _>>().map_err(db_error)
 }
@@ -379,7 +454,7 @@ fn message(connection: &Connection, id: i64) -> Result<Message, String> {
         .query_row(
             &format!("SELECT {MESSAGE_COLUMNS} FROM chat_messages WHERE id = ?1"),
             [id],
-            message_row,
+            |row| message_row(connection, row),
         )
         .map_err(db_error)
 }
@@ -463,12 +538,13 @@ pub struct Reply {
 }
 
 /// Stores the outcome of a request: a reply with text replaces `replace` (the previous
-/// last reply when regenerating). Without text nothing changes, so a failed regenerate
-/// keeps the old reply.
+/// last reply when regenerating) together with its `trail`. Without text nothing changes,
+/// so a failed regenerate keeps the old reply.
 pub fn save_outcome(
     connection: &mut Connection,
     target: Target,
     outcome: Outcome,
+    trail: Trail,
 ) -> Result<SendResult, String> {
     let Target {
         session_id,
@@ -490,6 +566,13 @@ pub fn save_outcome(
     if let Some(id) = replace {
         transaction
             .execute(
+                "DELETE FROM chat_tool_calls WHERE message_id IN (SELECT id FROM chat_messages
+                 WHERE id = ?1 AND session_id = ?2 AND role = 'assistant')",
+                params![id, session_id],
+            )
+            .map_err(db_error)?;
+        transaction
+            .execute(
                 "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2 AND role = 'assistant'",
                 params![id, session_id],
             )
@@ -500,8 +583,8 @@ pub fn save_outcome(
     transaction
         .execute(
             "INSERT INTO chat_messages(session_id, role, content, status, provider, model,
-                reported_model, input_tokens, output_tokens, created_at)
-             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                reported_model, input_tokens, output_tokens, created_at, citations)
+             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 session_id,
                 reply.text,
@@ -511,11 +594,28 @@ pub fn save_outcome(
                 reply.reported_model,
                 tokens(reply.input_tokens),
                 tokens(reply.output_tokens),
-                at
+                at,
+                serde_json::Value::Array(trail.citations).to_string()
             ],
         )
         .map_err(db_error)?;
     let id = transaction.last_insert_rowid();
+    for (position, call) in (0_i64..).zip(&trail.tools) {
+        transaction
+            .execute(
+                "INSERT INTO chat_tool_calls(message_id, position, tool, ok, error_code, called_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    position,
+                    call.tool,
+                    call.ok,
+                    call.error_code,
+                    call.called_at
+                ],
+            )
+            .map_err(db_error)?;
+    }
     transaction
         .execute(
             "UPDATE chat_sessions SET updated_at = ?2 WHERE id = ?1",
@@ -537,7 +637,7 @@ pub fn save_reply(
     mut outcome: Outcome,
 ) -> Result<SendResult, String> {
     let request = outcome.request.take();
-    let saved = save_outcome(connection, target, outcome)?;
+    let saved = save_outcome(connection, target, outcome, Trail::default())?;
     if let (Some(request), Some(message)) = (request, &saved.message) {
         // The reply is stored; without this record only its own cost stays unknown.
         let _ = ledger::link(data_dir, &[request], message);
