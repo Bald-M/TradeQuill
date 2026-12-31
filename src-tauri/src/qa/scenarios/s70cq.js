@@ -847,7 +847,7 @@ async function interruptions() {
     "c19-settings",
     async () => {
       await leave("settings", "c19-settings");
-      await press(document.getElementById("ai-tab-anthropic"));
+      await aiTab("anthropic");
       await click("保存并改用 " + LABELS.anthropic, "c19-switch");
       await wait(
         () => visible(`正在使用 ${LABELS.anthropic} · ${MODEL}`),
@@ -857,7 +857,7 @@ async function interruptions() {
     changed,
   );
   await nav("settings");
-  await press(document.getElementById("ai-tab-deepseek"));
+  await aiTab("deepseek");
   await click("保存并改用 DeepSeek", "c19-switch-back");
   await wait(
     () => visible(`正在使用 DeepSeek · ${MODEL}`),
@@ -867,7 +867,7 @@ async function interruptions() {
     "c19-key",
     async () => {
       await leave("settings", "c19-key");
-      await press(document.getElementById("ai-tab-deepseek"));
+      await aiTab("deepseek");
       fill(document.getElementById("ai-key"), KEY + "-2");
       await click("保存 API Key", "c19-key-save");
       await wait(

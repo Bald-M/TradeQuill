@@ -144,15 +144,15 @@ async function savePrices(...providers) {
   }
 }
 
+/** 打开设置页的厂商页签。页签要等 AI 设置读完才有。 */
+async function aiTab(provider) {
+  const tab = () => document.getElementById("ai-tab-" + provider);
+  await press(await wait(tab, "ai-tab-" + provider));
+}
 async function enableAi() {
   await nav("settings");
   for (const provider of ["openai", "anthropic", "deepseek"]) {
-    await press(
-      await wait(
-        () => document.getElementById("ai-tab-" + provider),
-        "ai-tab-" + provider,
-      ),
-    );
+    await aiTab(provider);
     fill(document.getElementById("ai-key"), KEY);
     await click("保存 API Key", "ai-key-" + provider);
     await wait(

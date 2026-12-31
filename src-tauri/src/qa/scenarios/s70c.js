@@ -970,8 +970,6 @@ async function changedWhileRunning(tag, change, reason, notices) {
   );
 }
 
-const aiTab = (provider) =>
-  press(document.getElementById("ai-tab-" + provider));
 async function saveAiSettings(provider) {
   await nav("settings");
   await aiTab(provider);
