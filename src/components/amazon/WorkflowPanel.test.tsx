@@ -893,7 +893,7 @@ it("stays at the draft that could not be saved and sends only that one again", a
   await press(user, "离开");
   await press(user, "保存后离开");
   expect(await within(row("文案准备")).findByRole("alert")).toHaveTextContent(
-    "「文案准备」的失败说明没有保存：运营数据操作失败，请重试。",
+    "商品 SAMPLE-STYLE-1 · 版本 1（店铺 sample-store-a）的「文案准备」失败说明没有保存：运营数据操作失败，请重试。",
   );
   await waitFor(() => expect(row("文案准备")).toHaveFocus());
   expect(row("图片准备")).toHaveTextContent("失败：数据缺失");
@@ -1066,10 +1066,15 @@ it("waits for a running refresh before saving a draft on leave", async () => {
 
 it("keeps a draft unsaved while the list is out of date and drops the hint after a refresh", async () => {
   const user = userEvent.setup();
+  // 每条流程的任务名称相同，提示要写明是哪一条。
+  const other = flow({
+    object: { kind: "product", id: "SAMPLE-STYLE-2", version: "1" },
+    tasks: [copy({ id: "other" })],
+  });
   invoke
-    .mockResolvedValueOnce(page([flow()]))
+    .mockResolvedValueOnce(page([other, flow()]))
     .mockRejectedValueOnce(unavailable)
-    .mockResolvedValueOnce(page([flow()]))
+    .mockResolvedValueOnce(page([other, flow()]))
     .mockImplementationOnce(later({}))
     .mockImplementationOnce(
       later(page([flow({ tasks: [failed(images(), "缺图"), copy()] })])),
@@ -1081,7 +1086,7 @@ it("keeps a draft unsaved while the list is out of date and drops the hint after
   await press(user, "离开");
   await press(user, "保存后离开");
   const hint = await screen.findByText(
-    "「图片准备」的失败说明没有保存：现在显示的内容可能已过期，请先刷新。",
+    "商品 SAMPLE-STYLE-1 · 版本 1（店铺 sample-store-a）的「图片准备」失败说明没有保存：现在显示的内容可能已过期，请先刷新。",
   );
   await waitFor(() => expect(hint).toHaveFocus());
   expect(within(row("图片准备")).queryByRole("alert")).toBeNull();
@@ -1117,7 +1122,7 @@ it("shows why a draft was refused when the awaited refresh brings a newer task",
     reading.resolve(page([flow({ tasks: [images({ version: 2 }), copy()] })])),
   );
   expect(await within(row("图片准备")).findByRole("alert")).toHaveTextContent(
-    "「图片准备」的失败说明没有保存：记录不存在或已被更新，请刷新后重试。",
+    "商品 SAMPLE-STYLE-1 · 版本 1（店铺 sample-store-a）的「图片准备」失败说明没有保存：记录不存在或已被更新，请刷新后重试。",
   );
   expect(reported()).toEqual(["images v1：缺图"]);
   expect(left).not.toHaveBeenCalled();

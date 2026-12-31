@@ -271,7 +271,7 @@ export function WorkflowPanel() {
           className={cn(
             "rounded-md bg-muted p-3 text-sm leading-6 outline-none",
             notice.tone === "warning" && "bg-warning text-warning-foreground",
-            notice.tone === "error" && "bg-destructive/10 text-destructive",
+            notice.tone === "error" && "bg-destructive/10",
           )}
         >
           {notice.text}
@@ -505,6 +505,8 @@ type FlowProps = {
 function FlowCard({ flow, ...props }: { flow: Flow } & FlowProps) {
   const id = useId();
   const { scope, object } = flow;
+  const title = `${objectLabels[object.kind] ?? object.kind} ${object.id} · 版本 ${object.version}`;
+  const scopeName = `${scopeLabels[scope.kind]} ${scope.id}`;
   const label = (taskId: string) =>
     flow.tasks.find((task) => task.id === taskId)?.label ?? taskId;
   return (
@@ -513,15 +515,14 @@ function FlowCard({ flow, ...props }: { flow: Flow } & FlowProps) {
         <CardContent className="space-y-4 p-4">
           <div className="flex flex-wrap items-center gap-2">
             <h2 id={`${id}-title`} className="font-medium wrap-anywhere">
-              {objectLabels[object.kind] ?? object.kind} {object.id} · 版本{" "}
-              {object.version}
+              {title}
             </h2>
             <Badge
               id={`${id}-scope`}
               variant="outline"
               className="h-auto shrink whitespace-normal wrap-anywhere"
             >
-              {scopeLabels[scope.kind]} {scope.id}
+              {scopeName}
             </Badge>
             <Badge variant="outline">规则第 {flow.ruleVersion} 版</Badge>
             {flow.synthetic && <Badge variant="secondary">合成样例</Badge>}
@@ -549,7 +550,12 @@ function FlowCard({ flow, ...props }: { flow: Flow } & FlowProps) {
               ) : (
                 <ul aria-labelledby={`${id}-tasks`} className="space-y-3">
                   {flow.tasks.map((task) => (
-                    <TaskRow key={task.id} task={task} {...props} />
+                    <TaskRow
+                      key={task.id}
+                      task={task}
+                      flowName={`${title}（${scopeName}）`}
+                      {...props}
+                    />
                   ))}
                 </ul>
               )}
@@ -660,11 +666,12 @@ function TaskStatus({ task }: { task: FlowTask }) {
 
 function TaskRow({
   task,
+  flowName,
   busy,
   blocked,
   run,
   toFirstPage,
-}: { task: FlowTask } & FlowProps) {
+}: { task: FlowTask; flowName: string } & FlowProps) {
   const [open, setOpen] = useState<"fail" | "cancel" | null>(null);
   const [error, setError] = useState({ text: "", version: 0 });
   const triggers = {
@@ -776,7 +783,10 @@ function TaskRow({
                 await failFlowTask(task, reason, note);
                 return { text: `已记录「${task.label}」失败。` };
               },
-              { draft: `「${task.label}」的失败说明没有保存：`, leaving },
+              {
+                draft: `${flowName}的「${task.label}」失败说明没有保存：`,
+                leaving,
+              },
             )
           }
         >
