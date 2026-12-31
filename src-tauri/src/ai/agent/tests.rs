@@ -12,6 +12,7 @@ use std::{cell::RefCell, net::TcpStream, path::Path, thread};
 use tauri::async_runtime::block_on;
 
 mod background;
+mod end_to_end;
 
 const KEY: &str = "sk-agent-secret";
 const ARGUMENTS: &str = r#"{"candidateId":"SAMPLE-1"}"#;
@@ -234,6 +235,16 @@ fn run(setup: Setup, answer: impl Fn(&str) -> Result<Value, ToolError>) -> Talk 
             block_on(converse(&plan, &turns, &host, interrupt, &mut on_event))
         }
     };
+    Talk {
+        answer,
+        events,
+        requests: received(&url, server),
+        calls: host.calls.into_inner(),
+    }
+}
+
+/// 假服务收到的请求：路径和请求体。
+fn received(url: &str, server: thread::JoinHandle<Vec<String>>) -> Vec<(String, Value)> {
     // 循环少发了请求时，用空连接让服务线程结束，由请求数的断言报错。
     let address = url.trim_start_matches("http://").trim_end_matches("/v1");
     while !server.is_finished() {
@@ -247,12 +258,7 @@ fn run(setup: Setup, answer: impl Fn(&str) -> Result<Value, ToolError>) -> Talk 
         let path = head.split(' ').nth(1).unwrap().to_string();
         Some((path, serde_json::from_str(body).unwrap()))
     });
-    Talk {
-        answer,
-        events,
-        requests: requests.collect(),
-        calls: host.calls.into_inner(),
-    }
+    requests.collect()
 }
 
 #[test]
@@ -621,7 +627,11 @@ fn a_refusal_withdraws_everything_shown() {
         sse(&[chunk(json!({ "content": "这个" }))]) + &ending(Provider::Deepseek, "content_filter");
     let ask = round("先查规则。", &[("rules_get", "{}")]);
     let talk = talk(vec![ask, http("200 OK", &refused)], |_| Ok(landed()));
-    assert!(talk.answer.reply.is_none());
+    // 查过的工具留着，说过的话不留。
+    assert_eq!(
+        (talk.text(), talk.status()),
+        ("", Some(Status::Interrupted))
+    );
     assert_eq!(talk.error(), REFUSED);
     assert_eq!(talk.answer.tools.len(), 1);
     assert_eq!(talk.answer.citations(Vec::new(), &[]), []);
@@ -710,6 +720,54 @@ fn a_missing_count_leaves_the_total_unknown() {
         ledger_rows(dir.path()),
         ["chat unknown 5/-", "chat settled 123/42"]
     );
+}
+
+#[test]
+fn only_rounds_the_vendor_may_have_processed_count() {
+    let _serial = crate::storage::TEST_DATA_GATE.blocking_lock();
+    let part = sse(&[chunk(json!({ "content": "再看成本。" }))]);
+    let part = format!("HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n{part}");
+    let refused = http("429 Too Many Requests", "{}");
+    let failed = http("500 Internal Server Error", "{}");
+    let (known, unknown) = ((Some(123), Some(42)), (None, None));
+    for (second, stop_at, row, tokens) in [
+        // 处理前就被拒绝，没有用量，合计就是第一轮的。
+        (refused, "", "chat released -/-", known),
+        // 服务可能已经处理，不知道用了多少。
+        (failed, "", "chat unknown -/-", unknown),
+        (part.clone(), "", "chat unknown -/-", unknown),
+        (part, "text", "chat unknown -/-", unknown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // 要停在第二轮的正文时，第一轮不能有正文。
+        let first = if stop_at.is_empty() {
+            "先查规则。"
+        } else {
+            ""
+        };
+        let setup = Setup {
+            plan: metered(dir.path(), None),
+            hold: !stop_at.is_empty(),
+            stop_at,
+            ..setup(vec![round(first, &[("rules_get", "{}")]), second])
+        };
+        let answer = run(setup, |_| Ok(json!({}))).answer;
+        assert_eq!(ledger_rows(dir.path()), ["chat settled 123/42", row]);
+        let reply = answer.reply.unwrap();
+        assert_eq!((reply.input_tokens, reply.output_tokens), tokens, "{row}");
+        let counted = if tokens == known { 1 } else { 2 };
+        assert_eq!(answer.requests.len(), counted, "{row}");
+    }
+
+    // 还没有发送就停止，预留退回。
+    let dir = tempfile::tempdir().unwrap();
+    let before = Setup {
+        plan: metered(dir.path(), None),
+        stop_at: "start",
+        ..setup(Vec::new())
+    };
+    assert!(run(before, |_| unreachable!()).answer.requests.is_empty());
+    assert_eq!(ledger_rows(dir.path()), ["chat released -/-"]);
 }
 
 #[test]

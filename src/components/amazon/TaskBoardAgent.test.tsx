@@ -131,6 +131,7 @@ const usage: ModelUsage = {
   used: "3.5",
   pending: "0",
   remaining: "16.5",
+  shortfall: null,
   unknownCount: 0,
   unpricedCount: 0,
   byModel: [],
@@ -180,7 +181,12 @@ beforeEach(() => {
   stop.mockResolvedValue(undefined);
   vi.mocked(getAiStatus).mockResolvedValue(ai);
   vi.mocked(getModelUsage).mockResolvedValue(usage);
-  vi.mocked(listTaskConversations).mockResolvedValue([]);
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
 });
 afterEach(() => {
   cleanup();

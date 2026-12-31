@@ -33,6 +33,8 @@ export interface ChatSession extends ModelChoice {
   candidateId: string | null;
   candidateAsin: string | null;
   candidateTitle: string | null;
+  /** The attached record is gone: nothing can be sent until it is replaced or removed. */
+  contextMissing: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -124,6 +126,13 @@ export interface TaskConversation {
   updatedBy: string;
   updatedAt: string;
   createdAt: string;
+}
+
+export interface TaskConversationPage {
+  entries: TaskConversation[];
+  page: number;
+  pageSize: number;
+  total: number;
 }
 export type AttachedMessage = Pick<
   ChatMessage,
@@ -232,10 +241,15 @@ export function attachChat(
   });
 }
 
+/** Newest first; `page` starts at 1. Past the last page `entries` is empty and `total` still holds. */
 export function listTaskConversations(
   taskId: string,
-): Promise<TaskConversation[]> {
-  return invoke<TaskConversation[]>("list_task_conversations", { taskId });
+  page: number,
+): Promise<TaskConversationPage> {
+  return invoke<TaskConversationPage>("list_task_conversations", {
+    taskId,
+    page,
+  });
 }
 
 export function detachTaskConversation(

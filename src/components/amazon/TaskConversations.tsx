@@ -14,6 +14,7 @@ import {
   detachTaskConversation,
   listTaskConversations,
   type TaskConversation,
+  type TaskConversationPage,
 } from "@/lib/chat";
 import { shortTime } from "./shortlist/common";
 
@@ -27,28 +28,64 @@ export function TaskConversations({
   returnFocus: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
 }) {
-  const [list, setList] = useState<TaskConversation[] | null>(null);
+  const [data, setData] = useState<TaskConversationPage | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const request = useRef(0);
 
-  const load = useCallback(async () => {
-    const current = ++request.current;
-    setLoading(true);
-    setError("");
-    try {
-      const next = await listTaskConversations(task.id);
-      if (current === request.current) setList(next);
-    } catch (failure) {
-      if (current === request.current) setError(errorText(failure));
-    } finally {
-      if (current === request.current) setLoading(false);
-    }
-  }, [task.id]);
+  // `failed` 写出这次读取失败时的说明，`reason` 不带句号。
+  const load = useCallback(
+    async (page: number, failed: (reason: string) => string) => {
+      const current = ++request.current;
+      setLoading(true);
+      setError("");
+      try {
+        let next = await listTaskConversations(task.id, page);
+        // 撤回以后这一页可能已经没有内容，改读最后一页。
+        const last = Math.max(1, Math.ceil(next.total / next.pageSize));
+        if (page > last) next = await listTaskConversations(task.id, last);
+        if (current === request.current) setData(next);
+      } catch (failure) {
+        if (current === request.current)
+          setError(failed(errorText(failure).replace(/。$/, "")));
+      } finally {
+        if (current === request.current) setLoading(false);
+      }
+    },
+    [task.id],
+  );
+  const start = useCallback(
+    () => load(1, (reason) => `读取已附对话失败：${reason}。`),
+    [load],
+  );
   useEffect(() => {
-    void load();
-  }, [load]);
+    void start();
+  }, [start]);
+
+  const pages = data ? Math.ceil(data.total / data.pageSize) : 0;
+  // 用 aria-disabled 而不是 disabled：翻到头时焦点留在按钮上。
+  const turn = (label: string, page: number) => {
+    const off = loading || page < 1 || page > pages;
+    return (
+      <Button
+        size="sm"
+        variant="outline"
+        className="aria-disabled:opacity-50"
+        aria-disabled={off}
+        onClick={() =>
+          !off &&
+          void load(
+            page,
+            (reason) =>
+              `第 ${page} 页读取失败：${reason}。下面是上次读取的内容。`,
+          )
+        }
+      >
+        {label}
+      </Button>
+    );
+  };
 
   return (
     <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
@@ -74,13 +111,19 @@ export function TaskConversations({
               已附对话：{task.title}
             </Dialog.Title>
             <div className="flex shrink-0 gap-2">
-              {list && (
+              {data && (
                 <Button
                   size="sm"
                   variant="outline"
                   className="aria-disabled:opacity-50"
                   aria-disabled={loading}
-                  onClick={() => !loading && void load()}
+                  onClick={() =>
+                    !loading &&
+                    void load(
+                      data.page,
+                      (reason) => `刷新失败：${reason}。下面是上次读取的内容。`,
+                    )
+                  }
                 >
                   刷新
                 </Button>
@@ -95,13 +138,15 @@ export function TaskConversations({
             对话」里选定后附上的副本。团队同步尚未接入，目前仅保存在本机。
           </Dialog.Description>
 
-          {list === null ? (
+          {data === null ? (
             error ? (
               <div role="alert" className="flex flex-wrap items-center gap-2">
-                <span className="min-w-0 flex-1 text-destructive">
-                  读取已附对话失败：{error}
-                </span>
-                <Button size="sm" variant="outline" onClick={() => void load()}>
+                <span className="min-w-0 flex-1 text-destructive">{error}</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void start()}
+                >
                   重试
                 </Button>
               </div>
@@ -114,17 +159,32 @@ export function TaskConversations({
             <>
               {error && (
                 <p role="alert" className="text-destructive">
-                  刷新失败：{error.replace(/。$/, "")}。下面是上次读取的内容。
+                  {error}
                 </p>
               )}
-              {list.length === 0 ? (
+              {pages > 1 && (
+                <div className="flex flex-wrap items-center justify-end gap-3">
+                  {turn("上一页", data.page - 1)}
+                  <span role="status">
+                    {loading
+                      ? "正在读取…"
+                      : `第 ${data.page} 页，共 ${pages} 页`}
+                  </span>
+                  {turn("下一页", data.page + 1)}
+                </div>
+              )}
+              {data.total === 0 ? (
                 <p className="rounded-md border border-dashed p-4 leading-6 text-muted-foreground">
                   还没有附上对话。在「AI
                   对话」的回复下点「附到任务」，可以把选定的内容附到这里。
                 </p>
               ) : (
-                <ul className="min-h-0 flex-1 space-y-3 overflow-y-auto dark:scheme-dark">
-                  {list.map((item) => (
+                // 按页区分，翻页后从头看起。
+                <ul
+                  key={data.page}
+                  className="min-h-0 flex-1 space-y-3 overflow-y-auto dark:scheme-dark"
+                >
+                  {data.entries.map((item) => (
                     // 按版本区分，刷新后清掉旧记录上的错误。
                     <li key={`${item.id}:${item.version}`}>
                       <Conversation
@@ -132,7 +192,19 @@ export function TaskConversations({
                         readOnly={loading || !!error}
                         onWithdrawn={() => {
                           heading.current?.focus();
-                          void load();
+                          // 已经撤回，读不到新的列表也不能再显示。
+                          setData({
+                            ...data,
+                            entries: data.entries.filter(
+                              (kept) => kept !== item,
+                            ),
+                            total: data.total - 1,
+                          });
+                          void load(
+                            data.page,
+                            (reason) =>
+                              `已撤回，但列表刷新失败，请刷新。原因：${reason}。`,
+                          );
                         }}
                       />
                     </li>
@@ -160,6 +232,7 @@ function Conversation({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const kept = useRef(false);
   // 收起确认后，焦点回到打开它的按钮。
@@ -251,17 +324,19 @@ function Conversation({
           撤回失败：{error}
         </p>
       )}
-      <details>
+      <details onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary className="cursor-pointer text-muted-foreground">
           查看内容
         </summary>
-        <ul className="mt-2 space-y-3">
-          {item.messages.map((message, index) => (
-            <li key={index}>
-              <AttachedText message={message} />
-            </li>
-          ))}
-        </ul>
+        {open && (
+          <ul className="mt-2 space-y-3">
+            {item.messages.map((message, index) => (
+              <li key={index}>
+                <AttachedText message={message} />
+              </li>
+            ))}
+          </ul>
+        )}
       </details>
     </article>
   );

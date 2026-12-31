@@ -4,8 +4,10 @@ mod ai;
 mod amazon_ops_commands;
 mod backup_commands;
 mod catalog;
+mod chat_commands;
 mod leads;
 mod pages;
+mod product_commands;
 mod quote_pdf;
 mod rate_commands;
 mod reminder_notifications;
@@ -31,10 +33,20 @@ fn storage_task<T: Send + 'static>(
     })
 }
 
+/// 启动、恢复备份和加载数据库后，界面都从这里读取工作区，写入中断的运营事件随之继续处理。
+/// 处理失败不影响打开：事件仍为 pending，由「流程任务」页显示并可手动继续。
+fn open_workspace(data_dir: std::path::PathBuf) -> Result<storage::WorkspaceStatus, String> {
+    let status = storage::initialize(data_dir.clone())?;
+    if let Ok(mut conn) = storage::open(data_dir) {
+        let _ = amazon_ops::workflow::recover(&mut conn);
+    }
+    Ok(status)
+}
+
 #[tauri::command]
 async fn workspace_status(app: tauri::AppHandle) -> Result<storage::WorkspaceStatus, String> {
     let data_dir = app_data_dir(&app)?;
-    storage_task(move || storage::initialize(data_dir))
+    storage_task(move || open_workspace(data_dir))
         .await
         .map_err(|error| format!("本地存储任务失败：{error}"))?
 }
@@ -789,8 +801,9 @@ async fn list_chat_messages(
     .await
 }
 
-/// Sends `content` (or, without it, regenerates the last reply) with `choice`, streaming
-/// visible text to `on_text`. An error means nothing was stored or sent; once the user
+/// Sends `content` (or, without it, regenerates the last reply) with `choice`, reporting
+/// visible text and tool calls to `on_event` as they happen. An error means nothing was
+/// stored or sent, as when the task or candidate the session carries is gone; once the user
 /// message is stored, failures come back in the result with any partial reply saved.
 async fn chat_reply(
     app: tauri::AppHandle,
@@ -798,42 +811,20 @@ async fn chat_reply(
     session_id: i64,
     content: Option<String>,
     choice: ai::chat::ModelChoice,
-    on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
-    let handle = app.clone();
-    let (outcome, target) = ai::chat::run(
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
+    let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable())?;
+    ai::chat::exchange::respond(
         &runtime.0,
-        async move {
-            let planned = choice.clone();
-            let plan = settings_blocking(&handle, move |dir| {
-                ai::chat::plan(&dir, &ai::KeyringStore, planned)
-            })
-            .await?;
-            let (turns, target) = chat_task(&handle, move |db| {
-                let regenerate = match content {
-                    Some(content) => {
-                        ai::chat::add_user_message(db, session_id, &content, &choice)?;
-                        false
-                    }
-                    None => {
-                        ai::chat::set_session_model(db, session_id, choice)?;
-                        true
-                    }
-                };
-                ai::chat::history(db, session_id, regenerate)
-            })
-            .await?;
-            Ok((plan, turns, target))
-        },
-        |text| {
-            let _ = on_text.send(text.to_string());
+        dir,
+        |dir, choice| ai::chat::plan(dir, &ai::KeyringStore, choice),
+        session_id,
+        content,
+        choice,
+        |event| {
+            let _ = on_event.send(event);
         },
     )
-    .await?;
-    let dir = app_data_dir(&app)?;
-    chat_task(&app, move |db| {
-        ai::chat::save_reply(&dir, db, target, outcome)
-    })
     .await
 }
 
@@ -850,15 +841,15 @@ async fn send_chat_message(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatSendInput,
-    on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
     chat_reply(
         app,
         &runtime,
         input.session_id,
         Some(input.content),
         input.choice,
-        on_text,
+        on_event,
     )
     .await
 }
@@ -875,9 +866,17 @@ async fn regenerate_chat_reply(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatRegenerateInput,
-    on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
-    chat_reply(app, &runtime, input.session_id, None, input.choice, on_text).await
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
+    chat_reply(
+        app,
+        &runtime,
+        input.session_id,
+        None,
+        input.choice,
+        on_event,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1036,6 +1035,19 @@ async fn set_lead_candidate_status(
         leads::set_candidate_status(dir, candidate_id, status, name)
     })
     .await
+}
+
+#[tauri::command]
+async fn rename_lead_candidate(
+    app: tauri::AppHandle,
+    candidate_id: i64,
+    name: String,
+) -> Result<leads::Candidate, leads::LeadError> {
+    catalog_task(app, move |dir| {
+        Ok(leads::rename_candidate(dir, candidate_id, &name))
+    })
+    .await
+    .map_err(leads::rename_failed)?
 }
 
 #[tauri::command]
@@ -1475,12 +1487,10 @@ async fn test_agent_connection(
     agents::probe::run(port, token).await
 }
 
-async fn model_ledger(
+async fn model_ledger<T: Send + 'static>(
     app: tauri::AppHandle,
-    operation: impl FnOnce(&std::path::Path) -> Result<ai::ledger::ModelUsage, ai::ledger::Error>
-        + Send
-        + 'static,
-) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    operation: impl FnOnce(&std::path::Path) -> Result<T, ai::ledger::Error> + Send + 'static,
+) -> Result<T, ai::ledger::Error> {
     let dir = app_data_dir(&app).map_err(|_| ai::ledger::Error::unavailable())?;
     tauri::async_runtime::spawn_blocking(move || operation(&dir))
         .await
@@ -1506,6 +1516,14 @@ async fn save_model_price(
     input: ai::ledger::PriceInput,
 ) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
     model_ledger(app, |dir| ai::ledger::save_price(dir, input)).await
+}
+
+#[tauri::command]
+async fn list_model_requests(
+    app: tauri::AppHandle,
+    page: i64,
+) -> Result<ai::ledger::RequestPage, ai::ledger::Error> {
+    model_ledger(app, move |dir| ai::ledger::requests(dir, page)).await
 }
 
 #[tauri::command]
@@ -1669,6 +1687,10 @@ pub fn run() {
             regenerate_chat_reply,
             stop_chat_reply,
             chat_reply_running,
+            chat_commands::set_chat_context,
+            chat_commands::attach_chat,
+            chat_commands::list_task_conversations,
+            chat_commands::detach_task_conversation,
             search_status,
             save_search_settings,
             set_search_credential,
@@ -1682,6 +1704,7 @@ pub fn run() {
             get_lead_search,
             mark_lead_candidate,
             set_lead_candidate_status,
+            rename_lead_candidate,
             list_lead_candidates,
             lead_rules,
             lead_default_profile,
@@ -1719,6 +1742,7 @@ pub fn run() {
             model_usage,
             save_model_policy,
             save_model_price,
+            list_model_requests,
             source_usage,
             save_source_policy,
             set_source_credential,
@@ -1747,6 +1771,15 @@ pub fn run() {
             rate_commands::export_ops_rate_original,
             rate_commands::preview_ops_rate_impact,
             rate_commands::recalculate_ops_rates,
+            product_commands::list_ops_products,
+            product_commands::get_ops_product,
+            product_commands::lookup_ops_product_code,
+            product_commands::save_ops_product_owner,
+            product_commands::save_ops_style,
+            product_commands::save_ops_variant,
+            product_commands::bind_ops_product_code,
+            product_commands::correct_ops_product_code,
+            product_commands::end_ops_product_code,
             amazon_ops_commands::list_ops_params,
             amazon_ops_commands::save_ops_param,
             amazon_ops_commands::list_ops_suggestions,
@@ -1757,6 +1790,11 @@ pub fn run() {
             amazon_ops_commands::override_ops_rule,
             amazon_ops_commands::revoke_ops_override,
             amazon_ops_commands::decide_ops_p2,
+            amazon_ops_commands::list_ops_flows,
+            amazon_ops_commands::complete_ops_flow_task,
+            amazon_ops_commands::fail_ops_flow_task,
+            amazon_ops_commands::resume_ops_events,
+            amazon_ops_commands::replay_ops_event_sample,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TradeQuill");

@@ -1080,3 +1080,57 @@ fn product_catalog_and_quote_snapshots_enforce_the_same_moq_limit() {
     assert!(save_structured_quote(root.0.clone(), input).is_err());
     assert_eq!(commerce_snapshot(root.0.clone()).unwrap().quotes.len(), 1);
 }
+
+/// 款式、厂家、款号与个人产品、供应商、供应商货号同名时，两边互不读写。
+#[test]
+fn product_archive_does_not_touch_private_products_or_suppliers() {
+    let root = seeded();
+    let product_id = save_product(
+        root.0.clone(),
+        ProductInput {
+            id: None,
+            data: product("SAMPLE-A"),
+        },
+    )
+    .unwrap();
+    let supplier_id = save_supplier(
+        root.0.clone(),
+        SupplierInput {
+            id: None,
+            data: supplier("示例厂甲"),
+        },
+    )
+    .unwrap();
+    let offer = Offer {
+        product_id,
+        supplier_id,
+        supplier_code: "F-100".into(),
+        price: None,
+        currency: "USD".into(),
+        quoted_on: None,
+        moq: None,
+        lead_days_min: None,
+        lead_days_max: None,
+        notes: String::new(),
+        active: true,
+    };
+    save_offer(
+        root.0.clone(),
+        OfferInput {
+            id: None,
+            data: offer,
+        },
+    )
+    .unwrap();
+    let path = root.0.join(DATABASE);
+    let original = root.0.join("original.sqlite3");
+    fs::copy(&path, &original).unwrap();
+
+    schema_23::save_archive(&root);
+    schema_19::assert_preserved(&original, &path);
+    let db = open(root.0.clone()).unwrap();
+    let query = serde_json::from_value(serde_json::json!({ "page": 1 })).unwrap();
+    let today = "2026-12-12".parse().unwrap();
+    let page = amazon_ops::products::page(&db, query, today).unwrap();
+    assert_eq!((page.total, page.factories.len()), (1, 1));
+}

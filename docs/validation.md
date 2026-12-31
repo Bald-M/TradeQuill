@@ -2,15 +2,19 @@
 
 [Issue #69 物流费率库](validation/issue69.md)记录报价导入、负责人核对、参数生效和变动影响的本次验收范围。
 
-[Issue #70 内置 Agent](validation/issue70.md)记录第一次交付（模型用量与每月上限）的自动检查和浏览器预览，以及第三次交付（后台运行选品任务，后端）的自动检查。桌面验收和真实模型请求尚未执行。
+[Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的验收范围，原生桌面验收待完成。
+
+[Issue #70 内置 Agent](validation/issue70.md)记录第一次交付（模型用量与每月上限）的自动检查、浏览器预览和 macOS、Windows 桌面实测，第二次交付（附带资料的对话）的自动检查和浏览器预览，以及第三次交付（后台运行选品任务和识别报价）的自动检查。后两次交付的桌面验收尚未执行，三次都没有验证真实模型请求。
 
 环境：macOS Apple Silicon；Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
 
 本页按阶段保留历史证据。开头的框架结果与待办对应最初框架版本；后续功能以各 Issue 节注明的候选版本和实际平台为准。完整备份恢复的最终候选及安装包结果见下方 #40 节。
 
-增量记录：[Issue #17 当前关闭证据与线索输入保护](validation/issue17.md)及 [2026-12-06 真实模型固定案例](validation/issue17-model.md)（包含竞品模型总结误判修复与复测；Brave 与 Windows 原生验收仍缺）；[Issue #24 本地取材与人工问答草稿](validation/issue24.md)；后续 [可选模型预览](validation/issue24-model.md) 单独记录回环、桌面与真实服务边界。[Issue #25 竞品对比本地人工阶段](validation/issue25.md)与[网页读取整合验收](validation/issue25-page-reading.md)分开记录（不代表真实搜索取证或模型总结的整体验收已完成）。[Issue #21 线索智搜](validation/issue21.md)（未做真实 Brave 搜索；桌面与真实模型只做了部分检查）。[Issue #22 线索评估与转为客户](validation/issue22.md)包含 macOS 合成案例的输入保护、目标筛选与损坏评估恢复；真实搜索和 Windows 桌面仍未验收。[Issue #30 切换页面时保护未保存输入](validation/issue30.md)。[Issue #65 运营界面骨架](validation/issue65.md)（macOS 与 Windows 桌面已验收）。[Issue #19 沟通分析](validation/issue19.md)（Windows 桌面与 DeepSeek 真实模型验收；英文月份日期的修复见 [#156](validation/issue156.md)）。[Issue #66 选品任务看板](validation/issue66.md)（macOS 与 Windows 桌面已验收，含 2026-12-11 补测）。[Issue #67 选品简化表](validation/issue67.md)（发货日试算、风险判定、审计与两端验证范围）。[Issue #76 外部 Agent 接入](validation/issue76.md)（Windows 和 macOS 的三种客户端均通过独立实例调用 `whoami`，Windows 上已登录的 Claude Code 完成真实模型调用。两端均用真实授权列出了卖家精灵工具）。[Issue #138 AI 对话](validation/issue138.md)（macOS 桌面与 DeepSeek、OpenAI 真实对话已验收，Claude 由用户实测通过；Windows 实机用 DeepSeek 验收）。
+增量记录：[Issue #17 当前关闭证据与线索输入保护](validation/issue17.md)及 [2026-12-06 真实模型固定案例](validation/issue17-model.md)（包含竞品模型总结误判修复与复测；Brave 与 Windows 原生验收仍缺）；[Issue #24 本地取材与人工问答草稿](validation/issue24.md)；后续 [可选模型预览](validation/issue24-model.md) 单独记录回环、桌面与真实服务边界。[Issue #25 竞品对比本地人工阶段](validation/issue25.md)与[网页读取整合验收](validation/issue25-page-reading.md)分开记录（不代表真实搜索取证或模型总结的整体验收已完成）。[Issue #21 线索智搜](validation/issue21.md)（未做真实 Brave 搜索；桌面与真实模型只做了部分检查）。[Issue #22 线索评估与转为客户](validation/issue22.md)包含 macOS 合成案例的输入保护、目标筛选与损坏评估恢复；真实搜索和 Windows 桌面仍未验收。[Issue #30 切换页面时保护未保存输入](validation/issue30.md)。[Issue #65 运营界面骨架](validation/issue65.md)（macOS 与 Windows 桌面已验收）。[Issue #19 沟通分析](validation/issue19.md)（Windows 桌面与 DeepSeek 真实模型验收；英文月份日期的修复见 [#156](validation/issue156.md)）。[Issue #66 选品任务看板](validation/issue66.md)（macOS 与 Windows 桌面已验收，含 2026-12-11 补测）。[Issue #67 选品简化表](validation/issue67.md)（发货日试算、风险判定、审计与两端验证范围）。[Issue #76 外部 Agent 接入](validation/issue76.md)（Windows 和 macOS 的三种客户端均通过独立实例调用 `whoami`，Windows 上已登录的 Claude Code 完成真实模型调用。两端均用真实授权列出了卖家精灵工具）。[Issue #138 AI 对话](validation/issue138.md)（macOS 桌面与 DeepSeek、OpenAI 真实对话已验收，Claude 由用户实测通过；Windows 实机用 DeepSeek 验收）。[Issue #132 线索池修改企业名称](validation/issue132.md)（自动测试与浏览器辅助检查；macOS 与 Windows 桌面待实测）。
 
 本机工具层见 [Issue #64 选品、成本、数据分析与任务说明书](validation/issue64.md)。后续的[卖家精灵代理、真实类目和桌面验收](validation/issue63.md)覆盖实际回执、缓存复用和 Claude Code 提交六段初稿。
+
+[Issue #168 事件与流程任务](validation/issue168.md)记录四类合成事件、去重、汇总和中断恢复的自动测试与界面检查，macOS 与 Windows 桌面仍待实测。
 
 核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)和 [Issue #60 选品门禁与压力测试](validation/issue60.md)。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
 

@@ -53,6 +53,7 @@ const usage = (monthlyCap: string | null): ModelUsage => ({
   used: "3.52",
   pending: "0",
   remaining: monthlyCap && "16.48",
+  shortfall: null,
   unknownCount: 0,
   unpricedCount: 0,
   byModel: [],

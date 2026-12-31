@@ -7,7 +7,9 @@ use std::{
 };
 
 use amazon_ops::{
-    candidates, tasks,
+    candidates::{self, Candidate},
+    evidence::{self, Evidence},
+    tasks,
     tools::{Caller, ToolError, TOOLS},
 };
 use chrono::Local;
@@ -66,19 +68,25 @@ pub(crate) struct ScopedHost {
     /// 任务里的全部候选。
     candidates: Vec<String>,
     /// 只附带任务时为空。
-    candidate: Option<String>,
+    candidate: Option<Candidate>,
     system: String,
     tools: Vec<ToolSpec>,
 }
 
-/// 取得内置 Agent 的只读身份，停用时返回错误。
-fn identity(dir: &Path) -> Result<Identity, ToolError> {
-    let local = store::open(dir)?;
-    let id = registry::builtin(&local)?.id;
-    let Some((AgentStatus::Active, token_hash)) = store::agent_auth(&local, &id)? else {
+/// 取得内置 Agent 的只读身份，停用时返回错误。更换资料、发送前和每次调用工具前都用它判断。
+pub(in crate::ai) fn identity(dir: &Path) -> Result<Identity, ToolError> {
+    let read = || {
+        let local = store::open(dir)?;
+        let id = registry::builtin(&local)?.id;
+        let auth = store::agent_auth(&local, &id)?;
+        Ok::<_, String>((id, auth))
+    };
+    let (id, auth) = read()
+        .map_err(|_| ToolError::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
+    let Some((AgentStatus::Active, token_hash)) = auth else {
         return Err(ToolError::new(
             AGENT_DISABLED,
-            "内置 Agent 已停用，不能使用任务资料。请在设置的「接入与数据源设置」中启用，或移除附带的资料。",
+            "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。",
         ));
     };
     Ok(Identity {
@@ -93,7 +101,6 @@ fn identity(dir: &Path) -> Result<Identity, ToolError> {
 
 impl ScopedHost {
     /// 核对内置 Agent 和附带的资料。要读两个本机库，在阻塞线程里调用。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open(
         dir: &Path,
         task_id: &str,
@@ -132,7 +139,7 @@ impl ScopedHost {
             tools: declare(&allowed, candidate.is_some()),
             allowed,
             task: task.id,
-            candidate: candidate.map(|c| c.id.clone()),
+            candidate: candidate.cloned(),
             candidates: candidates.into_iter().map(|c| c.id).collect(),
             system: format!("{PROMPT}\n附带资料：{context}"),
         })
@@ -173,7 +180,7 @@ impl ScopedHost {
             }
         };
         match (&self.candidate, arguments.get("candidateId")) {
-            (Some(candidate), _) => pin(arguments, "candidateId", candidate),
+            (Some(candidate), _) => pin(arguments, "candidateId", &candidate.id),
             (None, None | Some(Value::Null)) => Ok(()),
             (None, Some(given)) if self.candidates.iter().any(|id| given == id) => Ok(()),
             (None, Some(_)) => Err(out_of_scope()),
@@ -193,6 +200,55 @@ impl ScopedHost {
         self.confine(name, arguments)?;
         Ok(identity)
     }
+
+    /// 证据按查询保存，列表和批量详情的原文里还有别的商品。只附带一个候选时，
+    /// 只给单独查它得到的原文和它自己的 1688 报价，其余留下编号和出处。
+    /// 按结果里有没有原文来找，不看模型怎么写参数。
+    async fn narrow(&self, mut result: Value) -> Result<Value, ToolError> {
+        let Some(candidate) = self.candidate.clone() else {
+            return Ok(result);
+        };
+        let dir = self.dir.clone();
+        let narrowed = tokio::task::spawn_blocking(move || {
+            let items = result.get_mut("items").and_then(Value::as_array_mut);
+            let mut originals = items
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("response").is_some())
+                .peekable();
+            if originals.peek().is_some() {
+                let _access = storage::shared_access()?;
+                let db = storage::open((*dir).clone())?;
+                for item in originals {
+                    let id = item["evidenceId"].as_str().unwrap_or_default();
+                    let evidence = evidence::get(&db, id)?;
+                    if !only_about(&evidence, &candidate) {
+                        *item = json!({
+                            "evidenceId": evidence.id, "source": evidence.source,
+                            "tool": evidence.tool, "fetchedAt": evidence.fetched_at,
+                            "note": "这条证据还包含其他商品，原文没有提供。",
+                        });
+                    }
+                }
+            }
+            Ok(result)
+        });
+        narrowed.await.map_err(|_| ToolError::unavailable())?
+    }
+}
+
+/// 查询参数写明只查这一个商品。看不出来的一律不算。
+fn only_about(evidence: &Evidence, candidate: &Candidate) -> bool {
+    let arguments = &evidence.arguments;
+    match evidence.source.as_str() {
+        "1688" => arguments["candidateId"] == *candidate.id,
+        "sellersprite" => match (&arguments["asin"], &arguments["asins"]) {
+            (one, Value::Null) => *one == *candidate.asin,
+            (Value::Null, many) => *many == json!([candidate.asin]),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 impl ToolHost for ScopedHost {
@@ -211,7 +267,10 @@ impl ToolHost for ScopedHost {
     ) -> Result<Value, ToolError> {
         let started = Instant::now();
         match self.admit(name, &mut arguments).await {
-            Ok(identity) => dispatch::call(self.dir.clone(), &identity, name, arguments).await,
+            Ok(identity) => {
+                let result = dispatch::call(self.dir.clone(), &identity, name, arguments).await?;
+                self.narrow(result).await
+            }
             Err(error) => {
                 let (dir, agent) = (self.dir.clone(), self.agent.clone());
                 dispatch::audit(dir, agent, name, started, Some(&error)).await;

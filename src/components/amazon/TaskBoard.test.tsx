@@ -313,7 +313,12 @@ it("assigns an owner and agent, and shows a stale-version error on the card", as
 
 it("hands a task to the chat, and opens the chats attached to it", async () => {
   vi.mocked(api.listBoard).mockResolvedValue([card()]);
-  vi.mocked(listTaskConversations).mockResolvedValue([]);
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
   const onAsk = vi.fn();
   const user = userEvent.setup();
   render(<TaskBoard onAsk={onAsk} onOpenSettings={vi.fn()} />);
@@ -340,7 +345,7 @@ it("hands a task to the chat, and opens the chats attached to it", async () => {
   expect(
     await screen.findByRole("dialog", { name: "已附对话：类目节点：Kitchen" }),
   ).toBeVisible();
-  expect(listTaskConversations).toHaveBeenCalledWith("t1");
+  expect(listTaskConversations).toHaveBeenCalledWith("t1", 1);
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(attached).toHaveFocus();

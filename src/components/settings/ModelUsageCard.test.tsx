@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   UnsavedChangesProvider,
   useGuardedNavigation,
+  useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
 import {
   getModelUsage,
@@ -20,6 +21,7 @@ import {
   saveModelPrice,
   type ModelPrice,
   type ModelUsage,
+  type ModelUsageRow,
 } from "@/lib/model-usage";
 import { chooseSelectOption } from "@/test/select";
 import { ModelUsageCard } from "./ModelUsageCard";
@@ -36,6 +38,7 @@ const empty: ModelUsage = {
   used: "0",
   pending: "0",
   remaining: null,
+  shortfall: null,
   unknownCount: 0,
   unpricedCount: 0,
   byModel: [],
@@ -67,6 +70,7 @@ const used: ModelUsage = {
       requests: 3,
       inputTokens: 1200,
       outputTokens: 800,
+      missingUsageCount: 1,
       used: "0.0123",
       unknownCount: 1,
       unpricedCount: 0,
@@ -77,6 +81,7 @@ const used: ModelUsage = {
       requests: 2,
       inputTokens: 40,
       outputTokens: 6,
+      missingUsageCount: 0,
       used: "0",
       unknownCount: 0,
       unpricedCount: 2,
@@ -111,7 +116,11 @@ function renderWithLeave() {
   const leave = vi.fn();
   function Leave() {
     const guard = useGuardedNavigation();
-    return <button onClick={() => guard(leave)}>离开</button>;
+    return (
+      <button aria-busy={useNavigationSaving()} onClick={() => guard(leave)}>
+        离开
+      </button>
+    );
   }
   render(
     <UnsavedChangesProvider>
@@ -144,7 +153,7 @@ it("shows loading, then a failure with retry, then an empty month", async () => 
   );
   expect(screen.getByRole("alert")).toHaveTextContent("暂时读不到用量。");
   await userEvent.click(screen.getByRole("button", { name: "重试" }));
-  expect(await screen.findByText("本月还没有模型请求。")).toBeVisible();
+  expect(await screen.findByText("本月还没有计费的模型请求。")).toBeVisible();
   expect(screen.getByText(/还没有填写单价/)).toBeVisible();
   expect(screen.getByText(/未设上限/)).toBeVisible();
   expect(screen.queryByRole("alert")).toBeNull();
@@ -167,45 +176,95 @@ it("shows usage by model and never shows an unknown cost as zero", async () => {
   expect(summary).toHaveTextContent(/2 次请求费用未知（未填单价）/);
   const [priced, unpriced] = within(summary).getAllByRole("listitem");
   expect(priced).toHaveTextContent("DeepSeek · sample-a");
-  expect(priced).toHaveTextContent("3 次 · 输入 1,200 · 输出 800 tokens");
-  expect(priced).toHaveTextContent("估算 $0.0123");
+  expect(priced).toHaveTextContent(
+    "3 次 · 输入 1,200 · 输出 800 tokens（其中 1 次没有收到完整用量） · 估算 $0.0123 · 1 次待核实",
+  );
   expect(unpriced).toHaveTextContent("Claude（Anthropic） · sample-b");
-  expect(unpriced).toHaveTextContent("费用未知（未填单价）");
+  expect(unpriced).toHaveTextContent(
+    "2 次 · 输入 40 · 输出 6 tokens · 费用未知（未填单价）",
+  );
   expect(unpriced).not.toHaveTextContent("$0");
   expect(screen.getByText(/按你填写的单价估算.*以厂商账单为准/)).toBeVisible();
 });
 
-it("shows requests that have not reported usage as unknown or unsettled", async () => {
+it("shows usage that has not arrived as unknown or unsettled, never as zero", async () => {
   const silent = {
     ...used.byModel[0],
     requests: 1,
-    inputTokens: 0,
-    outputTokens: 0,
+    inputTokens: null,
+    outputTokens: null,
     used: "0",
   };
+  const running = { missingUsageCount: 0, unknownCount: 0 };
+  // 没有单价的请求不计入待核实，仍要说明有没有收到用量。
+  const unpriced = { unknownCount: 0, unpricedCount: 1 };
+  const rows: [Partial<ModelUsageRow>, string][] = [
+    [{}, "1 次 · 用量未知 · 1 次待核实"],
+    // 一项都没有收到时，不再重复说明缺了几次。
+    [
+      { requests: 2, missingUsageCount: 2, unknownCount: 2 },
+      "2 次 · 用量未知 · 2 次待核实",
+    ],
+    [running, "1 次 · 用量未知 · 费用待结算"],
+    [unpriced, "1 次 · 用量未知 · 费用未知（未填单价）"],
+    // Claude 的回复中途停止：先收到输入，没有收到输出。
+    [
+      { ...unpriced, inputTokens: 1234 },
+      "1 次 · 输入 1,234 tokens · 输出未知 · 费用未知（未填单价）",
+    ],
+    [{ outputTokens: 5 }, "1 次 · 输入未知 · 输出 5 tokens · 1 次待核实"],
+    [
+      {
+        requests: 3,
+        inputTokens: 2468,
+        missingUsageCount: 3,
+        unknownCount: 0,
+        unpricedCount: 3,
+      },
+      "3 次 · 输入 2,468 tokens · 输出未知（其中 3 次没有收到完整用量） · 费用未知（未填单价）",
+    ],
+  ];
   vi.mocked(getModelUsage).mockResolvedValue({
     ...used,
-    byModel: [
-      { ...silent, unknownCount: 1 },
-      { ...silent, model: "sample-running", unknownCount: 0 },
-    ],
+    byModel: rows.map(([row], i) => ({ ...silent, model: `m${i}`, ...row })),
   });
   render(<ModelUsageCard />);
-  const [unknown, running] = await screen.findAllByRole("listitem");
-  expect(unknown).toHaveTextContent("1 次 · 用量未知 · 1 次待核实");
-  expect(running).toHaveTextContent("1 次 · 用量未知 · 费用待结算");
+  const items = await screen.findAllByRole("listitem");
+  expect(items).toHaveLength(rows.length);
+  rows.forEach(([, text], i) => {
+    expect(items[i]).toHaveTextContent(`m${i}${text}`);
+    expect(items[i]).not.toHaveTextContent(/(输入|输出) 0/);
+  });
 });
 
-it("warns when the monthly cap is used up", async () => {
-  vi.mocked(getModelUsage).mockResolvedValue({
+it("warns when the cap is used up or cannot cover another message", async () => {
+  const shortfall = {
+    provider: "deepseek" as const,
+    model: "sample-a",
+    minimum: "0.0082",
+  };
+  vi.mocked(getModelUsage).mockResolvedValueOnce({
     ...used,
     used: "4.999",
     pending: "0.001",
     remaining: "0",
+    shortfall,
   });
   render(<ModelUsageCard />);
+  // 用完时只说已达上限，不重复提示。
   expect(await screen.findByRole("alert")).toHaveTextContent(
     /已达每月上限.*不再发送/,
+  );
+  vi.mocked(getModelUsage).mockResolvedValueOnce({
+    ...used,
+    remaining: "0.008",
+    shortfall,
+  });
+  await userEvent.click(screen.getByRole("button", { name: "刷新用量" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /^剩余额度不够用 DeepSeek · sample-a 再发一次对话或 AI 生成，发送前至少要预留 \$0\.0082。请核对用量，或调高上限。$/,
+    ),
   );
 });
 
@@ -358,7 +417,7 @@ it("shows the current price and keeps earlier versions in the history", async ()
   ).toBeVisible();
 });
 
-it("checks the price form before sending and keeps it after a failed save", async () => {
+it("marks each wrong price field, moves focus there and keeps the form after a failed save", async () => {
   const user = userEvent.setup();
   vi.mocked(saveModelPrice).mockRejectedValueOnce({
     code: "MODEL_PRICE_INVALID",
@@ -366,18 +425,36 @@ it("checks the price form before sending and keeps it after a failed save", asyn
   });
   render(<ModelUsageCard />);
   const save = await screen.findByRole("button", { name: "保存单价" });
-  await chooseSelectOption("模型服务", "ChatGPT（OpenAI）");
-  await user.type(screen.getByLabelText("输入单价"), "2");
-  await user.type(screen.getByLabelText("输出单价"), "0");
-  await user.click(save);
-  expect(screen.getByRole("alert")).toHaveTextContent("请填写模型 ID");
-  await user.type(screen.getByLabelText("模型 ID"), " sample-c ");
-  await user.click(save);
-  expect(screen.getByRole("alert")).toHaveTextContent(/单价须为大于 0/);
-  expect(saveModelPrice).not.toHaveBeenCalled();
+  const model = screen.getByLabelText("模型 ID");
+  const input = screen.getByLabelText("输入单价");
   const output = screen.getByLabelText("输出单价");
+  const from = screen.getByRole("textbox", { name: "生效日期" });
+  await chooseSelectOption("模型服务", "ChatGPT（OpenAI）");
+  await user.type(output, "0");
+  await user.clear(from);
+  // 还没保存时不提前报错。
+  for (const field of [model, input, output, from]) expect(field).toBeValid();
+  await user.click(save);
+  // 一次标出全部问题，焦点到第一处。
+  expect(model).toHaveFocus();
+  expect(model).toHaveAccessibleDescription("请填写模型 ID。");
+  expect(input).toHaveAccessibleDescription(/^输入单价须为大于 0 的数字/);
+  expect(output).toHaveAccessibleDescription(/^输出单价须为大于 0 的数字/);
+  expect(from).toHaveAccessibleDescription(/请填写有效的生效日期/);
+  for (const field of [model, input, output, from]) expect(field).toBeInvalid();
+
+  await user.keyboard(" sample-c ");
+  await user.type(input, "2");
+  await user.type(from, "2026-12-10");
+  for (const field of [model, input, from]) expect(field).toBeValid();
+  await user.click(save);
+  expect(output).toHaveFocus();
+  expect(output).toBeInvalid();
+  expect(screen.queryByText(/输入单价须/)).toBeNull();
+  expect(saveModelPrice).not.toHaveBeenCalled();
   await user.clear(output);
   await user.type(output, "8");
+  expect(output).toBeValid();
   await user.click(save);
   expect(await screen.findByText(/已有单价/)).toBeVisible();
   expect(saveModelPrice).toHaveBeenCalledExactlyOnceWith(
@@ -386,6 +463,7 @@ it("checks the price form before sending and keeps it after a failed save", asyn
       model: "sample-c",
       input: "2",
       output: "8",
+      effectiveFrom: "2026-12-10",
     }),
   );
   expect(output).toHaveValue("8");
@@ -491,7 +569,13 @@ it("does not save from the leave dialog after a failed refresh", async () => {
   const leaveAndSave = async () => {
     await user.click(screen.getByRole("button", { name: "离开" }));
     await user.click(await screen.findByRole("button", { name: "保存后离开" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // 对话框关闭后隔一帧才尝试保存，等这次尝试结束再继续操作。
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "离开" })).toHaveAttribute(
+        "aria-busy",
+        "false",
+      ),
+    );
   };
   const cap = await screen.findByLabelText("每月上限（美元）");
   await user.type(cap, "0");

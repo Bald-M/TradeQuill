@@ -2,7 +2,9 @@
 import "@testing-library/jest-dom/vitest";
 import "@/test/select";
 import {
+  act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -84,6 +86,7 @@ const session: ChatSession = {
   candidateId: null,
   candidateAsin: null,
   candidateTitle: null,
+  contextMissing: false,
   createdAt: "2026-12-07T01:00:00Z",
   updatedAt: "2026-12-07T01:00:00Z",
 };
@@ -303,6 +306,23 @@ describe("ChatWorkspace", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("stops with Escape after asking again, though that button is gone", async () => {
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "hello"),
+      answer(2, "ok"),
+    ]);
+    vi.mocked(regenerateChatReply).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    renderChat();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "重新生成" }),
+    );
+    expect(screen.getByRole("button", { name: "停止" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(stopChatReply).toHaveBeenCalledOnce();
+  });
+
   it("switches the model for later messages", async () => {
     vi.mocked(setChatSessionModel).mockResolvedValue({
       ...session,
@@ -461,7 +481,7 @@ describe("ChatWorkspace", () => {
     expect(
       screen.getByRole("textbox", { name: "消息" }),
     ).toHaveAccessibleDescription(
-      /^本次会附带任务「类目节点：Kitchen」中候选 B0TEST0001 的资料：指标、/,
+      "本次会附带任务「类目节点：Kitchen」中候选 B0TEST0001 的资料：指标、证据原文（还包含其他商品的只附编号、来源、工具和时间）、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 DeepSeek。不附带客户、询盘、客户报价、样品和订单。",
     );
     expect(
       screen.queryByRole("button", { name: /附带当前候选/ }),
@@ -470,6 +490,30 @@ describe("ChatWorkspace", () => {
       screen.getByRole("button", { name: "附带当前任务「类目节点：Kitchen」" }),
     );
     expect(setChatContext).toHaveBeenLastCalledWith(1, "t1", null);
+  });
+
+  it("offers one other choice beside what is attached, the candidate in view first", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([
+      { ...session, ...task, taskId: "t2", taskTitle: "关键词：baking mat" },
+    ]);
+    vi.mocked(setChatContext).mockResolvedValue({ ...session, ...candidate });
+    renderChat({ suggestion: candidate });
+    await screen.findByText("已附带任务「关键词：baking mat」");
+    const offers = () =>
+      screen
+        .getAllByRole("button", { name: /^附带当前/ })
+        .map((button) => button.textContent);
+    expect(offers()).toEqual(["附带当前候选 B0TEST0001「硅胶烘焙垫」"]);
+    await userEvent.click(screen.getByRole("button", { name: /^附带当前/ }));
+    await waitFor(() =>
+      expect(offers()).toEqual(["附带当前任务「类目节点：Kitchen」"]),
+    );
+    // The row cuts long names off; both stay readable in full.
+    for (const name of [
+      "候选 B0TEST0001「硅胶烘焙垫」",
+      "任务「类目节点：Kitchen」",
+    ])
+      expect(screen.getByTitle(name)).toHaveTextContent(name);
   });
 
   it("keeps the chat unchanged when attaching fails, and shows the platform's reason", async () => {
@@ -487,6 +531,105 @@ describe("ChatWorkspace", () => {
     expect(screen.queryByText(/已附带/)).not.toBeInTheDocument();
   });
 
+  it("sends nothing while the attached data is gone, until it is chosen again", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([
+      { ...session, ...candidate, contextMissing: true },
+    ]);
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "到岸多少？"),
+      answer(2, "缺少方案。"),
+    ]);
+    renderChat({ suggestion: candidate });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "附带的资料已失效，请重新选择或移除",
+    );
+    expect(screen.queryByText(/已附带/)).not.toBeInTheDocument();
+    const reply = await screen.findByRole("article", { name: "模型回复" });
+    expect(
+      within(reply).queryByRole("button", { name: "重新生成" }),
+    ).not.toBeInTheDocument();
+    const input = screen.getByRole("textbox", { name: "消息" });
+    expect(input).toHaveAccessibleDescription(
+      "重新选择或移除附带的资料之前，不会发送任何内容。",
+    );
+    await userEvent.type(input, "再问一次{Enter}");
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(send);
+    expect(sendChatMessage).not.toHaveBeenCalled();
+    expect(input).toHaveValue("再问一次");
+
+    // The same candidate is offered again: it may have come back.
+    vi.mocked(setChatContext).mockResolvedValue({ ...session, ...candidate });
+    await userEvent.click(screen.getByRole("button", { name: /附带当前候选/ }));
+    expect(setChatContext).toHaveBeenCalledWith(1, "t1", "c1");
+    expect(
+      await screen.findByText("已附带候选 B0TEST0001「硅胶烘焙垫」"),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(send).toHaveAttribute("aria-disabled", "false");
+    expect(
+      within(reply).getByRole("button", { name: "重新生成" }),
+    ).toBeVisible();
+  });
+
+  it("notices on sending that the attached data is gone, and goes on without it", async () => {
+    const reason =
+      "附带的任务或候选不存在、已删除，或候选不属于该任务。请重新选择，或移除附带的资料。";
+    vi.mocked(listChatSessions)
+      .mockResolvedValueOnce([{ ...session, ...task }])
+      // The record itself is gone, so there is no name to show.
+      .mockResolvedValue([{ ...session, taskId: "t1", contextMissing: true }]);
+    vi.mocked(sendChatMessage).mockRejectedValue({
+      code: "CONTEXT_NOT_FOUND",
+      message: reason,
+    });
+    renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    await userEvent.type(input, "到岸多少？{Enter}");
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(
+      await screen.findByText("附带的资料已失效，请重新选择或移除"),
+    ).toBeVisible();
+    expect(input).toHaveValue("到岸多少？");
+    expect(document.body).not.toHaveTextContent("null");
+
+    vi.mocked(setChatContext).mockResolvedValue(session);
+    await userEvent.click(
+      screen.getByRole("button", { name: "移除附带的资料" }),
+    );
+    expect(setChatContext).toHaveBeenCalledWith(1, null, null);
+    // The refusal no longer applies.
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/);
+    expect(input).toHaveValue("到岸多少？");
+  });
+
+  it("keeps the retry for an unanswered message when the attached data changes", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([{ ...session, ...task }]);
+    vi.mocked(listChatMessages).mockResolvedValue([user(1, "到岸多少？")]);
+    vi.mocked(sendChatMessage).mockResolvedValue({
+      message: null,
+      error: "内置 Agent 已停用，不能使用任务资料。",
+    });
+    renderChat();
+    await userEvent.type(
+      await screen.findByRole("textbox", { name: "消息" }),
+      "到岸多少？{Enter}",
+    );
+    expect(await screen.findByRole("button", { name: "重试" })).toBeVisible();
+    vi.mocked(setChatContext).mockResolvedValue(session);
+    await userEvent.click(
+      screen.getByRole("button", { name: "移除附带的资料" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/^已附带/)).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: "重试" })).toBeVisible();
+  });
+
   it("says that earlier replies with task data are still sent after removal", async () => {
     vi.mocked(listChatMessages).mockResolvedValue([
       user(1, "到岸多少？"),
@@ -501,6 +644,131 @@ describe("ChatWorkspace", () => {
         "已不附带任务资料，但之前的回复会随本会话历史一起发往 DeepSeek。不附带客户、询盘、客户报价、样品和订单。",
       ),
     ).toBeVisible();
+  });
+
+  it("does not say what the history holds before it has been read", async () => {
+    const first = deferred<ChatMessage[]>();
+    vi.mocked(listChatMessages).mockReturnValueOnce(first.promise);
+    vi.mocked(sendChatMessage).mockResolvedValue({
+      message: null,
+      error: null,
+    });
+    renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    const unread =
+      "本会话的历史会一起发送，其中可能包含之前回复里的平台数据；发往 DeepSeek。";
+    expect(input).toHaveAccessibleDescription(unread);
+    first.reject("本地对话记录任务未完成，请重试。");
+    expect(await screen.findByText(/^读取消息失败/)).toBeVisible();
+    expect(input).toHaveAccessibleDescription(unread);
+    // Sending still works, and reads the messages again.
+    await userEvent.type(input, "hi{Enter}");
+    expect(sendChatMessage).toHaveBeenCalledOnce();
+    await waitFor(() =>
+      expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/),
+    );
+  });
+
+  it("shows a reply that ended without text, with its tools and cost", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([{ ...session, ...task }]);
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "到岸成本多少？"),
+      answer(2, "", {
+        status: "interrupted",
+        costUsd: "0.0010",
+        tools: [
+          { tool: "data_query", ok: true, errorCode: null },
+          { tool: "cost_estimate", ok: false, errorCode: "rate_unavailable" },
+        ],
+      }),
+    ]);
+    renderChat();
+    const reply = await screen.findByRole("article", { name: "模型回复" });
+    expect(within(reply).getByText("没有收到正文")).toBeVisible();
+    expect(within(reply).getByText("已中断")).toBeVisible();
+    expect(within(reply).getByText("估算 $0.0010")).toBeVisible();
+    expect(reply).toHaveTextContent(
+      "平台工具：查询任务数据完成、试算成本失败：没有适用的费率或汇率",
+    );
+    // There is nothing to copy or to show the team, but it can be asked for again.
+    expect(
+      within(reply)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["重新生成"]);
+  });
+
+  it("announces tools and progress outside the message log, which is busy until the reply ends", async () => {
+    let push: (event: ChatEvent) => void = () => undefined;
+    vi.mocked(sendChatMessage).mockImplementation((_id, _c, _m, onEvent) => {
+      push = onEvent;
+      return new Promise(() => undefined);
+    });
+    vi.mocked(listChatSessions).mockResolvedValue([{ ...session, ...task }]);
+    const { container } = renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    // It is there before anything happens, or a screen reader would miss the first entry.
+    const live = container.querySelector("[aria-live=polite]")!;
+    expect(live).toBeEmptyDOMElement();
+    await userEvent.type(input, "到岸成本多少？{Enter}");
+    act(() => push({ kind: "tool", name: "data_query", state: "running" }));
+    const log = screen.getByRole("log", { name: "对话消息" });
+    expect(log).toHaveAttribute("aria-busy", "true");
+    expect(live).toHaveTextContent("正在查询任务数据…");
+    expect(live).toHaveTextContent("正在生成…按 Esc 停止");
+    expect(live.closest("[aria-busy]")).toBeNull();
+    expect(log).not.toHaveTextContent(/正在/);
+  });
+
+  it("shows a failed reply and a failed action together, until each is tried again", async () => {
+    vi.mocked(listChatMessages).mockResolvedValue([user(1, "hi")]);
+    vi.mocked(sendChatMessage).mockResolvedValue({
+      message: null,
+      error: "模型服务没有响应。",
+    });
+    const gone = {
+      code: "CONTEXT_NOT_FOUND",
+      message: "任务不存在或已删除，请刷新看板。",
+    };
+    vi.mocked(setChatContext).mockRejectedValueOnce(gone);
+    renderChat({ suggestion: task });
+    await userEvent.type(
+      await screen.findByRole("textbox", { name: "消息" }),
+      "hi{Enter}",
+    );
+    await screen.findByText("模型服务没有响应。");
+    const offer = screen.getByRole("button", { name: /附带当前任务/ });
+    await userEvent.click(offer);
+    expect(await screen.findByText(gone.message)).toBeVisible();
+    expect(screen.getByText("模型服务没有响应。")).toBeVisible();
+    // Both come after the messages and scroll with them, outside the log.
+    const log = screen.getByRole("log");
+    for (const alert of screen.getAllByRole("alert")) {
+      expect(log.parentElement).toContainElement(alert);
+      expect(log).not.toContainElement(alert);
+      expect(
+        log.compareDocumentPosition(alert) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+
+    vi.mocked(setChatContext).mockResolvedValueOnce({ ...session, ...task });
+    await userEvent.click(offer);
+    await waitFor(() =>
+      expect(screen.queryByText(gone.message)).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("模型服务没有响应。")).toBeVisible();
+
+    vi.mocked(setChatContext).mockRejectedValueOnce(gone);
+    await userEvent.click(
+      screen.getByRole("button", { name: "移除附带的资料" }),
+    );
+    expect(await screen.findByText(gone.message)).toBeVisible();
+    vi.mocked(regenerateChatReply).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(screen.queryByText("模型服务没有响应。")).not.toBeInTheDocument();
+    expect(screen.getByText(gone.message)).toBeVisible();
   });
 
   it("lists tool progress as text while replying and keeps the results afterwards", async () => {
@@ -585,6 +853,7 @@ describe("ChatWorkspace", () => {
       ["no_such_tool", "unknown_tool", "没有这个工具"],
       ["rules_get", "too_many_calls", "一次要求的调用过多"],
       ["quote_get", "AGENT_DISABLED", "内置 Agent 已停用"],
+      ["data_query", "AGENT_UNAVAILABLE", "读不到内置 Agent 的状态"],
     ];
     vi.mocked(listChatMessages).mockResolvedValue([
       user(1, "汇总一下"),
@@ -669,11 +938,48 @@ describe("ChatWorkspace", () => {
     const { rerender } = render(<ChatWorkspace {...props} layout="page" />);
     const log = await screen.findByRole("log", { name: "对话消息" });
     await within(log).findByText("hi");
+    const area = log.parentElement!;
     // The narrower panel wraps the same messages onto more lines.
-    Object.defineProperty(log, "scrollHeight", { value: 900 });
+    Object.defineProperty(area, "scrollHeight", { value: 900 });
     rerender(<ChatWorkspace {...props} layout="panel" />);
     expect(screen.getByRole("log", { name: "对话消息" })).toBe(log);
-    expect(log.scrollTop).toBe(900);
+    expect(area.scrollTop).toBe(900);
+  });
+
+  it("follows the latest message, but leaves someone reading further up alone", async () => {
+    let push: (event: ChatEvent) => void = () => undefined;
+    vi.mocked(sendChatMessage).mockImplementation((_id, _c, _m, onEvent) => {
+      push = onEvent;
+      return new Promise(() => undefined);
+    });
+    renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    const area = screen.getByRole("log").parentElement!;
+    let height = 500;
+    Object.defineProperty(area, "scrollHeight", { get: () => height });
+    Object.defineProperty(area, "clientHeight", { value: 200 });
+    const grow = (to: number) =>
+      act(() => {
+        height = to;
+        push({ kind: "text", text: "一段。" });
+      });
+    // Sending goes to the end from anywhere.
+    area.scrollTop = 0;
+    fireEvent.scroll(area);
+    await userEvent.type(input, "你好{Enter}");
+    expect(area.scrollTop).toBe(500);
+    grow(700);
+    expect(area.scrollTop).toBe(700);
+
+    area.scrollTop = 100;
+    fireEvent.scroll(area);
+    grow(900);
+    expect(area.scrollTop).toBe(100);
+
+    area.scrollTop = 700;
+    fireEvent.scroll(area);
+    grow(1100);
+    expect(area.scrollTop).toBe(1100);
   });
 
   it("shows loading, failure and an empty start in the panel", async () => {
@@ -719,20 +1025,33 @@ describe("ChatWorkspace", () => {
     });
     renderChat();
     const replies = await screen.findAllByRole("article", { name: "模型回复" });
-    const open = within(replies[1]).getByRole("button", { name: "附到任务" });
-    await userEvent.click(open);
-    const dialog = await screen.findByRole("dialog", { name: "附到任务" });
-    await within(dialog).findByRole("combobox", { name: "附到哪个任务" });
-    await userEvent.click(
-      within(dialog).getByRole("button", { name: "附到任务" }),
-    );
+    const attachFrom = async (reply: HTMLElement) => {
+      const open = within(reply).getByRole("button", { name: "附到任务" });
+      await userEvent.click(open);
+      const dialog = await screen.findByRole("dialog", { name: "附到任务" });
+      await within(dialog).findByRole("combobox", { name: "附到哪个任务" });
+      await userEvent.click(
+        within(dialog).getByRole("button", { name: "附到任务" }),
+      );
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      return open;
+    };
+    const open = await attachFrom(replies[1]);
     expect(attachChat).toHaveBeenCalledWith(1, "t1", [3, 4]);
-    expect(
-      await screen.findByText(
-        "已附到任务「类目节点：Kitchen」。可在任务看板该任务的「已附对话」里查看或撤回。",
-      ),
-    ).toBeVisible();
-    expect(dialog).not.toBeInTheDocument();
+    const notice = await screen.findByText(
+      "已附到任务「类目节点：Kitchen」。可在任务看板该任务的「已附对话」里查看或撤回。",
+    );
+    expect(notice).toBeVisible();
     expect(open).toHaveFocus();
+    await userEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+    expect(notice).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "消息" })).toHaveFocus();
+
+    // The notice is at the end; the reply it came from may be further up, so it says so too.
+    const earlier = await attachFrom(replies[0]);
+    expect(attachChat).toHaveBeenLastCalledWith(1, "t1", [1, 2]);
+    expect(earlier).toHaveTextContent("已附到任务");
+    expect(earlier).toHaveFocus();
+    expect(open).toHaveTextContent(/^附到任务$/);
   });
 });

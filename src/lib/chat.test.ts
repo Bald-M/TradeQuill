@@ -75,9 +75,10 @@ it("attaches chosen messages with an explicit confirmation, lists and withdraws 
     messageIds: [3, 4],
     confirmed: true,
   });
-  await listTaskConversations("t1");
+  await listTaskConversations("t1", 2);
   expect(invoke).toHaveBeenLastCalledWith("list_task_conversations", {
     taskId: "t1",
+    page: 2,
   });
   await detachTaskConversation("v1", 2);
   expect(invoke).toHaveBeenLastCalledWith("detach_task_conversation", {

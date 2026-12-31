@@ -66,9 +66,10 @@ import {
   type WorkspaceStatus,
 } from "@/lib/workspace";
 import { AmazonOpsOverview } from "@/components/amazon/AmazonOpsOverview";
+import { ProductArchive } from "@/components/amazon/products/ProductArchive";
 import { Shortlist } from "@/components/amazon/Shortlist";
 import { RateLibrary } from "@/components/amazon/rates/RateLibrary";
-import { TaskBoard } from "@/components/amazon/TaskBoard";
+import { OpsBoard } from "@/components/amazon/OpsBoard";
 import { amazonPages } from "@/components/amazon/pages";
 import { CommerceWorkspace } from "@/components/commerce/CommerceWorkspace";
 import {
@@ -101,6 +102,7 @@ const implementedAmazonPages = new Set<string>([
   "ops-overview",
   "ops-board",
   "ops-shortlist",
+  "ops-products",
   "ops-rates",
   "ops-agents",
 ]);
@@ -138,6 +140,7 @@ function Workspace() {
   const [chatSuggestion, setChatSuggestion] = useState<ChatContext | null>(
     null,
   );
+  const contentRef = useRef<HTMLDivElement>(null);
   const chatRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
   const chatOpener = useRef<HTMLElement | null>(null);
@@ -321,6 +324,52 @@ function Workspace() {
     const panel = chatRef.current;
     (panel?.querySelector("textarea") ?? panel)?.focus();
   });
+  // Below `xl` the panel lies over the page, which stays usable: the panel closes once a control
+  // it hides has the focus, and with Escape from the page. Neither stops a reply.
+  useEffect(() => {
+    if (!panelShown) return;
+    const panel = chatRef.current!;
+    const edge = () => panel.getBoundingClientRect().left;
+    let frame = 0;
+    const onFocusIn = ({ target }: FocusEvent) => {
+      // Dialogs and lists are outside the page content and open above the panel.
+      if (
+        !(target instanceof Element) ||
+        !contentRef.current?.contains(target) ||
+        panel.contains(target)
+      )
+        return;
+      cancelAnimationFrame(frame);
+      // By then the browser has scrolled the control into view.
+      frame = requestAnimationFrame(() => {
+        const { left, right } = target.getBoundingClientRect();
+        if (target === document.activeElement && left >= edge() && right > left)
+          setChatPanel(false);
+      });
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        panel.contains(event.target as Node)
+      )
+        return;
+      // Beside the page it only closes from within.
+      if (panel.closest("main")!.getBoundingClientRect().right <= edge() + 1)
+        return;
+      if (document.activeElement === document.body) closeChat();
+      else setChatPanel(false);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [panelShown]);
 
   const refreshWorkspaceStatus = async () => {
     const data = await getWorkspaceStatus();
@@ -428,7 +477,10 @@ function Workspace() {
         </div>
       </aside>
 
-      <div className={`min-w-0 flex-1 ${panelShown ? "xl:pr-96" : ""}`}>
+      <div
+        ref={contentRef}
+        className={`min-w-0 flex-1 ${panelShown ? "xl:pr-96" : ""}`}
+      >
         <header className="flex h-16 items-center justify-between border-b px-8">
           <div className="flex items-center gap-2 text-sm">
             <span className="text-muted-foreground">
@@ -520,14 +572,16 @@ function Workspace() {
                           ? page === "ops-overview"
                             ? "每一步里，人、Agent、平台和数据源各自负责什么。"
                             : page === "ops-board"
-                              ? "建选品任务，按状态跟进进度，处理暂停、异常和重跑。"
+                              ? "跟进选品任务和事件生成的流程任务，处理暂停、异常和重跑。"
                               : page === "ops-shortlist"
                                 ? "看候选产品是否过市场与竞争硬门槛，判定 P2 风险，必要时写理由放行。"
-                                : page === "ops-rates"
-                                  ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
-                                  : page === "ops-agents"
-                                    ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
-                                    : "亚马逊运营模块的规划页面。"
+                                : page === "ops-products"
+                                  ? "维护款式与子款，关联厂家款号和店铺 SKU，按日期查当时的映射。"
+                                  : page === "ops-rates"
+                                    ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
+                                    : page === "ops-agents"
+                                      ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
+                                      : "亚马逊运营模块的规划页面。"
                           : "一个专注、轻量的本地外贸工作空间。"}
             </p>
           </div>
@@ -860,7 +914,7 @@ function Workspace() {
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <TaskBoard
+            <OpsBoard
               key={attempt}
               onAsk={askInChat}
               onOpenSettings={setPage}
@@ -873,6 +927,9 @@ function Workspace() {
               onSelect={setChatSuggestion}
               onAsk={askInChat}
             />
+          )}
+          {page === "ops-products" && storage.kind === "ready" && (
+            <ProductArchive key={attempt} />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
             <RateLibrary key={attempt} onOpenSettings={setPage} />

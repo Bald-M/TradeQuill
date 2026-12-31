@@ -43,7 +43,7 @@ import { TaskConversations } from "./TaskConversations";
 import { useAgentJobs } from "./useAgentJobs";
 
 /** 在对话栏里提供这个任务；`opener` 是关闭对话栏后取回焦点的按钮。 */
-type OnAsk = (context: ChatContext, opener: HTMLElement) => void;
+export type OnAsk = (context: ChatContext, opener: HTMLElement) => void;
 
 /** 看板交给卡片的内置 Agent 状态和操作。 */
 interface BoardAgent {

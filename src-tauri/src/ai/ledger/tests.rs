@@ -2,19 +2,19 @@ use super::*;
 use crate::{
     ai::{
         chat::{self, ModelChoice, Turn},
-        generation, load_settings, plan_test, run_test, save_settings, set_credential,
+        client, generation, load_settings, plan_test, run_test, save_settings, set_credential,
         tests::{http, serve_once, MemoryStore},
         AiRuntime, TestPlan,
     },
     catalog::answers::GenerationContext,
     storage::{backup, restore},
 };
-use chrono::{NaiveDateTime, TimeZone};
+use chrono::{NaiveDateTime, TimeDelta, TimeZone};
 use serde_json::json;
 use std::{
     io::{ErrorKind, Read, Write},
     net::TcpListener,
-    sync::{mpsc, Barrier},
+    sync::{mpsc, Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
@@ -62,6 +62,12 @@ impl Device {
         save_policy(self.path(), policy).unwrap();
     }
 
+    /// 某一时刻的用量，不含单价。
+    fn month(&self, now: DateTime<Utc>) -> ModelUsage {
+        let db = open(self.path()).unwrap();
+        summary(&db, now, || Ok(Prices::default())).unwrap()
+    }
+
     /// 每行一次请求：用途 状态 预留 结算 输入/输出，没有的值写 `-`。
     fn rows(&self) -> Vec<String> {
         open(self.path())
@@ -85,6 +91,23 @@ impl Device {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(self.rows(), rows);
+    }
+
+    /// 等后台记完账，返回每次请求的用途和状态。
+    fn outcomes(&self) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let outcomes: Vec<_> = self
+                .rows()
+                .iter()
+                .map(|row| row.split(' ').take(2).collect::<Vec<_>>().join(" "))
+                .collect();
+            let running = outcomes.iter().any(|row| row.ends_with("pending"));
+            if !running || started.elapsed() > Duration::from_secs(10) {
+                return outcomes;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// 启用 AI 并保存合成密钥。
@@ -130,6 +153,26 @@ fn context() -> GenerationContext {
     }
 }
 
+/// 连接测试、内容生成和对话依次各发一次，都应失败，返回各自的错误。
+fn fail_each(device: &Device, store: &MemoryStore, url: impl Fn() -> String) -> [String; 3] {
+    let runtime = AiRuntime::default();
+    let plan = to(&url(), plan_test(device.path(), store));
+    let test = block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err();
+    let settings = load_settings(device.path()).unwrap();
+    let plan = to(&url(), generation::plan(device.path(), store, &settings));
+    let generated =
+        block_on(generation::run(&runtime, async { Ok((plan, context())) })).unwrap_err();
+    let plan = to(&url(), chat::plan(device.path(), store, choice()));
+    let (outcome, ()) = block_on(chat::run(
+        &runtime,
+        async { Ok((plan, turns(), None, ())) },
+        |_| {},
+    ))
+    .unwrap();
+    assert!(outcome.reply.is_none());
+    [test, generated, outcome.error.unwrap()]
+}
+
 /// 只监听、不应答，用来确认有没有连接进来。
 fn silent() -> (String, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -142,6 +185,84 @@ fn untouched(listener: &TcpListener) -> bool {
     listener
         .accept()
         .is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
+}
+
+/// 收到第一段数据就取消请求，不作应答。返回断开前收到的全部数据。
+fn cancel_on_data(scheme: &str, runtime: &Arc<AiRuntime>) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("{scheme}://{}/v1", listener.local_addr().unwrap());
+    let runtime = runtime.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut data = vec![0; 4096];
+        let size = stream.read(&mut data).unwrap();
+        data.truncate(size);
+        assert!(runtime.cancel());
+        let _ = stream.read_to_end(&mut data);
+        String::from_utf8_lossy(&data).into_owned()
+    });
+    (url, server)
+}
+
+/// 连接测试、内容生成和对话依次发起，各自在服务收到第一段数据时取消。
+fn cancel_each(device: &Device, store: &MemoryStore, scheme: &str) -> [String; 3] {
+    let runtime = Arc::new(AiRuntime::default());
+    let (url, test) = cancel_on_data(scheme, &runtime);
+    let plan = to(&url, plan_test(device.path(), store));
+    let error = block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+
+    let (url, generated) = cancel_on_data(scheme, &runtime);
+    let settings = load_settings(device.path()).unwrap();
+    let plan = to(&url, generation::plan(device.path(), store, &settings));
+    let error = block_on(generation::run(&runtime, async { Ok((plan, context())) })).unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+
+    let (url, chat) = cancel_on_data(scheme, &runtime);
+    let plan = to(&url, chat::plan(device.path(), store, choice()));
+    let (outcome, ()) = block_on(chat::run(
+        &runtime,
+        async { Ok((plan, turns(), None, ())) },
+        |_| {},
+    ))
+    .unwrap();
+    let error = outcome.error.unwrap();
+    assert!(error.contains("已停止生成"), "{error}");
+    [test, generated, chat].map(|server| server.join().unwrap())
+}
+
+/// 服务发出这些事件后不结束回复，收到第一段文字就停止对话。
+fn stop_midway(
+    device: &Device,
+    store: &MemoryStore,
+    choice: ModelChoice,
+    events: &[Value],
+) -> chat::Outcome {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let events: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let (stopped, wait) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}"
+        )
+        .unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+    });
+    let runtime = AiRuntime::default();
+    let plan = to(&url, chat::plan(device.path(), store, choice));
+    let (outcome, ()) = block_on(chat::run(
+        &runtime,
+        async { Ok((plan, turns(), None, ())) },
+        |_| assert!(runtime.cancel()),
+    ))
+    .unwrap();
+    drop(stopped);
+    server.join().unwrap();
+    outcome
 }
 
 fn reply(input: u64, output: u64) -> String {
@@ -216,7 +337,7 @@ fn each_request_keeps_the_price_it_was_reserved_with() {
         )
         .unwrap();
     assert_eq!(copied, ("3".into(), "15.5".into(), first.id, 2));
-    let december = summary(&db, "2026-12-31".parse().unwrap(), vec![]).unwrap();
+    let december = device.month(at("2026-12-31T12:00:00"));
     assert_eq!(december.used, "0.000298");
 
     // 改价后的新请求才用新单价。
@@ -250,17 +371,90 @@ fn missing_usage_stays_counted_and_unpriced_requests_are_still_recorded() {
             "chat pending 120 - -/-",
         ]
     );
-    let usage = summary(&open(device.path()).unwrap(), local_date(now), vec![]).unwrap();
     assert_eq!(
-        serde_json::to_value(&usage).unwrap(),
+        serde_json::to_value(device.month(now)).unwrap(),
         json!({
             "policy":{"monthlyCap":null,"revision":1},
             "month":"2026-12","used":"0","pending":"0.00048","remaining":null,
-            "unknownCount":3,"unpricedCount":1,
+            "shortfall":null,"unknownCount":3,"unpricedCount":1,
             "byModel":[{"provider":"deepseek","model":MODEL,"requests":5,"inputTokens":40,
-                "outputTokens":10,"used":"0","unknownCount":3,"unpricedCount":1}],
+                "outputTokens":10,"missingUsageCount":3,"used":"0","unknownCount":3,
+                "unpricedCount":1}],
             "prices":[]
         })
+    );
+}
+
+#[test]
+fn a_claude_reply_stopped_midway_has_an_unknown_output_instead_of_zero() {
+    let device = Device::new();
+    let store = device.enable();
+    set_credential(&store, Provider::Anthropic, "sk-synthetic").unwrap();
+    let stop = || {
+        let start = json!({"type":"message_start",
+            "message":{"model":"sample-claude","usage":{"input_tokens":1234,"output_tokens":1}}});
+        let text =
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"part"}});
+        let choice = ModelChoice {
+            provider: Provider::Anthropic,
+            model: "sample-claude".into(),
+        };
+        stop_midway(&device, &store, choice, &[start, text]);
+        serde_json::to_value(usage(device.path()).unwrap().by_model).unwrap()
+    };
+    // 没有单价时费用未知，仍要说明有一次没有收到用量。
+    assert_eq!(
+        stop(),
+        json!([{"provider":"anthropic","model":"sample-claude","requests":1,"inputTokens":1234,
+            "outputTokens":null,"missingUsageCount":1,"used":"0","unknownCount":0,
+            "unpricedCount":1}])
+    );
+    let price = PriceInput {
+        provider: Provider::Anthropic,
+        model: "sample-claude".into(),
+        input: "3".into(),
+        output: "15".into(),
+        effective_from: "2020-01-01".into(),
+    };
+    save_price(device.path(), price).unwrap();
+    assert_eq!(
+        stop(),
+        json!([{"provider":"anthropic","model":"sample-claude","requests":2,"inputTokens":2468,
+            "outputTokens":null,"missingUsageCount":2,"used":"0","unknownCount":1,
+            "unpricedCount":1}])
+    );
+}
+
+#[test]
+fn a_request_without_a_result_is_unverified_after_fifteen_minutes() {
+    let device = Device::new();
+    let started = at("2026-12-10T12:00:00");
+    let send = || reserve(device.path(), &request(100, 10), started).unwrap();
+    send();
+    device.price("1", "2", "2026-12-10");
+    let late = send();
+    let month = |after: TimeDelta| {
+        let mut usage = device.month(started + after);
+        let row = usage.by_model.remove(0);
+        (
+            row.unknown_count,
+            row.missing_usage_count,
+            row.input_tokens,
+            usage.pending,
+        )
+    };
+    // 进行中的请求还会有结果，不算没有收到用量。
+    let limit = TimeDelta::minutes(15);
+    assert_eq!(month(limit), (0, 0, None, "0.00012".into()));
+    // 应用异常退出后不会再有结果。没有单价的那次不占金额，只算没有收到用量。
+    let passed = limit + TimeDelta::milliseconds(1);
+    assert_eq!(month(passed), (1, 2, None, "0.00012".into()));
+    // 库里的状态不变，晚到的用量照常结算。
+    late.settle(&reported(20, 5)).unwrap();
+    assert_eq!(month(passed), (0, 1, Some(20), "0".into()));
+    assert_eq!(
+        device.rows(),
+        ["chat pending - - -/-", "chat settled 120 30 20/5"]
     );
 }
 
@@ -306,9 +500,8 @@ fn the_cap_covers_one_local_month_and_concurrent_requests_cannot_share_the_last_
 
     // 按本机日期进入新的一个月后重新计算，上个月的记录不变。
     assert!(reserve(device.path(), &request(100, 100), next).is_ok());
-    let db = open(device.path()).unwrap();
-    let month = |day: &str| {
-        let usage = summary(&db, day.parse().unwrap(), vec![]).unwrap();
+    let month = |now| {
+        let usage = device.month(now);
         [
             usage.month,
             usage.used,
@@ -316,8 +509,8 @@ fn the_cap_covers_one_local_month_and_concurrent_requests_cannot_share_the_last_
             usage.remaining.unwrap(),
         ]
     };
-    assert_eq!(month("2026-12-31"), ["2026-12", "0.00005", "0.00025", "0"]);
-    assert_eq!(month("2027-01-01"), ["2027-01", "0", "0.0002", "0.0001"]);
+    assert_eq!(month(late), ["2026-12", "0.00005", "0.00025", "0"]);
+    assert_eq!(month(next), ["2027-01", "0", "0.0002", "0.0001"]);
 }
 
 #[test]
@@ -409,12 +602,12 @@ fn every_kind_of_request_is_recorded_under_its_own_purpose() {
     let plan = to(&url, chat::plan(device.path(), &store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| {},
     ))
     .unwrap();
     server.join().unwrap();
-    assert!(outcome.request.is_some());
+    assert_eq!(outcome.requests.len(), 1);
 
     assert_eq!(
         device.rows(),
@@ -451,14 +644,16 @@ fn requests_that_cannot_be_budgeted_never_reach_the_network() {
         let plan = to(&url, chat::plan(device.path(), &store, choice()));
         let (outcome, ()) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns(), ())) },
+            async { Ok((plan, turns(), None, ())) },
             |_| {},
         ))
         .unwrap();
-        assert!(outcome.reply.is_none() && outcome.request.is_none());
+        assert!(outcome.reply.is_none() && outcome.requests.is_empty());
         for error in [test, generated, outcome.error.unwrap()] {
             assert!(error.contains(reason), "{error}");
             assert!(error.ends_with("未发送任何请求。"), "{error}");
+            // 只算输出就不够，缩短内容没有用。
+            assert!(!error.contains("更短"), "{error}");
             assert!(!error.contains(device.path().to_str().unwrap()), "{error}");
         }
         assert!(untouched(&listener));
@@ -499,7 +694,7 @@ fn a_second_message_is_refused_once_the_first_used_the_cap() {
         let plan = to(url, chat::plan(device.path(), &store, choice()));
         let (outcome, target) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns, target)) },
+            async { Ok((plan, turns, None, target)) },
             |_| {},
         ))
         .unwrap();
@@ -533,70 +728,328 @@ fn a_second_message_is_refused_once_the_first_used_the_cap() {
 }
 
 #[test]
-fn only_requests_that_never_connected_are_released() {
+fn a_refusal_suggests_shorter_content_only_where_it_helps() {
     let device = Device::new();
     let store = device.enable();
-    device.price("1", "1", "2026-12-01");
+    // 输出最多花费 8192 微美元，剩下的够发约 1.1 万字节。
+    device.price("1", "1", "2020-01-01");
+    device.cap("0.02");
     let runtime = AiRuntime::default();
-    let test = |url: &str| {
-        let plan = to(url, plan_test(device.path(), &store));
-        block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err()
-    };
-    let chat = |url: &str| {
+    let mut db = storage::open(device.path().into()).unwrap();
+    let mut send = |session: i64, text: &str, url: &str| {
+        chat::add_user_message(&mut db, session, text, &choice()).unwrap();
+        let (turns, target) = chat::history(&db, session, false).unwrap();
         let plan = to(url, chat::plan(device.path(), &store, choice()));
-        let (outcome, ()) = block_on(chat::run(
+        let (outcome, target) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns(), ())) },
+            async { Ok((plan, turns, None, target)) },
             |_| {},
         ))
         .unwrap();
-        outcome.error.unwrap()
+        let sent = chat::save_reply(device.path(), &mut db, target, outcome);
+        sent.unwrap().error.unwrap_or_default()
     };
-    let closed = "http://127.0.0.1:1";
-    assert!(test(closed).contains("无法连接"));
-    assert!(chat(closed).contains("无法连接"));
+    let session = || {
+        let db = storage::open(device.path().into()).unwrap();
+        chat::create_session(&db, choice()).unwrap().id
+    };
+    // 被拒的长消息留在会话里，之后的短消息会和它一起发送，新建会话才有用。
+    let first = session();
+    let (url, listener) = silent();
+    for text in ["长".repeat(5000).as_str(), "短"] {
+        let error = send(first, text, &url);
+        assert!(
+            error.ends_with("调高上限，也可以新建会话发送更短的内容。未发送任何请求。"),
+            "{error}"
+        );
+    }
+    assert!(untouched(&listener));
+    let (url, server) = serve_once(stream(9, 4));
+    assert_eq!(send(session(), "短", &url), "");
+    server.join().unwrap();
 
-    // 已经连上就可能计费。没有收到用量的都保留预留金额，不自动退回。
-    let denied = || http("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
-    let (url, server) = serve_once(denied());
-    assert!(test(&url).contains("凭据无效"));
-    server.join().unwrap();
-    let (url, server) = serve_once(denied());
-    assert!(chat(&url).contains("凭据无效"));
-    server.join().unwrap();
-    // 对方收下请求后断开，没有给出任何响应。
-    let (url, server) = serve_once(String::new());
-    assert!(test(&url).contains("网络请求失败"));
-    server.join().unwrap();
-    let (url, server) = serve_once(String::new());
-    assert!(chat(&url).contains("网络请求失败"));
-    server.join().unwrap();
+    // 连接测试的内容是固定的，AI 生成也不是会话。
+    for purpose in [Purpose::Test, Purpose::Generation] {
+        let request = Request {
+            purpose,
+            ..request(20_000, 8192)
+        };
+        let error = reserve(device.path(), &request, Utc::now()).err().unwrap();
+        assert!(error.message.ends_with("调高上限。"), "{}", error.message);
+    }
+}
 
-    let status: Vec<_> = device
-        .rows()
-        .iter()
-        .map(|row| row.split(' ').take(2).collect::<Vec<_>>().join(" "))
-        .collect();
-    assert_eq!(
-        status,
-        [
-            "test released",
-            "chat released",
-            "test unknown",
-            "chat unknown",
-            "test unknown",
-            "chat unknown",
-        ]
+#[test]
+fn the_summary_says_when_the_rest_cannot_cover_another_message() {
+    let device = Device::new();
+    device.enable();
+    let shortfall =
+        |usage: Result<ModelUsage>| serde_json::to_value(usage.unwrap().shortfall).unwrap();
+    let price = |output: &str| {
+        let input = PriceInput {
+            provider: Provider::Deepseek,
+            model: MODEL.into(),
+            input: "3".into(),
+            output: output.into(),
+            effective_from: "2020-01-01".into(),
+        };
+        shortfall(save_price(device.path(), input))
+    };
+    let cap = |cap: &str| {
+        let policy = Policy {
+            monthly_cap: Some(cap.into()),
+            revision: usage(device.path()).unwrap().policy.revision,
+        };
+        shortfall(save_policy(device.path(), policy))
+    };
+    let low = |minimum: &str| json!({"provider":"deepseek","model":MODEL,"minimum":minimum});
+    // 没有上限不会不够；没有单价时算不出要多少。
+    assert_eq!(price("1"), json!(null));
+    assert_eq!(cap("0.008192"), json!(null));
+    assert_eq!(cap("0.008191"), low("0.008192"));
+    assert_eq!(shortfall(usage(device.path())), low("0.008192"));
+    // 保存单价后立即按新单价判断。
+    assert_eq!(price("0.5"), json!(null));
+    assert_eq!(price("2"), low("0.016384"));
+    let settings = AiSettings {
+        model: "sample-unpriced".into(),
+        ..load_settings(device.path()).unwrap()
+    };
+    save_settings(device.path(), settings).unwrap();
+    assert_eq!(shortfall(usage(device.path())), json!(null));
+}
+
+#[test]
+fn only_requests_that_were_not_sent_or_were_rejected_are_released() {
+    let device = Device::new();
+    let store = device.enable();
+    device.price("1", "1", "2026-12-01");
+    let check = |response: Option<String>, reason: &str, status: &str| {
+        let before = device.rows().len();
+        let errors = fail_each(&device, &store, || match &response {
+            Some(response) => serve_once(response.clone()).0,
+            None => "http://127.0.0.1:1".into(),
+        });
+        for error in errors {
+            assert!(error.contains(reason), "{error}");
+        }
+        let rows: Vec<_> = device.rows()[before..]
+            .iter()
+            .map(|row| row.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect();
+        let expected = ["test", "generation", "chat"].map(|purpose| format!("{purpose} {status}"));
+        assert_eq!(rows, expected, "{reason}");
+    };
+    let answer = |status: u16, message: &str| {
+        let body = json!({"error":{"message":message}}).to_string();
+        Some(http(&format!("{status} Synthetic"), &body))
+    };
+    let cut = |status: u16| {
+        Some(format!(
+            "HTTP/1.1 {status} Synthetic\r\ncontent-length: 99\r\n\r\n{{"
+        ))
+    };
+
+    check(None, "无法连接", "released");
+    // 厂商在处理前就拒绝了请求，没有生成内容。
+    for status in [400, 401, 402, 403, 404, 405, 413, 415, 422, 429] {
+        let reason = format!("HTTP {status}");
+        check(answer(status, "synthetic"), &reason, "released");
+    }
+    check(
+        Some(http("400 Synthetic", "<html>")),
+        "HTTP 400",
+        "released",
     );
-    let usage = usage(device.path()).unwrap();
-    assert_eq!((usage.used.as_str(), usage.unknown_count), ("0", 4));
+    // 除 400 外收到状态码就能确定，错误说明没有收全也一样。
+    check(cut(401), "", "released");
+    let released = usage(device.path()).unwrap();
+    assert_eq!(
+        (released.used.as_str(), released.pending.as_str()),
+        ("0", "0")
+    );
+    assert_eq!((released.unknown_count, released.by_model.len()), (0, 0));
+
+    // 其余情况厂商可能已经处理。没有收到用量的都保留预留金额，不自动退回。
+    // 400 也可能是输出额度在途中用完，或生成的内容被过滤；说明没有收全就无法确定。
+    for message in [
+        "Could not finish the message because max_tokens or model output limit was reached. \
+         Please try again with higher max_tokens.",
+        "Output blocked by content filtering policy",
+    ] {
+        check(answer(400, message), "HTTP 400", "unknown");
+    }
+    check(cut(400), "", "unknown");
+    for status in [408, 409, 499, 500, 502, 503, 529] {
+        let reason = format!("HTTP {status}");
+        check(answer(status, "synthetic"), &reason, "unknown");
+    }
+    check(answer(302, "synthetic"), "重定向", "unknown");
+    check(Some(http("200 OK", "{}")), "", "unknown");
+    // 对方收下请求后断开，没有给出任何响应。
+    check(Some(String::new()), "网络请求失败", "unknown");
+    let kept = usage(device.path()).unwrap();
+    assert_eq!((kept.used.as_str(), kept.unknown_count), ("0", 39));
+}
+
+#[test]
+fn only_these_statuses_mean_the_request_was_refused_before_processing() {
+    let refusals = |detail| -> Vec<u16> {
+        let statuses = 100..1000;
+        statuses.filter(|status| refused(*status, detail)).collect()
+    };
+    let mut expected = vec![400, 401, 402, 403, 404, 405, 413, 415, 422, 429];
+    assert_eq!(refusals(Some("")), expected);
+    // 没有读完说明的 400 不算。
+    expected.remove(0);
+    assert_eq!(refusals(None), expected);
+}
+
+#[test]
+fn rejected_requests_do_not_use_up_the_cap() {
+    let device = Device::new();
+    let store = device.enable();
+    // 上限不够同时预留两次对话或内容生成，被拒后退回才能接着发。
+    device.price("1", "1", "2026-12-01");
+    device.cap("0.012");
+    let denied = http("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+    for _ in 0..3 {
+        for error in fail_each(&device, &store, || serve_once(denied.clone()).0) {
+            assert!(error.contains("凭据无效"), "{error}");
+        }
+    }
+    assert_eq!(
+        usage(device.path()).unwrap().remaining.as_deref(),
+        Some("0.012")
+    );
+    // 每一次仍列出来并计入总数，没有用量和费用，状态说明未计费。
+    let listed = requests(device.path(), 1).unwrap();
+    assert_eq!((listed.entries.len(), listed.total), (9, 9));
+    for row in listed.entries {
+        assert_eq!(row.status, "released");
+        assert_eq!((row.input_tokens, row.output_tokens), (None, None));
+        assert_eq!(row.cost_usd, None);
+    }
+
+    // 换成正确的 Key 后照常发送和计费。
+    let (url, server) = serve_once(stream(500, 400));
+    let plan = to(&url, chat::plan(device.path(), &store, choice()));
+    let (outcome, ()) = block_on(chat::run(
+        &AiRuntime::default(),
+        async { Ok((plan, turns(), None, ())) },
+        |_| {},
+    ))
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        (outcome.error, outcome.reply.unwrap().text),
+        (None, "Hi".into())
+    );
+    let sent = usage(device.path()).unwrap();
+    assert_eq!(
+        (sent.used.as_str(), sent.remaining.as_deref()),
+        ("0.0009", Some("0.0111"))
+    );
+}
+
+#[test]
+fn cancelling_returns_the_reservation_only_if_no_content_was_sent() {
+    let device = Device::new();
+    let store = device.enable();
+    device.price("1", "1", "2026-12-01");
+    device.cap("1");
+    // 只接受 TCP、不完成 TLS 握手，请求内容还没有发出。
+    for data in cancel_each(&device, &store, "https") {
+        assert!(!data.is_empty() && !data.contains(MODEL));
+    }
+    assert_eq!(
+        device.outcomes(),
+        ["test released", "generation released", "chat released"]
+    );
+    let returned = usage(device.path()).unwrap();
+    assert_eq!(returned.pending, "0");
+    assert_eq!(returned.remaining.as_deref(), Some("1"));
+
+    // 服务已经收到内容，可能已经计费。
+    for data in cancel_each(&device, &store, "http") {
+        assert!(data.contains(MODEL), "{data}");
+    }
+    assert_eq!(
+        device.outcomes()[3..],
+        ["test unknown", "generation unknown", "chat unknown"]
+    );
+    assert_eq!(usage(device.path()).unwrap().unknown_count, 3);
+}
+
+#[test]
+fn cancelling_while_the_ledger_is_locked_returns_the_reservation() {
+    let device = Device::new();
+    let store = device.enable();
+    let runtime = AiRuntime::default();
+    let (url, listener) = silent();
+    let plan = to(&url, plan_test(device.path(), &store));
+    let lock = open(device.path()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // 取消在开始等待账本之后才生效，这时还没有登记预留。
+    let error = block_on(run_test(&runtime, async {
+        assert!(runtime.cancel());
+        Ok(plan)
+    }))
+    .unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+    let reserved: u32 = lock
+        .query_row("SELECT count(*) FROM model_requests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reserved, 0);
+    lock.execute_batch("ROLLBACK").unwrap();
+    device.wait_for(&["test released - - -/-"]);
+    assert!(untouched(&listener));
+}
+
+#[test]
+fn content_still_held_for_sending_is_not_returned() {
+    let device = Device::new();
+    let ledger = Ledger::new(device.path(), Purpose::Chat);
+    let body = json!({"max_tokens":10});
+    let reserve = || block_on(ledger.reserve(Provider::Deepseek, MODEL, &body)).unwrap();
+    // 没有读取就丢弃，不会再发出。
+    let reservation = reserve();
+    drop(reservation.body(&body));
+    drop(reservation);
+    device.wait_for(&["chat released - - -/-"]);
+    // 连接还拿着请求体，随时可能发出。
+    let reservation = reserve();
+    let content = reservation.body(&body);
+    drop(reservation);
+    device.wait_for(&["chat released - - -/-", "chat unknown - - -/-"]);
+    drop(content);
+}
+
+#[test]
+fn a_tracked_body_is_sent_as_the_same_bytes() {
+    let device = Device::new();
+    let ledger = Ledger::new(device.path(), Purpose::Chat);
+    let content = "长文本 ".repeat(20_000);
+    let body = json!({"max_tokens":10,"messages":[{"role":"user","content":content}]});
+    let sent = |body: reqwest::Body| {
+        let (url, server) = serve_once(http("200 OK", "{}"));
+        block_on(client().unwrap().post(&url).body(body).send()).unwrap();
+        let port = url::Url::parse(&url).unwrap().port().unwrap();
+        let request = server.join().unwrap();
+        request.replacen(&port.to_string(), "PORT", 1)
+    };
+    let reservation = block_on(ledger.reserve(Provider::Deepseek, MODEL, &body)).unwrap();
+    let tracked = sent(reservation.body(&body));
+    assert_eq!(tracked, sent(body.to_string().into()));
+    let length = format!("content-length: {}\r\n", body.to_string().len());
+    assert!(tracked.contains(&length) && !tracked.contains("transfer-encoding"));
 }
 
 #[test]
 fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
     let device = Device::new();
     let store = device.enable();
-    let runtime = std::sync::Arc::new(AiRuntime::default());
+    let runtime = Arc::new(AiRuntime::default());
 
     // 发送前就停止：没有连接，预留退回。
     let (url, listener) = silent();
@@ -605,7 +1058,7 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
         &runtime,
         async {
             assert!(runtime.cancel());
-            Ok((plan, turns(), ()))
+            Ok((plan, turns(), None, ()))
         },
         |_| {},
     ))
@@ -614,43 +1067,148 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
     assert!(untouched(&listener));
     device.wait_for(&["chat released - - -/-"]);
 
-    // 等待回复时取消，请求会被直接丢弃。
+    // 服务收到内容后取消，请求会被直接丢弃。
+    let (url, server) = cancel_on_data("http", &runtime);
     let plan = to(&url, plan_test(device.path(), &store));
-    let task = {
-        let runtime = runtime.clone();
-        tauri::async_runtime::spawn(async move { run_test(&runtime, async { Ok(plan) }).await })
-    };
-    device.wait_for(&["chat released - - -/-", "test pending - - -/-"]);
-    assert!(runtime.cancel());
-    assert!(block_on(task).unwrap().unwrap_err().contains("已取消"));
+    let error = block_on(run_test(&runtime, async { Ok(plan) })).unwrap_err();
+    assert!(error.contains("已取消"), "{error}");
+    assert!(server.join().unwrap().contains(MODEL));
     device.wait_for(&["chat released - - -/-", "test unknown - - -/-"]);
 
     // 收到一部分文字后停止：文字保留，用量未知。
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let (stopped, wait) = mpsc::channel::<()>();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let _ = stream.read(&mut [0; 4096]).unwrap();
-        let part = json!({"choices":[{"delta":{"content":"part"}}]});
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {part}\n\n"
-        )
-        .unwrap();
-        let _ = wait.recv_timeout(Duration::from_secs(10));
-    });
-    let plan = to(&url, chat::plan(device.path(), &store, choice()));
-    let (outcome, ()) = block_on(chat::run(
-        &runtime,
-        async { Ok((plan, turns(), ())) },
-        |_| assert!(runtime.cancel()),
-    ))
-    .unwrap();
-    drop(stopped);
-    server.join().unwrap();
+    let part = json!({"choices":[{"delta":{"content":"part"}}]});
+    let outcome = stop_midway(&device, &store, choice(), &[part]);
     assert_eq!(outcome.reply.unwrap().text, "part");
     assert_eq!(device.rows()[2], "chat unknown - - -/-");
+}
+
+#[test]
+fn requests_are_listed_newest_first_across_months_in_pages_of_twenty() {
+    let device = Device::new();
+    assert_eq!(
+        serde_json::to_value(requests(device.path(), 1).unwrap()).unwrap(),
+        json!({"entries":[],"total":0,"page":1,"pageSize":20})
+    );
+    // 登记顺序与时间先后不同，跨三个月。
+    let first = at("2026-11-15T12:00:00");
+    for n in 0..41 {
+        let day = n * 7 % 41;
+        let request = Request {
+            model: format!("day-{day}"),
+            ..request(1, 1)
+        };
+        reserve(device.path(), &request, first + TimeDelta::days(day)).unwrap();
+    }
+    let models = |page| -> Vec<String> {
+        let listed = requests(device.path(), page).unwrap();
+        assert_eq!(
+            (listed.total, listed.page, listed.page_size),
+            (41, page, 20)
+        );
+        listed.entries.into_iter().map(|row| row.model).collect()
+    };
+    let expected: Vec<_> = (0..41).rev().map(|day| format!("day-{day}")).collect();
+    assert_eq!(models(1), expected[..20]);
+    assert_eq!(models(2), expected[20..40]);
+    assert_eq!(models(3), expected[40..]);
+    assert!(models(4).is_empty());
+    assert!(models(1_000_000).is_empty());
+
+    for page in [0, -1, 1_000_001, i64::MIN, i64::MAX] {
+        let error = requests(device.path(), page).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            json!({"code":"MODEL_PAGE_INVALID","message":"页码须为 1 至 1000000 的整数。"}),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn a_listed_request_leaves_unknown_tokens_and_amounts_empty() {
+    let device = Device::new();
+    let now = Utc::now();
+    let send = |purpose| {
+        let request = Request {
+            purpose,
+            ..request(100, 10)
+        };
+        reserve(device.path(), &request, now).unwrap()
+    };
+    let unpriced = send(Purpose::Test);
+    unpriced.settle(&reported(20, 5)).unwrap();
+    device.price("1", "2", "2026-12-01");
+    let settled = send(Purpose::Generation);
+    let served = Reported {
+        model: Some("served".into()),
+        ..reported(20, 5)
+    };
+    settled.settle(&served).unwrap();
+    let partial = send(Purpose::Chat);
+    partial.settle(&reported(20, None)).unwrap();
+    let running = send(Purpose::Chat);
+    let released = send(Purpose::Chat);
+    released
+        .close("released", None, &Reported::default())
+        .unwrap();
+
+    let row = |entry: &Entry, purpose: &str, status: &str, rest: Value| {
+        let mut row = json!({"id":entry.uid,"startedAt":stamp(now),"purpose":purpose,
+            "provider":"deepseek","model":MODEL,"reportedModel":null,"inputTokens":null,
+            "outputTokens":null,"estimatedUsd":"0.00012","costUsd":null,"status":status});
+        let fields = rest.as_object().unwrap().clone();
+        row.as_object_mut().unwrap().extend(fields);
+        row
+    };
+    // 同一时刻的请求按登记先后，后登记的在前。
+    assert_eq!(
+        serde_json::to_value(requests(device.path(), 1).unwrap().entries).unwrap(),
+        json!([
+            row(&released, "chat", "released", json!({})),
+            row(&running, "chat", "pending", json!({})),
+            row(&partial, "chat", "unknown", json!({"inputTokens":20})),
+            row(
+                &settled,
+                "generation",
+                "settled",
+                json!({"reportedModel":"served","inputTokens":20,"outputTokens":5,
+                    "costUsd":"0.00003"})
+            ),
+            row(
+                &unpriced,
+                "test",
+                "settled",
+                json!({"inputTokens":20,"outputTokens":5,"estimatedUsd":null})
+            ),
+        ])
+    );
+}
+
+#[test]
+fn a_request_without_a_result_after_fifteen_minutes_is_listed_as_unverified() {
+    let device = Device::new();
+    device.price("1", "2", "2026-12-01");
+    let [_, left, rejected] = [14, 16, 17].map(|minutes| {
+        let started = Utc::now() - TimeDelta::minutes(minutes);
+        reserve(device.path(), &request(100, 10), started).unwrap()
+    });
+    rejected
+        .close("released", None, &Reported::default())
+        .unwrap();
+    let listed = || -> Vec<_> {
+        let rows = requests(device.path(), 1).unwrap().entries;
+        rows.into_iter()
+            .map(|row| (row.status, row.estimated_usd))
+            .collect()
+    };
+    let row = |status: &str| (status.to_string(), Some("0.00012".to_string()));
+    // 已经退回的有结果，过了多久都是未计费。
+    let released = row("released");
+    assert_eq!(listed(), [row("pending"), row("unknown"), released.clone()]);
+    // 只影响列出的状态。账本不变，晚到的用量照常结算。
+    assert_eq!(device.rows()[1], "chat pending 120 - -/-");
+    left.settle(&reported(20, 5)).unwrap();
+    assert_eq!(listed(), [row("pending"), row("settled"), released]);
 }
 
 #[test]
@@ -676,8 +1234,8 @@ fn a_reply_shows_its_own_cost_and_never_that_of_another_message() {
                 input_tokens: None,
                 output_tokens: None,
             }),
-            error: None,
-            request,
+            requests: request.into_iter().collect(),
+            ..chat::Outcome::default()
         };
         let saved = chat::save_reply(device.path(), &mut db, target, outcome).unwrap();
         saved.message.unwrap().id
@@ -755,8 +1313,7 @@ fn a_reply_that_took_several_requests_shows_their_total() {
                 input_tokens: None,
                 output_tokens: None,
             }),
-            error: None,
-            request: None,
+            ..chat::Outcome::default()
         };
         let saved = chat::save_outcome(&mut db, target, outcome).unwrap();
         let mut message = saved.message.unwrap();
@@ -787,7 +1344,8 @@ fn every_output_limit_field_counts_towards_the_reservation() {
         ("max_completion_tokens", 129),
         ("max_output_tokens", 125),
     ] {
-        block_on(reserve(json!({ (field): 100 })).unwrap().release());
+        let reservation = reserve(json!({ (field): 100 })).unwrap();
+        block_on(reservation.settle(Reported::default()));
         let row = device.rows().pop().unwrap();
         assert_eq!(row, format!("chat released {micros} - -/-"), "{field}");
     }

@@ -80,7 +80,36 @@ fn ops_keys_are_local_and_all_uuid_relations_have_indexes() {
         assert!(valid, "{table}");
         checked += 1;
     }
-    assert_eq!(checked, 16);
+    assert_eq!(checked, 25);
+    // 按名称找出全部关联列，漏登记时失败。以下各列不指向固定的一张表，不登记：
+    // 审计可指向任一张表。事件和任务来源的团队、归属和对象是不透明编号，团队在 #71 之前
+    // 固定为 local，归属和对象按 scope_kind、object_type 解释，不检查编号是否存在。
+    let opaque = [
+        "ops_audit_log.entity_id",
+        "ops_events.team_id",
+        "ops_events.scope_id",
+        "ops_events.object_id",
+        "ops_task_origins.team_id",
+        "ops_task_origins.scope_id",
+        "ops_task_origins.object_id",
+    ];
+    let registered: Vec<_> = relations::for_version(SCHEMA_VERSION)
+        .map(|(table, column, _, _)| format!("{table}.{column}"))
+        .collect();
+    let mut columns = db
+        .prepare(
+            "SELECT t.name || '.' || c.name FROM sqlite_schema t, pragma_table_info(t.name) c
+             WHERE t.type='table' AND t.name GLOB 'ops_*'
+               AND (c.name GLOB '*_id' OR c.name GLOB '*_uid')",
+        )
+        .unwrap();
+    for column in columns.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+        let column = column.unwrap();
+        assert!(
+            opaque.contains(&column.as_str()) || registered.contains(&column),
+            "{column}"
+        );
+    }
     for (table, column, _, key) in relations::for_version(SCHEMA_VERSION) {
         if table.starts_with("ops_") {
             assert_eq!(key, "uid");
@@ -120,7 +149,7 @@ fn failed_ops_rebuild_is_atomic_and_retryable() {
     );
 }
 
-fn populate(root: &TempData, version: i64) {
+pub(super) fn populate(root: &TempData, version: i64) {
     let db = Connection::open(root.0.join(DATABASE)).unwrap();
     db.execute_batch(include_str!("../fixtures/ops_v15.sql"))
         .unwrap();

@@ -1,22 +1,30 @@
 //! 模型用量账本与每月上限（#70）。每次计费请求先按最高可能费用预留，收到用量后按实际结算。
 //! 账本在接入记录库里，只属于本机；单价在业务库里，随业务备份恢复，记账时抄进账本。
 
-use super::{chat::Message, normalize, AiSettings, Provider};
+use super::{
+    chat::{self, Message},
+    generation, load_settings, normalize, AiSettings, Provider,
+};
 use crate::{
     agents::store,
     storage::{self, commerce::money},
 };
 use amazon_ops::model_prices::{self, NewPrice, Price, PriceView};
-use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeDelta, Utc};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
 };
-use tauri::async_runtime::spawn_blocking;
+use tauri::async_runtime::{spawn_blocking, JoinHandle};
 
 mod jobs;
 pub(super) use jobs::job_cost;
@@ -214,10 +222,27 @@ fn admit(
         };
         let left = remaining(cap, spent(db, today)?);
         if estimate > left {
+            let fits = |body_bytes, max_output| {
+                let cost = price.and_then(|price| price.cost(body_bytes, max_output));
+                cost.is_some_and(|cost| cost <= left)
+            };
+            let plain = chat::MAX_OUTPUT_TOKENS.into();
+            let attached = request.max_output > plain;
+            let advice = match request.purpose {
+                // 普通对话的请求体只会更小，按现在的大小算，照做就一定发得出。
+                Purpose::Chat if attached && fits(request.body_bytes, plain) => {
+                    "附带资料的对话要预留更多，可以调高上限，或移除附带的资料后发送。"
+                }
+                // 会话里的历史会一起发送，要新建会话才能缩短。只算输出也不够时，再短也发不出。
+                Purpose::Chat if !attached && fits(0, request.max_output) => {
+                    "请在设置页核对用量或调高上限，也可以新建会话发送更短的内容。"
+                }
+                _ => "请在设置页核对用量或调高上限。",
+            };
             return Err(Error::new(
                 "MODEL_BUDGET_EXCEEDED",
                 format!(
-                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。请在设置页核对用量或调高上限，也可以缩短内容。",
+                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。{advice}",
                     usd(estimate),
                     usd(left)
                 ),
@@ -250,6 +275,8 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
         dir: dir.to_owned(),
         uid: uuid::Uuid::now_v7().to_string(),
         price,
+        sent: Arc::default(),
+        refused: false,
     };
     let price = entry.price.as_ref();
     tx.execute(
@@ -280,6 +307,10 @@ struct Entry {
     dir: PathBuf,
     uid: String,
     price: Option<Price>,
+    /// 请求体开始发送时置位。
+    sent: Arc<AtomicBool>,
+    /// 厂商在处理前就拒绝了请求。
+    refused: bool,
 }
 
 impl Entry {
@@ -315,37 +346,67 @@ impl Entry {
     }
 }
 
+/// 400 也会在生成开始后返回：输出额度用完，或生成的内容被过滤。
+const GENERATED: [&str; 2] = [
+    "Could not finish the message because max_tokens or model output limit was reached",
+    "Output blocked by content filtering policy",
+];
+
+/// 厂商是否在处理前就拒绝了请求。按未计费处理是推断，仍以厂商账单为准。
+/// 400 要看完整的错误说明；其余 4xx（如 408、409）可能在处理途中发生，不算。
+fn refused(status: u16, detail: Option<&str>) -> bool {
+    match status {
+        400 => detail.is_some_and(|detail| !GENERATED.iter().any(|text| detail.contains(text))),
+        401..=405 | 413 | 415 | 422 | 429 => true,
+        _ => false,
+    }
+}
+
 /// 已预留、待结算的请求。写不进结果时预留仍然计入，不会少算。
 #[must_use]
 pub(super) struct Reservation(Option<Entry>);
 
 impl Reservation {
-    /// 账本编号，用来把费用对应到保存后的回复。
-    pub(super) fn id(&self) -> Option<String> {
-        self.0.as_ref().map(|entry| entry.uid.clone())
+    /// 这次请求的请求体。内容必须从这里发出，才知道有没有开始发送。
+    pub(super) fn body(&self, body: &Value) -> reqwest::Body {
+        let entry = self.0.as_ref();
+        let sent = entry.map(|entry| entry.sent.clone()).unwrap_or_default();
+        let body = Full::<Bytes>::from(body.to_string());
+        reqwest::Body::wrap(body.inspect_frame(move |_| sent.store(true, Ordering::Relaxed)))
     }
 
-    pub(super) async fn settle(mut self, reported: Reported) {
-        if let Some(entry) = self.0.take() {
-            let _ = spawn_blocking(move || entry.settle(&reported)).await;
+    /// 收到响应状态时调用，读完错误说明后再调用一次。处理前就被拒绝的，结算时退回预留。
+    pub(super) fn answered(&mut self, status: reqwest::StatusCode, detail: Option<&str>) {
+        if let Some(entry) = &mut self.0 {
+            entry.refused = refused(status.as_u16(), detail);
         }
     }
 
-    /// 只在没有连上服务、内容没有发出时调用。
-    pub(super) async fn release(mut self) {
-        if let Some(entry) = self.0.take() {
-            let _ =
-                spawn_blocking(move || entry.close("released", None, &Reported::default())).await;
-        }
+    /// 请求体已经丢弃而且从未读取，说明内容没有发出，也不会再发，和被拒绝的一样退回预留。
+    /// 其余情况厂商可能已经处理，按用量结算，没有用量的留作待核实。
+    fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Option<String>>> {
+        let mut entry = self.0.take()?;
+        let unsent = Arc::get_mut(&mut entry.sent).is_some_and(|sent| !*sent.get_mut());
+        Some(spawn_blocking(move || {
+            if unsent || entry.refused {
+                let _ = entry.close("released", None, &reported);
+                return None;
+            }
+            let _ = entry.settle(&reported);
+            Some(entry.uid)
+        }))
+    }
+
+    /// 返回账本编号，用来把费用对应到保存后的回复。退回的没有用量和费用，返回空。
+    pub(super) async fn settle(mut self, reported: Reported) -> Option<String> {
+        self.finish(reported)?.await.ok()?
     }
 }
 
 impl Drop for Reservation {
-    /// 取消会直接丢弃等待中的请求。内容可能已经发出，按待核实处理。
+    /// 取消会直接丢弃等待中的请求，这时没有用量。
     fn drop(&mut self) {
-        if let Some(entry) = self.0.take() {
-            spawn_blocking(move || entry.settle(&Reported::default()));
-        }
+        self.finish(Reported::default());
     }
 }
 
@@ -378,23 +439,47 @@ pub struct ModelUsage {
     pub used: String,
     pub pending: String,
     pub remaining: Option<String>,
+    pub shortfall: Option<Shortfall>,
     pub unknown_count: u32,
     pub unpriced_count: u32,
     pub by_model: Vec<ModelRow>,
     pub prices: Vec<PriceView>,
 }
 
+/// 剩余额度不够用设置里所选的模型再发一次对话或生成。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shortfall {
+    pub provider: Provider,
+    pub model: String,
+    /// 至少要预留的金额，只算输出，加上输入还会更高。
+    pub minimum: String,
+}
+
+/// 一个模型的合计。token 只加已收到的部分，一次都没有收到时为空，不按 0 计。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRow {
     pub provider: String,
     pub model: String,
     pub requests: u32,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// 没有收到完整用量的请求，不论有没有单价。进行中的不算。
+    pub missing_usage_count: u32,
     pub used: String,
     pub unknown_count: u32,
     pub unpriced_count: u32,
+}
+
+/// 一次请求通常几分钟内结束。超过这个时长仍没有结果的，多半是应用异常退出留下的，列为待核实。
+const PENDING_MINUTES: i64 = 15;
+/// 显示用的状态，`?3` 是 `overdue` 的结果。库里的状态不变，晚到的用量仍能结算。
+const SHOWN_STATUS: &str =
+    "CASE WHEN status='pending' AND started_at<?3 THEN 'unknown' ELSE status END";
+
+fn overdue(now: DateTime<Utc>) -> String {
+    stamp(now - TimeDelta::minutes(PENDING_MINUTES))
 }
 
 /// 上限（微美元）和修订号。
@@ -428,19 +513,28 @@ fn remaining(cap: i64, (used, pending): (i64, i64)) -> i64 {
     cap.saturating_sub(used.saturating_add(pending)).max(0)
 }
 
-fn summary(db: &Connection, today: NaiveDate, prices: Vec<PriceView>) -> Result<ModelUsage> {
+/// `prices` 在读完账本后才调用。
+fn summary(
+    db: &Connection,
+    now: DateTime<Utc>,
+    prices: impl FnOnce() -> Result<Prices>,
+) -> Result<ModelUsage> {
+    let today = local_date(now);
     let (cap, revision) = policy(db)?;
     let (used, pending) = spent(db, today)?;
+    let [month, end] = month(today);
     let by_model = db
-        .prepare(
-            "SELECT provider,model,count(*),coalesce(sum(input_tokens),0),
-                    coalesce(sum(output_tokens),0),coalesce(sum(charged_micros),0),
-                    sum(status='unknown' AND estimated_micros IS NOT NULL),
-                    sum(estimated_micros IS NULL)
-             FROM model_requests WHERE local_date>=?1 AND local_date<?2 AND status!='released'
-             GROUP BY provider,model ORDER BY 6 DESC,1,2",
-        )?
-        .query_map(month(today), |r| {
+        .prepare(&format!(
+            "SELECT provider,model,count(*),sum(input_tokens),sum(output_tokens),
+                    coalesce(sum(charged_micros),0),
+                    sum(shown='unknown' AND estimated_micros IS NOT NULL),
+                    sum(estimated_micros IS NULL),
+                    sum(shown!='pending' AND (input_tokens IS NULL OR output_tokens IS NULL))
+             FROM (SELECT *,{SHOWN_STATUS} AS shown FROM model_requests
+                   WHERE local_date>=?1 AND local_date<?2 AND status!='released')
+             GROUP BY provider,model ORDER BY 6 DESC,1,2"
+        ))?
+        .query_map([&month, &end, &overdue(now)], |r| {
             Ok(ModelRow {
                 provider: r.get(0)?,
                 model: r.get(1)?,
@@ -450,10 +544,20 @@ fn summary(db: &Connection, today: NaiveDate, prices: Vec<PriceView>) -> Result<
                 used: usd(r.get(5)?),
                 unknown_count: r.get(6)?,
                 unpriced_count: r.get(7)?,
+                missing_usage_count: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let [month, _] = month(today);
+    let left = cap.map(|cap| remaining(cap, (used, pending)));
+    let (prices, minimum) = prices()?;
+    let shortfall = match (left, minimum) {
+        (Some(left), Some((settings, minimum))) if left < minimum => Some(Shortfall {
+            provider: settings.provider,
+            model: settings.model,
+            minimum: usd(minimum),
+        }),
+        _ => None,
+    };
     Ok(ModelUsage {
         policy: Policy {
             monthly_cap: cap.map(usd),
@@ -462,7 +566,8 @@ fn summary(db: &Connection, today: NaiveDate, prices: Vec<PriceView>) -> Result<
         month,
         used: usd(used),
         pending: usd(pending),
-        remaining: cap.map(|cap| usd(remaining(cap, (used, pending)))),
+        remaining: left.map(usd),
+        shortfall,
         unknown_count: by_model.iter().map(|row| row.unknown_count).sum(),
         unpriced_count: by_model.iter().map(|row| row.unpriced_count).sum(),
         by_model,
@@ -470,18 +575,32 @@ fn summary(db: &Connection, today: NaiveDate, prices: Vec<PriceView>) -> Result<
     })
 }
 
-fn prices(dir: &Path, today: NaiveDate) -> Result<Vec<PriceView>> {
+/// 单价列表，以及用设置里所选的模型发一次对话或生成至少要预留的金额。
+type Prices = (Vec<PriceView>, Option<(AiSettings, i64)>);
+
+fn prices(dir: &Path, today: NaiveDate) -> Result<Prices> {
     business(dir, |db| {
-        model_prices::list(db, today).map_err(|_| Error::unavailable())
+        let prices = model_prices::list(db, today).map_err(|_| Error::unavailable())?;
+        Ok((prices, minimum(dir, db, today)))
     })
 }
 
+/// 没有生效的单价，或设置读不出来时为空。
+fn minimum(dir: &Path, db: &Connection, today: NaiveDate) -> Option<(AiSettings, i64)> {
+    let settings = load_settings(dir).ok()?;
+    let model = (settings.provider.account(), settings.model.as_str());
+    let price = model_prices::resolve(db, model, today).ok()??;
+    let output = chat::MAX_OUTPUT_TOKENS.min(generation::MAX_OUTPUT_TOKENS);
+    let minimum = price.cost(0, output.into())?;
+    Some((settings, minimum))
+}
+
 pub fn usage(dir: &Path) -> Result<ModelUsage> {
-    let today = local_date(Utc::now());
-    let prices = prices(dir, today)?;
+    let now = Utc::now();
+    let prices = prices(dir, local_date(now))?;
     let mut db = open(dir)?;
     let tx = db.transaction()?;
-    summary(&tx, today, prices)
+    summary(&tx, now, || Ok(prices))
 }
 
 pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
@@ -500,8 +619,7 @@ pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
         ),
     };
     let now = Utc::now();
-    let today = local_date(now);
-    let prices = prices(dir, today)?;
+    let prices = prices(dir, local_date(now))?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
@@ -515,7 +633,7 @@ pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
             "上限已在其他窗口变更，请刷新后重试。",
         ));
     }
-    let result = summary(&tx, today, prices)?;
+    let result = summary(&tx, now, || Ok(prices))?;
     tx.commit()?;
     Ok(result)
 }
@@ -537,14 +655,94 @@ pub fn save_price(dir: &Path, input: PriceInput) -> Result<ModelUsage> {
         &input.effective_from,
     )
     .map_err(invalid)?;
-    let today = local_date(Utc::now());
+    let now = Utc::now();
+    let today = local_date(now);
     // 先读账本再写单价，写入成功后不会因为读取失败而报错。
-    let mut result = summary(&open(dir)?, today, vec![])?;
-    result.prices = business(dir, |db| {
-        model_prices::save(db, price, today)
-            .map_err(|_| Error::new("MODEL_PRICE_SAVE_FAILED", "保存单价失败，请刷新后重试。"))
-    })?;
-    Ok(result)
+    summary(&open(dir)?, now, || {
+        business(dir, |db| {
+            let prices = model_prices::save(db, price, today).map_err(|_| {
+                Error::new("MODEL_PRICE_SAVE_FAILED", "保存单价失败，请刷新后重试。")
+            })?;
+            Ok((prices, minimum(dir, db, today)))
+        })
+    })
+}
+
+// ---- 逐次列出 ----
+
+/// 每页条数。页码从 1 开始。
+const PAGE_SIZE: i64 = 20;
+const MAX_PAGE: i64 = 1_000_000;
+
+/// 一次请求。金额是美元文本，没有值时为空，不能当作 0。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRow {
+    pub id: String,
+    pub started_at: String,
+    pub purpose: String,
+    pub provider: String,
+    pub model: String,
+    pub reported_model: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// 发送前预留的最高可能费用。
+    pub estimated_usd: Option<String>,
+    /// 收到用量后结算的费用。
+    pub cost_usd: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPage {
+    pub entries: Vec<RequestRow>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+/// 全部请求，不限本月，新的在前。
+pub fn requests(dir: &Path, page: i64) -> Result<RequestPage> {
+    if !(1..=MAX_PAGE).contains(&page) {
+        return Err(Error::new(
+            "MODEL_PAGE_INVALID",
+            format!("页码须为 1 至 {MAX_PAGE} 的整数。"),
+        ));
+    }
+    let overdue = overdue(Utc::now());
+    let mut db = open(dir)?;
+    // 总数和这一页在同一个读事务里取，不会互相矛盾。
+    let tx = db.transaction()?;
+    let total = tx.query_row("SELECT count(*) FROM model_requests", [], |r| r.get(0))?;
+    let entries = tx
+        .prepare(&format!(
+            "SELECT uid,started_at,purpose,provider,model,reported_model,input_tokens,
+                    output_tokens,estimated_micros,charged_micros,{SHOWN_STATUS}
+             FROM model_requests ORDER BY started_at DESC,id DESC LIMIT ?1 OFFSET ?2"
+        ))?
+        .query_map(params![PAGE_SIZE, (page - 1) * PAGE_SIZE, overdue], |r| {
+            Ok(RequestRow {
+                id: r.get(0)?,
+                started_at: r.get(1)?,
+                purpose: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                reported_model: r.get(5)?,
+                input_tokens: r.get(6)?,
+                output_tokens: r.get(7)?,
+                estimated_usd: r.get::<_, Option<i64>>(8)?.map(usd),
+                cost_usd: r.get::<_, Option<i64>>(9)?.map(usd),
+                status: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(RequestPage {
+        entries,
+        total,
+        page,
+        page_size: PAGE_SIZE,
+    })
 }
 
 // ---- 每条对话回复的费用 ----

@@ -51,6 +51,7 @@ const usage = (overrides: Partial<ModelUsage> = {}): ModelUsage => ({
   used: "3.5",
   pending: "0",
   remaining: "16.5",
+  shortfall: null,
   unknownCount: 0,
   unpricedCount: 0,
   byModel: [],

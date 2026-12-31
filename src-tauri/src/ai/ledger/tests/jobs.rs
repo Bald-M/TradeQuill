@@ -13,6 +13,13 @@ fn body() -> Value {
     json!({ "model": MODEL, "max_tokens": 10, "messages": [] })
 }
 
+/// 预留并读出请求体，和真正发送时一样。没有读过的在结算时会退回。
+fn send(ledger: &Ledger) -> Reservation {
+    let reservation = block_on(ledger.reserve(Provider::Deepseek, MODEL, &body())).unwrap();
+    block_on(reservation.body(&body()).collect()).unwrap();
+    reservation
+}
+
 /// 开始前的检查和真正发送前的检查，错误码应当一致。
 fn refused(device: &Device) -> &'static str {
     let ledger = job(device);
@@ -67,8 +74,7 @@ fn a_quote_job_also_needs_a_cap_and_is_recorded_as_a_quote() {
     let checked = ledger.ready(Provider::Deepseek, MODEL, &body());
     assert_eq!(checked.unwrap_err().code, "MODEL_CAP_REQUIRED");
     device.cap("1");
-    let sent = block_on(ledger.reserve(Provider::Deepseek, MODEL, &body()));
-    block_on(sent.unwrap().settle(reported(100, 25)));
+    block_on(send(&ledger).settle(reported(100, 25)));
     let rows = device.rows();
     assert!(rows.len() == 1 && rows[0].starts_with("quote "), "{rows:?}");
 }
@@ -94,14 +100,15 @@ fn the_cost_of_a_job_is_the_sum_of_its_own_settled_requests() {
     device.price("1", "2", "2026-12-01");
     device.cap("1");
     let ledger = job(&device);
-    let send = || block_on(ledger.reserve(Provider::Deepseek, MODEL, &body())).unwrap();
     let cost = |ended| job_cost(&open(device.path()).unwrap(), JOB, ended).unwrap();
     // 还没有请求时是 0，不是未知。
     assert_eq!(cost(false).as_deref(), Some("0"));
 
-    block_on(send().settle(reported(100, 25)));
-    block_on(send().settle(reported(10, 5)));
-    block_on(send().release());
+    block_on(send(&ledger).settle(reported(100, 25)));
+    block_on(send(&ledger).settle(reported(10, 5)));
+    // 内容没有发出的退回，不算费用。
+    let unsent = block_on(ledger.reserve(Provider::Deepseek, MODEL, &body())).unwrap();
+    block_on(unsent.settle(Reported::default()));
     // 同一时间的对话不算在内。
     reserve(device.path(), &request(100, 10), Utc::now())
         .unwrap()
@@ -116,7 +123,7 @@ fn the_cost_of_a_job_is_the_sum_of_its_own_settled_requests() {
     assert_eq!(purposes, ["task", "task", "task", "chat"]);
 
     // 等待中的请求在运行时不影响已结算的合计；运行结束后仍没有结果，就是待核实。
-    let waiting = send();
+    let waiting = send(&ledger);
     assert_eq!(cost(false).as_deref(), Some("0.00017"));
     assert_eq!(cost(true), None);
     block_on(waiting.settle(reported(None, None)));
