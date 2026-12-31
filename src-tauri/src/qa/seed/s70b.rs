@@ -13,12 +13,14 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, error::Error, fs, path::Path};
 
-type Outcome<T> = Result<T, Box<dyn Error>>;
+pub(super) type Outcome<T> = Result<T, Box<dyn Error>>;
+/// 参数表：表名、键、值。
+pub(super) type Tables = BTreeMap<String, BTreeMap<String, Value>>;
 
 const CATEGORY: &str = "100:200:300";
 /// 名称较长，用来看各处会不会截断或溢出。没有候选。
 const KEYWORD: &str = "带盖可折叠收纳盒 大号三件套 客厅卧室办公室通用 附收纳袋";
-const PRIVATE: &str = "
+pub(super) const PRIVATE: &str = "
   INSERT INTO customers(name,company,email,phone,country,source,notes)
     VALUES('SAMPLE-CUSTOMER','SAMPLE-COMPANY','','','US','','');
   INSERT INTO inquiries(customer_id,received_on,content,source,country,products_json,stage)
@@ -36,7 +38,7 @@ pub(super) fn run(step: &str, dir: &Path) -> Result<Option<String>, StepError> {
 fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
     let open = || connect(dir, DATABASES[0]).map_err(|error| format!("{error:?}"));
     match step {
-        "base" => base(&mut crate::storage::open(dir.to_path_buf())?)?,
+        "base" => base(&mut crate::storage::open(dir.to_path_buf())?, tables()?)?,
         // 应用里没有删除任务的入口。
         "gone" => {
             let changed = open()?.execute(
@@ -63,8 +65,8 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
     Ok(None)
 }
 
-fn base(db: &mut Connection) -> Outcome<()> {
-    parameters(db)?;
+pub(super) fn base(db: &mut Connection, tables: Tables) -> Outcome<()> {
+    save(db, tables)?;
     let task = add_task(db, "category", CATEGORY)?;
     add_task(db, "keyword", KEYWORD)?;
     let evidence = listing(db, &task)?;
@@ -91,14 +93,18 @@ fn base(db: &mut Connection) -> Outcome<()> {
 }
 
 /// 筛选规则和成本参数。B0TEST0001 有确认的成本方案，可以试算。
-fn parameters(db: &mut Connection) -> Outcome<()> {
-    type Tables = BTreeMap<String, BTreeMap<String, Value>>;
+pub(super) fn tables() -> Outcome<Tables> {
     let mut tables: Tables =
         serde_json::from_str(include_str!("../../agents/tests/selection.json"))?;
     let costs: Tables = serde_json::from_str(include_str!(
         "../../../amazon-ops/src/tests/fixtures/agent_cost.json"
     ))?;
     tables.extend(costs);
+    Ok(tables)
+}
+
+/// 由负责人录入并生效。
+pub(super) fn save(db: &mut Connection, tables: Tables) -> Outcome<()> {
     for (table, entries) in tables {
         for (key, value) in entries {
             let content = match value.as_str() {
@@ -123,7 +129,7 @@ fn parameters(db: &mut Connection) -> Outcome<()> {
 }
 
 /// 标题由平台按来源和值生成，如“类目节点：100:200:300”。
-fn add_task(db: &mut Connection, source: &str, value: &str) -> Outcome<String> {
+pub(super) fn add_task(db: &mut Connection, source: &str, value: &str) -> Outcome<String> {
     let input = tasks::NewTask {
         module: tasks::Module::Selection,
         title: String::new(),
@@ -159,7 +165,7 @@ fn listing(db: &mut Connection, task: &str) -> Outcome<String> {
 }
 
 /// 以外部 Agent 的身份调用平台工具。
-fn call(db: &mut Connection, name: &str, arguments: Value) -> Outcome<Value> {
+pub(super) fn call(db: &mut Connection, name: &str, arguments: Value) -> Outcome<Value> {
     let caller = Caller {
         id: "a1".into(),
         unique_name: None,

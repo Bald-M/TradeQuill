@@ -11,6 +11,7 @@
 //! - 状态码，如 `401`、`500`：返回错误。`400-limit`、`400-filter` 是已经开始生成才返回的 400。
 //! - `tls`：模型地址变成 https，收下连接但不回应握手，记一行 `TLS`。
 //! - `script`：带工具的请求按 `model-script.json` 逐轮回答，见 `Round`；其余请求照 `ok` 回答。
+//!   有 `model-script-job.json` 时，后台任务的请求按它回答，对话仍用前一份。
 //!
 //! 前两行的行为后面可以写用量，如 `ok-1234-56` 是输入 1234、输出 56；不写是 12 和 1。
 
@@ -50,6 +51,8 @@ struct Round {
     calls: Vec<Call>,
     /// 回答之前等待的毫秒数。
     delay: u64,
+    /// 之后再等步骤 `open-<名>` 放行，最多两分钟。放行一直有效，所以每处用不同的名字。
+    gate: String,
     /// 怎样结束，写法和 `model-<行为>` 相同，如 `ok-2000-300`、`cut`、`500`；不写是 `ok`。
     end: String,
 }
@@ -176,6 +179,15 @@ fn answer(mut stream: TcpStream, dir: &Path) -> Result<()> {
         round.text = vec!["这是验收用的".into(), "合成回复。".into()];
     }
     std::thread::sleep(Duration::from_millis(round.delay));
+    if !round.gate.is_empty() {
+        let gate = dir.join(format!("gate-{}", round.gate));
+        for _ in 0..1200 {
+            if gate.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     let (name, detail) = behavior.split_once('-').unwrap_or((behavior.as_str(), ""));
     if let Ok(status) = name.parse::<u16>() {
         return refuse(&mut stream, status, reason(status, detail));
@@ -225,7 +237,13 @@ type Scripted<T> = std::result::Result<T, String>;
 /// 脚本里接下来的一轮，占位符已经换成请求里的工具结果。
 fn script(dir: &Path, format: Format, body: &Value) -> Scripted<Round> {
     static CALLS: AtomicU32 = AtomicU32::new(1);
-    let text = fs::read_to_string(dir.join("model-script.json")).map_err(|e| e.to_string())?;
+    let job = dir.join("model-script-job.json");
+    let file = if for_job(body) && job.is_file() {
+        job
+    } else {
+        dir.join("model-script.json")
+    };
+    let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
     let mut rounds: Vec<Round> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let (done, results) = history(format, body);
     let last = rounds.len().checked_sub(1).ok_or("empty")?;
@@ -240,6 +258,14 @@ fn script(dir: &Path, format: Format, body: &Value) -> Scripted<Round> {
         }
     }
     Ok(round)
+}
+
+/// 后台任务的请求：声明了对话里没有的提交工具。
+fn for_job(body: &Value) -> bool {
+    body["tools"].as_array().into_iter().flatten().any(|tool| {
+        let name = tool["function"]["name"].as_str().or(tool["name"].as_str());
+        matches!(name, Some("task_progress" | "quote_draft_submit"))
+    })
 }
 
 /// 请求里已有的一次调用或结果。

@@ -6,6 +6,9 @@
 mod s70a;
 mod s70b;
 mod s70bup;
+mod s70c;
+mod s70cq;
+mod s70cup;
 mod s70up;
 
 use super::{fault, StepError};
@@ -24,6 +27,9 @@ pub(super) fn run(name: &str, dir: &Path) -> Result<Option<String>, StepError> {
             Some(("s70a", step)) => s70a::run(step, dir),
             Some(("s70b", step)) => s70b::run(step, dir),
             Some(("s70bup", step)) => s70bup::run(step, dir),
+            Some(("s70c", step)) => s70c::run(step, dir),
+            Some(("s70cq", step)) => s70cq::run(step, dir),
+            Some(("s70cup", step)) => s70cup::run(step, dir),
             Some(("s70up", step)) => s70up::run(step, dir),
             _ => Err(fault("QA_SEED", "没有这个种子。")),
         },

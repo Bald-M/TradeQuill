@@ -142,6 +142,13 @@ fn script() -> Result<String, String> {
     let read = |file: String| {
         fs::read_to_string(root.join(&file)).map_err(|_| format!("读不到脚本 {file}。"))
     };
+    let work = read(format!("scenarios/{name}.js"))?;
+    // 开头写了 `// uses: <文件>` 的场景，先接上 qa/ 下的那个文件。
+    let shared = work
+        .lines()
+        .take_while(|line| line.starts_with("//"))
+        .find_map(|line| line.strip_prefix("// uses: "))
+        .map_or(Ok(String::new()), |file| read(file.trim().into()))?;
     let info = serde_json::json!({
         "scenario": name,
         "phase": phase(),
@@ -149,9 +156,8 @@ fn script() -> Result<String, String> {
         "port": port("TRADEQUILL_QA_PORT"),
     });
     Ok(format!(
-        "(() => {{\nif (window.__qa) return;\nwindow.__qa = true;\nconst QA = {info};\n{}\n{}\n}})();",
+        "(() => {{\nif (window.__qa) return;\nwindow.__qa = true;\nconst QA = {info};\n{}\n{shared}\n{work}\n}})();",
         read("lib.js".into())?,
-        read(format!("scenarios/{name}.js"))?,
     ))
 }
 
@@ -221,9 +227,14 @@ pub(crate) async fn checkpoint(
     }
     println!("QA {} p{} {step}", scenario().unwrap_or_default(), phase());
     save(&dir.join("last"), &step)?;
-    // 模型服务的脚本，不进公开的 notes.txt。
-    if step == "script" {
-        save(&dir.join("model-script.json"), note.unwrap_or_default())?;
+    // 模型服务的脚本，不进公开的 notes.txt。后台任务另用一份，和同时进行的对话分开。
+    let script = match step.as_str() {
+        "script" => Some("model-script.json"),
+        "jobscript" => Some("model-script-job.json"),
+        _ => None,
+    };
+    if let Some(file) = script {
+        save(&dir.join(file), note.unwrap_or_default())?;
         return Ok(None);
     }
     if let Some(note) = note {
@@ -316,6 +327,9 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             return Ok(Some(count.to_string()));
         }
         "seed" => return seed::run(rest, dir),
+        // 放行模型服务里等在这个名字上的一轮，见 qa/model.rs 的 Round。
+        "open" => save(&dir.join(format!("gate-{rest}")), "")?,
+        "other" => return second(dir, rest).map(Some),
         // 由测试程序强制结束进程，应用没有收尾的机会。页面可以继续操作，中断落在哪一步不固定。
         "crash" => save(&dir.join("outcome"), "crash")?,
         "keep" => snapshot::keep(dir, rest)?,
@@ -331,6 +345,7 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
         // 「加载数据库文件」选中文件、确认之后的部分，和 lib.rs 的 import_database 相同。
         "import" => {
             app.state::<crate::ChatRuntime>().0.cancel();
+            app.state::<crate::ai::job::JobRuntime>().cancel();
             let source = chosen()?.with_extension("sqlite3");
             return json(storage::import_database(dir.to_path_buf(), &source).map(Some));
         }
@@ -351,6 +366,36 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
         _ => {}
     }
     Ok(None)
+}
+
+/// 用同一个数据目录再启动一个应用进程，跑完辅助场景后返回它的结果：finish 或 fail。
+fn second(dir: &Path, scenario: &str) -> Result<String, StepError> {
+    const MESSAGE: &str = "第二个进程没有跑完。";
+    let program = std::env::current_exe().map_err(logged("QA_OTHER", MESSAGE))?;
+    let mut other = std::process::Command::new(program)
+        .env("TRADEQUILL_QA_SCENARIO", scenario)
+        .env("TRADEQUILL_QA_PHASE", "1")
+        .env("WEBVIEW2_USER_DATA_FOLDER", dir.join("webview-other"))
+        .spawn()
+        .map_err(logged("QA_OTHER", MESSAGE))?;
+    let start = std::time::Instant::now();
+    while other
+        .try_wait()
+        .map_err(logged("QA_OTHER", MESSAGE))?
+        .is_none()
+    {
+        if start.elapsed() > Duration::from_secs(90) {
+            let _ = other.kill();
+            let _ = other.wait();
+            return Err(fault("QA_OTHER", MESSAGE));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let outcome = dir.join("outcome");
+    let result = fs::read_to_string(&outcome).map_err(logged("QA_OTHER", MESSAGE))?;
+    // 这个文件归测试程序判断第一个进程用。
+    fs::remove_file(&outcome).map_err(logged("QA_FILE", "无法写入隔离目录。"))?;
+    Ok(result)
 }
 
 /// 代替系统文件对话框：备份和恢复都固定选这个文件，它在应用数据目录之外。

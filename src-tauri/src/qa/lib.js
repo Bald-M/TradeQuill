@@ -18,6 +18,11 @@ async function script(...rounds) {
   await mark("script", JSON.stringify(rounds));
   await mark("model-script");
 }
+/** 同上，只用于后台任务，对话仍按 script 给的回答。 */
+async function jobScript(...rounds) {
+  await mark("jobscript", JSON.stringify(rounds));
+  await mark("model-script");
+}
 /** 模型服务最近收到的 count 个 POST，先收到的在前，每个是 { request, body }。 */
 const bodies = async (count) => JSON.parse(await mark("bodies-" + count));
 const pageErrors = [];
