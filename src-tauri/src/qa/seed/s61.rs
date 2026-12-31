@@ -177,9 +177,21 @@ fn record(dir: &Path, task: &str, tool: &str, (arguments, response): Shot) -> Ou
 
 /// 任务里证据齐全的那个候选。
 fn candidate(dir: &Path, task: &str) -> Outcome<String> {
+    pick(dir, task, |asin| asin != "B0TEST0002")
+}
+
+fn pick(dir: &Path, task: &str, wanted: fn(&str) -> bool) -> Outcome<String> {
     let mut all = candidates::list(&open(dir)?, task)?.into_iter();
-    let whole = all.find(|entry| entry.asin != "B0TEST0002");
-    Ok(whole.ok_or("还没有候选。")?.id)
+    let found = all.find(|entry| wanted(&entry.asin));
+    Ok(found.ok_or("还没有候选。")?.id)
+}
+
+/// 采购价，引用任务里已有的商品证据。
+fn offer(candidate: &str, evidence: &str) -> Value {
+    json!({
+        "candidateId":candidate,"evidenceId":evidence,"priceCny":"7.99","moq":10,
+        "url":"https://detail.1688.com/offer/123.html",
+    })
 }
 
 /// 两个任务的候选和证据。B0TEST0002 只有售价，没有重量、尺寸和采购价。
@@ -196,10 +208,7 @@ fn sourced(dir: &Path) -> Outcome<()> {
             .collect();
         let items = json!({ "items": items });
         done(dir, "candidates_submit", with(&lease, items))?;
-        let offer = json!({
-            "candidateId":candidate(dir, &task)?,"evidenceId":shot,"priceCny":"7.99","moq":10,
-            "url":"https://detail.1688.com/offer/123.html",
-        });
+        let offer = offer(&candidate(dir, &task)?, &shot);
         done(dir, "price_1688_submit", with(&lease, offer))?;
     }
     Ok(())
@@ -233,14 +242,19 @@ fn report(dir: &Path) -> Outcome<Value> {
     let today = chrono::Local::now().date_naive().to_string();
     let estimate = done(dir, "cost_estimate", with(&id, json!({ "shipOn": today })))?;
     let trial = done(dir, "replenish_simulate", id.clone())?;
+    let mut inputs = trial["inputs"].as_array().into_iter().flatten();
+    let evidence = inputs.find_map(|input| input["evidenceId"].as_str());
+    let evidence = evidence.ok_or("试算没有引用证据。")?;
+    // 推进前任务里每个候选都要有采购价，这时才给 B0TEST0002 补上。
+    let other = pick(dir, &task, |asin| asin == "B0TEST0002")?;
+    let offer = with(&lease, offer(&other, evidence));
+    done(dir, "price_1688_submit", offer)?;
     for stage in ["shortlisted", "reporting"] {
         done(dir, "task_progress", with(&lease, json!({ "to": stage })))?;
     }
-    let mut inputs = trial["inputs"].as_array().into_iter().flatten();
-    let evidence = inputs.find_map(|input| input["evidenceId"].as_str());
     let section = json!({
         "section":"cost","analysis":"分批发货可以降低资金占用。",
-        "evidenceIds":[evidence.ok_or("试算没有引用证据。")?],
+        "evidenceIds":[evidence],
         "calculationIds":[estimate["calculationId"],trial["calculationId"]],
     });
     let section = with(&with(&lease, id.clone()), section);

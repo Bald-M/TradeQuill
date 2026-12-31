@@ -472,6 +472,7 @@ const FOUR = ["large-light", "large-dark", "small-dark", "small-light"];
 /** 同一状态在几种窗口和主题下各截一张，并检查内容没有超出容器。 */
 async function views(name, target, modes = TWO) {
   const wide = new Set();
+  const scrolled = new Set();
   let shape = "large";
   for (const mode of modes) {
     const [wanted, colour] = mode.split("-");
@@ -483,13 +484,30 @@ async function views(name, target, modes = TWO) {
     target?.()?.scrollIntoView({ block: dialog() ? "center" : "start" });
     for (const el of overflowing())
       wide.add(`${innerWidth} ${el.tagName} ${clean(el.innerText)}`);
+    for (const el of find('[role="region"]', dialog() ?? main()))
+      if (el.scrollWidth > el.clientWidth + 1)
+        scrolled.add(
+          `${innerWidth} ${nameOf(el)}：内容 ${el.scrollWidth}，可见 ${el.clientWidth}`,
+        );
     await snap(`${name}-${mode}`, false);
   }
   await theme(false);
   if (shape === "small") await size(false);
+  if (scrolled.size) await mark("scrolls-" + name, [...scrolled].join("\n"));
   if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
   await check(!wide.size, "fits-" + name);
 }
+/** 把方案滚到顶部再截图。 */
+async function snapPlan(name) {
+  shownPlan().scrollIntoView({ block: "start" });
+  await snap(name, false);
+}
+/** 按钮消失后焦点落在哪里，只记录，不当作断言。 */
+const focusNote = (tag) =>
+  mark(
+    "focus-" + tag,
+    `${document.activeElement.tagName} ${nameOf(document.activeElement) || clean(document.activeElement.textContent).slice(0, 40)}`,
+  );
 async function changed(name) {
   const { lost, added } = JSON.parse(await mark("compare-" + name));
   return [...new Set([...lost, ...added])];
@@ -821,6 +839,34 @@ async function recomputed(data, given, tag) {
     tag + "-matches-the-independent-figures",
   );
   return mine;
+}
+
+/** 对比表里的其它方案和「一次全部发出」也逐个核算。 */
+async function recomputedOthers(data, given, tag) {
+  const others = [...data.alternatives, data.baseline];
+  await equal(
+    others.map((plan) => [
+      plan.split.join("/"),
+      plan.units,
+      String(round(dec(plan.completePerUnit.amount), 12)),
+      String(round(dec(plan.storagePerUnit.amount), 12)),
+      String(round(dec(plan.peak.amount), 2)),
+      plan.peakOn,
+    ]),
+    others.map(({ split, batches }) => {
+      const channels = batches.map(({ channel }) => channel);
+      const mine = recompute({ orderOn: data.orderOn, split, channels }, given);
+      return [
+        split.join("/"),
+        mine.units,
+        String(round(mine.complete, 12)),
+        String(round(mine.storage, 12)),
+        String(mine.peak),
+        dateOf(mine.peakOn),
+      ];
+    }),
+    tag + "-others-match-the-independent-figures",
+  );
 }
 
 /** 界面上的指标卡、分批表和曲线说明与平台返回的方案一致。 */
@@ -1184,17 +1230,18 @@ async function reopened() {
     "reopening-says-which-values-were-typed",
   );
   await recomputed(latest, FROM_FORM, "saved-plan");
+  await recomputedOthers(latest, FROM_FORM, "saved-plan");
   await onScreen(latest, "saved-plan");
   await views("result", shownPlan, FOUR);
   await views("batches", () => part("分批发货计划"));
   await views("curve", () => part("资金占用曲线"));
   await views("compare", () => part("方案对比"));
   // 首单按 90 天销量凑满整箱，一次全部发出会略超 90 天。
-  const whole_ = find("tbody tr", region("方案对比，可左右滚动")).find((el) =>
+  const atOnce = find("tbody tr", region("方案对比，可左右滚动")).find((el) =>
     clean(el.innerText).startsWith("一次全部发出"),
   );
   await check(
-    clean(whole_.innerText).includes("1 项阻止定款") &&
+    clean(atOnce.innerText).includes("1 项阻止定款") &&
       latest.baseline.issues.some(
         ({ code, blocking }) => code === "sell_out" && blocking,
       ),
@@ -1205,9 +1252,10 @@ async function reopened() {
 /** 每日进出和每个数的出处。 */
 async function traceable() {
   const latest = await saved();
-  await press(find("summary", part("资金占用曲线"))[0]);
+  const daily = find("details", part("资金占用曲线"))[0];
+  await press(find("summary", daily)[0]);
   const table = await wait(
-    () => region("每日资金进出，可左右滚动"),
+    () => daily.open && region("每日资金进出，可左右滚动"),
     "daily-open",
   );
   const days = [...latest.cash, ...latest.events].map(({ on }) => on);
@@ -1227,7 +1275,7 @@ async function traceable() {
     }),
     "the-daily-table-lists-every-payment",
   );
-  await views("daily", () => find("details", part("资金占用曲线"))[0]);
+  await views("daily", () => daily);
 
   const toggle = find("button", shownPlan()).find((el) =>
     clean(el.textContent).startsWith("输入与来源（"),
@@ -1276,16 +1324,18 @@ async function costReady() {
     ) && !["已过期", "不可定款"].some((text) => group.innerText.includes(text)),
     "cost-source-shows-the-complete-unit-cost",
   );
-  await click("查看方案出处", "cost-ready-source", group);
-  await wait(
-    () =>
-      clean(group.innerText).includes(
-        `平台计算（replenish.firstBatch，${latest.orderOn}）· 本机`,
-      ) && group.innerText.includes("replenish_rule/funding_cap_cny 第 1 版"),
-    "cost-source-opens-the-calculation",
-  );
-  await check(true, "cost-source-names-the-calculation");
   await views("cost-ready", () => group);
+  await click("查看方案出处", "cost-ready-source", group);
+  const origin = `平台计算（replenish.firstBatch，${latest.orderOn}）· 本机`;
+  await wait(
+    () => clean(group.innerText).includes(origin),
+    "cost-ready-source-open",
+  );
+  await check(
+    clean(group.innerText).includes("replenish_rule/funding_cap_cny 第 1 版"),
+    "cost-source-names-the-calculation-and-its-parameters",
+  );
+  await views("cost-ready-source", () => button("查看方案出处", group));
   await closeSource("cost-ready");
   await mark("keep-saved");
 }
@@ -1304,6 +1354,7 @@ async function kept() {
   await recomputed(latest, FROM_FORM, "plan-after-restart");
   await onScreen(latest, "plan-after-restart");
   await snap("restarted");
+  await snapPlan("restarted-plan");
 }
 
 /** 列表和详情都标为已过期，并写明原因。 */
@@ -1451,6 +1502,7 @@ async function listFailures() {
   await mark("heal-ops_candidates");
   await click("重试", "list-retry", pane());
   await wait(() => row("B0TEST0001"), "list-retried");
+  await focusNote("after-list-retry");
   await check(!problem(), "retry-loads-the-list");
 
   const before = clean(list().innerText);
@@ -1488,6 +1540,7 @@ async function detailFailures() {
   await mark("heal-ops_candidates");
   await click("重试", "detail-retry", pane());
   await wait(() => form() && shownPlan(), "detail-retried");
+  await focusNote("after-detail-retry");
   await check(!problem(), "retry-loads-the-detail");
 
   const before = clean(shownPlan().innerText);
@@ -1639,6 +1692,7 @@ async function customSales() {
   ];
   await recomputed(trial, { ...UPDATED, sales }, "custom-sales");
   await onScreen(trial, "custom-sales");
+  await snapPlan("custom-sales");
   await click("恢复默认日销", "sales-reset", form());
   await check(
     focused(button("自定义日销", form())) && says(EDITED),
@@ -1748,13 +1802,22 @@ async function keyboardOnly() {
 
   const batches = () => region("分批发货计划，可左右滚动");
   await tabTo(batches, "kb-batches");
+  await check(
+    batches().scrollLeft === 0 && batches().scrollWidth > batches().clientWidth,
+    "the-batch-table-is-wider-than-the-small-window",
+  );
   for (let presses = 0; presses < 4; presses++) await key("Right");
-  await wait(() => batches().scrollLeft > 0, "kb-scrolled", 3000);
-  await check(true, "arrow-keys-scroll-the-wide-table");
+  await pause(500);
+  await check(batches().scrollLeft > 0, "arrow-keys-scroll-the-wide-table");
   await snap("kb-batches", false);
-  await tabTo(() => find("summary", part("资金占用曲线"))[0], "kb-daily");
+  const daily = () => find("details", part("资金占用曲线"))[0];
+  await tabTo(() => find("summary", daily())[0], "kb-daily");
+  await check(
+    !daily().open && !region("输入数据"),
+    "daily-cash-and-sources-start-closed",
+  );
   await key("Enter");
-  await wait(() => region("每日资金进出，可左右滚动"), "kb-daily-open");
+  await wait(() => daily().open, "kb-daily-open");
   await tabTo(
     () =>
       find("button", shownPlan()).find((el) =>
@@ -1764,7 +1827,12 @@ async function keyboardOnly() {
   );
   await key("Enter");
   await wait(() => region("输入数据"), "kb-sources-open");
-  await check(true, "keyboard-opens-daily-cash-and-sources");
+  await check(
+    region("每日资金进出，可左右滚动").innerText.includes("采购定金") &&
+      region("输入数据"),
+    "keyboard-opens-daily-cash-and-sources",
+  );
+  await snap("kb-sources", false);
   await tabTo(() => button("返回列表", pane()), "kb-return", "ShiftTab");
   await key("Enter");
   await wait(() => list() && button("刷新", pane()), "kb-returned");
@@ -1824,6 +1892,21 @@ async function agentReads() {
     ),
     "mcp-calls-are-audited",
   );
+  await nav("ops-agents");
+  const log = await wait(
+    () => region("最近调用（最近 20 条）"),
+    "mcp-audit-open",
+  );
+  await check(
+    ["replenish_simulate", "replenish_plan_get"].every((name) =>
+      find("tbody tr", log).some((el) =>
+        clean(el.innerText).includes(`示例 Agent ${name} 成功`),
+      ),
+    ),
+    "the-agent-page-lists-both-tools",
+  );
+  log.scrollIntoView({ block: "start" });
+  await snap("mcp-audit", false);
 }
 
 /** 系统文件对话框点不了：选文件的步骤换成固定路径，备份和恢复用产品自己的函数。 */
@@ -1850,18 +1933,19 @@ async function backupAndRestore() {
   await openPlan("B0TEST0001", "backup");
   enter({ productionDays: "12", depositPercent: "50" });
   await calculate("保存方案", "可定款", "backup-save");
-  const kept_ = await saved();
+  const before = await saved();
   await mark("keep-backup");
   chooseFiles();
   await nav("data");
   await click("创建备份", "backup-create");
   await wait(() => visible("备份已完成"), "backup-created");
+  await snap("backup-created");
 
   await setCap("20000");
   await openPlan("B0TEST0001", "after-backup");
   await calculate("保存方案", "不可定款", "after-backup-save");
   await check(
-    (await saved()).calculationId !== kept_.calculationId,
+    (await saved()).calculationId !== before.calculationId,
     "the-plan-changes-after-the-backup",
   );
 
@@ -1871,20 +1955,23 @@ async function backupAndRestore() {
     () => dialog()?.innerText.includes("确认恢复备份"),
     "restore-asked",
   );
+  await snap("restore-asked", false);
   await click("替换为此备份", "restore-confirm", dialog());
   await wait(
     () => visible("备份恢复成功") && visible("工作空间已重新连接"),
     "restored",
   );
-  await equal(await saved(), kept_, "restore-brings-back-the-plan");
+  await snap("restore-done");
+  await equal(await saved(), before, "restore-brings-back-the-plan");
   await check(
     !(await changed("backup")).some((table) => table.startsWith("ops_")),
     "restore-brings-back-every-ops-table",
   );
   await openPlan("B0TEST0001", "after-restore");
-  await recomputed(kept_, TYPED, "restored-plan");
-  await onScreen(kept_, "restored-plan");
+  await recomputed(before, TYPED, "restored-plan");
+  await onScreen(before, "restored-plan");
   await snap("restored");
+  await snapPlan("restored-plan");
 }
 
 // —— 第 6 阶段：定款关口和资金上限的边界 ——
@@ -1906,6 +1993,7 @@ async function gate() {
     { ...DEFAULTS, safety: 8 },
     "gate-plan",
   );
+  await snapPlan("gate-over");
   await attempt(
     refused(overBy(peak, 2000000n)),
     "finalizing-is-refused-over-the-cap",
@@ -1922,7 +2010,9 @@ async function gate() {
     says(STALE, reason + "。", "保存时的结论：不可定款。"),
     "the-page-agrees-that-the-plan-is-stale",
   );
+  await snapPlan("gate-stale");
   await calculate("保存方案", "可定款", "gate-ready");
+  await snapPlan("gate-ready");
   await attempt("ok", "finalizing-works-with-a-current-plan");
 
   await click("保存方案", "gate-closed", form());
@@ -1953,7 +2043,7 @@ async function exactCap() {
     value === amount && note.includes(`上限 ${amount}`),
     "a-peak-equal-to-the-cap-is-allowed",
   );
-  await snap("cap-equal", false);
+  await snapPlan("cap-equal");
   await setCap(fromCents(peak - 1n));
   await calculate("试算", "不可定款", "cap-below-try");
   await check(
@@ -1961,7 +2051,7 @@ async function exactCap() {
       overBy(peak, peak - 1n).endsWith("超出 0.01 元"),
     "one-cent-over-the-cap-is-refused",
   );
-  await snap("cap-below", false);
+  await snapPlan("cap-below");
 }
 
 const phases = {
