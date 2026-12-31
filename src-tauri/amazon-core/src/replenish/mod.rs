@@ -511,8 +511,8 @@ pub fn first_batch(
     params: &ParamSnapshot,
 ) -> Result<Calculation<FirstBatch>, CoreError> {
     let planner = Planner::new(input, params)?;
-    let Search { found, skipped, .. } = planner.search(planner.cartons, None)?.ranked()?;
     let baseline = planner.baseline();
+    let Search { found, skipped, .. } = planner.search(planner.cartons, None)?.ranked()?;
     let best = &found[0];
     let over = best.plan.over_cap();
     let affordable = if !over {

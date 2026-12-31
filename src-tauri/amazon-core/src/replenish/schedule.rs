@@ -1,6 +1,6 @@
 //! 排期和逐日模拟。批次按编号先进先出，后一批只接前面各批没满足的需求，
 //! 所以逐批往后排即可，不用重算前面的批次。
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -22,6 +22,8 @@ pub(super) const CONSERVATIVE: usize = 2;
 
 // 每一步都持有三条库存线和费用。限制单次搜索实际排出的批次，防止同速渠道组合耗尽桌面内存。
 const MAX_SCHEDULED_BATCHES: usize = 8192;
+// 单箱货值很低时，仅凭采购价上界仍可能逐箱试数百万次。所有件数的粗算、复核共用总限额。
+const MAX_CHANNEL_ATTEMPTS: usize = 65_536;
 
 pub(super) struct Planner<'a> {
     pub input: &'a FirstBatchInput,
@@ -42,6 +44,7 @@ pub(super) struct Planner<'a> {
     /// 与方案无关、每个方案都要带的提醒。
     pub notices: Vec<Issue>,
     pub lacking: RefCell<BTreeSet<ParamKey>>,
+    attempts_left: Cell<usize>,
     quotes: Vec<[Result<Terms>; 2]>,
     demand: [Vec<Decimal>; 3],
 }
@@ -266,6 +269,7 @@ impl<'a> Planner<'a> {
             rounded,
             notices,
             lacking: RefCell::default(),
+            attempts_left: Cell::new(MAX_CHANNEL_ATTEMPTS),
             quotes,
             demand,
             rules,
@@ -355,6 +359,13 @@ impl<'a> Planner<'a> {
             if search.rough.is_some() && !search.found.is_empty() {
                 break;
             }
+            let Some(remaining) = self.attempts_left.get().checked_sub(1) else {
+                return Err(invalid(
+                    "order_units",
+                    "核对的组合过多，请减少下单件数、候选渠道或拆法后重试",
+                ));
+            };
+            self.attempts_left.set(remaining);
             let mut left = left.clone();
             match self.step(split, steps, channel, &mut left, search) {
                 Ok(Some(step)) => {
@@ -466,7 +477,7 @@ impl<'a> Planner<'a> {
     }
 
     /// 不含仓储费和低库存费的费用，用它算出的占用只会偏低。其余费用与具体日期无关，
-    /// 渠道、时段和箱数相同的只算一次。
+    /// 逐箱查找时复用相同渠道、时段和箱数的费用，缓存满了仍按原公式计算。
     fn rough(&self, leg: &Leg, known: &mut Rough) -> Result<(Rc<Terms>, Rc<Cost>)> {
         let seasons = [leg.dates.ship_on, leg.dates.shelf_on].map(|day| self.season(day) as u8);
         let key = (leg.channel, seasons, leg.cartons);
@@ -478,7 +489,9 @@ impl<'a> Planner<'a> {
         cost.fulfillment.amount -= cost.low_inventory.amount;
         cost.months.clear();
         let found = (Rc::new(self.quote(leg)?), Rc::new(cost));
-        known.insert(key, found.clone());
+        if known.len() < MAX_SCHEDULED_BATCHES {
+            known.insert(key, found.clone());
+        }
         Ok(found)
     }
 

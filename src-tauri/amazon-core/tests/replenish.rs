@@ -1773,6 +1773,31 @@ fn a_parameter_only_the_baseline_needs_is_listed_as_lacking() {
 }
 
 #[test]
+fn affordable_units_stop_when_the_whole_carton_search_is_too_large() {
+    // 单件一箱且采购价很低，光看货款几乎排除不了任何箱数。
+    // 每个件数只排出一批，但要逐箱试 16 个渠道，累计超过 65,536 次。
+    let mut p = split_records(json!([["1"]]));
+    set(&mut p, "funding_cap_cny", json!("3500"));
+    let mut i = input();
+    i.cost.cartons[0].units = 1;
+    i.cost.product.factory_labeled = true;
+    i.cost.product.purchase = cny("0.1");
+    i.order_units = Some(4200);
+    i.sales[0].daily_units = d("100");
+    i.cost
+        .channels
+        .extend((1..16).map(|n| format!("missing-{n}")));
+    let calculation = first_batch(&i, &snapshot(&p, i.cost.ship_on));
+    assert!(matches!(calculation,
+        Err(CoreError::InvalidInput {field, reason})
+        if field == "order_units" && reason.contains("减少下单件数")
+    ));
+    // 缩小范围后仍能查到确切的可负担件数，不能把上一轮的计数带到下一轮。
+    i.order_units = Some(100);
+    assert_eq!(run(&i, &p).affordable_units, Some(24));
+}
+
+#[test]
 fn an_excessive_search_never_returns_a_partial_recommendation() {
     // 4 个同速渠道，两种 6 批拆法。一批发完本来可以排出来，也不能只比较前一部分就推荐。
     let mut p = split_records(json!([
