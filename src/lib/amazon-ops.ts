@@ -161,6 +161,14 @@ export interface ParamRefView {
   effectiveTo: string | null;
 }
 
+/** 参数表的一个版本。列表包含全部历史版本。 */
+export interface ParamVersion extends ParamRefView {
+  status: "draft" | "pending" | "active" | "voided";
+  enteredBy: string;
+  confirmedBy: string | null;
+  confirmedAt: string | null;
+}
+
 export interface LineView {
   item: string;
   value: string;
@@ -440,4 +448,8 @@ export function getCalculationSource(
   return invoke<CalculationSource>("get_ops_calculation_source", {
     calculationId,
   });
+}
+
+export function listParams(): Promise<ParamVersion[]> {
+  return invoke<ParamVersion[]>("list_ops_params");
 }

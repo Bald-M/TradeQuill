@@ -1,5 +1,10 @@
-use super::schema_23::{archive_workspace, flows, released_workspace, upgrade};
-use super::*;
+//! schema 25：选品报告、评审、排雷清单与定款（#68）。
+use super::{
+    conversations::chat_workspace,
+    schema_23::{flows, released_workspace, upgrade},
+    *,
+};
+use crate::ai::chat;
 
 fn insert_report(db: &Connection, uid: &str, candidate: &str) {
     db.execute(
@@ -70,12 +75,12 @@ fn report_tables_are_added_atomically_and_survive_restarts() {
 }
 
 #[test]
-fn workflow_and_product_data_are_kept_when_report_tables_are_added() {
+fn flows_products_and_chats_are_kept_when_report_tables_are_added() {
     let _serial = gate_serial();
-    let (root, store) = archive_workspace();
+    let (root, store) = chat_workspace();
     let before = flows(&root);
     assert_eq!(before["pendingEvents"], 1);
-    let target = upgrade(root, 23, "ops_finalizations");
+    let target = upgrade(root, 24, "ops_finalizations");
     assert_eq!(flows(&target), before);
     let mut db = open(target.0.clone()).unwrap();
     // 升级前没处理完的事件接着处理，编码映射仍按日期查得到。
@@ -87,6 +92,15 @@ fn workflow_and_product_data_are_kept_when_report_tables_are_added() {
         let found = serde_json::to_value(found.unwrap()).unwrap();
         assert_eq!(found["code"]["asin"].as_str(), asin);
     }
+    // 对话仍附带原来的候选，附到任务的副本也读得到。
+    let session = chat::list_sessions(&db).unwrap();
+    let session = session.iter().find(|s| s.task_id.is_some()).unwrap();
+    assert_eq!(session.candidate_asin.as_deref(), Some("B0TEST0001"));
+    let reply = chat::messages(&db, session.id).unwrap().remove(1);
+    assert_eq!((reply.citations.len(), reply.tools.len()), (1, 2));
+    let task = session.task_id.clone().unwrap();
+    let attached = amazon_ops::conversations::list(&mut db, &task, 1).unwrap();
+    assert_eq!(attached.total, 1);
 
     let candidate: String = db.query_row(CANDIDATE, [], |row| row.get(0)).unwrap();
     insert_report(&db, "report", &candidate);
@@ -127,7 +141,7 @@ fn report_links_are_registered_and_checked_only_from_their_own_version() {
         .unwrap_err()
         .to_string();
     assert!(!message.contains("ops_reports"), "{message}");
-    for version in [21, 23] {
+    for version in [21, 23, 24] {
         relations::check(&db, version).unwrap();
     }
 }

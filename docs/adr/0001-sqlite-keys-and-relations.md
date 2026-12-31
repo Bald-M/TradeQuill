@@ -20,7 +20,7 @@
 
 | 职责         | 代码和行为                                                                                                                                                                                                                     |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 删除会话     | [`delete_session`](../../src-tauri/src/ai/chat.rs) 在同一事务中先删该会话的消息，再删会话。                                                                                                                                    |
+| 删除会话     | [`delete_session`](../../src-tauri/src/ai/chat.rs) 在同一事务中依次删除该会话的工具调用记录、消息和会话。附到任务的副本保留。                                                                                                  |
 | 删除知识资料 | [`delete_knowledge_from`](../../src-tauri/src/catalog.rs) 在同一事务中删除资料版本，再依次删除无版本引用的解析页和内容。其他资料的历史版本仍可共用原件。                                                                       |
 | 写入前校验   | 业务代码检查父记录及归属，例如 [`valid_inquiry_relation`](../../src-tauri/src/storage.rs) 核对客户和询盘。运营写入通过 [`require_reference`](../../src-tauri/amazon-ops/src/lib.rs) 按 `uid` 检查非空引用。                    |
 | 检查孤儿数据 | [`relations::check`](../../src-tauri/src/storage/relations.rs) 按 schema 版本选择关联，拒绝找不到父记录的非空引用。[`check_clean`](../../src-tauri/src/storage/backup.rs) 同时检查这些关联和 `PRAGMA integrity_check` 的结果。 |
@@ -37,6 +37,8 @@
 
 [商品档案](../../src-tauri/amazon-ops/src/products/codes.rs)需要指明出错的字段，因此不用 `require_reference`，在写事务内自行检查店铺、厂家、款式和子款存在且未软删除。
 
+[附到任务的对话](../../src-tauri/amazon-ops/src/conversations.rs)和[会话附带的资料](../../src-tauri/src/ai/chat/context.rs)只接受未删除的任务与候选，各自在写事务中检查。
+
 备份时按快照原版本检查。恢复归档的 [`validate_database`](../../src-tauri/src/storage/backup.rs) 和手动加载的 [`stage_database`](../../src-tauri/src/storage/restore.rs) 都先按旧副本的原版本检查，暂存迁移后按当前版本复查。替换完成后，[`replace_with`](../../src-tauri/src/storage/restore.rs) 再检查一次。例如旧版 `ops_task_runs.task_id` 匹配 `ops_tasks.id`，从 schema 20 起匹配 `ops_tasks.uid`。引用值不变。
 
 ## 未选方案及原因
@@ -47,6 +49,6 @@
 
 ## 影响与回退
 
-- **新增关联必须登记进逻辑关联清单**，注明首次适用的版本。[`RELATIONS`](../../src-tauri/src/storage/relations.rs) 汇总各版本的关联，包括[运营模块](../../src-tauri/amazon-ops/src/lib.rs)的 `LOGICAL_RELATIONS`、`SHORTLIST_RELATIONS`、`WORKFLOW_RELATIONS`、`PRODUCT_RELATIONS` 和 `REPORT_RELATIONS`。直接执行 SQL 可以绕过写入校验，业务代码必须在事务内检查引用并处理删除，变更关联时也要验证旧备份。
+- **新增关联必须登记进逻辑关联清单**，注明首次适用的版本。[`RELATIONS`](../../src-tauri/src/storage/relations.rs) 汇总各版本的关联，包括[运营模块](../../src-tauri/amazon-ops/src/lib.rs)的 `LOGICAL_RELATIONS`、`SHORTLIST_RELATIONS`、`WORKFLOW_RELATIONS`、`PRODUCT_RELATIONS`、`CONVERSATION_RELATIONS` 和 `REPORT_RELATIONS`。直接执行 SQL 可以绕过写入校验，业务代码必须在事务内检查引用并处理删除，变更关联时也要验证旧备份。
 - [业务库升级](../../src-tauri/src/storage.rs)在 `IMMEDIATE` 事务首次写入前自动备份已有旧库和附件。升级、恢复和手动加载前的 `.tqbackup` 在 `safety-backups/` 合计保留最近 3 份。[Agent 接入库](../../src-tauri/src/agents/store.rs)从版本 1 升级前单独在 `agent-access-backups/` 保存并校验本机快照，不随业务备份迁移。
 - 重建表和备份需要额外磁盘空间。两个库独立提交，各自备份失败就停止该库升级，迁移失败回滚该库事务。旧应用拒绝打开更高版本的库，回退时需分别使用兼容的升级前副本。详见[备份与恢复](../backup-restore.md)。

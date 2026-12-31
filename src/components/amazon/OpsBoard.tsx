@@ -4,7 +4,7 @@ import {
   useGuardedNavigation,
   useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
-import { TaskBoard } from "./TaskBoard";
+import { TaskBoard, type OnAsk } from "./TaskBoard";
 import { WorkflowPanel } from "./WorkflowPanel";
 
 const sections = [
@@ -12,11 +12,13 @@ const sections = [
   ["workflow", "流程任务"],
 ] as const;
 
-/** 任务看板页：人建的选品任务和事件生成的流程任务分开看。 */
+/** 任务看板页：人建的选品任务和事件生成的流程任务分开看，只有选品任务能打开报告、附带到对话。 */
 export function OpsBoard({
   onOpenReport,
+  onAsk,
 }: {
   onOpenReport?: (taskId: string) => void;
+  onAsk?: OnAsk;
 }) {
   const [section, setSection] =
     useState<(typeof sections)[number][0]>("selection");
@@ -40,7 +42,7 @@ export function OpsBoard({
         ))}
       </nav>
       {section === "selection" ? (
-        <TaskBoard onOpenReport={onOpenReport} />
+        <TaskBoard onOpenReport={onOpenReport} onAsk={onAsk} />
       ) : (
         <WorkflowPanel />
       )}

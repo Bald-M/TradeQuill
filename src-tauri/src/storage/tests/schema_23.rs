@@ -91,7 +91,7 @@ fn write_archive(db: &mut Connection) -> String {
 }
 
 /// before 里的每张运营表，在 after 里逐行逐列相同。
-fn assert_ops_unchanged(before: &Path, after: &Path) {
+pub(super) fn assert_ops_unchanged(before: &Path, after: &Path) {
     let db = Connection::open(after).unwrap();
     db.execute("ATTACH DATABASE ?1 AS old", [before.to_str().unwrap()])
         .unwrap();
@@ -107,14 +107,14 @@ fn assert_ops_unchanged(before: &Path, after: &Path) {
     }
 }
 
-fn user_version(path: &Path) -> i64 {
+pub(super) fn user_version(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap()
 }
 
-fn restored(archive: &Path) -> (TempData, i64) {
+pub(super) fn restored(archive: &Path) -> (TempData, i64) {
     let target = TempData::new();
     initialize(target.0.clone()).unwrap();
     let runtime = restore::RestoreRuntime::default();
@@ -196,7 +196,7 @@ fn workflow_data_is_kept_and_continues_after_product_tables_are_added() {
     assert_eq!(flows(&target)["pendingEvents"], 0);
 }
 
-/// 全新安装、从 v0.2.0、schema 22 和 schema 23 升级，运营表、索引和触发器都相同。
+/// 全新安装、从 v0.2.0 和从 schema 22、23、24 升级，运营表、对话表、索引和触发器都相同。
 #[test]
 fn every_starting_point_reaches_the_same_ops_schema() {
     let schema = |root: TempData| -> Vec<(String, String, Option<String>)> {
@@ -204,7 +204,7 @@ fn every_starting_point_reaches_the_same_ops_schema() {
         let mut objects = db
             .prepare(
                 "SELECT type, name, sql FROM sqlite_schema
-                 WHERE tbl_name GLOB 'ops_*' ORDER BY type, name",
+                 WHERE tbl_name GLOB 'ops_*' OR tbl_name GLOB 'chat_*' ORDER BY type, name",
             )
             .unwrap();
         let rows = objects.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
@@ -214,6 +214,7 @@ fn every_starting_point_reaches_the_same_ops_schema() {
     assert_eq!(schema(released_workspace()), installed);
     assert_eq!(schema(workflow_workspace()), installed);
     assert_eq!(schema(archive_workspace().0), installed);
+    assert_eq!(schema(super::conversations::chat_workspace().0), installed);
 }
 
 #[test]

@@ -29,6 +29,7 @@ fn test_database(rates: bool) -> Connection {
     migrate_usage_runs(&tx).unwrap();
     migrate_workflow(&tx).unwrap();
     migrate_products(&tx).unwrap();
+    migrate_conversations(&tx).unwrap();
     migrate_reports(&tx).unwrap();
     tx.commit().unwrap();
     conn
@@ -251,6 +252,8 @@ fn write_everything(conn: &mut Connection) {
         reason: "补 MSDS".into(),
     };
     shortlist::decide_p2(conn, &human(), judged, date("2026-06-01")).unwrap();
+    let attached = conversations::conversation(&run.task_id, &["选定的一条消息"]);
+    conversations::save(conn, &human(), attached).unwrap();
     tasks::finish_run(conn, &agent(), &run.id, 2, None).unwrap();
     let sample = crate::workflow::SampleInput {
         sample: crate::workflow::SourceKind::UpstreamCompleted,
@@ -340,7 +343,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 26);
+    assert_eq!(tables.len(), 27);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -1078,6 +1081,7 @@ fn ops_tables_reference_only_ops_tables() {
         .chain(SHORTLIST_RELATIONS)
         .chain(WORKFLOW_RELATIONS)
         .chain(PRODUCT_RELATIONS)
+        .chain(CONVERSATION_RELATIONS)
         .chain(REPORT_RELATIONS)
     {
         for table in [child, parent] {
@@ -1673,3 +1677,5 @@ mod rates;
 mod workflow;
 
 mod products;
+
+mod conversations;

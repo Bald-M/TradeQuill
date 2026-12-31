@@ -236,9 +236,11 @@ function CostCells({
 export function MainTable({
   view,
   onFocus,
+  onAsk,
 }: {
   view: ShortlistView;
   onFocus: OpenFocus;
+  onAsk?: (row: ShortlistRow, opener: HTMLElement) => void;
 }) {
   const table = useRef<HTMLDivElement>(null);
   return (
@@ -355,7 +357,19 @@ export function MainTable({
                   <td className={`${td} min-w-16`}>
                     <ProductImage row={row} key={product.image} />
                   </td>
-                  <td className={`${td} font-mono text-xs`}>{row.asin}</td>
+                  <td className={`${td} font-mono text-xs`}>
+                    {row.asin}
+                    {onAsk && (
+                      <button
+                        type="button"
+                        className="mt-0.5 block font-sans text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                        aria-label={`在对话里问「${zh}」`}
+                        onClick={(event) => onAsk(row, event.currentTarget)}
+                      >
+                        在对话里问
+                      </button>
+                    )}
+                  </td>
                   <td className={`${tdWrap} min-w-28 max-w-52`}>
                     {product.category ?? missingCell}
                   </td>

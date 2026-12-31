@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod candidates;
+pub mod conversations;
 pub mod evidence;
 pub mod model_prices;
 pub mod params;
@@ -95,7 +96,11 @@ pub const PRODUCT_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_store_skus", "replaces_id", "ops_store_skus", "uid"),
 ];
 
-/// schema 24 新增的关联：选品报告、评审、排雷清单与定款。
+/// schema 24 新增的关联：附到任务的对话（#70）。
+pub const CONVERSATION_RELATIONS: &[(&str, &str, &str, &str)] =
+    &[("ops_task_conversations", "task_id", "ops_tasks", "uid")];
+
+/// schema 25 新增的关联：选品报告、评审、排雷清单与定款（#68）。
 pub const REPORT_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_reports", "candidate_id", "ops_candidates", "uid"),
     (
@@ -223,7 +228,12 @@ pub fn migrate_products(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("products/schema.sql"))
 }
 
-/// schema 24：选品报告、评审、排雷清单与定款（#68）。在 [`migrate_products`] 之后执行。
+/// schema 24：附到任务的对话（#70）。在 [`migrate_products`] 之后执行。
+pub fn migrate_conversations(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("conversations.sql"))
+}
+
+/// schema 25：选品报告、评审、排雷清单与定款（#68）。在 [`migrate_conversations`] 之后执行。
 pub fn migrate_reports(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("reports/schema.sql"))
 }

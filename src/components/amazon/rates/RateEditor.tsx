@@ -7,6 +7,7 @@ import {
   useDraftChanged,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
+import { fillingOutside } from "@/lib/focus";
 import {
   previewRateFile,
   rateError,
@@ -109,7 +110,9 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   }
   function fail(e: unknown, fallback: string) {
     setError(e instanceof FieldError ? e.message : rateError(e, fallback));
-    requestAnimationFrame(() => alert.current?.focus());
+    requestAnimationFrame(() => {
+      if (!fillingOutside(alert.current?.parentElement)) alert.current?.focus();
+    });
   }
   // 手动修改会替换对应字段（包括整组阶梯）。仅撤回仍等于识别结果的字段。
   function withoutExtraction(current: FreightFields) {
@@ -234,7 +237,8 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   }
   return (
     <Card className="min-w-0">
-      <CardContent className="grid min-w-0 gap-4 text-sm">
+      {/* 日期行按可用宽度分列：停靠的对话栏会让这里比窗口窄得多。 */}
+      <CardContent className="@container grid min-w-0 gap-4 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-base font-medium">
             {entry ? "修订草稿" : "录入" + kinds[kind]}

@@ -29,6 +29,7 @@ import {
   toCode,
 } from "./CodeFields";
 import {
+  AnnounceErrors,
   codeText,
   listingText,
   reveal,
@@ -124,7 +125,7 @@ export function CodeLookup({
   const container = useRef<HTMLElement>(null);
   const result = useRef<HTMLDivElement>(null);
   const guard = useGuardedNavigation();
-  useErrorFocus(form, error, busy);
+  const announce = useErrorFocus(form, error, busy);
 
   // 窗口较矮时结果在表单下方看不到，查到后和从关联表单返回时都滚到它。
   useEffect(() => {
@@ -228,26 +229,28 @@ export function CodeLookup({
                   label: codeNames[value],
                 }))}
               />
-              <DayField
-                name="on"
-                label="日期"
-                value={on}
-                change={(value) => {
-                  reset();
-                  setOn(value);
-                }}
-                error={errorOf("on")}
-              />
-              <CodeFields
-                kind={kind}
-                owners={owners}
-                text={text}
-                set={(fields) => {
-                  reset();
-                  setText((current) => ({ ...current, ...fields }));
-                }}
-                errorOf={errorOf}
-              />
+              <AnnounceErrors.Provider value={announce}>
+                <DayField
+                  name="on"
+                  label="日期"
+                  value={on}
+                  change={(value) => {
+                    reset();
+                    setOn(value);
+                  }}
+                  error={errorOf("on")}
+                />
+                <CodeFields
+                  kind={kind}
+                  owners={owners}
+                  text={text}
+                  set={(fields) => {
+                    reset();
+                    setText((current) => ({ ...current, ...fields }));
+                  }}
+                  errorOf={errorOf}
+                />
+              </AnnounceErrors.Provider>
             </div>
             {error &&
               ![...codeFields(kind), "on"].includes(error.field ?? "") && (

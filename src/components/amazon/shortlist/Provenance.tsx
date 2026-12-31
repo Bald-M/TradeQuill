@@ -11,11 +11,13 @@ import {
   errorText,
   getCalculationSource,
   getEvidence,
+  listParams,
   type Evidence,
   type CalculationSource,
   type LineView,
   type Metric,
   type P2Decision,
+  type ParamVersion,
   type RuleCell,
   type ShortlistRow,
 } from "@/lib/amazon-ops";
@@ -33,7 +35,9 @@ type Source =
   | { kind: "loading" }
   | { kind: "failed"; message: string }
   | { kind: "evidence"; evidence: Evidence }
-  | { kind: "calculation"; calculation: CalculationSource };
+  | { kind: "calculation"; calculation: CalculationSource }
+  | { kind: "parameter"; parameter: ParamVersion | undefined };
+type ParameterFocus = Extract<Focus, { kind: "parameter" }>["parameter"];
 
 export function Provenance({
   focus,
@@ -78,6 +82,14 @@ export function Provenance({
           </div>
           {focus.kind === "evidence" && (
             <SourceDetail evidenceId={focus.evidenceId} />
+          )}
+          {focus.kind === "parameter" && (
+            <SourceDetail parameter={focus.parameter} />
+          )}
+          {focus.kind === "tool" && (
+            <p>
+              {`平台工具当场计算：${focus.tool}，${shortTime(focus.at)}。没有单独存档，再次提问会重新计算。`}
+            </p>
           )}
           {focus.kind === "metric" && <MetricSource metric={focus.metric} />}
           {focus.kind === "check" && (
@@ -130,7 +142,7 @@ export function Provenance({
               {focus.calculationId && (
                 <SourceDetail calculationId={focus.calculationId} />
               )}
-              <Breakdown lines={focus.lines} />
+              <Breakdown lines={focus.lines ?? []} />
             </>
           )}
           {focus.kind === "gate" && (
@@ -318,16 +330,20 @@ function MetricSource({ metric }: { metric: Metric }) {
 export function SourceDetail({
   evidenceId = null,
   calculationId = null,
+  parameter = null,
 }: {
   evidenceId?: string | null;
   calculationId?: string | null;
+  parameter?: ParameterFocus | null;
 }) {
   const [source, setSource] = useState<Source | null>(null);
   const [attempt, retry] = useState(0);
+  const parameterId = parameter?.id;
+  const parameterVersion = parameter?.version;
 
   useEffect(() => {
     let active = true;
-    if (!evidenceId && !calculationId) {
+    if (!evidenceId && !calculationId && !parameterId) {
       setSource(null);
       return;
     }
@@ -336,9 +352,19 @@ export function SourceDetail({
       ? getEvidence(evidenceId).then(
           (evidence) => ({ kind: "evidence", evidence }) as Source,
         )
-      : getCalculationSource(calculationId!).then(
-          (calculation) => ({ kind: "calculation", calculation }) as Source,
-        );
+      : calculationId
+        ? getCalculationSource(calculationId).then(
+            (calculation) => ({ kind: "calculation", calculation }) as Source,
+          )
+        : listParams().then(
+            (all) =>
+              ({
+                kind: "parameter",
+                parameter: all.find(
+                  (p) => p.id === parameterId && p.version === parameterVersion,
+                ),
+              }) as Source,
+          );
     fetch
       .then((next) => active && setSource(next))
       .catch(
@@ -348,7 +374,7 @@ export function SourceDetail({
     return () => {
       active = false;
     };
-  }, [evidenceId, calculationId, attempt]);
+  }, [evidenceId, calculationId, parameterId, parameterVersion, attempt]);
 
   if (source?.kind === "loading")
     return (
@@ -390,6 +416,39 @@ export function SourceDetail({
         {source.calculation.paramRefs.map(paramText).join("；") || "未引用参数"}
       </p>
     );
+  if (source?.kind === "parameter" && parameter) {
+    const record = source.parameter;
+    const name = `${parameter.table}/${parameter.key}`;
+    if (!record)
+      return (
+        <p className="text-muted-foreground">
+          找不到这个参数版本（{name} 第 {parameter.version} 版）。
+        </p>
+      );
+    return (
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+        <dt className="text-muted-foreground">参数</dt>
+        <dd>{name}</dd>
+        <dt className="text-muted-foreground">版本</dt>
+        <dd>
+          第 {record.version} 版{record.status === "voided" && "（已作废）"}
+        </dd>
+        <dt className="text-muted-foreground">生效期</dt>
+        <dd>
+          {record.effectiveFrom} 起
+          {record.effectiveTo && `，至 ${record.effectiveTo} 前`}
+        </dd>
+        <dt className="text-muted-foreground">录入</dt>
+        <dd>{actorLabel(record.enteredBy)}</dd>
+        <dt className="text-muted-foreground">确认</dt>
+        <dd>
+          {record.confirmedBy && record.confirmedAt
+            ? `${actorLabel(record.confirmedBy)} · ${shortTime(record.confirmedAt)}`
+            : "未确认"}
+        </dd>
+      </dl>
+    );
+  }
   return !evidenceId && !calculationId ? (
     <p className="text-muted-foreground">没有关联的证据或计算记录。</p>
   ) : null;
