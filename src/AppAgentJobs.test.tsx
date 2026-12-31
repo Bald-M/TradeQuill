@@ -161,6 +161,7 @@ it("opens the settings page when the monthly cap is missing", async () => {
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("设置"),
   );
   expect(await screen.findByText("估算已用 $3.52 · 未设上限")).toBeVisible();
+  expect(screen.getByText(/内置 Agent 的后台任务.*都计入/)).toBeVisible();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(startAgentTask).not.toHaveBeenCalled();
 });
