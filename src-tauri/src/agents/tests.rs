@@ -1004,6 +1004,7 @@ async fn probe_success_and_failures() {
     assert!(!err.contains(&created.token));
 }
 
+mod jobs;
 mod selection;
 
 #[tokio::test]
