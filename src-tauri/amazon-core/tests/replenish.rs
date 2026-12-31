@@ -12,7 +12,7 @@ use amazon_core::{
     CoreError, Currency, Dimensions, Length, Money, ParamKey, ParamRecord, ParamSnapshot,
     ParamSource, ParamStatus, ParamValue, Weight,
 };
-use chrono::{Months, NaiveDate};
+use chrono::{Days, Months, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{json, Value};
 
@@ -992,6 +992,31 @@ fn a_batch_may_take_ninety_days_to_sell_but_not_ninety_one() {
         .map(|b| (b.units, b.days_to_sell))
         .collect();
     assert_eq!(days, [(460, 46), (450, 59)]);
+}
+
+/// 每天的件数除不尽时，正好卖完的那天不能因为逐日取整晚算一天，后一批也不能因此晚发。
+#[test]
+fn a_batch_that_sells_out_exactly_is_not_counted_a_day_late() {
+    let mut i = input();
+    i.optimistic = d("4") / d("3");
+    i.conservative = d("1") / d("3");
+    // 保守每天 10 ÷ 3 件，900 件正好卖 270 天。
+    let single = run(&i, &split_records(json!([["1"]])));
+    assert_eq!(
+        issue(&single.plan, "conservative_sell_out").unwrap().message,
+        "保守销量下第 1 批上架后 270 天才卖完，超过 90 天"
+    );
+    // 乐观每天 40 ÷ 3 件，首批 400 件正好卖 30 天。提前 7 天上架，减 7 天上架处理、10 天空派。
+    i.order_units = Some(1000);
+    let out = run(&i, &split_records(json!([["0.4", "0.6"]])));
+    let [first, second] = &out.plan.batches[..] else {
+        panic!("应有两批")
+    };
+    assert_eq!((first.units, second.units), (400, 600));
+    assert_eq!(
+        second.latest_ship_on,
+        Some(first.shelf_on + Days::new(30 - 7 - 7 - 10))
+    );
 }
 
 /// 默认首单按 90 天销量凑满整箱，一次发完会多卖几天。规则不变，原因里写明是凑整造成的。

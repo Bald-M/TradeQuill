@@ -111,17 +111,20 @@ pub(super) fn add(date: NaiveDate, days: u32) -> Result<NaiveDate> {
         .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))
 }
 
-/// 每天的需求保留 6 位小数，逐日扣减时不累积倍数除不尽的误差。
+/// 每天的需求由累计件数保留 6 位小数后相减得到。
+/// 逐日取整会累积误差，正好卖完的那天会晚算一天，后面的批次跟着发晚。
 fn demand(sales: &[SalesPhase], factor: Decimal) -> Vec<Decimal> {
     let mut days = Vec::with_capacity(HORIZON);
+    let (mut total, mut counted) = (Decimal::ZERO, Decimal::ZERO);
     for (index, phase) in sales.iter().enumerate() {
         let until = sales
             .get(index + 1)
             .map_or(HORIZON, |next| HORIZON.min(next.from_day as usize));
-        days.resize(
-            until.max(days.len()),
-            (phase.daily_units * factor).round_dp(6),
-        );
+        for _ in days.len()..until {
+            total += phase.daily_units * factor;
+            days.push(total.round_dp(6) - counted);
+            counted = total.round_dp(6);
+        }
     }
     days
 }
