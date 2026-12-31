@@ -70,6 +70,8 @@ pub(super) struct Item {
     risky: bool,
     /// 进入报告阶段前由人放行这条风险。
     released: bool,
+    /// 多一个铁路渠道，它只有淡季报价。
+    rail: bool,
     /// 替换商品证据里的字段，空值等于数据源没有返回。
     data: Value,
 }
@@ -82,6 +84,7 @@ pub(super) fn item(asin: &str, name: &str, english: &str) -> Item {
         group: "other",
         risky: false,
         released: false,
+        rail: false,
         data: json!({}),
     }
 }
@@ -359,6 +362,9 @@ impl Lab {
                 }
             }
         }
+        let mut rail = fixture["freight_quote"]["sea/off_peak"].clone();
+        rail["transit_days"] = json!(18);
+        self.param("freight_quote", "rail/off_peak", &rail, START, None)?;
         self.param("cost_rule", "season", &json!("peak"), 90, None)
     }
 
@@ -367,6 +373,9 @@ impl Lab {
         let fixture: Value = serde_json::from_str(FIXTURE)?;
         let mut plan = fixture["selection.costPlan"]["US/B0TEST0001"].clone();
         plan["feeGroup"] = json!(item.group);
+        if item.rail {
+            plan["channels"] = json!(["air", "sea", "rail"]);
+        }
         let key = format!("US/{}", item.asin);
         self.param("selection.costPlan", &key, &plan, START, None)?;
         let assumptions = json!({"netSalesUsd": "11", "adCostUsd": "1", "returnRate": "0.01",
@@ -537,6 +546,7 @@ impl Lab {
         items[0].data = json!({"rating": null, "bsr": null});
         items[1].risky = true;
         items[2].data = json!({"top100MonthlyUnits": 100000});
+        items[2].rail = true;
         self.build("states", "600:601", 70, &items, Stage::Reporting)?;
         // 竞价录成了人民币。
         let [_, evidence, candidate] = self.found("states", 0)?;

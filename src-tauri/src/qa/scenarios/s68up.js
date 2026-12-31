@@ -20,6 +20,8 @@ const ADDED = [
   "ops_reports",
   "ops_vetting_items",
 ];
+// 生成报告之前只有商品的英文标题，中文名写在 Agent 的分析里。
+const TITLE = "Sample silicone baking mat";
 const NAME = "示例硅胶烘焙垫";
 const NO_REPORT =
   "这个候选产品还没有报告。平台可以按现有数据和 Agent 已提交的文字生成。";
@@ -93,7 +95,7 @@ async function upgrade() {
 async function oldTaskReport(tag) {
   await check(
     field("选品任务").textContent.includes("类目节点：123:456（待评审）") &&
-      field("候选产品").textContent.includes(NAME) &&
+      field("候选产品").textContent.includes(TITLE) &&
       (await count("ops_reports")) === 0,
     "old-task-has-no-report-" + tag,
   );
