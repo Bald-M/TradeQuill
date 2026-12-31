@@ -4,7 +4,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 
 mod catalog;
-mod money;
+pub(crate) mod money;
 mod orders;
 mod quotation;
 mod reports;

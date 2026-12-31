@@ -1568,4 +1568,6 @@ mod shortlist_view {
 
 mod tool_contracts;
 
+mod model_prices;
+
 mod rates;
