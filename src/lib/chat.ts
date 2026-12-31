@@ -33,6 +33,8 @@ export interface ChatSession extends ModelChoice {
   candidateId: string | null;
   candidateAsin: string | null;
   candidateTitle: string | null;
+  /** The attached record is gone: nothing can be sent until it is replaced or removed. */
+  contextMissing: boolean;
   createdAt: string;
   updatedAt: string;
 }

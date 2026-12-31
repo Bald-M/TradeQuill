@@ -84,6 +84,7 @@ const session: ChatSession = {
   candidateId: null,
   candidateAsin: null,
   candidateTitle: null,
+  contextMissing: false,
   createdAt: "2026-12-07T01:00:00Z",
   updatedAt: "2026-12-07T01:00:00Z",
 };
@@ -487,6 +488,105 @@ describe("ChatWorkspace", () => {
     expect(screen.queryByText(/已附带/)).not.toBeInTheDocument();
   });
 
+  it("sends nothing while the attached data is gone, until it is chosen again", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([
+      { ...session, ...candidate, contextMissing: true },
+    ]);
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "到岸多少？"),
+      answer(2, "缺少方案。"),
+    ]);
+    renderChat({ suggestion: candidate });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "附带的资料已失效，请重新选择或移除",
+    );
+    expect(screen.queryByText(/已附带/)).not.toBeInTheDocument();
+    const reply = await screen.findByRole("article", { name: "模型回复" });
+    expect(
+      within(reply).queryByRole("button", { name: "重新生成" }),
+    ).not.toBeInTheDocument();
+    const input = screen.getByRole("textbox", { name: "消息" });
+    expect(input).toHaveAccessibleDescription(
+      "重新选择或移除附带的资料之前，不会发送任何内容。",
+    );
+    await userEvent.type(input, "再问一次{Enter}");
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(send);
+    expect(sendChatMessage).not.toHaveBeenCalled();
+    expect(input).toHaveValue("再问一次");
+
+    // The same candidate is offered again: it may have come back.
+    vi.mocked(setChatContext).mockResolvedValue({ ...session, ...candidate });
+    await userEvent.click(screen.getByRole("button", { name: /附带当前候选/ }));
+    expect(setChatContext).toHaveBeenCalledWith(1, "t1", "c1");
+    expect(
+      await screen.findByText("已附带候选 B0TEST0001「硅胶烘焙垫」"),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(send).toHaveAttribute("aria-disabled", "false");
+    expect(
+      within(reply).getByRole("button", { name: "重新生成" }),
+    ).toBeVisible();
+  });
+
+  it("notices on sending that the attached data is gone, and goes on without it", async () => {
+    const reason =
+      "附带的任务或候选不存在、已删除，或候选不属于该任务。请重新选择，或移除附带的资料。";
+    vi.mocked(listChatSessions)
+      .mockResolvedValueOnce([{ ...session, ...task }])
+      // The record itself is gone, so there is no name to show.
+      .mockResolvedValue([{ ...session, taskId: "t1", contextMissing: true }]);
+    vi.mocked(sendChatMessage).mockRejectedValue({
+      code: "CONTEXT_NOT_FOUND",
+      message: reason,
+    });
+    renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    await userEvent.type(input, "到岸多少？{Enter}");
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(
+      await screen.findByText("附带的资料已失效，请重新选择或移除"),
+    ).toBeVisible();
+    expect(input).toHaveValue("到岸多少？");
+    expect(document.body).not.toHaveTextContent("null");
+
+    vi.mocked(setChatContext).mockResolvedValue(session);
+    await userEvent.click(
+      screen.getByRole("button", { name: "移除附带的资料" }),
+    );
+    expect(setChatContext).toHaveBeenCalledWith(1, null, null);
+    // The refusal no longer applies.
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/);
+    expect(input).toHaveValue("到岸多少？");
+  });
+
+  it("keeps the retry for an unanswered message when the attached data changes", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([{ ...session, ...task }]);
+    vi.mocked(listChatMessages).mockResolvedValue([user(1, "到岸多少？")]);
+    vi.mocked(sendChatMessage).mockResolvedValue({
+      message: null,
+      error: "内置 Agent 已停用，不能使用任务资料。",
+    });
+    renderChat();
+    await userEvent.type(
+      await screen.findByRole("textbox", { name: "消息" }),
+      "到岸多少？{Enter}",
+    );
+    expect(await screen.findByRole("button", { name: "重试" })).toBeVisible();
+    vi.mocked(setChatContext).mockResolvedValue(session);
+    await userEvent.click(
+      screen.getByRole("button", { name: "移除附带的资料" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/^已附带/)).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: "重试" })).toBeVisible();
+  });
+
   it("says that earlier replies with task data are still sent after removal", async () => {
     vi.mocked(listChatMessages).mockResolvedValue([
       user(1, "到岸多少？"),
@@ -585,6 +685,7 @@ describe("ChatWorkspace", () => {
       ["no_such_tool", "unknown_tool", "没有这个工具"],
       ["rules_get", "too_many_calls", "一次要求的调用过多"],
       ["quote_get", "AGENT_DISABLED", "内置 Agent 已停用"],
+      ["data_query", "AGENT_UNAVAILABLE", "读不到内置 Agent 的状态"],
     ];
     vi.mocked(listChatMessages).mockResolvedValue([
       user(1, "汇总一下"),

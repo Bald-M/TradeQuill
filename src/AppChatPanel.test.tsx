@@ -74,6 +74,7 @@ const session: ChatSession = {
   candidateId: null,
   candidateAsin: null,
   candidateTitle: null,
+  contextMissing: false,
   createdAt: "2026-12-07T01:00:00Z",
   updatedAt: "2026-12-07T01:00:00Z",
 };

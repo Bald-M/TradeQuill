@@ -127,6 +127,7 @@ const toolErrors: Record<string, string> = {
   storage_unavailable: "运营数据暂不可用",
   too_many_calls: "一次要求的调用过多",
   AGENT_DISABLED: "内置 Agent 已停用",
+  AGENT_UNAVAILABLE: "读不到内置 Agent 的状态",
 };
 function toolText({ name, state, code }: ToolRun) {
   const label = toolLabels[name] ?? name;
@@ -160,6 +161,7 @@ function contextOffers(suggestion: ChatContext | null, session: ChatSession) {
   const task = taskContext(suggestion.taskId, suggestion.taskTitle);
   return (suggestion.candidateId ? [suggestion, task] : [task]).filter(
     (offer) =>
+      session.contextMissing ||
       offer.taskId !== session.taskId ||
       offer.candidateId !== session.candidateId,
   );
@@ -167,6 +169,8 @@ function contextOffers(suggestion: ChatContext | null, session: ChatSession) {
 
 /** What the next message sends, and to whom. Must match what the platform tools really return. */
 function disclosure(session: ChatSession, messages: ChatMessage[]) {
+  if (session.contextMissing)
+    return "重新选择或移除附带的资料之前，不会发送任何内容。";
   const vendor = providerLabels[session.provider];
   if (session.taskId) {
     const scope = session.candidateId
@@ -242,6 +246,7 @@ export function ChatWorkspace({
   const ready = usable.length > 0;
   const sessionList = sessions.kind === "ready" ? sessions.data : [];
   const session = sessionList.find((s) => s.id === selectedId) ?? null;
+  const missing = session?.contextMissing ?? false;
   const running = pending !== null;
   const draft = selectedId !== null ? (drafts[selectedId] ?? "") : "";
   const setDraftFor = (id: number, value: string) =>
@@ -470,6 +475,10 @@ export function ChatWorkspace({
           context?.candidateId ?? null,
         ),
       );
+      // A message refused for what was attached can now be sent again from the input.
+      setErrors((current) =>
+        current[session.id]?.retry ? current : without(current, session.id),
+      );
       inputRef.current?.focus();
     });
   };
@@ -548,7 +557,7 @@ export function ChatWorkspace({
 
   const send = () => {
     const content = draft;
-    if (!session || running || background || !content.trim()) return;
+    if (!session || missing || running || background || !content.trim()) return;
     setDraftFor(session.id, "");
     const choice = { provider: session.provider, model: session.model };
     void reply(session.id, content, (onEvent) =>
@@ -946,7 +955,10 @@ export function ChatWorkspace({
                   copied={copied === message.id}
                   onCopy={() => void copy(message)}
                   onRegenerate={
-                    message === last && message.role === "assistant" && !running
+                    message === last &&
+                    message.role === "assistant" &&
+                    !running &&
+                    !missing
                       ? regenerate
                       : undefined
                   }
@@ -1026,7 +1038,7 @@ export function ChatWorkspace({
                   className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
                 >
                   <span className="min-w-0 flex-1">{errorMessage}</span>
-                  {sessionError?.retry && last && !running && (
+                  {sessionError?.retry && last && !running && !missing && (
                     <Button size="sm" variant="outline" onClick={regenerate}>
                       <RefreshCw aria-hidden="true" />
                       {last.role === "user" ? "重试" : "重新生成"}
@@ -1046,9 +1058,20 @@ export function ChatWorkspace({
               {(session.taskId || offers.length > 0) && (
                 <div className="flex flex-wrap items-center gap-2">
                   {session.taskId && (
-                    <span className="flex max-w-full min-w-0 items-center gap-1 rounded-md bg-secondary pl-2 text-xs">
-                      <span className="min-w-0 py-1 wrap-anywhere">
-                        已附带{contextName(session)}
+                    <span
+                      className={`flex max-w-full min-w-0 items-center gap-1 rounded-md pl-2 text-xs ${
+                        missing
+                          ? "border border-destructive/40 bg-destructive/5 text-destructive"
+                          : "bg-secondary"
+                      }`}
+                    >
+                      <span
+                        role={missing ? "alert" : undefined}
+                        className="min-w-0 py-1 wrap-anywhere"
+                      >
+                        {missing
+                          ? "附带的资料已失效，请重新选择或移除"
+                          : `已附带${contextName(session)}`}
                       </span>
                       <Button
                         size="icon-xs"
@@ -1100,7 +1123,11 @@ export function ChatWorkspace({
                   aria-disabled={
                     shownPending
                       ? false
-                      : running || background || busy || !draft.trim()
+                      : missing ||
+                        running ||
+                        background ||
+                        busy ||
+                        !draft.trim()
                   }
                   onClick={shownPending ? stop : send}
                 >

@@ -62,12 +62,6 @@ const RESULT_LABELS: Record<AuditResult, string> = {
 
 const clients = Object.keys(CLIENT_LABELS) as Client[];
 
-/** 内置 Agent 还没有可用功能，启用状态下只标身份，不写「已启用」。 */
-function statusText({ client, status }: AgentRecord) {
-  if (client !== "builtin") return status === "active" ? "已启用" : "已停用";
-  return status === "active" ? "内置" : "内置 · 已停用";
-}
-
 function since(at: string | null): string {
   if (!at) return "从未调用";
   const minutes = Math.floor((Date.now() - new Date(at).getTime()) / 60000);
@@ -407,8 +401,9 @@ export function AgentAccessCard() {
                           <span className="font-medium">{agent.name}</span>
                           <span className="block text-xs text-muted-foreground">
                             {agent.client === "builtin"
-                              ? "应用自带 · 调用平台工具的功能尚未实现"
-                              : `${PERMISSION_LABELS[agent.permission]} · ${since(agent.lastCallAt)}`}
+                              ? "应用自带 · 对话中只读"
+                              : PERMISSION_LABELS[agent.permission]}{" "}
+                            · {since(agent.lastCallAt)}
                           </span>
                         </span>
                         <Badge
@@ -416,7 +411,7 @@ export function AgentAccessCard() {
                             agent.status === "active" ? "secondary" : "outline"
                           }
                         >
-                          {statusText(agent)}
+                          {agent.status === "active" ? "已启用" : "已停用"}
                         </Badge>
                       </button>
                     </li>
@@ -434,7 +429,7 @@ export function AgentAccessCard() {
               {selected?.client === "builtin" ? (
                 <p className="text-sm leading-6 text-muted-foreground">
                   内置 Agent
-                  是应用自己的身份，没有令牌，外部程序不能用它接入，也不需要配置。对话调用平台工具和后台任务尚未实现，现在停用或启用都不影响普通对话。
+                  是应用自己的身份，没有令牌，外部程序不能用它接入，也不需要配置。对话附带任务或候选时，模型用它读取平台数据，每次调用都写审计。停用后，普通对话照常，附带资料的对话不能发送。后台任务尚未实现。
                 </p>
               ) : (
                 <>
