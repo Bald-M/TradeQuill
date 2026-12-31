@@ -123,6 +123,9 @@ fn loading_defaults_only_fills_missing_rules_and_never_replaces_a_confirmed_one(
     let detail = case.detail();
     assert!(detail.can_load_rules);
     assert_eq!(detail.missing, ["缺少首批补货参数"]);
+    // 简化表用不到补货参数，不能在那里提示载入：选品规则已经齐了，载入也解决不了它的问题。
+    let view = shortlist::view(&case.db, &case.task, today()).unwrap();
+    assert!(!view.can_load_defaults);
 
     assert!(shortlist::load_default_rules(&mut case.db, &agent(), today()).is_err());
     assert_eq!(params::list(&case.db).unwrap(), before);

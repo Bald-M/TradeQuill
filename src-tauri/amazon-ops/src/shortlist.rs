@@ -23,7 +23,7 @@ use amazon_core::replenish::default_replenish_rules;
 use amazon_core::selection::{
     amazon_retail, concentration, cpc, default_screen_rules, market_tier, risk_screen,
     AmazonRetailInput, ConcentrationBand, ConcentrationInput, CpcInput, MarketInput, MarketTier,
-    RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share,
+    RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share, SCREEN_RULE_TABLE,
 };
 use amazon_core::{
     Breakdown, Calculation, CoreError, Currency, Money, ParamRecord, ParamRef, ParamSnapshot,
@@ -958,7 +958,7 @@ pub struct ShortlistView {
     pub as_of: String,
     /// 生效日未就绪的规则参数，仅影响实际使用它们的门槛。
     pub rules_unavailable: Vec<String>,
-    /// 参数表里还没有某些默认规则的键，可以一键载入。
+    /// 参数表里还没有某些选品规则的键，可以一键载入。补货参数不影响简化表，在补货计划页提示。
     pub can_load_defaults: bool,
     pub channels: Vec<String>,
     pub legacy_p2: Vec<LegacyP2>,
@@ -1379,7 +1379,9 @@ pub fn view_with_options(
     let records = param_store::records(conn)?;
     let params = ParamSnapshot::resolve(&records, as_of);
     let unavailable = rules_unavailable(&params, as_of);
-    let can_load_defaults = !missing_defaults(&records, as_of).is_empty();
+    let can_load_defaults = missing_defaults(&records, as_of)
+        .iter()
+        .any(|rule| rule.key.table == SCREEN_RULE_TABLE);
 
     // 方案是否过期看当天的参数，和计划发货日期无关。
     let today = Local::now().date_naive();
