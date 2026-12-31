@@ -39,6 +39,7 @@ import { emptyConversation, rememberConversation } from "@/lib/conversation";
 import { FollowUpWorkspace } from "@/components/business/FollowUpWorkspace";
 import { CatalogWorkspace } from "@/components/catalog/CatalogWorkspace";
 import { AiSettingsCard } from "@/components/settings/AiSettingsCard";
+import { ModelUsageCard } from "@/components/settings/ModelUsageCard";
 import { ChatWorkspace } from "@/components/chat/ChatWorkspace";
 import { BackupWorkspace } from "@/components/backup/BackupWorkspace";
 import { SafetyBackupsCard } from "@/components/backup/SafetyBackupsCard";
@@ -1001,6 +1002,7 @@ function Workspace() {
           {page === "settings" && storage.kind === "ready" && (
             <>
               <AiSettingsCard />
+              <ModelUsageCard />
               <SearchSettingsCard />
             </>
           )}

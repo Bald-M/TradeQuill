@@ -12,7 +12,7 @@ fn plan(provider: Provider, endpoint: &str) -> TestPlan {
         provider,
         model: "synthetic-model".into(),
     };
-    let mut plan = plan_request(settings, &store).unwrap();
+    let mut plan = plan_request(settings, &store, Ledger::untracked()).unwrap();
     plan.endpoint = endpoint.into();
     plan
 }
