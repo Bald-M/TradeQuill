@@ -243,6 +243,14 @@ fn advance(to: &str) -> Call {
     ("task_progress", json!({ "to": to }))
 }
 
+/// 不经过模型，直接代它调用一次工具。
+fn ask(run: &Run, (name, arguments): Call) -> std::result::Result<Value, ToolError> {
+    let Value::Object(arguments) = arguments else {
+        panic!("参数必须是对象")
+    };
+    block_on(run.host.call(name, arguments))
+}
+
 /// 前两轮提交候选并进入补价阶段，之后由 `then` 接着做。
 fn after_screening(
     mut then: impl FnMut(usize, &Seen) -> Say + Send + 'static,
@@ -280,6 +288,25 @@ fn expire(db: &Connection) {
     let sql = "UPDATE ops_task_runs SET updated_at='2026-01-01T00:00:00.000Z'
         WHERE outcome='running'";
     assert_eq!(db.execute(sql, []).unwrap(), 1);
+}
+
+/// 把「含液体」列为这一级的风险，返回参数编号。给出编号时改写它的第一版。
+fn rank_liquid(db: &mut Connection, level: &str, saved: Option<String>) -> String {
+    let mut levels = json!({ "P0": [], "P1": [], "P2": [], "P3": [] });
+    levels[level] = json!(["liquid_paste_powder"]);
+    let input = params::ParamInput {
+        version: if saved.is_some() { 2 } else { 1 },
+        id: saved,
+        table: "screen_rule".into(),
+        key: "risk_levels".into(),
+        content: params::Content::Json(levels),
+        effective_from: "2026-01-01".into(),
+        effective_to: None,
+        status: params::Status::Active,
+        document: Some("合成样本".into()),
+    };
+    let saved = params::save(db, &Actor::local_human(), input);
+    saved.unwrap().id
 }
 
 /// 停用内置 Agent。
@@ -364,10 +391,20 @@ impl Desk {
         store::open(self.path()).unwrap()
     }
 
-    /// 启用卖家精灵联网。限额不够任何一次调用，测试里不会真的联网。
+    /// 启用卖家精灵联网，但本月次数已经用完：缓存照常命中，没有缓存的查询一律被拒绝。
+    /// 平台工具用的是系统钥匙串和真实地址，所以先核对额度确实用完，测试才不会联网。
     fn enable_source(&self) {
-        let sql = "UPDATE source_policy SET enabled=1,daily_limit=4,monthly_limit=20";
-        self.local().execute(sql, []).unwrap();
+        let local = self.local();
+        let policy = "UPDATE source_policy SET enabled=1,daily_limit=1,monthly_limit=1";
+        local.execute(policy, []).unwrap();
+        let spent = "INSERT INTO source_requests(agent_id,usage_hash,task_hash,query_hash,tool,
+                started_at,local_date,estimated_units,charged_units)
+            VALUES(?1,'-','-','-','asin_list','2026-01-01T00:00:00Z',?2,1,1)";
+        let agent = registry::builtin(&local).unwrap().id;
+        let today = Local::now().date_naive().to_string();
+        local.execute(spent, [agent, today]).unwrap();
+        let usage = budget::usage(&local, Utc::now()).unwrap();
+        assert_eq!((usage.today, usage.used), (1, 1));
     }
 
     fn input(&self) -> TaskInput {

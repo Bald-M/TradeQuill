@@ -241,6 +241,35 @@ fn a_job_goes_from_claim_to_review_and_leaves_only_pending_records() {
 }
 
 #[test]
+fn a_stop_that_comes_after_the_handover_does_not_undo_it() {
+    let desk = Desk::new();
+    let input = online(&desk);
+    let (_, run) = desk.start(Anthropic, "http://127.0.0.1:9", input).unwrap();
+    let mut seen = Seen {
+        briefing: Value::Null,
+        results: Vec::new(),
+    };
+    for round in 1..=5 {
+        let Say::Calls(calls) = in_batches(round, &seen) else {
+            panic!("每一轮都应有调用")
+        };
+        for call in calls {
+            let name = call.0.to_owned();
+            let data = ask(&run, call).unwrap();
+            seen.results
+                .push((name, json!({ "ok": true, "data": data })));
+        }
+    }
+    // 最后一次提交已经写入，用户才点停止。
+    stop(&desk.runtime, desk.path(), &run.slot.id).unwrap();
+    run.settle(End::Interrupted, 5, false);
+    let job = desk.latest();
+    assert_eq!(job["status"], "succeeded");
+    assert_eq!(job["errorCode"], Value::Null);
+    selection::assert_draft(&desk.db, &desk.task, desk.path());
+}
+
+#[test]
 fn two_vendors_give_the_same_platform_numbers() {
     let first = Desk::new();
     let second = first.twin();

@@ -241,8 +241,9 @@ fn an_exception_raised_by_the_platform_has_the_same_reason() {
         ..desk.input()
     };
     let done = desk.run(Deepseek, input, |_, _| {
-        let arguments = json!({ "marketplace": "US", "asin": "B0TEST0001" });
-        let query = json!({ "tool": "asin_review_list", "arguments": arguments });
+        // 没有缓存的查询。
+        let arguments = json!({ "marketplace": "US", "asin": "B0TEST0009" });
+        let query = json!({ "tool": "asin_detail", "arguments": arguments });
         Say::Calls(vec![("source_query", query)])
     });
     assert_eq!(
@@ -281,6 +282,15 @@ fn a_task_taken_away_by_a_person_is_left_as_they_set_it() {
         assert_eq!((task.hold, task.exception), (hold, None));
         assert!(!desk.runs()[0].contains("后台任务"), "{:?}", desk.runs());
     }
+
+    // 请求失败的同时被人暂停：任务不是这次运行放回的，不能写成厂商错误。
+    let desk = Desk::new();
+    let (dir, task) = (desk.path().to_owned(), desk.task.clone());
+    let pause = move || act(&dir, &task, Action::Pause);
+    let fails = || Say::Raw(http("500 Internal Server Error", "{}"));
+    let done = desk.run(Deepseek, desk.input(), first(pause, fails));
+    assert_eq!(done.end(), "failed LEASE_LOST");
+    assert_eq!(desk.task().hold, Some(Hold::Paused));
 }
 
 #[test]
@@ -343,20 +353,7 @@ fn a_missing_purchase_price_has_its_own_reason_however_the_model_reacts() {
 #[test]
 fn a_risk_that_needs_a_person_ends_the_job_and_the_next_one_continues_from_there() {
     let mut desk = Desk::new();
-    let levels = params::ParamInput {
-        id: None,
-        version: 1,
-        table: "screen_rule".into(),
-        key: "risk_levels".into(),
-        content: params::Content::Json(
-            json!({ "P0": [], "P1": [], "P2": ["liquid_paste_powder"], "P3": [] }),
-        ),
-        effective_from: "2026-01-01".into(),
-        effective_to: None,
-        status: params::Status::Active,
-        document: Some("合成样本".into()),
-    };
-    params::save(&mut desk.db, &Actor::local_human(), levels).unwrap();
+    rank_liquid(&mut desk.db, "P2", None);
     let done = desk.run(Deepseek, desk.input(), |round, seen| match round {
         1 => Say::Calls(vec![cached()]),
         2 => {

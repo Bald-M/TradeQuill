@@ -8,13 +8,6 @@ fn hold(desk: &Desk) -> Run {
     desk.start(Deepseek, "http://127.0.0.1:9", input).unwrap().1
 }
 
-fn ask(run: &Run, (name, arguments): Call) -> std::result::Result<Value, ToolError> {
-    let Value::Object(arguments) = arguments else {
-        panic!("参数必须是对象")
-    };
-    block_on(run.host.call(name, arguments))
-}
-
 #[track_caller]
 fn refuse(run: &Run, call: Call, code: &str) {
     let shown = format!("{} {}", call.0, call.1);
@@ -22,9 +15,9 @@ fn refuse(run: &Run, call: Call, code: &str) {
 }
 
 /// 提交合成候选，返回候选和证据的编号。
-fn screen(run: &Run) -> (Value, Value) {
+fn screen(run: &Run, risks: Value) -> (Value, Value) {
     let evidence = ask(run, cached()).unwrap()["items"][0]["evidenceId"].take();
-    let item = json!({ "asin": "B0TEST0001", "evidenceId": evidence });
+    let item = json!({ "asin": "B0TEST0001", "evidenceId": evidence, "risks": risks });
     let submitted = ask(run, ("candidates_submit", json!({ "items": [item] })));
     (submitted.unwrap()["candidateIds"][0].take(), evidence)
 }
@@ -100,7 +93,7 @@ fn the_task_and_lease_always_come_from_the_platform() {
     };
     let other = tasks::create(&mut desk.db, &Actor::local_human(), other);
     let other = other.unwrap().id;
-    let (candidate, evidence) = screen(&run);
+    let (candidate, evidence) = screen(&run, json!([]));
 
     // 写成别的任务和租约也没有用，写入的仍是这次的任务。
     let progress = json!({ "taskId": other, "leaseId": "SAMPLE-1", "to": "pricing" });
@@ -134,7 +127,7 @@ fn undeclared_tools_and_tools_of_another_stage_are_not_executed() {
     let section = json!({ "candidateId": "SAMPLE-1", "section": "market" });
     refuse(&run, ("report_section_submit", section), "stage_invalid");
 
-    let (_, evidence) = screen(&run);
+    let (_, evidence) = screen(&run, json!([]));
     ask(&run, advance("pricing")).unwrap();
     // 进入补价阶段后，不能再提交候选。
     let item = json!({ "asin": "B0TEST0002", "evidenceId": evidence });
@@ -160,10 +153,40 @@ fn undeclared_tools_and_tools_of_another_stage_are_not_executed() {
 }
 
 #[test]
+fn nothing_is_written_once_the_built_in_agent_is_disabled() {
+    let desk = Desk::new();
+    let run = hold(&desk);
+    screen(&run, json!([]));
+    disable(desk.path());
+    refuse(&run, advance("pricing"), "AGENT_DISABLED");
+    assert_eq!(desk.task().status, Stage::Screening);
+    assert_eq!(run.host.outcome(), Some(Outcome::Disabled));
+}
+
+#[test]
+fn a_reason_to_stop_is_forgotten_once_the_task_moves_on() {
+    let mut desk = Desk::new();
+    let levels = rank_liquid(&mut desk.db, "P2", None);
+    let run = hold(&desk);
+    let risk = json!({ "code": "liquid_paste_powder", "note": "需核实包装内液体" });
+    let (candidate, evidence) = screen(&run, json!([risk]));
+    ask(&run, advance("pricing")).unwrap();
+    let price = json!({ "candidateId": candidate, "evidenceId": evidence, "moq": 10,
+        "url": "https://detail.1688.com/offer/123.html", "priceCny": "7" });
+    ask(&run, ("price_1688_submit", price)).unwrap();
+    refuse(&run, advance("shortlisted"), "human_review_required");
+    assert_eq!(run.host.unfinished(), "HUMAN_REVIEW_REQUIRED");
+    // 负责人把这类风险降级，任务可以往下走。之后再停下，就是别的原因了。
+    rank_liquid(&mut desk.db, "P3", Some(levels));
+    ask(&run, advance("shortlisted")).unwrap();
+    assert_eq!(run.host.unfinished(), "NO_SUBMISSION");
+}
+
+#[test]
 fn a_purchase_price_is_saved_only_when_it_is_in_the_notes() {
     let desk = Desk::new();
     let run = hold(&desk);
-    let (candidate, evidence) = screen(&run);
+    let (candidate, evidence) = screen(&run, json!([]));
     ask(&run, advance("pricing")).unwrap();
     let price = |price: &str, moq: u32| {
         let arguments = json!({ "candidateId": candidate, "evidenceId": evidence, "moq": moq,
@@ -179,8 +202,11 @@ fn a_purchase_price_is_saved_only_when_it_is_in_the_notes() {
     refuse(&run, price("6.9", 10), "price_not_in_notes");
     refuse(&run, price("7", 5), "price_not_in_notes");
     assert_eq!(saved(), None);
+    assert_eq!(run.host.unfinished(), "PRICE_MISSING");
     ask(&run, price("7", 10)).unwrap();
     assert_eq!(saved().as_deref(), Some("7 CNY"));
+    // 价格补上之后再停下，就不是因为缺价了。
+    assert_eq!(run.host.unfinished(), "NO_SUBMISSION");
 }
 
 #[test]

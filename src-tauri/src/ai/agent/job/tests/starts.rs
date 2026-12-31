@@ -224,6 +224,7 @@ fn reading_progress_does_not_hold_up_a_start() {
     let mut local = desk.local();
     let reading = local.transaction().unwrap();
     let record = jobs::running(&reading).unwrap().unwrap();
+    let left = record.id.clone();
     let (runtime, dir) = (desk.runtime.clone(), desk.path().to_owned());
     let starting = thread::spawn(move || runtime.begin(&dir).map(|_| ()));
     // 等到开始的一方在等这次读取结束。读取的一方不能反过来等它。
@@ -231,6 +232,24 @@ fn reading_progress_does_not_hold_up_a_start() {
     view(&desk.runtime, &reading, record).unwrap();
     drop(reading);
     starting.join().unwrap().unwrap();
+    let left = jobs::get(&desk.local(), &left).unwrap().unwrap();
+    assert_eq!(left.status, JobStatus::Interrupted);
+}
+
+#[test]
+fn a_job_that_cannot_be_recorded_puts_the_task_back_without_running() {
+    let mut desk = Desk::new();
+    let full = "CREATE TRIGGER full BEFORE INSERT ON agent_jobs
+        BEGIN SELECT RAISE(ABORT,'full'); END";
+    desk.local().execute(full, []).unwrap();
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let started = desk.start(Deepseek, &vendor.url, desk.input());
+    assert_eq!(started.err().unwrap().code, "AGENT_UNAVAILABLE");
+    assert!(vendor.requests.lock().unwrap().is_empty());
+    assert!(desk.runtime.active().is_none());
+    assert_eq!(desk.runs(), ["failed 后台任务没有开始"]);
+    assert_eq!(desk.task().exception, None);
+    desk.claim_elsewhere().unwrap();
 }
 
 #[test]
