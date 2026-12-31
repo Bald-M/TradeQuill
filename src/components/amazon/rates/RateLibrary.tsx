@@ -173,6 +173,8 @@ export function RateLibrary({
   const [announcement, setAnnouncement] = useState("");
   /** 最近一次写入草稿的识别，录入页据此换成空白，避免同一份原文再存一次。 */
   const [drafted, setDrafted] = useState("");
+  /** 识别写入了草稿，但当时不能重新读取，等回到列表再读。 */
+  const unread = useRef(false);
   const seq = useRef(0);
   const container = useRef<HTMLElement>(null);
   /** 识别报价的「停止」，结束后是结果文字。 */
@@ -184,6 +186,7 @@ export function RateLibrary({
 
   const load = useCallback(async (message = "") => {
     const request = ++seq.current;
+    unread.current = false;
     setLoading(true);
     setError("");
     setNotice(message);
@@ -216,11 +219,14 @@ export function RateLibrary({
     setBindPrompt(false);
     setBindError("");
     setNotice("");
+    if (unread.current && next.page === "list" && section !== "impact")
+      void load();
     requestAnimationFrame(() => {
       if (!fillingOutside(container.current)) container.current?.focus();
     });
   }
   async function reload(section: Tab, message: string) {
+    unread.current = false; // 下面就会读取，不用读两次。
     show({ page: "list" }, section);
     return load(message);
   }
@@ -233,10 +239,11 @@ export function RateLibrary({
       view.page === "list"
         ? tab !== "impact"
         : view.page === "edit" && !view.entry;
-    if (job.status === "succeeded" && idle) {
+    if (job.status !== "succeeded") return;
+    if (idle) {
       setDrafted(job.id);
       void load();
-    }
+    } else unread.current = true;
   });
   // 原来的焦点随对话框、停止按钮或录入页消失时，交给识别状态。
   useEffect(() => {
@@ -279,7 +286,7 @@ export function RateLibrary({
       {jobs.running?.kind !== "quote" && <AgentReadError jobs={jobs} />}
       <QuoteRun
         jobs={jobs}
-        today={tab === "freight" || tab === "pending" ? lib?.today : undefined}
+        showResult={!!lib && (tab === "freight" || tab === "pending")}
         focusRef={run}
         openDrafts={
           view.page === "list" && tab === "pending"

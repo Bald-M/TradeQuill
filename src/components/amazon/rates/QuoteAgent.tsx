@@ -12,15 +12,15 @@ import { AgentJobDialog, type SettingsPage } from "../AgentJobDialog";
 import { AgentProgress, endTime } from "../AgentProgress";
 import type { useAgentJobs } from "../useAgentJobs";
 
-/** 最近一次报价识别：运行中是进度，结束后是当天的结果。`today` 为空时不显示结果。 */
+/** 最近一次报价识别：运行中是进度，结束后是当天的结果。 */
 export function QuoteRun({
   jobs,
-  today,
+  showResult,
   focusRef,
   openDrafts,
 }: {
   jobs: ReturnType<typeof useAgentJobs>;
-  today: string | undefined;
+  showResult: boolean;
   /** 「停止」，结束后是结果文字。 */
   focusRef: RefObject<HTMLElement | null>;
   /** 已经在待确认列表时为空。 */
@@ -34,8 +34,10 @@ export function QuoteRun({
   const job = jobs.latest.find(
     (job) => job.kind === "quote" && job.status !== "running",
   );
-  const at = job && (job.finishedAt ?? job.startedAt);
-  if (!at || localDateValue(new Date(at)) !== today) return null;
+  if (!job || !showResult) return null;
+  // 费率库的日期只在读取时更新，页面可能从前一天一直开着，所以和现在的日期比。
+  const at = new Date(job.finishedAt ?? job.startedAt);
+  if (localDateValue(at) !== localDateValue()) return null;
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-lg border p-3">
       <p

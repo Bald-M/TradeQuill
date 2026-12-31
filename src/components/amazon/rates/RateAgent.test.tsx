@@ -191,7 +191,10 @@ async function confirm(user: User) {
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.useFakeTimers({
+    shouldAdvanceTime: true,
+    now: new Date("2026-12-12T03:02:00Z"),
+  });
   vi.mocked(rates.listRates).mockResolvedValue(library());
   release.mockResolvedValue(undefined);
   jobs.mockResolvedValue(idle);
@@ -450,6 +453,21 @@ it("does not bring back a result from another day", async () => {
   expect(screen.queryByText(/已生成/)).toBeNull();
 });
 
+it("shows today's failure on a page left open since yesterday", async () => {
+  vi.mocked(rates.listRates).mockResolvedValue(
+    library({ today: "2026-12-11" }),
+  );
+  jobs.mockResolvedValue(running());
+  mount();
+  await screen.findByRole("button", { name: "停止" });
+  jobs.mockResolvedValue(ended({ errorCode: "PROVIDER_ERROR" }));
+  await pass(2000);
+  expect(
+    screen.getByText(/失败：模型厂商返回错误。没有写入草稿。$/),
+  ).toBeVisible();
+  expect(rates.listRates).toHaveBeenCalledTimes(1);
+});
+
 it("shows a start failure in the dialog and keeps the text", async () => {
   start.mockRejectedValue({
     code: "MODEL_BUDGET_EXCEEDED",
@@ -547,6 +565,38 @@ it("does not wipe a revision that is open when the run ends", async () => {
   await user.click(button("打开待确认草稿"));
   await user.click(await screen.findByRole("button", { name: "继续编辑" }));
   expect(screen.getByLabelText("渠道")).toHaveValue("慢船");
+});
+
+it.each<[string, (string | RegExp)[], string | RegExp]>([
+  ["the impact page", ["变动影响"], /^待确认/],
+  ["a draft", [/^待确认/, "核对报价"], "返回费率库"],
+  ["a draft, from the result", [/^待确认/, "核对报价"], "打开待确认草稿"],
+])("lists the new drafts after leaving %s", async (_name, path, back) => {
+  vi.mocked(rates.listRates).mockResolvedValue(withDraft);
+  vi.mocked(rates.inspectOriginal).mockResolvedValue(file());
+  jobs.mockResolvedValue(running());
+  const { user } = mount();
+  await screen.findByRole("button", { name: "停止" });
+  for (const name of path)
+    await user.click(await screen.findByRole("button", { name }));
+  vi.mocked(rates.listRates).mockResolvedValue(
+    library({
+      entries: [draft, { ...draft, id: "quote2" }],
+      total: 2,
+      pendingCount: 2,
+    }),
+  );
+  jobs.mockResolvedValue(succeeded);
+  await pass(2000);
+  // 正在看的内容先不重读，回到列表时才读一次。
+  expect(rates.listRates).toHaveBeenCalledTimes(1);
+  await user.click(button(back));
+  await vi.waitFor(() =>
+    expect(screen.getAllByRole("button", { name: "核对报价" })).toHaveLength(2),
+  );
+  expect(button(/^待确认/)).toHaveTextContent("2");
+  await user.click(button("头程报价"));
+  expect(rates.listRates).toHaveBeenCalledTimes(2);
 });
 
 it("waits for a running selection task without locking the form", async () => {
