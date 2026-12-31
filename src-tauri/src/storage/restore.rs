@@ -467,6 +467,7 @@ fn replace_with(data_dir: &Path, staged: &Path, id: &str, fault: Fault<'_>) -> R
     if backup::unfinished_write(data_dir) {
         return Err("本机数据库有未完成的写入，请重启应用后重试".into());
     }
+    backup::refuse_other_writer(data_dir)?;
     if fs::symlink_metadata(data_dir.join(JOURNAL)).is_ok() {
         return Err("本机有未处理的恢复日志，请重启应用后重试".into());
     }
