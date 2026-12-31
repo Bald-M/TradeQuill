@@ -39,7 +39,7 @@ pub(super) fn yuan(amount: Decimal) -> String {
 }
 
 /// 整数部分加千分位。
-pub(super) fn grouped(text: &str) -> String {
+pub fn grouped(text: &str) -> String {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let mut out = String::new();
     for (index, digit) in whole.chars().enumerate() {
