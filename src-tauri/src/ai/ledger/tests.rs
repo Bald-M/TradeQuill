@@ -20,6 +20,8 @@ use std::{
 };
 use tauri::async_runtime::block_on;
 
+mod jobs;
+
 const MODEL: &str = "sample-chat";
 
 /// 临时数据目录。业务库的读写门全进程共用，这些测试要逐个运行。
@@ -173,6 +175,7 @@ fn request(body_bytes: u64, max_output: u64) -> Request {
         model: MODEL.into(),
         body_bytes,
         max_output,
+        reference: None,
     }
 }
 
