@@ -218,7 +218,7 @@ export interface ReportSection {
     calculationIds: string[];
   } | null;
   figures: Figure[];
-  /** 平台的固定说明，例如哪些数据源还没有接入。 */
+  /** 平台写的说明：哪些数据源还没有接入，以及数字的前提，如报价在发货前失效。 */
   notices: string[];
 }
 
