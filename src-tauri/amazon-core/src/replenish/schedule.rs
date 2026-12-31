@@ -6,6 +6,7 @@ use std::rc::Rc;
 use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
+use super::plan::grouped;
 use super::rules::{Rules, Whole, HORIZON, MAX_DAYS};
 use super::{FirstBatchInput, Issue, SalesPhase, Search, Split};
 use crate::cost::detail::{ascending, invalid, Detail, Figure, Result};
@@ -504,6 +505,7 @@ fn order(
     needed: Decimal,
 ) -> Result<(u32, Option<Issue>)> {
     let minimum = input.minimum_order.unwrap_or(0);
+    let count = |units: u32| grouped(&units.to_string());
     let whole = |units: u32| {
         let cartons = units.div_ceil(per_carton);
         cartons
@@ -519,7 +521,7 @@ fn order(
         if total < minimum {
             return Err(invalid(
                 "order_units",
-                &format!("下单 {total} 件，低于起订量 {minimum} 件"),
+                &format!("下单 {} 件，低于起订量 {} 件", count(total), count(minimum)),
             ));
         }
         return Ok((cartons, None));
@@ -530,6 +532,11 @@ fn order(
         return Ok((cartons, None));
     }
     let (cartons, raised) = whole(minimum)?;
-    let message = format!("按销量只需 {total} 件，不足起订量 {minimum} 件，已提高到 {raised} 件");
+    let message = format!(
+        "按销量只需 {} 件，不足起订量 {} 件，已提高到 {} 件",
+        count(total),
+        count(minimum),
+        count(raised)
+    );
     Ok((cartons, Some(Issue::note("minimum_order", None, message))))
 }

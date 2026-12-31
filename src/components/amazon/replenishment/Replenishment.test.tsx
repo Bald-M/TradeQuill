@@ -1019,7 +1019,7 @@ it("compares each split with shipping everything at once", async () => {
 
 it("writes every plan's blocking reasons in the comparison", async () => {
   const rounded =
-    "第 1 批上架后 91 天才卖完，超过 90 天（首单按 90 天销量 2611 件向上凑满整箱到 2620 件，多卖 1 天）";
+    "第 1 批上架后 91 天才卖完，超过 90 天（首单按 90 天销量 2,611 件向上凑满整箱到 2,620 件，多卖 1 天）";
   const result = overLimit();
   result.alternatives = [];
   result.baseline = {
