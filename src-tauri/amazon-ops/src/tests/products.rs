@@ -570,37 +570,50 @@ fn sku_lookup_ranks_reasons_and_never_writes() {
     assert_eq!(conn.total_changes(), before);
 }
 
+/// 规格与查询相同的依据都排在规格不同的前面，包括当天有效的其他规格。
 #[test]
 fn article_lookup_ranks_reasons() {
     let mut conn = db();
     let a = archive(&mut conn);
     let other = add_owner(&mut conn, OwnerKind::Factory, "示例厂乙");
     let style = add_style(&mut conn, "SAMPLE-B");
+    // 编号顺序与依据强弱相反，确认按依据排序。
     let mut variants = Vec::new();
-    for code in ["V-5", "V-4", "V-3", "V-2", "f-100"] {
+    for code in [
+        "V-9", "V-8", "V-7", "V-6", "V-5", "V-4", "V-3", "V-2", "f-100",
+    ] {
         variants.push(add_variant(&mut conn, &style, code, &[("款", code)]));
     }
-    let mut bound = |variant: usize, code: Code, from: &str| {
-        bind(&mut conn, &variants[variant], code, from).unwrap()
-    };
-    bound(0, article(&a.factory, "F-100", "红"), "2026-03-01");
-    let past = bound(1, article(&a.factory, "F-100", "蓝"), "2026-01-01");
-    bound(2, article(&a.factory, "F-100", "绿"), "2026-07-01");
-    bound(3, article(&other, "F-100", "蓝"), "2026-03-01");
-    let input = EndInput {
-        kind: OwnerKind::Factory,
-        ..ending(&past, "2026-02-01")
-    };
-    products::end_code(&mut conn, &human(), input, date(TODAY)).unwrap();
+    // 要查的「蓝」和另一种规格「绿」各有三个子款：停用、已更正、以后才关联。
+    // 更正的日期比停用晚，仍排在停用后面。
+    for (spec, places) in [("蓝", [0, 1, 2]), ("绿", [4, 5, 6])] {
+        let code = article(&a.factory, "F-100", spec);
+        let right = article(&a.factory, "F-300", spec);
+        let [ended, corrected, later] = places.map(|place| &variants[place]);
+        let old = bind(&mut conn, ended, code.clone(), "2026-01-01").unwrap();
+        end_article(&mut conn, &old, "2026-02-01");
+        let wrong = bind(&mut conn, corrected, code.clone(), "2026-03-01").unwrap();
+        correct(&mut conn, &wrong, corrected, right, "2026-04-01").unwrap();
+        bind(&mut conn, later, code, "2026-07-01").unwrap();
+    }
+    let red = article(&a.factory, "F-100", "红");
+    bind(&mut conn, &variants[3], red, "2026-03-01").unwrap();
+    let elsewhere = article(&other, "F-100", "蓝");
+    bind(&mut conn, &variants[7], elsewhere, "2026-03-01").unwrap();
 
     let asked = article(&a.factory, "F-100", "蓝");
     let found = products::lookup(&conn, asked, date("2026-06-01")).unwrap();
     assert_eq!(found.resolved, None);
+    let (past, corrected) = ("sameFactoryArticlePast", "sameFactoryArticleCorrected");
     assert_eq!(
         reasons(&found),
         [
-            ("V-5", vec!["sameFactoryArticle"]),
-            ("V-4", vec!["sameFactoryArticlePast"]),
+            ("V-9", vec![past]),
+            ("V-8", vec![corrected]),
+            ("V-7", vec!["sameFactoryArticleLater"]),
+            ("V-6", vec!["sameFactoryArticle"]),
+            ("V-5", vec![past]),
+            ("V-4", vec![corrected]),
             ("V-3", vec!["sameFactoryArticleLater"]),
             ("V-2", vec!["otherFactoryArticle"]),
             ("f-100", vec!["styleOrVariantCode"]),
@@ -724,8 +737,8 @@ fn changing_only_the_spec_counts_as_a_correction() {
     assert_eq!(
         article_reasons(&conn, &a, "红", "2026-05-01"),
         [
-            "SAMPLE-A-RED 同厂家同款号，厂家规格是「红色」",
             "SAMPLE-A-RED 同厂家的款号曾关联此子款，2026-04-01 起已更正",
+            "SAMPLE-A-RED 同厂家同款号，厂家规格是「红色」",
         ]
     );
     // 之后停用的是「红色」，「红」仍是被更正掉的。
@@ -820,6 +833,87 @@ fn a_matching_spec_ranks_above_other_specs() {
             "SAMPLE-A-RED 同厂家的款号（厂家规格「红色」）曾关联此子款，2026-06-01 起停用",
             "SAMPLE-A-RED 同厂家的款号（厂家规格「红」）曾关联此子款，2026-04-01 起已更正",
             "SAMPLE-A-BLUE 同厂家的款号（厂家规格「绿」）从 2026-10-01 起才关联此子款",
+        ]
+    );
+}
+
+/// 候选最多 20 个。同款号的其他规格再多，也不能挤掉真正关联过这个规格的子款。
+#[test]
+fn many_other_specs_do_not_push_out_a_matching_one() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let code = |spec: &str| article(&a.factory, "F-100", spec);
+    let red = bind(&mut conn, &a.red, code("红"), "2026-01-01").unwrap();
+    end_article(&mut conn, &red, "2026-05-01");
+    let style = add_style(&mut conn, "SAMPLE-0");
+    for index in 10..30 {
+        let spec = format!("规格 {index}");
+        let variant = format!("V-{index}");
+        let variant = add_variant(&mut conn, &style, &variant, &[("款", &spec)]);
+        bind(&mut conn, &variant, code(&spec), "2026-03-01").unwrap();
+    }
+    let found = products::lookup(&conn, code("红"), date("2026-06-01")).unwrap();
+    assert_eq!(found.candidates.len(), 20);
+    assert_eq!(
+        reasons(&found)[0],
+        ("SAMPLE-A-RED", vec!["sameFactoryArticlePast"])
+    );
+}
+
+/// 当天有效的规格逐条列出，不再写它以前的停用、更正和以后的重新关联。
+#[test]
+fn specs_in_use_are_listed_without_their_other_periods() {
+    let mut conn = db();
+    let a = archive(&mut conn);
+    let code = |spec| article(&a.factory, "F-100", spec);
+    // 「蓝」原来归蓝色子款。是否在用按子款分别判断，它在蓝色子款上的停用照旧列出。
+    let blue = bind(&mut conn, &a.blue, code("蓝"), "2026-01-01").unwrap();
+    end_article(&mut conn, &blue, "2026-03-01");
+    // 红色子款用过三种规格，停用后又都重新关联。
+    for (spec, to) in [
+        ("", "2026-06-01"),
+        ("蓝", "2026-06-01"),
+        ("红", "2026-05-01"),
+    ] {
+        let row = bind(&mut conn, &a.red, code(spec), "2026-03-01").unwrap();
+        end_article(&mut conn, &row, to);
+        bind(&mut conn, &a.red, code(spec), "2026-08-01").unwrap();
+    }
+    // 蓝色子款的「绿」误更正到红色子款，当天改回，映射没有中断。
+    let green = bind(&mut conn, &a.blue, code("绿"), "2026-01-01").unwrap();
+    let wrong = correct(&mut conn, &green, &a.red, code("绿"), "2026-03-01").unwrap();
+    correct(&mut conn, &wrong, &a.blue, code("绿"), "2026-03-01").unwrap();
+    // 只看同一厂家的同一款号：其他厂家、其他款号的「红」一直在用，不影响下面的依据。
+    let other = add_owner(&mut conn, OwnerKind::Factory, "示例厂乙");
+    for (factory, no) in [(&other, "F-100"), (&a.factory, "F-200")] {
+        bind(&mut conn, &a.red, article(factory, no, "红"), "2026-03-01").unwrap();
+    }
+    // 停用之前和重新关联之后，四种规格都在用。
+    for day in ["2026-04-01", "2026-09-15"] {
+        assert_eq!(
+            article_reasons(&conn, &a, "白", day),
+            [
+                "SAMPLE-A-BLUE 同厂家同款号，厂家规格是「绿」",
+                "SAMPLE-A-BLUE 同厂家的款号（厂家规格「蓝」）曾关联此子款，2026-03-01 起停用",
+                "SAMPLE-A-RED 同厂家同款号，厂家规格是「红」",
+                "SAMPLE-A-RED 同厂家同款号，厂家规格是「蓝」",
+                "SAMPLE-A-RED 同厂家同款号，厂家规格是空",
+                "SAMPLE-A-RED 其他厂家有相同款号，不代表同一商品",
+            ],
+            "{day}"
+        );
+    }
+    // 「红」停用的那段时间，它的历史照旧列出，另外两种仍写成在用。
+    assert_eq!(
+        article_reasons(&conn, &a, "红", "2026-05-15"),
+        [
+            "SAMPLE-A-RED 同厂家的款号曾关联此子款，2026-05-01 起停用",
+            "SAMPLE-A-RED 同厂家的款号从 2026-08-01 起才关联此子款",
+            "SAMPLE-A-RED 同厂家同款号，厂家规格是「蓝」",
+            "SAMPLE-A-RED 同厂家同款号，厂家规格是空",
+            "SAMPLE-A-RED 其他厂家有相同款号，不代表同一商品",
+            "SAMPLE-A-BLUE 同厂家同款号，厂家规格是「绿」",
+            "SAMPLE-A-BLUE 同厂家的款号（厂家规格「蓝」）曾关联此子款，2026-03-01 起停用",
         ]
     );
 }
