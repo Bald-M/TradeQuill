@@ -12,6 +12,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import "@/test/select";
 import * as agents from "@/lib/agents";
 import { AgentAccessCard } from "./AgentAccessCard";
 
@@ -52,6 +53,12 @@ const empty: agents.AgentOverview = {
   audit: [],
 };
 const withAgent: agents.AgentOverview = { ...empty, agents: [claude] };
+const builtin: agents.AgentRecord = {
+  ...claude,
+  id: "builtin-1",
+  name: "内置 Agent",
+  client: "builtin",
+};
 const source: agents.SourceStatus = {
   credentialStored: false,
   credentialError: null,
@@ -87,7 +94,7 @@ it("shows_running_service_and_empty_agent_list", async () => {
   expect(
     screen.getByText("http://127.0.0.1:47823/mcp · 只监听本机"),
   ).toBeVisible();
-  expect(screen.getByText("还没有登记的 Agent")).toBeVisible();
+  expect(screen.getByText("还没有登记的外部 Agent")).toBeVisible();
   expect(screen.getByText("还没有调用记录")).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "复制地址" }));
   expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:47823/mcp");
@@ -371,6 +378,71 @@ it("new_install_never_enables_billable_queries_by_default", async () => {
   expect(
     screen.getByText(/测试只列出工具清单，不消耗查询次数。/),
   ).toBeVisible();
+});
+
+it("shows the built-in agent without token, setup or test actions", async () => {
+  vi.mocked(agents.getAgentOverview).mockResolvedValue({
+    ...empty,
+    agents: [builtin, claude],
+  });
+  render(<AgentAccessCard />);
+  // 默认仍选中外部 Agent，接入片段不受内置身份影响。
+  expect(
+    await screen.findByRole("button", { name: /Claude Code · Mac/ }),
+  ).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByText(/claude mcp add/)).toBeVisible();
+  const row = screen.getByRole("button", { name: /内置 Agent/ });
+  expect(row).toHaveTextContent(/调用平台工具的功能尚未实现/);
+  expect(row).not.toHaveTextContent("已启用");
+
+  await userEvent.click(row);
+  expect(row).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("heading", { name: "内置 Agent" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: /接入配置/ })).toBeNull();
+  expect(screen.getByText(/没有令牌.*不能用它接入/)).toBeVisible();
+  expect(screen.queryByRole("tab")).toBeNull();
+  expect(screen.queryByText(/claude mcp add/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "测试连接" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "重置令牌" })).toBeNull();
+
+  const disabled: agents.AgentRecord = { ...builtin, status: "disabled" };
+  vi.mocked(agents.setAgentStatus).mockResolvedValue(disabled);
+  vi.mocked(agents.getAgentOverview).mockResolvedValue({
+    ...empty,
+    agents: [disabled, claude],
+  });
+  await userEvent.click(screen.getByRole("button", { name: "停用" }));
+  expect(agents.setAgentStatus).toHaveBeenCalledWith("builtin-1", "disabled");
+  expect(await screen.findByRole("button", { name: "启用" })).toBeVisible();
+  expect(row).toHaveTextContent("已停用");
+
+  await userEvent.click(
+    screen.getByRole("button", { name: /Claude Code · Mac/ }),
+  );
+  expect(screen.getByRole("button", { name: "重置令牌" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Claude Code" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+});
+
+it("still reports no external agent when only the built-in one exists", async () => {
+  vi.mocked(agents.getAgentOverview).mockResolvedValue({
+    ...empty,
+    agents: [builtin],
+  });
+  render(<AgentAccessCard />);
+  expect(await screen.findByText("还没有登记的外部 Agent")).toBeVisible();
+  expect(screen.getByRole("button", { name: /内置 Agent/ })).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
+  expect(screen.queryByRole("button", { name: "测试连接" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "新建 Agent" }));
+  await userEvent.click(screen.getByRole("combobox", { name: "客户端" }));
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["Claude Code", "Codex", "DeepSeek Harness"]);
 });
 
 it("token_dialog_ignores_escape_and_outside_click", async () => {

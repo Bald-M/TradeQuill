@@ -176,12 +176,44 @@ fn find(conn: &Connection, id: &str) -> Result<AgentRecord, String> {
         .ok_or_else(|| "找不到该 Agent。".to_string())
 }
 
+/// 内置 Agent 的唯一身份，第一次用到时登记。令牌只为填写哈希而生成，随即丢弃，也不写钥匙串。
+pub fn builtin(conn: &Connection) -> Result<AgentRecord, String> {
+    let existing = || -> Result<Option<AgentRecord>, String> {
+        Ok(store::list_agents(conn)?
+            .into_iter()
+            .find(|a| a.client == Client::Builtin))
+    };
+    if let Some(agent) = existing()? {
+        return Ok(agent);
+    }
+    let inserted = store::insert_agent(
+        conn,
+        &NewAgentRow {
+            id: uuid::Uuid::now_v7().to_string(),
+            name: "内置 Agent".into(),
+            client: Client::Builtin,
+            platform: Platform::current(),
+            permission: Permission::ReadSubmit,
+            token_ref: Client::Builtin.as_str().into(),
+            token_hash: hash_token(&generate_token()?),
+        },
+    );
+    // 另一个实例可能刚登记过，唯一索引会拒绝这次插入，此时改用已有的一行。
+    match existing()? {
+        Some(agent) => Ok(agent),
+        None => Err(inserted.err().unwrap_or_else(|| "找不到该 Agent。".into())),
+    }
+}
+
 pub fn create(
     conn: &Connection,
     keys: &dyn SecretStore,
     index: &TokenIndex,
     input: NewAgentInput,
 ) -> Result<CreatedAgent, String> {
+    if input.client == Client::Builtin {
+        return Err("内置 Agent 由应用登记，不能新建。".into());
+    }
     let name = validate_name(&input.name)?;
     let id = uuid::Uuid::now_v7().to_string();
     let token = generate_token()?;
@@ -215,7 +247,9 @@ pub fn reset_token(
     index: &TokenIndex,
     id: &str,
 ) -> Result<CreatedAgent, String> {
-    find(conn, id)?;
+    if find(conn, id)?.client == Client::Builtin {
+        return Err("内置 Agent 没有令牌，不能重置。".into());
+    }
     let token = generate_token()?;
     let tx = conn.unchecked_transaction().map_err(db_error)?;
     store::set_token_hash(&tx, id, &hash_token(&token))?;

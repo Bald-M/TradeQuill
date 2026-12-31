@@ -29,7 +29,7 @@
 | 亚马逊运营本机表（`ops_*`，schema 12 起）     | 纳入     | 团队同步（#71）上线前本机是唯一一份；上线后再改为不纳入                                                                 |
 | 以后的亚马逊运营团队缓存与离线待发队列        | 不纳入   | 团队数据以服务器为权威来源，恢复后重新同步；该模块实现时再在本表登记具体表名                                            |
 | 钥匙串中的模型、数据源、团队账号密钥          | 不纳入   | 密钥只存系统钥匙串；恢复到新电脑后需在本机重新录入                                                                      |
-| `agent-access.sqlite3`、`agent-settings.json` | 不纳入   | 本机 Agent 接入状态（身份、审计、端口、联网授权开关、查询预算及预留）；令牌只在本机钥匙串，恢复到新电脑后重新登记 Agent |
+| `agent-access.sqlite3`、`agent-settings.json` | 不纳入   | 本机 Agent 接入状态（身份、审计、端口、联网开关、查询预算、模型用量）；令牌只在本机钥匙串，恢复到新电脑后重新登记 Agent |
 
 以后新增的表默认纳入；需要排除的表必须在本表登记，并在快照步骤里清空。CSV/Excel 业务表格导出不是完整备份，界面和文档不得混称。
 
@@ -94,7 +94,7 @@ attachments/<相对路径>
 
 升级前和恢复前（含手动加载）的安全备份**合计保留最近 3 份**。迁移结束后，[`finish_upgrade_backup`](../src-tauri/src/storage/backup.rs) 在确认失败的迁移已回滚、原库版本和完整性均正常时，只删除本次生成的归档，避免反复重试挤掉旧备份。升级成功或无法确认回滚时，保留新归档并按上述规则轮换。
 
-独立的 [Agent 接入库](../src-tauri/src/agents/store.rs) 从版本 1 或 2 升至 3 前，另在 `agent-access-backups/` 创建并校验本机 SQLite 快照。该快照不进入 `.tqbackup`，不参与上述轮换。恢复业务备份不会替换本机 Agent 身份、审计或查询预算，也不会退回已消耗的额度。
+独立的 [Agent 接入库](../src-tauri/src/agents/store.rs) 从版本 1 至 3 升至 4 前，另在 `agent-access-backups/` 创建并校验本机 SQLite 快照。该快照不进入 `.tqbackup`，不参与上述轮换。恢复业务备份不会替换本机 Agent 身份、审计、查询预算或模型用量，也不会退回已消耗的额度和费用。
 
 ## 4. 恢复
 
@@ -160,7 +160,7 @@ attachments/<相对路径>
 ```text
 tradequill.sqlite3
 attachments/
-agent-access.sqlite3   本机 Agent 身份、审计和查询预算，不进入业务备份
+agent-access.sqlite3   本机 Agent 身份、审计、查询预算和模型用量，不进入业务备份
 agent-access-backups/  Agent 接入库升级前的本机快照，不进入业务备份
 agent-settings.json    本机 MCP 端口设置，不进入业务备份
 source-query.lock      本机卖家精灵查询和业务库替换共用的锁，不进入备份
