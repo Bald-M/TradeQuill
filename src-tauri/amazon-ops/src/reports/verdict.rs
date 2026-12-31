@@ -581,10 +581,10 @@ impl State {
                 code: "locked",
                 message: reason.into(),
             });
-        }
-        // 旧版上什么都做不了，其余原因要到最新版上看。
-        if !self.latest {
-            return blockers;
+            // 旧版上什么都做不了，其余原因要到最新版上看。
+            if !self.latest {
+                return blockers;
+            }
         }
         blockers.extend(self.limits("定款"));
         let mut add = |code, message: String| blockers.push(Blocker { code, message });
