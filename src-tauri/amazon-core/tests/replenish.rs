@@ -1053,6 +1053,15 @@ fn selling_past_ninety_days_because_of_whole_cartons_says_so() {
         issue(&out.plan, "sell_out").unwrap().message,
         "第 1 批上架后 101 天才卖完，超过 90 天"
     );
+    // 件数上千时带千分位。
+    i.minimum_order = None;
+    i.sales[0].daily_units = d("19.95");
+    let out = run(&i, &single);
+    assert_eq!(
+        issue(&out.plan, "sell_out").unwrap().message,
+        "第 1 批上架后 91 天才卖完，超过 90 天\
+         （首单按 90 天销量 1,795.5 件向上凑满整箱到 1,800 件，多卖 1 天）"
+    );
 }
 
 #[test]
@@ -1468,27 +1477,27 @@ fn order_units_round_up_to_cartons_and_respect_the_minimum_order() {
     let out = run(&i, &p);
     assert_eq!(out.plan.units, 900);
     assert!(issue(&out.plan, "minimum_order").is_none());
-    i.minimum_order = Some(945);
+    i.minimum_order = Some(1_045);
     let out = run(&i, &p);
-    assert_eq!(out.plan.units, 950);
+    assert_eq!(out.plan.units, 1_050);
     let raised = issue(&out.plan, "minimum_order").unwrap();
     assert!(!raised.blocking);
     assert_eq!(
         raised.message,
-        "按销量只需 900 件，不足起订量 945 件，已提高到 950 件"
+        "按销量只需 900 件，不足起订量 1,045 件，已提高到 1,050 件"
     );
     // 人指定的件数先凑整箱再比较起订量，不足时报错，不替人加量。
-    i.order_units = Some(941);
-    assert_eq!(run(&i, &p).plan.units, 950);
+    i.order_units = Some(1_041);
+    assert_eq!(run(&i, &p).plan.units, 1_050);
     let error = |i: &FirstBatchInput| {
         first_batch(i, &snapshot(&p, i.cost.ship_on))
             .unwrap_err()
             .to_string()
     };
-    i.order_units = Some(940);
+    i.order_units = Some(1_040);
     assert_eq!(
         error(&i),
-        "输入 order_units 无效：下单 940 件，低于起订量 945 件"
+        "输入 order_units 无效：下单 1,040 件，低于起订量 1,045 件"
     );
     i.order_units = Some(0);
     assert!(error(&i).contains("order_units"));
