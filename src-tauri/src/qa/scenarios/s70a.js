@@ -170,8 +170,8 @@ const box = () => field("消息");
 const replies = () => find('article[aria-label="模型回复"]');
 const answering = () => visible("正在生成…按 Esc 停止");
 /** 输入框上方的错误。 */
-const problem = () =>
-  clean(find('main [role="alert"] > span')[0]?.textContent) || undefined;
+const reason = () => find('main [role="alert"] > span')[0];
+const problem = () => clean(reason()?.textContent) || undefined;
 async function newChat(provider = "deepseek") {
   await nav("chat");
   await click("新建对话", "chat-new");
@@ -673,7 +673,7 @@ async function billing() {
       (await posts()) === sent,
     "missing-price-refused-without-a-request",
   );
-  await small("chat-no-price", () => document.querySelector("main"));
+  await small("chat-no-price", box);
   await size(false);
   await openUsage("uncap");
   await saveCap("", "uncap");
@@ -761,7 +761,7 @@ async function budget() {
       (await posts()) === sent,
     "low-budget-chat-not-sent",
   );
-  await views("chat-low-budget", () => document.querySelector("main"));
+  await views("chat-low-budget", box);
 
   // 调高上限后重试同一条消息：又花 32 微美元，共 0.004518。
   await openUsage("raise");
@@ -811,12 +811,22 @@ async function budget() {
     "spent-budget-test-not-sent",
   );
   await small("test-spent", () => part("ai-test-heading"));
+  // 还在小窗口里，从输入框按 Enter 发送：原因就在输入框上方，不滚动也看得到。
   await newChat();
-  await say("SAMPLE spent", "spent-chat");
+  window.scrollTo(0, 0);
+  box().focus();
+  fill(box(), "SAMPLE spent");
+  await key("Enter");
+  await wait(problem, "spent-chat-refused");
+  await snap("chat-spent", false);
   await check(
-    problem().endsWith(UNSENT) && !replies().length && (await posts()) === sent,
+    problem().endsWith(UNSENT) &&
+      seen(reason()) &&
+      !replies().length &&
+      (await posts()) === sent,
     "spent-budget-chat-not-sent",
   );
+  await size(false);
   await openUsage("restore-cap");
   await saveCap("5", "restore-cap");
   await check(
@@ -856,7 +866,7 @@ async function failures() {
   await newChat();
   await say("SAMPLE refused", "refused");
   await check(problem() === REFUSED, "refused-key-is-explained");
-  await views("chat-refused", () => document.querySelector("main"));
+  await views("chat-refused", box);
   for (const turn of [2, 3]) {
     await click("重试", "refused-again");
     await wait(
@@ -934,7 +944,7 @@ async function failures() {
       problem() === "连接中断，回复不完整。",
     "cut-reply-is-kept",
   );
-  await small("chat-cut", () => document.querySelector("main"));
+  await small("chat-cut", box);
   await totals("cut");
   await answer("hang");
   await newChat("anthropic");
@@ -999,7 +1009,7 @@ async function failures() {
     answering() && (await latest()).status === "pending",
     "tls-request-is-reserved",
   );
-  await small("chat-tls", () => document.querySelector("main"));
+  await small("chat-tls", box);
   await click("停止", "tls-stop");
   await wait(() => !answering() && problem() === STOPPED, "tls-stopped");
   await check(
@@ -1245,6 +1255,9 @@ async function paging() {
   await key("Enter");
   await check(at(pages) && focused(turn("下一页")), "last-page-stays");
   await small("requests-last-page", toggle);
+  await small("requests-long-name", () =>
+    find('ul[aria-label="最近调用"] > li').at(-1),
+  );
 
   // 翻页较慢：先写明正在读取哪一页，旧内容还在。
   await tabTo(() => turn("上一页"), "kb-previous", "ShiftTab");
