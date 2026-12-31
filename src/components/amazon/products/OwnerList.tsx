@@ -4,7 +4,13 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
 import { saveOwner, type Owner, type OwnerKind } from "@/lib/product-archive";
 import { ownerNames } from "./CodeFields";
-import { focusOn, missing, TextField, useDraftForm } from "./common";
+import {
+  canMoveFocus,
+  focusOn,
+  missing,
+  TextField,
+  useDraftForm,
+} from "./common";
 
 const limits: Record<OwnerKind, number> = { store: 80, factory: 160 };
 
@@ -91,7 +97,7 @@ export function OwnerList({
   owners: Owner[];
   note: string;
   disabled: boolean;
-  reload: (message: string) => Promise<boolean>;
+  reload: (message: string, moveFocus: boolean) => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState<Owner>();
   const [round, setRound] = useState(0);
@@ -106,10 +112,12 @@ export function OwnerList({
     setEditing(owner);
     setRound((n) => n + 1);
   }
-  // 取消或保存改名后回到原来的按钮。保存后的刷新期间按钮不可用，等它恢复再聚焦。
+  // 取消或保存改名后回到原来的按钮。保存后的刷新期间按钮不可用，等它恢复再聚焦，
+  // 那时用户已经在另一张卡片里输入的，不移动。
   useEffect(() => {
     if (disabled || !renamed.current) return;
-    focus(`[data-owner-id="${renamed.current}"]`);
+    if (canMoveFocus(card.current))
+      focus(`[data-owner-id="${renamed.current}"]`);
     renamed.current = undefined;
   }, [disabled, round]);
   return (
@@ -158,6 +166,7 @@ export function OwnerList({
             edit();
             return reload(
               editing ? `已保存${label}名称。` : `已添加${label}。`,
+              canMoveFocus(card.current),
             );
           }}
         />

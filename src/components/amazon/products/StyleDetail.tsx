@@ -23,6 +23,7 @@ import { shortTime } from "../shortlist/common";
 import { CodeForm, EndForm } from "./CodeForm";
 import { blankCode, codeNames, kindOf, toCode } from "./CodeFields";
 import {
+  canMoveFocus,
   codeText,
   listingText,
   ReadButton,
@@ -222,7 +223,7 @@ export function StyleDetail({
   const target = useRef<string>(undefined);
   useEffect(() => {
     if (blocked || !target.current) return;
-    reveal(container, target.current);
+    if (canMoveFocus(container.current)) reveal(container, target.current);
     target.current = undefined;
   }, [blocked, data]);
   function saved(message: string, variantId?: string) {

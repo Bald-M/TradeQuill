@@ -33,6 +33,7 @@ import {
   toText,
 } from "./CodeFields";
 import {
+  canMoveFocus,
   codeText,
   DraftForm,
   Field,
@@ -111,6 +112,7 @@ function VariantField({
   const [found, setFound] = useState<ProductPage>();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  const area = useRef<HTMLDivElement>(null);
   const select = useRef<HTMLButtonElement>(null);
   async function run(read: () => Promise<void>) {
     if (busy) return;
@@ -131,10 +133,12 @@ function VariantField({
       change("");
       setFinding(false);
       setFound(undefined);
-      requestAnimationFrame(() => select.current?.focus());
+      requestAnimationFrame(() => {
+        if (canMoveFocus(area.current)) select.current?.focus();
+      });
     });
   return (
-    <div className="grid min-w-0 gap-3">
+    <div ref={area} className="grid min-w-0 gap-3">
       <Field
         name="variantId"
         label="对应子款"

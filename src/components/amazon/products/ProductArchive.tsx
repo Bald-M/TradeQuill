@@ -142,8 +142,9 @@ export function ProductArchive() {
     setFilter(value);
     setPage(1);
   }
-  function reloadOwners(message: string) {
-    show({ page: "owners" });
+  // 保存后把焦点移到页首的提示。用户已经在另一张卡片里输入时，moveFocus 为 false。
+  function reloadOwners(message: string, moveFocus: boolean) {
+    if (moveFocus) reveal(container);
     return reading.load(message);
   }
   const current: Section =

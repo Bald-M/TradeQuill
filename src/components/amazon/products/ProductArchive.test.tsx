@@ -468,6 +468,25 @@ it("binds a factory article with its spec and lists it under the variant", async
   );
 });
 
+it("leaves focus outside the style alone when a saved style is reread", async () => {
+  backend.save_ops_variant = () => ({ id: "red", version: 2 });
+  const user = mount();
+  await openStyle(user);
+  await user.click(
+    (await inVariant("RED")).getByRole("button", { name: /编辑子款/ }),
+  );
+  await fill(user, "内容", "正红");
+  const release = hold("get_ops_product");
+  await user.click(button("保存子款"));
+  await waitFor(() => expect(calls("get_ops_product")).toHaveLength(2));
+  await settled();
+  button("编码查询").focus();
+  await release();
+  expect(await screen.findByText("已保存子款。")).toBeVisible();
+  await settled();
+  expect(button("编码查询")).toHaveFocus();
+});
+
 it("returns to the variant it came from when a form is left without saving", async () => {
   const user = mount();
   await openStyle(user);
@@ -710,6 +729,19 @@ it("corrects a mapping to a variant of another style", async () => {
     expect(screen.getByRole("combobox", { name: "对应子款" })).toHaveFocus(),
   );
   expect(calls("correct_ops_product_code")).toEqual([]);
+
+  // Typing in another field while the style is read is not interrupted.
+  await user.click(button("改到其他款式"));
+  await user.type(screen.getByLabelText("查找款式"), "刮刀{Enter}");
+  const release = hold("get_ops_product");
+  await user.click(await screen.findByRole("button", { name: /SAMPLE-02/ }));
+  await user.type(screen.getByLabelText("更正原因"), "关联错");
+  await release();
+  await settled();
+  expect(screen.queryByLabelText("查找款式")).toBeNull();
+  await user.keyboard("款式");
+  expect(screen.getByLabelText("更正原因")).toHaveValue("关联错款式");
+
   await chooseSelectOption("对应子款", "SAMPLE-02-A（颜色：红）");
   await fill(user, "来源", "实物核对");
   await fill(user, "更正原因", "关联错款式");
@@ -1123,6 +1155,42 @@ it("lists candidates with reasons, selects none and only prefills the form", asy
   expect(screen.getByRole("heading", { name: /SAMPLE-01 / })).toBeVisible();
 });
 
+it("lists every reason when a variant has several of the same kind", async () => {
+  const texts = [
+    "同厂家的款号曾关联此子款，2026-05-01 起停用",
+    "同厂家的款号（厂家规格「蓝」）曾关联此子款，2026-06-01 起停用",
+  ];
+  backend.lookup_ops_product_code = (): Lookup => ({
+    resolved: null,
+    candidates: [
+      {
+        variantId: "red",
+        styleId: "style-1",
+        styleCode: "SAMPLE-01",
+        styleName: "示例硅胶垫",
+        variantCode: "SAMPLE-01-RED",
+        attributes: [{ name: "颜色", value: "红" }],
+        reasons: texts.map((text) => ({
+          code: "sameFactoryArticlePast",
+          text,
+        })),
+      },
+    ],
+  });
+  const complaint = vi.spyOn(console, "error");
+  const user = mount();
+  await user.click(await screen.findByRole("button", { name: "编码查询" }));
+  await chooseSelectOption("编码类型", "厂家款号");
+  await chooseSelectOption("厂家", "示例厂家");
+  await fill(user, "厂家款号", "F-88");
+  await user.click(button("查询"));
+  for (const text of texts) expect(await screen.findByText(text)).toBeVisible();
+  // React reports repeated keys, and may then drop or repeat a line.
+  expect(
+    complaint.mock.calls.filter(([text]) => String(text).includes("same key")),
+  ).toEqual([]);
+});
+
 it("says when nothing matches and drops an answer after the question changes", async () => {
   let answer!: (value: Lookup) => void;
   backend.lookup_ops_product_code = () =>
@@ -1165,6 +1233,9 @@ it("adds and renames stores and factories without resubmitting", async () => {
   await user.click(button("添加店铺"));
   expect(await screen.findByText("已添加店铺。")).toBeVisible();
   expect(screen.getByLabelText("店铺名称")).toHaveValue("");
+  // The saved form is gone, so focus goes to the page, which starts with the notice.
+  await settled();
+  expect(screen.getByRole("region", { name: "商品档案" })).toHaveFocus();
 
   await press(user, "改名 示例厂家");
   expect(screen.getByLabelText("厂家名称")).toHaveValue("示例厂家");
@@ -1296,6 +1367,54 @@ it("moves focus into a rename and back to its button", async () => {
   await waitFor(() => expect(calls("list_ops_products")).toHaveLength(3));
   await settled();
   expect(rename()).toHaveFocus();
+});
+
+it.each([
+  ["saved", "save_ops_product_owner"],
+  ["reread", "list_ops_products"],
+])(
+  "keeps focus in the other card when it moved there before a rename was %s",
+  async (_, command) => {
+    backend.save_ops_product_owner = () => ({ id: "store-b", version: 4 });
+    const user = mount();
+    await press(user, "店铺与厂家");
+    await press(user, "改名 示例店铺 B");
+    await user.keyboard(" 新名");
+    const release = hold(command);
+    const before = calls(command).length;
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(calls(command)).toHaveLength(before + 1));
+    await settled();
+    const other = screen.getByLabelText("厂家名称");
+    await user.type(other, "示例厂家");
+    await release();
+    expect(await screen.findByText("已保存店铺名称。")).toBeVisible();
+    await waitFor(() => expect(button("改名 示例店铺 B")).toBeEnabled());
+    await settled();
+    await user.keyboard(" C");
+    expect(other).toHaveValue("示例厂家 C");
+  },
+);
+
+it("goes back to the rename button from its own card and after giving up", async () => {
+  backend.save_ops_product_owner = () => ({ id: "store-b", version: 4 });
+  const user = mount();
+  await press(user, "店铺与厂家");
+  await press(user, "改名 示例店铺 B");
+  const release = hold("list_ops_products");
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(calls("list_ops_products")).toHaveLength(2));
+  await settled();
+  await user.click(screen.getByLabelText("店铺名称"));
+  await release();
+  await waitFor(() => expect(button("改名 示例店铺 B")).toHaveFocus());
+
+  await user.keyboard("{Enter}");
+  await user.keyboard(" 新名");
+  await user.click(button("取消"));
+  await user.click(button("放弃并离开"));
+  await settled();
+  expect(button("改名 示例店铺 B")).toHaveFocus();
 });
 
 it("points to the owner list when no store exists yet", async () => {
