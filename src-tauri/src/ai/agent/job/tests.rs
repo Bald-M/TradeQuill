@@ -519,6 +519,27 @@ impl Desk {
     }
 }
 
+/// 手动验收用的真实模型，写成 `厂商/模型=输入单价/输出单价`。登记单价，每月上限设为 2 美元。
+fn real_model(desk: &Desk, model: &str) -> ModelChoice {
+    let (model, prices) = model.split_once('=').expect("厂商/模型=输入单价/输出单价");
+    let (provider, model) = model.split_once('/').expect("厂商/模型");
+    let (input, output) = prices.split_once('/').expect("输入单价/输出单价");
+    let provider: Provider = serde_json::from_value(json!(provider)).unwrap();
+    let price = PriceInput {
+        provider,
+        model: model.into(),
+        input: input.into(),
+        output: output.into(),
+        effective_from: "2020-01-01".into(),
+    };
+    save_price(desk.path(), price).unwrap();
+    set_cap(desk.path(), Some("2"));
+    ModelChoice {
+        provider,
+        model: model.into(),
+    }
+}
+
 struct Done {
     job: Value,
     requests: Vec<Value>,

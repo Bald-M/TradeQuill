@@ -148,13 +148,17 @@ impl Desk {
     }
 }
 
-/// 代替模型调用一次工具，返回错误码。
-#[track_caller]
-fn refused(run: &Run<QuoteHost>, (name, arguments): Call) -> &'static str {
+/// 代替模型调用一次工具。
+fn call(run: &Run<QuoteHost>, (name, arguments): Call) -> std::result::Result<Value, ToolError> {
     let Value::Object(arguments) = arguments else {
         panic!("参数必须是对象")
     };
-    block_on(run.host.call(name, arguments)).unwrap_err().code
+    block_on(run.host.call(name, arguments))
+}
+
+#[track_caller]
+fn refused(run: &Run<QuoteHost>, wrong: Call) -> &'static str {
+    call(run, wrong).unwrap_err().code
 }
 
 #[test]
@@ -365,4 +369,386 @@ fn a_run_has_the_same_conditions_as_a_task_and_shares_its_place() {
     drop(_run);
     let (_, _run) = task().unwrap();
     assert_eq!(quote().err().unwrap().code, "JOB_RUNNING");
+}
+
+#[test]
+fn numbers_that_are_not_in_the_text_are_returned_once_for_correction() {
+    let desk = Desk::new();
+    let done = desk.recognize(
+        Anthropic,
+        &Previews::default(),
+        pasted(),
+        |round, seen| match round {
+            1 => {
+                let mut dated = east();
+                dated["effectiveFrom"] = json!("2099-01-01");
+                Say::Calls(vec![drafts(&[invented(), dated])])
+            }
+            _ => {
+                assert_eq!(seen.error(), "value_not_in_text");
+                let missing = json!([
+                    { "draft": 1, "field": "quote.bands[0].rate", "value": "46" },
+                    { "draft": 2, "field": "effectiveFrom", "value": "2099-01-01" },
+                ]);
+                assert_eq!(seen.results[0].1["detail"], missing);
+                Say::Calls(vec![drafts(&[west(), east()])])
+            }
+        },
+    );
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("succeeded -", 2)
+    );
+    assert_eq!(done.job["records"].as_array().unwrap().len(), 2);
+    assert_eq!(done.job["costUsd"], "0.001998");
+    let refused = "quote_draft_submit error value_not_in_text";
+    assert_eq!(desk.audit(), [refused, "quote_draft_submit ok"]);
+}
+
+#[test]
+fn a_second_answer_with_invented_numbers_ends_the_run_with_nothing_written() {
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let file = chosen(preview(&previews, "示例报价.txt", TEXT.into()));
+    // 另一条是对的也不写：不能只留下一部分。
+    let answer = |_: usize, _: &Seen| Say::Calls(vec![drafts(&[east(), invented()])]);
+    let done = desk.recognize(Deepseek, &previews, file.clone(), answer);
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed VALUE_NOT_IN_TEXT", 2)
+    );
+    assert_eq!(done.job["records"], json!([]));
+    desk.assert_nothing_saved();
+    // 原件预览没有用掉，可以改为手动录入。
+    assert_eq!(previews.text(&file).unwrap(), TEXT);
+}
+
+#[test]
+fn other_mistakes_are_explained_and_do_not_use_up_the_correction() {
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let done = desk.recognize(Deepseek, &previews, pasted(), |round, seen| {
+        let detail = |code: &str| {
+            assert_eq!(seen.error(), code);
+            seen.results.last().unwrap().1["detail"].to_string()
+        };
+        let mut draft = west();
+        match round {
+            1 => {
+                draft.as_object_mut().unwrap().remove("channel");
+            }
+            2 => {
+                let detail = detail("invalid_arguments");
+                assert!(
+                    detail.contains("第 2 条") && detail.contains("channel"),
+                    "{detail}"
+                );
+                draft = invented();
+            }
+            3 => {
+                assert!(detail("value_not_in_text").contains("46"));
+                // 数字都在原文里，但档位没有从低到高。
+                draft["quote"]["bands"] =
+                    json!([{ "from": "45", "rate": "43.5" }, { "from": "21", "rate": "45" }]);
+            }
+            _ => {
+                let detail = detail("rate_invalid");
+                assert!(detail.contains("第 2 条：请填写 1–100 个"), "{detail}");
+            }
+        }
+        Say::Calls(vec![drafts(&[east(), draft])])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("succeeded -", 4)
+    );
+    assert_eq!(desk.saved().len(), 2);
+}
+
+#[test]
+fn a_model_that_keeps_getting_it_wrong_is_stopped() {
+    // 每轮换一种错误，最多四轮。
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let done = desk.recognize(Deepseek, &previews, pasted(), |round, _| {
+        let mut draft = west();
+        match round % 2 {
+            0 => draft["quote"]["currency"] = json!("EUR"),
+            _ => draft["period"] = json!("spring"),
+        }
+        Say::Calls(vec![drafts(&[draft])])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed ROUND_LIMIT", 4)
+    );
+    desk.assert_nothing_saved();
+    // 连续三轮同样的错误。一次最多 20 条。
+    drop(desk);
+    let desk = Desk::new();
+    let many = |_: usize, _: &Seen| Say::Calls(vec![drafts(&vec![west(); 21])]);
+    let done = desk.recognize(Deepseek, &previews, pasted(), many);
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed TOOL_FAILED", 3)
+    );
+    desk.assert_nothing_saved();
+
+    let run = desk.hold_quote(&previews, pasted());
+    assert_eq!(run.limit, Duration::from_secs(10 * 60));
+    assert_eq!(refused(&run, drafts(&[])), "invalid_arguments");
+    assert_eq!(
+        refused(&run, ("quote_draft_submit", json!({}))),
+        "invalid_arguments"
+    );
+    call(&run, drafts(&vec![west(); 20])).unwrap();
+    assert_eq!(desk.saved().len(), 20);
+}
+
+#[test]
+fn quotes_split_over_several_calls_are_asked_for_again_in_one() {
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let done = desk.recognize(Anthropic, &previews, pasted(), |round, seen| match round {
+        1 => Say::Calls(vec![drafts(&[invented()])]),
+        2 => Say::Calls(vec![drafts(&[west()]), drafts(&[east()])]),
+        _ => {
+            // 上一次退回的说明不会再附在这两个调用上。
+            for (_, result) in &seen.results[1..] {
+                assert_eq!(result["error"]["code"], "too_many_calls");
+                assert_eq!(result.get("detail"), None);
+            }
+            assert_eq!(seen.results.len(), 3);
+            Say::Calls(vec![drafts(&[west(), east()])])
+        }
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("succeeded -", 3)
+    );
+    // 同一份原件，只存一次。
+    let saved = desk.saved();
+    let sources = "SELECT count(*) FROM ops_rate_sources";
+    let sources: u32 = desk.db.query_row(sources, [], |r| r.get(0)).unwrap();
+    assert_eq!((saved.len(), sources), (2, 1));
+}
+
+#[test]
+fn only_the_declared_tool_is_executed() {
+    let desk = Desk::new();
+    let run = desk.hold_quote(&Previews::default(), pasted());
+    // 平台有这个工具，但没有声明给这次运行；另一个根本不存在。
+    assert_eq!(refused(&run, ("rules_get", json!({}))), "permission_denied");
+    assert_eq!(
+        refused(&run, ("rate_confirm", json!({}))),
+        "permission_denied"
+    );
+    let audit = [
+        "rules_get denied permission_denied",
+        "unknown denied permission_denied",
+    ];
+    assert_eq!(desk.audit(), audit);
+    // 任务、租约和原文由平台提供，写了也不接受。
+    let mut arguments = drafts(&[west()]).1;
+    arguments["originalText"] = json!("改写过的原文");
+    assert_eq!(
+        refused(&run, ("quote_draft_submit", arguments)),
+        "invalid_arguments"
+    );
+    let mut draft = west();
+    draft["kind"] = json!("storage");
+    call(&run, drafts(&[draft])).unwrap();
+    // 只能写头程报价。
+    assert_eq!(desk.saved()[0].detail["kind"], "freight");
+}
+
+#[test]
+fn nothing_is_written_after_a_stop() {
+    // 模型正在回复时停止：它提交的草稿不写入。
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let file = chosen(preview(&previews, "示例报价.txt", TEXT.into()));
+    for (reason, end) in [
+        ("STOPPED", "cancelled STOPPED"),
+        ("SETTINGS_CHANGED", "cancelled SETTINGS_CHANGED"),
+    ] {
+        let runtime = desk.runtime.clone();
+        let done = desk.recognize(Deepseek, &previews, file.clone(), move |_, _| {
+            runtime.halt(None, reason);
+            Say::Calls(vec![drafts(&[west()])])
+        });
+        assert_eq!((done.end().as_str(), done.requests.len()), (end, 1));
+    }
+    // 工具已经在执行，写入之前才停止。
+    let run = desk.hold_quote(&previews, file.clone());
+    desk.runtime.cancel();
+    assert_eq!(refused(&run, drafts(&[west()])), "stopped");
+    desk.assert_nothing_saved();
+    block_on(run.execute());
+    assert_eq!(desk.latest()["errorCode"], "SETTINGS_CHANGED");
+    assert_eq!(previews.text(&file).unwrap(), TEXT);
+}
+
+#[test]
+fn a_stop_that_comes_after_the_drafts_were_written_does_not_undo_them() {
+    let desk = Desk::new();
+    let run = desk.hold_quote(&Previews::default(), pasted());
+    call(&run, drafts(&[west()])).unwrap();
+    stop(&desk.runtime, desk.path(), &run.slot.id).unwrap();
+    run.settle(End::Interrupted, 1, false);
+    let job = desk.latest();
+    assert_eq!(
+        (&job["status"], &job["errorCode"]),
+        (&json!("succeeded"), &Value::Null)
+    );
+    assert_eq!(job["records"], json!([desk.saved()[0].record]));
+}
+
+#[test]
+fn a_disabled_agent_or_a_replaced_original_ends_the_run() {
+    // 模型正在回复时停用。
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let dir = desk.path().to_owned();
+    let done = desk.recognize(Deepseek, &previews, pasted(), move |_, _| {
+        disable(&dir);
+        Say::Calls(vec![drafts(&[west()])])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("cancelled AGENT_DISABLED", 1)
+    );
+    assert_eq!(desk.audit(), ["quote_draft_submit denied AGENT_DISABLED"]);
+    desk.assert_nothing_saved();
+    drop(desk);
+
+    // 模型正在回复时换了原件：不能把草稿附到另一份原件上。
+    let desk = Desk::new();
+    let file = chosen(preview(&previews, "示例报价.txt", TEXT.into()));
+    let other = Arc::<Mutex<Option<Original>>>::default();
+    let (shared, replaced) = (previews.clone(), other.clone());
+    let done = desk.recognize(Deepseek, &previews, file, move |_, _| {
+        let token = preview(&shared, "另一份.txt", TEXT.into());
+        *replaced.lock().unwrap() = Some(chosen(token));
+        Say::Calls(vec![drafts(&[west()])])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed PREVIEW_EXPIRED", 1)
+    );
+    desk.assert_nothing_saved();
+    let other = other.lock().unwrap().take().unwrap();
+    assert_eq!(previews.text(&other).unwrap(), TEXT);
+
+    // 两轮之间停用或换了原件：不再请求模型。
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let (_, run) = desk.quote(Deepseek, &vendor.url, &previews, other).unwrap();
+    preview(&previews, "示例报价.txt", TEXT.into());
+    block_on(run.execute());
+    assert_eq!(desk.latest()["errorCode"], "PREVIEW_EXPIRED");
+    let (_, run) = desk
+        .quote(Deepseek, &vendor.url, &previews, pasted())
+        .unwrap();
+    disable(desk.path());
+    block_on(run.execute());
+    assert_eq!(desk.latest()["errorCode"], "AGENT_DISABLED");
+    assert!(vendor.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_write_leaves_nothing_behind_and_keeps_the_original() {
+    let desk = Desk::new();
+    let previews = Previews::default();
+    let file = chosen(preview(&previews, "示例报价.txt", TEXT.into()));
+    let full = "CREATE TRIGGER full BEFORE INSERT ON ops_rate_entries
+        WHEN new.effective_to='2099-01-16' BEGIN SELECT RAISE(ABORT,'full'); END";
+    desk.db.execute(full, []).unwrap();
+    let done = desk.recognize(Deepseek, &previews, file.clone(), |round, seen| {
+        if round > 1 {
+            // 不把数据库的说明交给模型。
+            assert_eq!(seen.error(), "storage_unavailable");
+            assert!(!json!(seen.results).to_string().contains("full"));
+        }
+        Say::Calls(vec![drafts(&[west()])])
+    });
+    assert_eq!(
+        (done.end().as_str(), done.requests.len()),
+        ("failed TOOL_FAILED", 3)
+    );
+    desk.assert_nothing_saved();
+    assert_eq!(previews.text(&file).unwrap(), TEXT);
+}
+
+/// 本机凭据属于负责人。
+struct Owner;
+
+impl OwnerStore for Owner {
+    fn register(&self, _: &str) -> std::result::Result<String, String> {
+        Ok("SAMPLE-OWNER".into())
+    }
+    fn identity(&self, _: &str) -> std::result::Result<Option<String>, String> {
+        Ok(Some("SAMPLE-OWNER".into()))
+    }
+}
+
+#[test]
+fn drafts_take_effect_only_after_the_owner_confirms_them() {
+    let mut desk = Desk::new();
+    let done = desk.recognize(Deepseek, &Previews::default(), pasted(), |_, _| {
+        Say::Calls(vec![drafts(&[west()])])
+    });
+    let draft: Revision = serde_json::from_value(done.job["records"][0].clone()).unwrap();
+    let published = |db: &Connection| -> u32 {
+        let sql = "SELECT count(*) FROM ops_params WHERE table_name='freight_quote'
+            AND param_key LIKE '示例货代|空派|美西/%' AND status='active'";
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    rates::bind(&mut desk.db, &Actor::local_human(), &Owner).unwrap();
+    let agent = Actor::Agent(registry::builtin(&desk.local()).unwrap().id);
+    let denied = rates::confirm(&mut desk.db, &agent, &Owner, &draft).unwrap_err();
+    assert_eq!((denied.code, published(&desk.db)), ("owner_required", 0));
+    rates::confirm(&mut desk.db, &Actor::local_human(), &Owner, &draft).unwrap();
+    // 不区分淡旺季，两季各一条。
+    assert_eq!(published(&desk.db), 2);
+}
+
+/// 真实模型的验收，步骤见 `docs/validation/issue70.md`。会产生费用，只能手动运行：
+/// 密钥从系统钥匙串读取，报价是合成的。`TQ_JOB_MODELS` 的写法与选品任务的验收相同。
+#[test]
+#[ignore = "会请求真实模型并产生费用，需要钥匙串里的密钥，使用合成数据"]
+fn real_models_copy_the_numbers_of_a_synthetic_quote() {
+    let models = std::env::var("TQ_JOB_MODELS").expect("设置 TQ_JOB_MODELS 后运行");
+    let first = Desk::new();
+    for model in models.split(',') {
+        let desk = first.twin();
+        let choice = real_model(&desk, model);
+        let prepare = |dir: &Path, id: &str| plan(dir, &KeyringStore, choice, JobKind::Quote, id);
+        let (dir, previews) = (desk.path().into(), Previews::default());
+        let started = quote::start(&desk.runtime, dir, &previews, pasted(), prepare);
+        let (_, run) = block_on(started).unwrap();
+        block_on(run.execute());
+        let (job, saved) = (desk.latest(), desk.saved());
+        eprintln!("{job}\n{:#?}\n{saved:#?}", desk.audit());
+        assert_eq!(job["status"], "succeeded");
+        // 名称怎么写由模型决定，数字必须照抄。
+        let numbers = |to: &str, detail: &Value| {
+            let quote = &detail["quote"];
+            let bands = quote["bands"].as_array().unwrap().iter();
+            let rates: Vec<_> = bands.map(|band| band["rate"].clone()).collect();
+            json!([
+                to,
+                quote["billing"],
+                quote["minimum"],
+                rates,
+                quote["currency"],
+                quote["transit_days"]
+            ])
+        };
+        let copied: Vec<_> = saved
+            .iter()
+            .map(|saved| numbers(&saved.to, &saved.detail))
+            .collect();
+        let written = [west(), east()].map(|draft| numbers("2099-01-16", &draft));
+        assert_eq!(copied, written);
+    }
 }

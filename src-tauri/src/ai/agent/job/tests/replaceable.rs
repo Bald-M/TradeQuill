@@ -309,24 +309,8 @@ fn real_models_give_the_same_platform_numbers() {
     let first = Desk::new();
     let mut platform = None;
     for model in models.split(',') {
-        let (model, prices) = model.split_once('=').expect("厂商/模型=输入单价/输出单价");
-        let (provider, model) = model.split_once('/').expect("厂商/模型");
-        let (input, output) = prices.split_once('/').expect("输入单价/输出单价");
-        let provider: Provider = serde_json::from_value(json!(provider)).unwrap();
         let desk = first.twin();
-        let price = PriceInput {
-            provider,
-            model: model.into(),
-            input: input.into(),
-            output: output.into(),
-            effective_from: "2020-01-01".into(),
-        };
-        save_price(desk.path(), price).unwrap();
-        set_cap(desk.path(), Some("2"));
-        let choice = ModelChoice {
-            provider,
-            model: model.into(),
-        };
+        let choice = real_model(&desk, model);
         let prepare = |dir: &Path, id: &str| plan(dir, &KeyringStore, choice, JobKind::Task, id);
         let started = start(&desk.runtime, desk.path().into(), online(&desk), prepare);
         let (_, run) = block_on(started).unwrap();
