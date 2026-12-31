@@ -2172,9 +2172,10 @@ async function excludeByP2() {
   );
   await boardShows(JUDGE, "待定", "p2-exclusion-moves-the-task-on");
   await open(JUDGE, TRAY, 2, "tray-out");
+  const ruled = "P2 液体、膏体或粉末：判为「排除」，理由：凝胶不能按普货发。";
   await explainsExclusion(
     "这个产品",
-    "P2 液体、膏体或粉末：判为「排除」，理由：凝胶不能按普货发。",
+    ruled,
     "P2 判为「排除」后不能改判，也不能放行。任务不等这个产品，不用再处理。",
     2,
     "report-explains-the-p2-exclusion",
@@ -2187,6 +2188,16 @@ async function excludeByP2() {
     [head(), ...gates()].join("\n"),
   );
   await views("excluded-by-p2");
+  // 已经选「砍」的产品没有下一步，只留原因。
+  await conclude(TRAY, 2, "砍", "凝胶发不了，不做了。", "tray");
+  await explainsExclusion(
+    "这个产品",
+    ruled,
+    "",
+    2,
+    "dropped-product-needs-nothing-more",
+  );
+  await snap("excluded-and-dropped");
 }
 
 /** 唯一的产品被排除：任务不会自动结束，重新放行后可以继续，也可以砍。 */
@@ -2227,13 +2238,6 @@ async function onlyProduct() {
         button(name),
       ),
     "dropping-while-excluded-ends-the-task",
-  );
-  await explainsExclusion(
-    "所有产品都",
-    UNRELEASED,
-    "",
-    1,
-    "dropped-product-needs-nothing-more",
   );
   await views("dropped-while-excluded");
   await boardShows(ONLY, "已砍", "board-shows-dropped");
@@ -2544,7 +2548,10 @@ async function scoreBands() {
   let form = await openVerdict(OVEN, "needs-evidence");
   await press(field("留", form));
   await verify(
-    visible("还没有通过：G8 综合评分。可以先留，定款前要处理。", form),
+    visible(
+      "还没有通过：G8 综合评分。可以先留，定款前要处理。缺 Agent 提交的资料时，请先在任务看板重跑补齐，任务离开待评审后不能再重跑。",
+      form,
+    ),
     "needs-evidence-can-be-kept-for-now",
     clean(form.innerText),
   );
