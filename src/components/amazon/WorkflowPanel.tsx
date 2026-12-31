@@ -104,16 +104,24 @@ export function WorkflowPanel() {
   useUnsavedChanges({ dirty: false, busy, save: async () => false });
 
   const container = useRef<HTMLDivElement>(null);
-  // 操作后原按钮可能消失，读取结束后把焦点放到结果上。
-  const focusAfter = useRef("");
+  // 操作后原按钮可能消失，写入和读取都结束后把焦点放到结果上，后提出的去向覆盖先提出的。
+  // 去向要和 busy、loading 在同一次渲染里判断，所以放在 state，不用 ref。
+  const [focusNext, setFocusNext] = useState<{
+    id: string;
+    /** 焦点已在别处就不抢，例如下一份草稿的出错字段、弹窗还给的按钮或正在写的内容。 */
+    ifLost?: boolean;
+  } | null>(null);
   useEffect(() => {
-    if (loading || !focusAfter.current) return;
+    if (busy || loading || !focusNext) return;
+    setFocusNext(null);
     const target =
-      document.getElementById(focusAfter.current) ??
+      document.getElementById(focusNext.id) ??
       document.getElementById(noticeId);
-    focusAfter.current = "";
-    target?.focus();
-  });
+    const active = document.activeElement;
+    const elsewhere =
+      active && active !== document.body && !target?.contains(active);
+    if (!focusNext.ifLost || !elsewhere) target?.focus();
+  }, [busy, loading, focusNext]);
 
   // 「保存后离开」会接连写入，中间不一定重新渲染，所以不能用渲染时的 busy 和 loading 判断。
   const writing = useRef(false);
@@ -154,7 +162,7 @@ export function WorkflowPanel() {
       // 正在读取时等它结束；上次没读到最新内容就不写入。
       if (!(await reading.current)) {
         warn(`${draft}现在显示的内容可能已过期，请先刷新。`);
-        focusAfter.current = noticeId;
+        setFocusNext({ id: noticeId });
         return false;
       }
       setNotice(null);
@@ -165,14 +173,19 @@ export function WorkflowPanel() {
       // 「保存后离开」时焦点不在这份草稿上，移到它所在的任务。
       const row = document.getElementById(focusId);
       if (draft && !row?.contains(document.activeElement))
-        focusAfter.current = focusId;
+        setFocusNext({ id: focusId });
       return false;
     } finally {
       writing.current = false;
       setBusy(false);
     }
-    focusAfter.current = focusId;
-    return load(options.page ?? page);
+    setFocusNext(
+      focusId ? { id: focusId, ifLost: focusId !== noticeId } : null,
+    );
+    if (await load(options.page ?? page)) return true;
+    // 任务还显示旧状态，看不出已经写入。结果提示的下面就是刷新失败的原因。
+    if (focusId) setFocusNext({ id: noticeId });
+    return false;
   };
 
   function refresh() {
@@ -187,7 +200,7 @@ export function WorkflowPanel() {
   function turn(next: number) {
     guard(() => {
       setNotice(null);
-      focusAfter.current = countId;
+      setFocusNext({ id: countId });
       void load(next);
     });
   }
@@ -654,6 +667,11 @@ function TaskRow({
   const version = useRef(task.version);
   version.current = task.version;
   const report = (text: string) => setError({ text, version: version.current });
+  // 出错字段已在视口内时，聚焦它不会滚动，下面的错误可能还看不到。
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    alertRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
   function show(next: typeof open) {
     returnTo.current = next ? null : open;
     report("");
@@ -696,6 +714,7 @@ function TaskRow({
 
   const alert = error.version === task.version && error.text && (
     <p
+      ref={alertRef}
       id={`${taskRowId(task.id)}-error`}
       role="alert"
       className="leading-6 text-destructive"
@@ -726,6 +745,11 @@ function TaskRow({
           busy={busy}
           blocked={blocked}
           onClose={() => show(null)}
+          // 「放弃并离开」由弹窗把焦点还给触发它的按钮，不回到「报告失败」。
+          onDiscard={() => {
+            report("");
+            setOpen(null);
+          }}
           onError={report}
           onSave={(reason, note) =>
             save(
@@ -848,6 +872,7 @@ function FailForm({
   busy,
   blocked,
   onClose,
+  onDiscard,
   onError,
   onSave,
   children,
@@ -856,6 +881,7 @@ function FailForm({
   busy: boolean;
   blocked: boolean;
   onClose: () => void;
+  onDiscard: () => void;
   onError: (text: string) => void;
   onSave: (reason: ExceptionKind, note: string) => Promise<boolean>;
   children: ReactNode;
@@ -864,27 +890,32 @@ function FailForm({
   const errorId = `${taskRowId(task.id)}-error`;
   const [reason, setReason] = useState<ExceptionKind | "">("");
   const [note, setNote] = useState("");
-  const [checked, setChecked] = useState(false);
+  /** 校验没通过的次数。 */
+  const [checked, setChecked] = useState(0);
   const reasonField = useRef<HTMLButtonElement>(null);
   const noteField = useRef<HTMLTextAreaElement>(null);
+  // 前一份草稿刚保存时，新内容还没显示。等显示后再报错和聚焦，错误才对应新版本，字段才留在视口内。
+  useEffect(() => {
+    if (!checked) return;
+    onError(reason ? "请填写失败说明。" : "请选择失败原因。");
+    (reason ? noteField : reasonField).current?.focus();
+  }, [checked]);
 
   async function save() {
     const text = note.trim();
     if (!reason || !text) {
-      setChecked(true);
-      onError(reason ? "请填写失败说明。" : "请选择失败原因。");
-      (reason ? noteField : reasonField).current?.focus();
+      setChecked((times) => times + 1);
       return false;
     }
     return onSave(reason, text);
   }
-  const missingReason = checked && !reason;
-  const missingNote = checked && !note.trim();
+  const missingReason = checked > 0 && !reason;
+  const missingNote = checked > 0 && !note.trim();
   useUnsavedChanges({
     dirty: reason !== "" || note.trim() !== "",
     busy,
     save,
-    discard: onClose,
+    discard: onDiscard,
   });
 
   return (
