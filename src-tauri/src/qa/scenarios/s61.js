@@ -1606,6 +1606,25 @@ async function workFailures() {
     [rows + 1, ""],
     "saving-again-writes-one-plan",
   );
+
+  // 保存后表单还留着填写的值。这时刷新失败，方案和输入都不变。
+  const plan = clean(shownPlan().innerText);
+  await mark("break-ops_candidates");
+  await click("刷新", "refresh-failing", pane());
+  await wait(() => problem().startsWith("刷新失败："), "refresh-failed");
+  await equal(
+    [values(), clean(shownPlan().innerText)],
+    [FILLED, plan],
+    "a-failed-refresh-keeps-the-input-too",
+  );
+  await snap("refresh-failed-with-input");
+  await mark("heal-ops_candidates");
+  await refresh("refresh-healed");
+  await equal(
+    [problem(), values()],
+    ["", FILLED],
+    "refreshing-keeps-the-input",
+  );
 }
 
 async function fieldErrors() {
@@ -1715,6 +1734,9 @@ async function unsavedInput() {
     [true, edited],
     "staying-keeps-the-input",
   );
+  await click("刷新", "refresh-unsaved", pane());
+  await leave("继续编辑", "refresh-stay");
+  await equal(values(), edited, "refreshing-asks-before-dropping-the-input");
   await click("返回列表", "discard-back", pane());
   await leave("放弃并离开", "discard");
   await wait(() => list() && button("刷新", pane()), "discarded");
