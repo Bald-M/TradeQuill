@@ -1463,6 +1463,23 @@ it("collects self-declared ratings and edits one with its version", async () => 
   expect(press("修改评审人甲的评分", "团队评审")).toHaveFocus();
 });
 
+it.each([
+  ["团队评审", "添加评分", "1", "2"],
+  ["负责人结论", "给出结论", "待定", "砍"],
+])(
+  "keeps a focus ring in %s when an arrow key moves the choice",
+  async (part, open, from, to) => {
+    const user = await show();
+    await user.click(press(open, part));
+    await user.click(screen.getByRole("radio", { name: from }));
+    await user.keyboard("{ArrowRight}");
+    const chosen = screen.getByRole("radio", { name: to });
+    expect(chosen).toHaveFocus();
+    // WebKit 不把方向键移来的焦点当作 :focus-visible，不会画浏览器自带的焦点框。
+    expect(chosen).toHaveClass("focus:outline-2");
+  },
+);
+
 it("asks before an unsaved rating is lost to another selection", async () => {
   twoVersions();
   const user = await show(
