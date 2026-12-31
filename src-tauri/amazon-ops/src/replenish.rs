@@ -6,6 +6,8 @@
 //! - 渠道多时计算要几秒，所以取数和保存各开一个短事务，计算时不占数据库锁。
 //! - 人工填写的数写进计算记录并标明来源，不写回参数表。
 //! - Agent 保存的试算只供报告引用，界面和定款只认人保存的方案。
+//! - 界面和报告用 [`require_finalizable`] 显示能否定款；真正定款按候选走 [`Finalizable`]，
+//!   以当天重算的结果为准。
 
 mod input;
 mod view;
@@ -25,10 +27,9 @@ use serde_json::Value;
 
 use crate::shortlist::{self, ParamRefView};
 use crate::tasks::Stage;
-use crate::tools::for_candidate;
 use crate::{candidates, params as param_store, Actor};
-use input::{gather, metric_label, seasons, Gap, Inputs, Record};
-use view::SeasonView;
+use input::{gather, metric_label, missing_rules, param_name, seasons, Gap, Inputs, Record};
+use view::{season_text, SeasonView};
 
 /// 计算记录的类型。
 pub(crate) const KIND: &str = "replenish.firstBatch";
@@ -123,10 +124,26 @@ pub(crate) struct Draft {
     calculation: Calculation<Outcome>,
 }
 
+fn gap_text(gaps: Vec<Gap>) -> String {
+    let reasons: Vec<_> = gaps.into_iter().map(|gap| gap.message).collect();
+    reasons.join("；")
+}
+
 fn unready(gaps: Vec<Gap>) -> Error {
     let code = gaps.first().map_or("evidence_missing", |gap| gap.code);
-    let reasons: Vec<_> = gaps.into_iter().map(|gap| gap.message).collect();
-    Error::new(code, format!("还不能测算：{}。", reasons.join("；")))
+    Error::new(code, format!("还不能测算：{}。", gap_text(gaps)))
+}
+
+/// 读出测算要用的全部输入，有缺口时列出原因。
+fn read(
+    conn: &Connection,
+    candidate: &Candidate,
+    options: &Options,
+    today: NaiveDate,
+) -> Result<Inputs> {
+    let records = param_store::records(conn)?;
+    let gathered = gather(conn, candidate, options, &records, today)?;
+    gathered.ready().map_err(unready)
 }
 
 /// 在一个短读事务里取数，事务结束后再计算。
@@ -136,36 +153,46 @@ pub(crate) fn compute(
     options: &Options,
     today: NaiveDate,
 ) -> Result<Draft> {
-    let gathered = {
+    let inputs = {
         let tx = conn.transaction()?;
-        let records = param_store::records(&tx)?;
-        gather(
-            &tx,
-            &candidate(&tx, candidate_id)?,
-            options,
-            &records,
-            today,
-        )?
+        read(&tx, &candidate(&tx, candidate_id)?, options, today)?
     };
-    let inputs = gathered.ready().map_err(unready)?;
-    let Calculation {
-        result,
-        mut breakdown,
-    } = first_batch(&inputs.core, &inputs.snapshot).map_err(|e| core_error(&e))?;
-    breakdown.lines.extend(inputs.lines.iter().cloned());
-    let last = inputs.core.seasons.last();
-    let last = last.map_or(Season::OffPeak, |segment| segment.season);
-    Ok(Draft {
-        calculation: Calculation {
-            result: Outcome::new(&result, (inputs.season_until, last)),
-            breakdown,
-        },
-        inputs,
-    })
+    Draft::new(inputs)
 }
 
 impl Draft {
+    fn new(inputs: Inputs) -> Result<Self> {
+        let Calculation {
+            result,
+            mut breakdown,
+        } = first_batch(&inputs.core, &inputs.snapshot).map_err(|e| core_error(&e))?;
+        breakdown.lines.extend(inputs.lines.iter().cloned());
+        let last = inputs.core.seasons.last();
+        let last = last.map_or(Season::OffPeak, |segment| segment.season);
+        Ok(Self {
+            calculation: Calculation {
+                result: Outcome::new(&result, (inputs.season_until, last)),
+                breakdown,
+            },
+            inputs,
+        })
+    }
+
     /// 计算期间没有占着数据库，写入前先确认用到的证据和参数没有变。
+    fn unchanged(
+        &self,
+        tx: &Transaction<'_>,
+        candidate: &Candidate,
+        today: NaiveDate,
+    ) -> Result<bool> {
+        let record = &self.inputs.record;
+        match read(tx, candidate, &record.options, today) {
+            Ok(now) => Ok(now.record == *record && now.snapshot == self.inputs.snapshot),
+            Err(error) if error.code == storage().code => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
     pub(crate) fn save(
         &self,
         tx: &Transaction<'_>,
@@ -180,11 +207,7 @@ impl Draft {
                 "任务已定款或已淘汰，不能再保存首批方案。",
             ));
         }
-        let records = param_store::records(tx)?;
-        let unchanged = gather(tx, &candidate, &record.options, &records, today)?
-            .ready()
-            .is_ok_and(|now| now.record == *record && now.snapshot == self.inputs.snapshot);
-        if !unchanged {
+        if !self.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
                 "first_batch_changed",
                 "测算期间证据或参数有更新，这次没有保存，请再试一次。",
@@ -305,7 +328,8 @@ fn shorten<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> String {
 }
 
 impl Saved {
-    /// 所用参数、淡旺季分段和证据只要有一项不是现在这一版，就要重新测算。
+    /// 所用参数、淡旺季分段和证据只要有一项不是现在这一版，或者现在取数会用到别的来源，
+    /// 就要重新测算。这里只取数，不重排方案；过了几天占用有没有变，由定款关口重算。
     fn stale_reason(
         &self,
         conn: &Connection,
@@ -313,17 +337,16 @@ impl Saved {
         today: NaiveDate,
     ) -> Result<Option<String>> {
         let mut reasons = Vec::new();
+        let candidate = candidate(conn, &self.record.candidate_id)?;
+        let mut now = gather(conn, &candidate, &self.record.options, records, today)?;
+        let metrics = std::mem::take(&mut now.metrics);
         let current = ParamSnapshot::resolve(records, today);
-        let valid = |r: &&ParamRefView| {
+        let valid = |r: &ParamRefView| {
             let found = current.get(&ParamKey::new(&r.table, &r.key));
             found.is_ok_and(|now| now.id == r.id && now.version == r.version)
         };
-        let changed: BTreeSet<_> = self
-            .refs
-            .iter()
-            .filter(|r| !valid(r))
-            .map(|r| format!("{}/{}", r.table, r.key))
-            .collect();
+        let used = self.refs.iter().chain(&self.record.quotes);
+        let changed: BTreeSet<_> = used.filter(|r| !valid(r)).map(param_name).collect();
         if !changed.is_empty() {
             reasons.push(format!("所用参数已更新或失效：{}", shorten(changed)));
         }
@@ -335,12 +358,17 @@ impl Saved {
         });
         if !same {
             reasons.push("淡旺季参数已更新".into());
+        } else if let Ok((segments, _)) = seasons(records, today) {
+            if !valid(&self.record.seasons[0].reference) {
+                let season = season_text(segments[0].0.season).1;
+                reasons.push(format!("淡旺季已换段，现在是{season}"));
+            }
         }
-        let metrics = match for_candidate(conn, &self.record.candidate_id) {
-            Ok(metrics) => metrics,
-            Err(error) if error.code == "evidence_missing" => Vec::new(),
-            Err(_) => return Err(storage()),
-        };
+        // 日期都是 YYYY-MM-DD，按文本比先后。
+        let first = &self.outcome.plan.batches[0].ship_on;
+        if *first < today.to_string() {
+            reasons.push(format!("首批发出日 {first} 已过"));
+        }
         let key = |m: &Value| {
             let evidence = &m["origin"]["evidenceId"];
             [&m["name"], &m["value"], &m["unit"], evidence].map(Value::clone)
@@ -354,6 +382,18 @@ impl Saved {
             .collect();
         if !replaced.is_empty() {
             reasons.push(format!("所用证据已更新或失效：{}", shorten(replaced)));
+        }
+        match now.ready() {
+            Ok(now) => {
+                let mut known = self.record.sources();
+                known.extend(self.refs.iter().map(param_name));
+                let added: Vec<_> = now.record.sources().difference(&known).cloned().collect();
+                if !added.is_empty() {
+                    reasons.push(format!("保存后有了新的来源：{}", shorten(added)));
+                }
+            }
+            Err(gaps) if reasons.is_empty() => reasons.push(gap_text(gaps)),
+            Err(_) => {}
         }
         Ok((!reasons.is_empty()).then(|| format!("{}。", reasons.join("；"))))
     }
@@ -492,7 +532,7 @@ pub fn detail(conn: &mut Connection, candidate_id: &str, today: NaiveDate) -> Re
         }
     }
     Ok(Detail {
-        can_load_rules: !shortlist::missing_defaults(&records, today).is_empty(),
+        can_load_rules: !missing_rules(&records, today).is_empty(),
         missing,
         defaults,
         latest: latest_saved(&tx, &candidate.task_id, candidate_id)?
@@ -504,44 +544,104 @@ pub fn detail(conn: &mut Connection, candidate_id: &str, today: NaiveDate) -> Re
 
 // ---------- 定款 ----------
 
-/// 候选能否定款：要有人保存过方案、没有阻止项，并且所用参数和证据还是现在这一版。
-/// 不能时返回给人看的原因。
+fn blocked(reason: impl Into<String>) -> Error {
+    Error::new("first_batch_blocked", reason)
+}
+
+/// 最近一次人保存的方案。没有、已过期或有阻止项时给出原因。
+fn current(
+    conn: &Connection,
+    task_id: &str,
+    candidate_id: &str,
+    today: NaiveDate,
+) -> Result<Saved> {
+    let saved = latest_saved(conn, task_id, candidate_id)?
+        .ok_or_else(|| blocked("还没有人保存过首批方案"))?;
+    let records = param_store::records(conn)?;
+    if let Some(reason) = saved.stale_reason(conn, &records, today)? {
+        let reason = reason.trim_end_matches('。');
+        return Err(blocked(format!("首批方案已过期（{reason}）")));
+    }
+    if !saved.outcome.finalizable {
+        return Err(blocked(saved.outcome.plan.blocking()));
+    }
+    Ok(saved)
+}
+
+/// 候选能否定款，供界面和报告显示：要有人保存过方案、没有阻止项，并且没有过期。
+/// 不能时返回给人看的原因。这里不重算，写入定款要用 [`Finalizable`]。
 pub fn require_finalizable(
     conn: &Connection,
     task_id: &str,
     candidate_id: &str,
     today: NaiveDate,
 ) -> std::result::Result<(), String> {
-    let check = || -> Result<Option<String>> {
-        let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
-            return Ok(Some("还没有人保存过首批方案".into()));
+    let saved = current(conn, task_id, candidate_id, today);
+    saved.map(|_| ()).map_err(|error| error.message)
+}
+
+/// 已按当天重算、可以定款的候选。推迟下单会改变批次日期，占用可能越过上限，
+/// 所以定款以当天的结果为准，不只看保存的方案。
+pub struct Finalizable {
+    /// 保存的那份方案的计算编号。
+    calculation_id: String,
+    draft: Draft,
+}
+
+impl Finalizable {
+    /// 用保存的选项按当天重算一次，超上限、有其他阻止项或算不出来都拒绝。
+    /// 渠道多时要几秒，不要在写事务里调用。
+    pub fn check(
+        conn: &mut Connection,
+        task_id: &str,
+        candidate_id: &str,
+        today: NaiveDate,
+    ) -> Result<Self> {
+        let (saved, inputs) = {
+            let tx = conn.transaction()?;
+            let saved = current(&tx, task_id, candidate_id, today)?;
+            let candidate = candidate(&tx, candidate_id)?;
+            let inputs = read(&tx, &candidate, &saved.record.options, today)?;
+            (saved, inputs)
         };
-        let records = param_store::records(conn)?;
-        if let Some(reason) = saved.stale_reason(conn, &records, today)? {
-            let reason = reason.trim_end_matches('。');
-            return Ok(Some(format!("首批方案已过期（{reason}）")));
+        let refused = |reason| blocked(format!("按今天（{today}）重新测算：{reason}"));
+        let draft = Draft::new(inputs).map_err(|error| refused(error.message))?;
+        let outcome = &draft.calculation.result;
+        if !outcome.finalizable {
+            return Err(refused(outcome.plan.blocking()));
         }
-        let blocking: Vec<_> = saved.outcome.plan.blocking().collect();
-        Ok((!saved.outcome.finalizable).then(|| blocking.join("；")))
-    };
-    match check() {
-        Ok(None) => Ok(()),
-        Ok(Some(reason)) => Err(reason),
-        Err(error) => Err(error.message),
+        Ok(Self {
+            calculation_id: saved.id,
+            draft,
+        })
+    }
+
+    /// 在定款的写事务里再核对一遍，返回所依据方案的计算编号。
+    pub fn confirm(&self, tx: &Transaction<'_>, today: NaiveDate) -> Result<String> {
+        let candidate = candidate(tx, &self.draft.inputs.record.candidate_id)?;
+        let latest = latest_saved(tx, &candidate.task_id, &candidate.id)?;
+        let same = latest.is_some_and(|saved| saved.id == self.calculation_id);
+        if !same || !self.draft.unchanged(tx, &candidate, today)? {
+            return Err(Error::new(
+                "first_batch_changed",
+                "核对期间首批方案、证据或参数有更新，这次没有定款，请再试一次。",
+            ));
+        }
+        Ok(self.calculation_id.clone())
     }
 }
 
-/// 任务的定款关口：至少一个候选可以定款。按候选定款时直接用 [`require_finalizable`]。
-pub(crate) fn require_any_finalizable(
-    conn: &Connection,
+/// 任务的定款关口：至少一个候选可以定款。按候选定款时直接用 [`Finalizable`]。
+pub(crate) fn any_finalizable(
+    conn: &mut Connection,
     task_id: &str,
     today: NaiveDate,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Finalizable, String> {
     let mut reasons = Vec::new();
     for candidate in candidates::list(conn, task_id)? {
-        match require_finalizable(conn, task_id, &candidate.id, today) {
-            Ok(()) => return Ok(()),
-            Err(reason) => reasons.push(format!("{}：{reason}", candidate.asin)),
+        match Finalizable::check(conn, task_id, &candidate.id, today) {
+            Ok(checked) => return Ok(checked),
+            Err(error) => reasons.push(format!("{}：{}", candidate.asin, error.message)),
         }
     }
     if reasons.is_empty() {

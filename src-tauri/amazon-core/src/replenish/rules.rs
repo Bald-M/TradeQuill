@@ -24,44 +24,42 @@ pub(super) const MAX_DAYS: u32 = 365;
 const MAX_BATCHES: usize = 6;
 const MAX_SPLITS: usize = 10;
 
-/// 首批备货的默认参数（需求-04 第 1–7 节）。
+/// 需求文档没有给数的默认值，出处照实写明。
+const SUGGESTED: &str = "【建议】值，需求文档未给出，见 docs/first-batch-plan.md";
+
+/// 首批备货的默认参数。每条带自己的依据，由 `source` 写进出处。
 ///
 /// 每条参数 id 为 `replenish_rule.<键>`、版本 1、已生效、长期有效；负责人之后按生效期修改。
-pub fn default_replenish_rules(effective_from: NaiveDate, source: ParamSource) -> Vec<ParamRecord> {
+pub fn default_replenish_rules(
+    effective_from: NaiveDate,
+    source: impl Fn(&str) -> ParamSource,
+) -> Vec<ParamRecord> {
     let numbers = [
-        // 总览第 3 节启动资金。5 万与选品风险上限 7 万的关系仍【待确认】，先做成参数。
-        ("funding_cap_cny", "50000"),
-        // 04 第 4.2、3 节【建议】
-        ("safety_days", "7"),
-        ("receive_days", "7"),
-        ("receive_days_peak", "14"),
-        // 04 第 1 节手册例子；质检 3–7 天取上限【建议】
-        ("production_days", "7"),
-        ("qc_days", "7"),
-        // 文档没有给出天数，先按【建议】值
-        ("own_warehouse_days", "3"),
-        ("handover_days", "1"),
-        // 04 第 7 节【建议】
-        ("labeling_units_per_day", "200"),
-        ("labeling_margin_days", "1"),
-        // 04 第 2 节；旺季上限 45 天为【建议】
-        ("fba_cover_min_days", "28"),
-        ("fba_cover_max_days", "60"),
-        ("fba_cover_max_days_peak", "45"),
-        // 04 第 1、4.3 节：上架后 3 个月内卖完
-        ("batch_sell_out_max_days", "90"),
-        // 首单按 90 天销量【建议】
-        ("first_order_cover_days", "90"),
-        // 04 第 6 节示例、第 4.5 节
-        ("deposit_share", "0.3"),
-        ("payout_days", "14"),
-        // 单件广告费占售价的比例【建议】，有人工或选品阶段的广告费时不用
-        ("ad_cost_share", "0.2"),
+        // 5 万与选品风险上限 7 万的关系仍【待确认】，先做成参数。
+        ("funding_cap_cny", "50000", "总览第 3 节启动资金"),
+        ("safety_days", "7", "需求-04 第 4.2 节"),
+        ("receive_days", "7", "需求-04 第 3 节"),
+        ("receive_days_peak", "14", "需求-04 第 3 节"),
+        ("production_days", "7", "需求-04 第 1 节的例子"),
+        ("qc_days", "7", "需求-04 第 3 节 3–7 天取上限"),
+        ("own_warehouse_days", "3", SUGGESTED),
+        ("handover_days", "1", SUGGESTED),
+        ("labeling_units_per_day", "200", "需求-04 第 7 节"),
+        ("labeling_margin_days", "1", "需求-04 第 7 节"),
+        ("fba_cover_min_days", "28", "需求-04 第 2 节"),
+        ("fba_cover_max_days", "60", "需求-04 第 2 节"),
+        ("fba_cover_max_days_peak", "45", SUGGESTED),
+        // 上架后 3 个月内卖完
+        ("batch_sell_out_max_days", "90", "需求-04 第 1、4.3 节"),
+        ("first_order_cover_days", "90", SUGGESTED),
+        ("deposit_share", "0.3", "需求-04 第 6 节的示例"),
+        ("payout_days", "14", "需求-04 第 4.5 节"),
+        // 单件广告费占售价的比例，有人工或选品阶段的广告费时不用
+        ("ad_cost_share", "0.2", SUGGESTED),
     ];
     let jsons = [
-        // 04 第 2、4.4 节
-        ("peak_months", json!([10, 11, 12])),
-        // 1–4 批四种拆法【建议】
+        ("peak_months", json!([10, 11, 12]), "需求-04 第 2、4.4 节"),
+        // 1–4 批四种拆法
         (
             "split_options",
             json!([
@@ -70,8 +68,9 @@ pub fn default_replenish_rules(effective_from: NaiveDate, source: ParamSource) -
                 ["0.2", "0.3", "0.5"],
                 ["0.1", "0.2", "0.3", "0.4"]
             ]),
+            SUGGESTED,
         ),
-        // 由 04 第 6 节示例（日均 3–6 单，再到 10 单）换算【建议】
+        // 示例是日均 3–6 单，再到 10 单
         (
             "sales_ramp",
             json!([
@@ -79,20 +78,21 @@ pub fn default_replenish_rules(effective_from: NaiveDate, source: ParamSource) -
                 {"fromDay": 14, "share": "0.6"},
                 {"fromDay": 28, "share": "1"}
             ]),
+            "按需求-04 第 6 节的示例换算",
         ),
     ];
     numbers
         .into_iter()
-        .map(|(key, value)| {
+        .map(|(key, value, basis)| {
             let value = value.parse().expect("默认值是合法小数");
-            (key, ParamValue::Number(value))
+            (key, ParamValue::Number(value), basis)
         })
         .chain(
             jsons
                 .into_iter()
-                .map(|(key, value)| (key, ParamValue::Json(value))),
+                .map(|(key, value, basis)| (key, ParamValue::Json(value), basis)),
         )
-        .map(|(key, value)| ParamRecord {
+        .map(|(key, value, basis)| ParamRecord {
             id: format!("{REPLENISH_RULE_TABLE}.{key}"),
             version: 1,
             key: ParamKey::new(REPLENISH_RULE_TABLE, key),
@@ -100,7 +100,7 @@ pub fn default_replenish_rules(effective_from: NaiveDate, source: ParamSource) -
             effective_from,
             effective_to: None,
             status: ParamStatus::Active,
-            source: source.clone(),
+            source: source(basis),
         })
         .collect()
 }

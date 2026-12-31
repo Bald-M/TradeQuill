@@ -197,7 +197,7 @@ function FirstBatchCost({ plan }: { plan: ShortlistRow["firstBatch"] }) {
           </p>
           {plan.stale ? (
             <p className="rounded bg-warning p-2 text-warning-foreground">
-              方案已过期，所用参数或证据有更新，请到「补货计划」重新测算。
+              方案已过期，请到「补货计划」查看原因并重新测算。
             </p>
           ) : (
             !plan.finalizable && <p>这个方案不可定款，原因见「补货计划」。</p>

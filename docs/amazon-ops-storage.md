@@ -35,7 +35,7 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 Agent）、`hold`、`hold_reason`、`hold_note` 四列，并把 schema 12 里无法识别的状态改回 `pending`（之前没有界面写入任务）。
 
 - 状态（`status`）：`pending` 待领取 → `screening` 初筛中 → `pricing` 待补价 → `shortlisted` 简化表完成 → `reporting` 报告生成中 → `reviewing` 待评审 → `kept` 已留 / `dropped` 已砍 / `undecided` 待定 → `vetting` 排雷中 → `finalized` 定款。初筛找齐 1688 价时可从初筛中直接到简化表完成；待定之后只能留或砍；排雷不通过可砍。
-- 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`dropped` 和 `finalized` 是结束状态。转为定款时，至少要有一个候选的首批方案由人保存、没有过期且没有阻止项，否则拒绝并说明原因，见[首批方案](first-batch-plan.md#保存过期与定款)。
+- 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`dropped` 和 `finalized` 是结束状态。转为定款时，至少要有一个候选的首批方案由人保存、没有过期且没有阻止项，按当天重算后也不超限，否则拒绝并说明原因，见[首批方案](first-batch-plan.md#保存过期与定款)。
 - 挂起（`hold`）叠加在状态上，状态本身不变：`paused` 暂停、`cancelled` 取消、`exception` 异常。异常原因为 `sourceError` 数据源报错、`quotaExhausted` 次数不足、`dataMissing` 数据缺失、`rateExpired` 费率过期，任一未结束、未挂起的任务都可进入（`tasks::report_exception`），由人点「已处理」后回到原状态。挂起期间不能推进状态。
 - 人在看板上的操作（`update_ops_task`）：指派负责人和 Agent、暂停、继续、取消、重跑、处理异常。取消和重跑只适用于还没有评审结论的任务（已有结论的放弃走评审改为砍）；重跑把任务放回待领取并清除挂起，已有证据、计算记录和运行记录保留。内容没有变化的操作不写入、不升版本。
 - [本机选品工具](agent-tools.md)在同一事务中校验运行记录、权限与任务状态，推进到待评审或报告异常。领取返回运行记录编号，`ops_task_runs.updated_at` 记录续租时间。暂停、改派、重跑等操作会结束旧租约。留、砍、待定等评审结论由人决定。
@@ -88,7 +88,7 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 
 ## 首批备货方案（#61）
 
-没有新增表，schema 版本不变。方案以 `replenish.firstBatch` 存入 `ops_calculations` 并写审计。`input` 保存候选、下单日、人工填写的项、所用指标的出处和淡旺季分段，`output` 保存完整结果，`param_refs` 和 `breakdown` 保存参数版本与逐行明细。计算口径、检查项、过期判定和 IPC 见[首批备货分批方案](first-batch-plan.md)。
+没有新增表，schema 版本不变。方案以 `replenish.firstBatch` 存入 `ops_calculations` 并写审计。`input` 保存候选、下单日、人工填写的项、所用指标的出处、淡旺季分段和候选渠道的报价版本，`output` 保存完整结果，`param_refs` 和 `breakdown` 保存参数版本与逐行明细。计算口径、检查项、过期判定和 IPC 见[首批备货分批方案](first-batch-plan.md)。
 
 ## 备份与回退
 
