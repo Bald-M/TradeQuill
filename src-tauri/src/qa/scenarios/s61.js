@@ -5,7 +5,7 @@
 // 1：空库，列出缺项，载入默认参数（先失败一次），补齐参数和报价。
 // 2：重启后不重复载入；Agent 先试算；填写、试算、保存、重新打开，独立核算；出处。
 // 3：重启后保留；超过资金上限；参数、售价变化或补录来源后过期，重新保存后恢复。
-// 4：读取、刷新、试算和保存失败；填写错误；自定义日销；未保存的输入。
+// 4：读取、刷新、试算和保存失败；填写错误；自定义日销；起订量；未保存的输入。
 // 5：只用键盘；Agent 读取方案、提交报告；备份与恢复。
 // 6：定款关口的四种情况；最高占用恰好等于上限和超出一分。
 
@@ -48,6 +48,7 @@ const TYPED_ONCE = [
 const BLANK = Object.fromEntries(Object.keys(LABELS).map((name) => [name, ""]));
 /** 独立核算的输入。DEFAULTS 是表单全部留空时应取的值，后两个是改动后的。 */
 const DEFAULTS = {
+  cap: "50000",
   price: "12.39",
   sales: [
     [0, "10.5"],
@@ -67,6 +68,8 @@ const FROM_FORM = {
   ad: "2.5",
   minimum: 100,
 };
+/** 把资金占用上限调到低于最高占用。 */
+const CAPPED = { ...DEFAULTS, cap: "20000" };
 /** 第 3 阶段之后：安全天数改为 8，售价改为 12.99，单件广告费录入为 3 美元。 */
 const UPDATED = { ...DEFAULTS, price: "12.99", ad: "3", safety: 8 };
 
@@ -85,6 +88,10 @@ const RULES = {
   labelMargin: 1,
   coverDays: 90,
   payoutDays: 14,
+  sellOutDays: 90,
+  stockMin: 28,
+  stockMax: 60,
+  stockMaxPeak: 45,
 };
 /** 合成样例的成本口径，和 parameters() 写入的一致。 */
 const GOODS = {
@@ -189,33 +196,40 @@ function unitCost(batch, { start, stock }, launch, price) {
   return { complete: total(complete), storage, fees };
 }
 
+/** 两位小数的文本，末尾的 0 不写。up 为真时向上进位，否则舍去。 */
+const twoPlaces = ([n, d], up = false) =>
+  fromCents((n * 100n + (up ? d - 1n : 0n)) / d).replace(/\.?0+$/, "");
+
 /**
  * 拆法和每批渠道取自被核对的方案，其余只用上面的数和这次的输入。
- * 乐观、保守倍数 = 情景系数 ÷ 目标系数。exact 时不取整，否则和页面列出的一样取六位小数。
+ * 乐观、保守倍数 = 情景系数 ÷ 目标系数，不取整；乘出来的每天件数保留六位小数。
  */
-function recompute({ orderOn, split, channels }, input, exact = false) {
+function recompute({ orderOn, split, channels }, input) {
   const { price, sales, production, deposit, ad, minimum, safety } = input;
   const demand = (share) =>
     Array.from({ length: 730 }, (_, day) => {
       const [, daily] = sales.filter(([from]) => from <= day).at(-1);
       return round(times(dec(daily), share), 6);
     });
-  const factor = (text) => {
-    const ratio = over(dec(text), dec("1.05"));
-    return exact ? ratio : [round(ratio, 6), MICRO];
-  };
-  const left = {
+  const factor = (text) => over(dec(text), dec("1.05"));
+  const need = {
     expected: demand(whole(1)),
     optimistic: demand(factor("1.3")),
     conservative: demand(factor("0.7")),
   };
-  const cover = left.expected.slice(0, RULES.coverDays);
-  const needed = Number(
-    (cover.reduce((sum, units) => sum + units) + MICRO - 1n) / MICRO,
+  // 每排一批，就从里面扣掉这批能满足的。
+  const left = Object.fromEntries(
+    Object.entries(need).map(([line, days]) => [line, [...days]]),
   );
-  const cartons = Math.ceil(
-    Math.max(input.wanted ?? needed, minimum) / GOODS.perCarton,
-  );
+  const needed = need.expected
+    .slice(0, RULES.coverDays)
+    .reduce((sum, units) => sum + units);
+  const inCartons = (units) =>
+    Math.ceil(units / GOODS.perCarton) * GOODS.perCarton;
+  /** 90 天销量向上凑满整箱的件数。 */
+  const enough = inCartons(Number((needed + MICRO - 1n) / MICRO));
+  const cartons =
+    inCartons(Math.max(input.wanted ?? enough, minimum)) / GOODS.perCarton;
   const ordered = dayOf(orderOn);
   const produced = ordered + production;
   const ready = produced + RULES.ownWarehouse + RULES.qc;
@@ -255,6 +269,8 @@ function recompute({ orderOn, split, channels }, input, exact = false) {
       channel: channels[index],
       units,
       cartons: boxes,
+      kg,
+      earliest,
       latest,
       ship,
       labelBy: ship - RULES.handover,
@@ -273,6 +289,25 @@ function recompute({ orderOn, split, channels }, input, exact = false) {
   }
 
   const units = batches.reduce((sum, batch) => sum + batch.units, 0);
+  /** 上架当天全部可售库存按这条销量还能卖几天。 */
+  const cover = (batch, line) => {
+    const day = batch[line].start;
+    let stock = batches
+      .filter((other) => other[line].start <= day)
+      .reduce((sum, other) => sum + other[line].left(day), 0n);
+    for (let index = 0; ; index++) {
+      const sold = need[line][day + index];
+      if (stock <= sold) return plus(whole(index), [stock, sold]);
+      stock -= sold;
+    }
+  };
+  /** 开卖到最后一批上架之间，当天开始时没有库存的天数。 */
+  const stockOut = (line) => {
+    const days = Math.max(...batches.map((batch) => batch[line].start));
+    return Array.from({ length: days }, (_, day) => day).filter((day) =>
+      batches.every(({ [line]: { start, end } }) => day < start || day >= end),
+    ).length;
+  };
   const average = (name) =>
     over(
       total(batches.map((b) => times(b.cost[name], whole(b.units)))),
@@ -333,14 +368,101 @@ function recompute({ orderOn, split, channels }, input, exact = false) {
     }
     return { events: dated, curve, peak, peakOn };
   };
+  const normal = cash("expected");
+  const slow = cash("conservative").peak;
+  const cap = round(dec(input.cap), 2);
+  const emptyDays = stockOut("expected");
+
+  // 检查项按文档「检查项」一节的条件，顺序和文字与页面一致。
+  // 合成样例的报价没有起运量、长期有效，箱子也没有超限，这几种提醒不会出现。
+  const issues = [];
+  const block = (code, batch, message) =>
+    issues.push({ code, blocking: true, batch, message });
+  const remind = (code, batch, message) =>
+    issues.push({ code, blocking: false, batch, message });
+  if (normal.peak > cap) block("funding_cap", null, overBy(normal.peak, cap));
+  if (slow > cap)
+    remind(
+      "conservative_peak",
+      null,
+      `保守销量下资金占用最高 ${yuan(slow)} 元，超过上限 ${yuan(cap)} 元`,
+    );
+  for (const [index, batch] of batches.entries()) {
+    const number = index + 1;
+    const name = `第 ${number} 批`;
+    const daysToSell = (line) => launch + batch[line].end - batch.shelf;
+    const limit = RULES.sellOutDays;
+    const days = daysToSell("expected");
+    if (days > limit) {
+      // 默认件数凑满整箱后一次发出，会比 90 天多卖几天，页面要说明原因。
+      const rounded =
+        batches.length === 1 &&
+        !input.wanted &&
+        enough === units &&
+        needed < BigInt(units) * MICRO;
+      const why = rounded
+        ? `（首单按 ${RULES.coverDays} 天销量 ${twoPlaces([needed, MICRO])} 件向上凑满整箱到 ${units} 件，多卖 ${days - RULES.coverDays} 天）`
+        : "";
+      block(
+        "sell_out",
+        number,
+        `${name}上架后 ${days} 天才卖完，超过 ${limit} 天${why}`,
+      );
+    }
+    if (daysToSell("conservative") > limit)
+      remind(
+        "conservative_sell_out",
+        number,
+        `保守销量下${name}上架后 ${daysToSell("conservative")} 天才卖完，超过 ${limit} 天`,
+      );
+    const quick = cover(batch, "optimistic");
+    if (number < batches.length && minus(quick, whole(RULES.stockMin))[0] < 0n)
+      remind(
+        "cover_low",
+        number,
+        `${name}上架当天按乐观销量只够卖 ${twoPlaces(quick)} 天，低于 ${RULES.stockMin} 天，容易断货`,
+      );
+    const most = RULES.peakMonths.includes(monthOf(batch.shelf).slice(5))
+      ? RULES.stockMaxPeak
+      : RULES.stockMax;
+    const lasting = cover(batch, "conservative");
+    if (minus(lasting, whole(most))[0] > 0n)
+      remind(
+        "cover_high",
+        number,
+        `${name}上架当天按保守销量够卖 ${twoPlaces(lasting, true)} 天，高于 ${most} 天，容易压货`,
+      );
+    if (batch.latest !== null && batch.latest < batch.earliest)
+      remind(
+        "ship_late",
+        number,
+        `${name}最晚应在 ${dateOf(batch.latest)} 发出，最早只能在 ${dateOf(batch.earliest)} 发出，晚 ${batch.earliest - batch.latest} 天`,
+      );
+    batch.cover = cover(batch, "expected");
+  }
+  if (emptyDays)
+    remind("stock_out", null, `正常销量下预计断货 ${emptyDays} 天`);
+  if (!input.wanted && enough < minimum)
+    remind(
+      "minimum_order",
+      null,
+      `按销量只需 ${enough} 件，不足起订量 ${minimum} 件，已提高到 ${units} 件`,
+    );
+
   return {
     units,
     ready,
     batches,
     complete: average("complete"),
     storage: average("storage"),
-    ...cash("expected"),
-    conservativePeak: cash("conservative").peak,
+    ...normal,
+    conservativePeak: slow,
+    stockOut: {
+      expected: emptyDays,
+      optimistic: stockOut("optimistic"),
+      conservative: stockOut("conservative"),
+    },
+    issues,
   };
 }
 
@@ -487,6 +609,7 @@ const FOUR = ["large-light", "large-dark", "small-dark", "small-light"];
 async function views(name, target, modes = TWO) {
   const wide = new Set();
   const scrolled = new Set();
+  const bars = [];
   let shape = "large";
   for (const mode of modes) {
     const [wanted, colour] = mode.split("-");
@@ -503,6 +626,12 @@ async function views(name, target, modes = TWO) {
         scrolled.add(
           `${innerWidth} ${nameOf(el)}：内容 ${el.scrollWidth}，可见 ${el.clientWidth}`,
         );
+    // 滚动条按 color-scheme 取色，截图不一定画出滚动条，所以读计算后的样式。
+    for (const el of find('[role="region"]', main()))
+      if (nameOf(el).endsWith("可左右滚动"))
+        bars.push(
+          (getComputedStyle(el).colorScheme === "dark") === (colour === "dark"),
+        );
     await snap(`${name}-${mode}`, false);
   }
   await theme(false);
@@ -510,10 +639,42 @@ async function views(name, target, modes = TWO) {
   if (scrolled.size) await mark("scrolls-" + name, [...scrolled].join("\n"));
   if (wide.size) await mark("wide-" + name, [...wide].join("\n"));
   await check(!wide.size, "fits-" + name);
+  if (bars.length)
+    await check(bars.every(Boolean), "scrollbars-match-the-theme-" + name);
+}
+/**
+ * 加载中和忙碌的状态只在锁住业务库时出现：先调好窗口和主题，再触发一次、截一张。
+ * begin 触发，text 是页面这时的文字，done 等到结束。
+ */
+async function caught(name, begin, text, done, modes = TWO) {
+  for (const mode of modes) {
+    const [shape, colour] = mode.split("-");
+    await size(shape === "small");
+    await theme(colour === "dark");
+    await held(async () => {
+      await begin();
+      const el = await wait(
+        () =>
+          find("p, button", main()).find((el) => clean(el.innerText) === text),
+        name,
+        3000,
+      );
+      el.scrollIntoView({ block: "center" });
+      await snap(`${name}-${mode}`, false);
+    });
+    await done();
+  }
+  await theme(false);
+  await size(false);
 }
 /** 把方案滚到顶部再截图。 */
 async function snapPlan(name) {
   shownPlan().scrollIntoView({ block: "start" });
+  await snap(name, false);
+}
+/** 把出错说明滚到中间再截图。 */
+async function snapProblem(name) {
+  find('[role="alert"]', main())[0].scrollIntoView({ block: "center" });
   await snap(name, false);
 }
 /** 记下 read 在页面变化期间出现过的每个值，交回停止并取出记录的函数。 */
@@ -531,12 +692,6 @@ function watching(read) {
     return [...seen];
   };
 }
-/** 按钮消失后焦点落在哪里，只记录，不当作断言。 */
-const focusNote = (tag) =>
-  mark(
-    "focus-" + tag,
-    `${document.activeElement.tagName} ${nameOf(document.activeElement) || clean(document.activeElement.textContent).slice(0, 40)}`,
-  );
 async function changed(name) {
   const { lost, added } = JSON.parse(await mark("compare-" + name));
   return [...new Set([...lost, ...added])];
@@ -790,6 +945,16 @@ const yuan = (cents) => shown(fromCents(cents)).replace(/\.00$/, "");
 const overBy = (peak, cap) =>
   `资金占用最高 ${yuan(peak)} 元，超过上限 ${yuan(cap)} 元，超出 ${yuan(peak - cap)} 元`;
 
+/** 检查项写成文字比较，平台返回的和独立核算的用同一种写法。 */
+const written = (issues) =>
+  issues
+    .map(({ code, blocking, batch, message }) =>
+      [code, blocking ? "阻止" : "提醒", batch ?? "整体", message].join(" "),
+    )
+    .join("；");
+const stockOuts = ({ expected, optimistic, conservative }) =>
+  `正常 ${expected}，乐观 ${optimistic}，保守 ${conservative}`;
+
 /**
  * 平台返回的方案逐项和独立核算比较，全部写进 notes.txt。
  * 金额比到分，单件成本比到小数点后 12 位（平台保留 28 位有效数字）。
@@ -811,6 +976,7 @@ async function recomputed(data, given, tag) {
   const latestOn = ({ latest }) => (latest === null ? null : dateOf(latest));
   is("总件数", plan.units, mine.units);
   is("备齐日", data.readyOn, dateOf(mine.ready));
+  cents("资金占用上限", data.cap.amount, round(dec(given.cap), 2));
   for (const [index, theirs] of plan.batches.entries()) {
     const ours = mine.batches[index];
     const batch = (name, a, b) => is(`第 ${index + 1} 批${name}`, a, b);
@@ -822,8 +988,20 @@ async function recomputed(data, given, tag) {
     batch("签收", theirs.arriveOn, dateOf(ours.arrive));
     batch("上架", theirs.shelfOn, dateOf(ours.shelf));
     batch("售罄", theirs.soldOutOn, dateOf(ours.soldOut));
-    const costs = [ours.purchase, ours.handling, ours.freight];
-    const funds = costs.reduce((sum, amount) => sum + amount);
+    batch("卖完天数", theirs.daysToSell, ours.soldOut - ours.shelf);
+    batch("够卖天数", round(dec(theirs.coverDays), 2), round(ours.cover, 2));
+    batch("计费量", round(dec(theirs.billable.value), 2), round(ours.kg, 2));
+    const costs = [
+      ["货款", theirs.purchase, ours.purchase],
+      ["国内处理", theirs.handling, ours.handling],
+      ["头程", theirs.freight, ours.freight],
+      // 合成报价含税，入库配置费为零。
+      ["关税", theirs.duty, 0n],
+      ["入库配置", theirs.placement, 0n],
+    ];
+    for (const [name, { amount }, mine] of costs)
+      cents(`第 ${index + 1} 批${name}`, amount, mine);
+    const funds = costs.reduce((sum, [, , amount]) => sum + amount, 0n);
     cents(`第 ${index + 1} 批资金`, theirs.funds.amount, funds);
     const each = `第 ${index + 1} 批单件`;
     exact(each + "完整成本", theirs.completePerUnit.amount, ours.cost.complete);
@@ -834,6 +1012,14 @@ async function recomputed(data, given, tag) {
   cents("资金占用最高点", plan.peak.amount, mine.peak);
   is("最高点日期", plan.peakOn, dateOf(mine.peakOn));
   cents("保守销量最高点", plan.conservativePeak.amount, mine.conservativePeak);
+  is("断货天数", stockOuts(plan.stockOutDays), stockOuts(mine.stockOut));
+  is("检查项", written(plan.issues), written(mine.issues));
+  is(
+    "可以定款",
+    data.finalizable,
+    mine.issues.every(({ blocking }) => !blocking),
+  );
+  is("没有比较的渠道或拆法", data.skipped.join("；"), "");
   is(
     "每笔进出",
     data.events
@@ -855,24 +1041,12 @@ async function recomputed(data, given, tag) {
       ? `${name}：${ours}`
       : `不一致 ${name}：平台 ${theirs}；核算 ${ours}`,
   );
-  // 文档没有说倍数要取整。不取整时最晚发出日不同的，单独列出来。
-  const strict = recompute(shape, given, true).batches.map(latestOn);
-  const listed = mine.batches.map(latestOn);
-  for (const [index, on] of strict.entries())
-    if (on !== listed[index])
-      lines.push(
-        `倍数不取整 第 ${index + 1} 批最晚发出：${on}，平台为 ${listed[index]}`,
-      );
   await mark("recomputed-" + tag, lines.join("\n"));
   await check(
     table.every(([, theirs, ours]) => theirs === ours),
     tag + "-matches-the-independent-figures",
   );
-  return mine;
-}
-
-/** 对比表里的其它方案和「一次全部发出」也逐个核算。 */
-async function recomputedOthers(data, given, tag) {
+  // 对比表里的其它方案和「一次全部发出」也逐个核算。
   const others = [...data.alternatives, data.baseline];
   await equal(
     others.map((plan) => [
@@ -882,6 +1056,8 @@ async function recomputedOthers(data, given, tag) {
       String(round(dec(plan.storagePerUnit.amount), 12)),
       String(round(dec(plan.peak.amount), 2)),
       plan.peakOn,
+      stockOuts(plan.stockOutDays),
+      written(plan.issues),
     ]),
     others.map(({ split, batches }) => {
       const channels = batches.map(({ channel }) => channel);
@@ -893,25 +1069,29 @@ async function recomputedOthers(data, given, tag) {
         String(round(mine.storage, 12)),
         String(mine.peak),
         dateOf(mine.peakOn),
+        stockOuts(mine.stockOut),
+        written(mine.issues),
       ];
     }),
     tag + "-others-match-the-independent-figures",
   );
+  return mine;
 }
 
-/** 界面上的指标卡、分批表和曲线说明与平台返回的方案一致。 */
+const planName = ({ split }) =>
+  split.length === 1
+    ? "一次全部发出"
+    : `分 ${split.length} 批（${split.map((share) => `${round(dec(share), 2)}%`).join(" / ")}）`;
+
+/** 界面上的指标卡、提醒、分批表、曲线说明和对比表与平台返回的方案一致。 */
 async function onScreen(data, tag) {
-  const { plan, cash } = data;
-  const split = plan.split.map((share) => `${round(dec(share), 2)}%`);
+  const { plan, cash, events } = data;
   const total = plan.batches.length;
   await equal(
     ["总件数", "批次", "资金占用最高点", "单件完整成本"].map(figure),
     [
       [pieces(plan.units), `${data.orderOn} 下单，${data.readyOn} 备齐`],
-      [
-        `${total} 批`,
-        total === 1 ? "一次全部发出" : `分 ${total} 批（${split.join(" / ")}）`,
-      ],
+      [`${total} 批`, planName(plan)],
       [
         money(plan.peak),
         `${plan.peakOn}，上限 ${money(data.cap)} 保守销量下最高 ${money(plan.conservativePeak)}`,
@@ -923,35 +1103,77 @@ async function onScreen(data, tag) {
     ],
     tag + "-figures",
   );
-  const table = region("分批发货计划，可左右滚动");
-  const rows = find("tbody tr", table).map((el) => clean(el.innerText));
-  const absent = plan.batches.flatMap((batch, index) =>
-    [
-      `第 ${batch.number} 批 ${batch.shipOn} ${batch.labelBy} 前贴完标 ${batch.latestShipOn ?? "备齐即发"} ${batch.channel} ${pieces(batch.units)} ${batch.cartons} 箱 · 计费 ${Number(batch.billable.value).toLocaleString("en-US")} ${batch.billable.unit} ${batch.shelfOn} ${batch.arriveOn} 签收`,
-      `上架后 ${batch.daysToSell} 天卖完 ${batch.soldOutOn} 售罄 ${money(batch.funds)} 货款 ${shown(batch.purchase.amount)}`,
-      `头程 ${shown(batch.freight.amount)}`,
-    ].filter((text) => !rows[index + 1]?.includes(text)),
-  );
-  await equal([rows.length, absent], [total + 1, []], tag + "-batches");
-  const compared = find("tbody tr", region("方案对比，可左右滚动")).map((el) =>
-    clean(el.innerText),
-  );
-  const parts = (item) => [
-    money(item.completePerUnit),
-    money(item.storagePerUnit),
-    `${money(item.peak)} ${item.peakOn}`,
-    ...item.issues
-      .filter(({ blocking }) => blocking)
-      .map(({ message }) => message),
-  ];
+  const messages = ({ issues }, stops) =>
+    issues
+      .filter(({ blocking }) => blocking === stops)
+      .map(({ message }) => message);
+  const reminders = messages(plan, false);
   await equal(
-    [plan, ...data.alternatives, data.baseline]
-      .map(parts)
-      .filter(
-        (texts) =>
-          !compared.some((row) => texts.every((text) => row.includes(text))),
+    find("li, p", part("提醒")).map((el) => clean(el.innerText)),
+    reminders.length ? reminders : ["没有需要留意的提醒。"],
+    tag + "-reminders",
+  );
+  // 两种 WebView 在格子里各段文字之间给出的空白不一样，只比文字。
+  const packed = (text) => text.replace(/\s+/g, "");
+  const rowsOf = (name) =>
+    find("tbody tr", region(name)).map((el) => packed(el.innerText));
+  await equal(
+    rowsOf("分批发货计划，可左右滚动"),
+    [
+      `采购下单 ${data.orderOn} — — ${pieces(plan.units)} 先到自己仓库 — — ${events[0].label} ${shown(events[0].amount.slice(1))} CNY`,
+      ...plan.batches.map((batch) =>
+        [
+          `第 ${batch.number} 批 ${batch.shipOn} ${batch.labelBy} 前贴完标 ${batch.latestShipOn ?? "备齐即发"} ${batch.channel}`,
+          `${pieces(batch.units)} ${batch.cartons} 箱 · 计费 ${Number(batch.billable.value).toLocaleString("en-US")} ${batch.billable.unit} ${batch.shelfOn} ${batch.arriveOn} 签收`,
+          `够卖 ${Number(Number(batch.coverDays).toFixed(1))} 天 上架后 ${batch.daysToSell} 天卖完 ${batch.soldOutOn} 售罄`,
+          `${money(batch.funds)} 货款 ${shown(batch.purchase.amount)} 国内处理 ${shown(batch.handling.amount)} 头程 ${shown(batch.freight.amount)} 关税 ${shown(batch.duty.amount)} 入库配置 ${shown(batch.placement.amount)}`,
+        ].join(" "),
       ),
-    [],
+    ].map(packed),
+    tag + "-batches",
+  );
+  // 推荐方案和「一次全部发出」也在各拆法的最佳方案里，页面上同一方案只列一行。
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const { alternatives, baseline } = data;
+  const compared = [
+    plan,
+    ...alternatives.filter(
+      (item) => !same(item, plan) && !same(item, baseline),
+    ),
+    ...(same(plan, baseline) ? [] : [baseline]),
+  ];
+  const badge = (item) =>
+    item === plan
+      ? [data.finalizable ? "推荐" : "相对最优"]
+      : item === baseline
+        ? ["对比"]
+        : [];
+  await equal(
+    rowsOf("方案对比，可左右滚动"),
+    compared.map((item) => {
+      const stops = messages(item, true);
+      const kinds = new Set(
+        item.issues.filter(({ blocking }) => !blocking).map(({ code }) => code),
+      ).size;
+      const { expected, optimistic, conservative } = item.stockOutDays;
+      return [
+        planName(item),
+        ...badge(item),
+        ...item.batches.map(
+          ({ units, channel }) => `${pieces(units)} · ${channel}`,
+        ),
+        money(item.completePerUnit),
+        money(item.storagePerUnit),
+        `${money(item.peak)} ${item.peakOn}`,
+        `正常 ${expected} 天 乐观 ${optimistic} 天 · 保守 ${conservative} 天`,
+        ...(stops.length
+          ? [`${stops.length} 项阻止定款`, ...stops]
+          : ["没有阻止项"]),
+        kinds ? `${kinds} 种提醒` : "没有提醒",
+      ]
+        .map(packed)
+        .join("");
+    }),
     tag + "-comparison",
   );
   await equal(
@@ -961,10 +1183,18 @@ async function onScreen(data, tag) {
   );
 }
 
-/** 打开简化表的成本出处，交回首批方案那一组。 */
+/** 简化表里主候选的到岸成本金额。 */
+const landed = () =>
+  find("button", main()).find((el) =>
+    /^≈?[\d.,]+ (USD|CNY)/.test(
+      nameOf(el).split(TITLE.B0TEST0001 + " 淡季 到岸成本 ")[1],
+    ),
+  );
+/** 用键盘点开到岸成本的出处，交回首批方案那一组。 */
 async function costSource(tag) {
   await nav("ops-shortlist");
-  await click(TITLE.B0TEST0001 + " 目标日销：查看出处", tag + "-open");
+  (await wait(landed, tag + "-open")).focus();
+  await key("Enter");
   return wait(
     () =>
       find('[role="group"]', dialog()).find(
@@ -974,8 +1204,9 @@ async function costSource(tag) {
   );
 }
 async function closeSource(tag) {
-  await click("关闭", tag + "-close", dialog());
+  await escapeKey();
   await wait(() => !dialog(), tag + "-closed");
+  await check(focused(landed()), tag + "-escape-returns-focus-to-the-amount");
 }
 
 // —— 第 1 阶段：空库、缺项、载入默认参数、补齐参数和报价 ——
@@ -989,12 +1220,16 @@ const NO_PLAN =
 const noSeason = () => `${today()} 没有已生效的参数 cost_rule/season`;
 
 async function emptyLibrary() {
-  await held(async () => {
-    await nav(PAGE);
-    await wait(() => says("正在读取候选产品…"), "list-loading", 3000);
-    await snap("list-loading");
-  });
-  await wait(() => button("刷新", pane()), "list-loaded");
+  await caught(
+    "list-loading",
+    () => nav(PAGE),
+    "正在读取候选产品…",
+    async () => {
+      await wait(() => button("刷新", pane()), "list-loaded");
+      await nav("overview");
+    },
+  );
+  await openList("empty");
   await check(
     !list() &&
       says(
@@ -1066,8 +1301,9 @@ async function allGaps() {
   );
 }
 
-/** 全程用键盘：先失败一次，再成功。成功后的提示和焦点记进 notes.txt。 */
+/** 全程用键盘：先失败一次，再成功。 */
 async function defaultRules() {
+  const defaults = () => button("载入默认参数", pane());
   const before = await count("ops_params");
   await click("载入默认参数", "rules-ask", pane());
   await wait(() => focused(button("取消", pane())), "rules-cancel-first");
@@ -1079,29 +1315,28 @@ async function defaultRules() {
   await key("Tab");
   await check(focused(button("确认载入", pane())), "confirm-is-next-to-cancel");
   await mark("failsave-ops_params");
-  await key("Enter");
-  await wait(() => problem().startsWith("载入失败："), "rules-failed");
+  const load = () => key("Enter");
+  await caught(
+    "rules-busy",
+    load,
+    "正在载入…",
+    () => wait(() => problem().startsWith("载入失败："), "rules-failed"),
+    ["small-dark"],
+  );
   await mark("rules-error", problem());
   await check(
     gaps().length === 4 && (await count("ops_params")) === before,
     "failed-loading-writes-nothing-and-can-be-retried",
   );
-  await snap("rules-failed", false);
+  await views("rules-failed", () => find("li", pane()).at(-1));
   await mark("savesok-ops_params");
 
-  const told = watching(
-    () => document.body.innerText.match(/已载入 \d+ 条默认规则。/)?.[0],
-  );
-  await held(async () => {
-    await key("Enter");
-    await wait(() => says("正在载入…"), "rules-busy", 3000);
-    await snap("rules-busy", false);
-  });
-  await wait(() => gaps().length === 2, "rules-loaded");
-  await pause(500);
-  await mark(
-    "rules-feedback",
-    `出现过的提示：${told().filter(Boolean).join() || "无"}\n半秒后还在：${says("已载入")}\n焦点：${document.activeElement.tagName}`,
+  await caught(
+    "rules-busy",
+    load,
+    "正在载入…",
+    () => wait(() => gaps().length === 2, "rules-loaded"),
+    ["large-light"],
   );
   await equal(gaps(), [NO_PLAN, noSeason()], "default-rules-fill-two-gaps");
   const rules = (await invoke("list_ops_params")).filter(({ table }) =>
@@ -1120,15 +1355,21 @@ async function defaultRules() {
       ),
     "default-rules-are-first-versions-from-today",
   );
-  await snap("gaps-fewer");
+  // 载入按钮已经没有了，结果的提示留在页面上并接住焦点。
+  await equal(
+    [clean(document.activeElement.innerText), Boolean(defaults())],
+    [`已载入 ${rules.length} 条默认规则。`, false],
+    "the-result-stays-and-takes-focus",
+  );
+  await views("gaps-fewer", pane);
 }
 
 async function restOfInputs() {
   await parameters();
   await refresh("parameters");
   await equal(
-    gaps(),
-    [`缺少有效的头程报价（${AIR}、${SEA}）`],
+    [gaps(), says("已载入")],
+    [[`缺少有效的头程报价（${AIR}、${SEA}）`], false],
     "then-only-the-quotes-are-missing",
   );
   await rates();
@@ -1284,7 +1525,6 @@ async function reopened() {
     "reopening-says-which-values-were-typed",
   );
   await recomputed(latest, FROM_FORM, "saved-plan");
-  await recomputedOthers(latest, FROM_FORM, "saved-plan");
   await onScreen(latest, "saved-plan");
   await views("result", shownPlan, FOUR);
   await views("batches", () => part("分批发货计划"));
@@ -1355,6 +1595,8 @@ async function traceable() {
     "定金比例：40 % · 人工填写",
     "单件广告费：2.5 USD · 人工填写",
     "起订量：100 件 · 人工填写",
+    "乐观销量倍数：≈1.2381 倍 · 按规则推算",
+    "保守销量倍数：≈0.6667 倍 · 按规则推算",
     "replenish_rule/funding_cap_cny 第 1 版",
     ...latest.plan.batches.map(
       ({ channel }) => `freight_quote/${channel}/off_peak 第 1 版`,
@@ -1473,12 +1715,12 @@ async function overCap() {
   await calculate("试算", "不可定款", "over-try");
   await calculate("保存方案", "不可定款", "over-save");
   const latest = await saved();
-  const { peak } = await recomputed(latest, DEFAULTS, "over-cap-plan");
+  const { peak } = await recomputed(latest, CAPPED, "over-cap-plan");
   await check(
     peak > 2000000n &&
       !latest.finalizable &&
       latest.suggestions[0].startsWith(
-        `减少首批：${latest.affordableUnits} 件分 `,
+        `减少首批：${pieces(latest.affordableUnits)}分 `,
       ) &&
       says(
         overBy(peak, 2000000n),
@@ -1526,7 +1768,7 @@ async function withinCap() {
   const trial = await preview({ orderUnits: units });
   const mine = await recomputed(
     trial,
-    { ...DEFAULTS, wanted: units },
+    { ...CAPPED, wanted: units },
     "affordable-plan",
   );
   await onScreen(trial, "affordable-plan");
@@ -1621,12 +1863,12 @@ async function listFailures() {
     problem().includes(UNAVAILABLE) && !list(),
     "a-failed-first-read-says-why",
   );
-  await snap("list-failed");
+  await views("list-failed");
   await mark("heal-ops_candidates");
   await click("重试", "list-retry", pane());
   await wait(() => row("B0TEST0001"), "list-retried");
-  await focusNote("after-list-retry");
   await check(!problem(), "retry-loads-the-list");
+  await check(focused(pane()), "retrying-the-list-keeps-focus-in-the-view");
 
   const before = clean(list().innerText);
   await mark("break-ops_candidates");
@@ -1637,34 +1879,32 @@ async function listFailures() {
     [`刷新失败：${UNAVAILABLE}下面是上次读取的内容。`, before],
     "a-failed-refresh-keeps-the-list",
   );
-  await snap("list-refresh-failed");
+  await views("list-refresh-failed");
   await mark("heal-ops_candidates");
   await refresh("list-again");
   await check(!problem(), "the-next-refresh-clears-the-error");
 }
 
 async function detailFailures() {
-  await held(async () => {
-    await press(find("button", row("B0TEST0001"))[0]);
-    await wait(() => says("正在读取首批方案…"), "detail-loading", 3000);
-    await snap("detail-loading");
+  const start = () => press(find("button", row("B0TEST0001"))[0]);
+  await caught("detail-loading", start, "正在读取首批方案…", async () => {
+    await wait(() => form() && shownPlan(), "detail-loaded");
+    await back("detail-back");
   });
-  await wait(() => form() && shownPlan(), "detail-loaded");
-  await back("detail-back");
 
   await mark("break-ops_candidates");
-  await press(find("button", row("B0TEST0001"))[0]);
+  await start();
   await wait(() => problem().startsWith("读取首批方案失败："), "detail-failed");
   await check(
     problem().includes(UNAVAILABLE) && !form() && !shownPlan(),
     "a-failed-detail-read-says-why",
   );
-  await snap("detail-failed");
+  await views("detail-failed");
   await mark("heal-ops_candidates");
   await click("重试", "detail-retry", pane());
   await wait(() => form() && shownPlan(), "detail-retried");
-  await focusNote("after-detail-retry");
   await check(!problem(), "retry-loads-the-detail");
+  await check(focused(pane()), "retrying-the-detail-keeps-focus-in-the-view");
 
   const before = clean(shownPlan().innerText);
   await mark("break-ops_candidates");
@@ -1675,7 +1915,7 @@ async function detailFailures() {
     [`刷新失败：${UNAVAILABLE}下面是上次读取的内容。`, before],
     "a-failed-refresh-keeps-the-plan",
   );
-  await snap("detail-refresh-failed");
+  await views("detail-refresh-failed");
   await mark("heal-ops_candidates");
   await refresh("detail-again");
   await check(!problem(), "refreshing-the-detail-clears-the-error");
@@ -1691,7 +1931,7 @@ async function workFailures() {
     [`试算失败：${UNAVAILABLE}`, FILLED],
     "a-failed-trial-keeps-the-input",
   );
-  await snap("try-failed", false);
+  await views("try-failed", form);
   await mark("heal-ops_candidates");
   await calculate("试算", "可定款", "try-again");
   await check(!problem(), "a-new-trial-clears-the-error");
@@ -1712,30 +1952,31 @@ async function workFailures() {
     find('button[aria-disabled="true"]', form()).map((el) =>
       clean(el.textContent),
     );
-  await held(async () => {
+  const startTrial = async () => {
     await press(button("试算", form()));
-    await wait(() => locked().length, "try-busy", 3000);
+    await wait(() => locked().length, "try-started", 3000);
     await equal(locked(), ["正在试算…"], "a-running-trial-can-be-saved");
-    await snap("try-busy", false);
-  });
-  await wait(() => notice().startsWith("试算完成，"), "try-busy-done");
+  };
+  await caught("try-busy", startTrial, "正在试算…", () =>
+    wait(() => notice().startsWith("试算完成，"), "try-busy-done"),
+  );
   // 试算还没有结果就保存：试算的结果一次也不出现，只显示保存的结果。
   let told;
-  await held(async () => {
-    await press(button("试算", form()));
-    await wait(() => locked().length, "save-over-try", 3000);
+  const saveOverTrial = async () => {
+    await startTrial();
     told = watching(notice);
     await press(button("保存方案", form()));
-    await wait(() => locked().length === 2, "save-busy", 3000);
+    await wait(() => locked().length === 2, "save-started", 3000);
     await equal(locked(), ["试算", "正在保存…"], "saving-locks-both-buttons");
-    await snap("save-busy", false);
+  };
+  await caught("save-busy", saveOverTrial, "正在保存…", async () => {
+    await wait(() => notice().startsWith("方案已保存，"), "save-busy-done");
+    await pause(1000);
+    await check(
+      !told().some((text) => text.startsWith("试算完成")),
+      "a-trial-overtaken-by-a-save-is-never-shown",
+    );
   });
-  await wait(() => notice().startsWith("方案已保存，"), "save-busy-done");
-  await pause(1000);
-  await check(
-    !told().some((text) => text.startsWith("试算完成")),
-    "a-trial-overtaken-by-a-save-is-never-shown",
-  );
   await equal(
     [
       notice(),
@@ -1743,8 +1984,8 @@ async function workFailures() {
       await count("ops_calculations"),
       problem(),
     ],
-    ["方案已保存，可定款。结果在下方。", true, rows + 1, ""],
-    "saving-again-writes-one-plan",
+    ["方案已保存，可定款。结果在下方。", true, rows + TWO.length, ""],
+    "each-save-writes-one-plan",
   );
 
   // 保存后表单还留着填写的值。这时刷新失败，方案和输入都不变。
@@ -1757,7 +1998,7 @@ async function workFailures() {
     [FILLED, plan],
     "a-failed-refresh-keeps-the-input-too",
   );
-  await snap("refresh-failed-with-input");
+  await views("refresh-failed-with-input");
   await mark("heal-ops_candidates");
   await refresh("refresh-healed");
   await equal(
@@ -1830,33 +2071,73 @@ async function customSales() {
     "each-wrong-phase-says-why",
   );
   await check(focused(input("units-1")), "the-first-wrong-phase-gets-focus");
-  await snap("sales-errors", false);
+  await views("sales-errors", () => input("units-0").closest("fieldset"));
   await click("移除第 4 段", "sales-remove", form());
   await check(
     focused(button("添加一段", form())),
     "removing-a-phase-keeps-focus-in-the-form",
   );
   await click("移除第 3 段", "sales-remove-more", form());
-  type({ "units-0": "12", "day-1": "20", "units-1": "30" });
+  // 卖得太快：一次发完超上限，分批又赶不上，出现断货和发晚的提醒。
+  enter({ orderUnits: "5400" });
+  type({ "units-0": "300", "day-1": "7", "units-1": "400" });
   await calculate("试算", "可定款", "sales-try");
   const trial = await preview({
+    orderUnits: 5400,
     sales: [
-      { fromDay: 0, dailyUnits: "12" },
-      { fromDay: 20, dailyUnits: "30" },
+      { fromDay: 0, dailyUnits: "300" },
+      { fromDay: 7, dailyUnits: "400" },
     ],
   });
   const sales = [
-    [0, "12"],
-    [20, "30"],
+    [0, "300"],
+    [7, "400"],
   ];
-  await recomputed(trial, { ...UPDATED, sales }, "custom-sales");
+  const { issues } = await recomputed(
+    trial,
+    { ...UPDATED, wanted: 5400, sales },
+    "custom-sales",
+  );
+  await check(
+    ["cover_low", "ship_late", "stock_out"].every((wanted) =>
+      issues.some(({ code }) => code === wanted),
+    ),
+    "selling-too-fast-warns-about-late-batches-and-stock-outs",
+  );
   await onScreen(trial, "custom-sales");
-  await snapPlan("custom-sales");
+  await views("custom-sales", shownPlan);
+  await views("custom-sales-compare", () => part("方案对比"));
   await click("恢复默认日销", "sales-reset", form());
   await check(
     focused(button("自定义日销", form())) && says(EDITED),
     "going-back-to-the-default-sales-asks-for-a-new-trial",
   );
+  enter(BLANK);
+}
+
+/** 默认件数不足起订量时提高并提醒，人填的件数低于起订量时拒绝。 */
+async function minimumOrder() {
+  enter({ minimumOrder: "3000" });
+  await calculate("试算", "可定款", "minimum-try");
+  const trial = await preview({ minimumOrder: 3000 });
+  await recomputed(trial, { ...UPDATED, minimum: 3000 }, "minimum-order");
+  await onScreen(trial, "minimum-order");
+  await check(
+    says("按销量只需 2620 件，不足起订量 3000 件，已提高到 3000 件"),
+    "too-few-units-are-raised-to-the-minimum-order-with-a-reminder",
+  );
+  await snapPlan("minimum-order");
+  const typed = { orderUnits: "500", minimumOrder: "1000" };
+  enter(typed);
+  await click("试算", "minimum-refused", form());
+  await wait(() => problem().startsWith("试算失败："), "minimum-refused-done");
+  await equal(
+    [problem(), values()],
+    ["试算失败：下单 500 件，低于起订量 1000 件", typed],
+    "typed-units-below-the-minimum-order-are-refused",
+  );
+  await snapProblem("minimum-refused");
+  enter(BLANK);
 }
 
 async function unsavedInput() {
@@ -1867,7 +2148,7 @@ async function unsavedInput() {
     focused(button("继续编辑", await asked("leaving"))),
     "leaving-with-input-asks-and-suggests-staying",
   );
-  await snap("unsaved", false);
+  await views("unsaved");
   await leave("继续编辑", "stay");
   await equal(
     [current(PAGE), values()],
@@ -2175,7 +2456,7 @@ async function gate() {
   await calculate("保存方案", "不可定款", "gate-over");
   const { peak } = await recomputed(
     await saved("B0TEST0003"),
-    { ...DEFAULTS, safety: 8 },
+    { ...CAPPED, safety: 8 },
     "gate-plan",
   );
   await snapPlan("gate-over");
@@ -2207,7 +2488,7 @@ async function gate() {
     "保存失败：任务已定款或已淘汰，不能再保存首批方案。输入已保留。",
     "a-finalized-task-takes-no-more-plans",
   );
-  await snap("gate-closed", false);
+  await snapProblem("gate-closed");
   await back("gate-back");
   await check(
     !row("B0TEST0003") && row("B0TEST0001"),
@@ -2257,6 +2538,7 @@ const phases = {
     workFailures,
     fieldErrors,
     customSales,
+    minimumOrder,
     unsavedInput,
   ],
   5: [keyboardOnly, agentReads, backupAndRestore],

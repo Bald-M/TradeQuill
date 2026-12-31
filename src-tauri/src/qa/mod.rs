@@ -340,6 +340,16 @@ fn unused(dir: &Path, step: &str) -> PathBuf {
 /// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用 `gap` 补上。
 fn resize(window: &tauri::WebviewWindow, large: bool, gap: u32) -> Result<(), StepError> {
     let (width, height) = if large { (1280, 820) } else { (900, 600) };
+    // macOS 把可调整的窗口压到屏幕高度以内。固定大小后，屏幕矮也能得到完整的大窗口，下沿在屏幕外。
+    // 改窗口样式会把键盘焦点从页面上拿走，所以只改一次，并马上还给页面。
+    #[cfg(target_os = "macos")]
+    if window.is_resizable().unwrap_or(true) {
+        let page: &tauri::Webview = window.as_ref();
+        window
+            .set_resizable(false)
+            .and_then(|()| page.set_focus())
+            .map_err(logged("QA_WINDOW", "无法固定窗口尺寸。"))?;
+    }
     window
         .set_size(tauri::LogicalSize::new(width, height + gap))
         .map_err(logged("QA_WINDOW", "无法调整窗口尺寸。"))
