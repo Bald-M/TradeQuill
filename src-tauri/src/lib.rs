@@ -1038,6 +1038,19 @@ async fn set_lead_candidate_status(
 }
 
 #[tauri::command]
+async fn rename_lead_candidate(
+    app: tauri::AppHandle,
+    candidate_id: i64,
+    name: String,
+) -> Result<leads::Candidate, leads::LeadError> {
+    catalog_task(app, move |dir| {
+        Ok(leads::rename_candidate(dir, candidate_id, &name))
+    })
+    .await
+    .map_err(leads::rename_failed)?
+}
+
+#[tauri::command]
 async fn list_lead_candidates(app: tauri::AppHandle) -> Result<Vec<leads::Candidate>, String> {
     catalog_task(app, leads::list_candidates).await
 }
@@ -1686,6 +1699,7 @@ pub fn run() {
             get_lead_search,
             mark_lead_candidate,
             set_lead_candidate_status,
+            rename_lead_candidate,
             list_lead_candidates,
             lead_rules,
             lead_default_profile,
