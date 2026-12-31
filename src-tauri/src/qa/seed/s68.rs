@@ -213,7 +213,14 @@ fn perform(step: &str, dir: &Path) -> Outcome<Option<String>> {
         }
         // 只读状态。
         "state" => {}
-        _ => return Err("没有这个步骤。".into()),
+        // failures-<阶段>-<数量>：断言没通过时也走完其余阶段，最后一个阶段据此判失败。
+        _ => {
+            let (phase, count) = step
+                .strip_prefix("failures-")
+                .and_then(|rest| rest.split_once('-'))
+                .ok_or("没有这个步骤。")?;
+            lab.state["failures"][phase] = count.parse::<u32>()?.into();
+        }
     }
     let state = lab.state.to_string();
     fs::write(&lab.file, &state)?;

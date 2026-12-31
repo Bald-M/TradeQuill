@@ -250,8 +250,9 @@ async function errorFocus(name, form, submit, from, wrong) {
 
 const MATRIX = "各渠道淡旺季成本与利润";
 const CHANGES = "有变化的数字";
-/** 放不下的表格要写明可以左右滚动，系统可能不显示滚动条。 */
+/** 放不下的表格要写明可以左右滚动，系统可能不显示滚动条。没有名称的表格不写，必须放得下。 */
 const scrolls = (name) =>
+  Boolean(name) &&
   visible(
     name === CHANGES
       ? "下面的表格可左右滚动。"
@@ -387,6 +388,14 @@ async function gateContrast(tag) {
     "gate-text-contrast-" + tag,
     lines.slice(0, 5).join("\n"),
   );
+}
+
+/** 能点的按钮用正文的颜色，不能像停用的那样是灰字。 */
+async function usable(name, tag) {
+  settle();
+  const ink = (el) => el && paint(getComputedStyle(el).color).join();
+  const [now, normal] = [button(name), document.querySelector("main")].map(ink);
+  await verify(now === normal, "usable-button-" + tag, `${now} ${normal}`);
 }
 
 const options = () => find('[role="option"]');
@@ -672,7 +681,7 @@ function holding(arrival, landed) {
   }
   return { storage: volume * storage, capital: landed * 0.02 * months };
 }
-/** 三档情景：进入 Top5 的目标月销量乘 0.7、1.05、1.3，基准和七项同时冲击。 */
+/** 三档情景：进入 Top5 的目标月销量乘 0.7、1.05、1.3，各有基准和压力（七项冲击同时发生）。 */
 function scenarios(ship, rate, fee) {
   const base = unit({ rate, fee });
   const { storage, capital } = holding(ship + 2, base.landed);
@@ -686,7 +695,7 @@ function scenarios(ship, rate, fee) {
   });
   const rows = [
     ["基准", base, base.gross - 1 - 0.01 - extra, 1],
-    ["七项同时冲击", hit, hit.gross - 1.2 - 0.03 - extra, 0.7],
+    ["压力", hit, hit.gross - 1.2 - 0.03 - extra, 0.7],
   ];
   // 第 5 名的月销量。
   const fifth = 1000 - 9 * 4;
@@ -778,15 +787,17 @@ async function firstReport() {
     await wait(() => visible("正在读取选品任务…"), "tasks-loading", 3000);
     await snap("loading");
   });
-  await wait(
-    () =>
+  await wait(() => visible("还没有带候选产品的选品任务。"), "no-tasks");
+  await verify(
+    (await count("ops_tasks")) === 0 &&
       visible(
-        "还没有带候选产品的选品任务。任务进入「待评审」后，平台为每个候选产品生成一份报告。",
+        "还没有带候选产品的选品任务。在任务看板新建任务，Agent 提交候选产品并推进到「待评审」后，平台为每个候选产品生成一份报告。",
       ),
-    "no-tasks",
+    "state-no-task",
+    clean(document.querySelector("main").innerText),
   );
-  await verify((await count("ops_tasks")) === 0, "state-no-task");
   await views("no-tasks");
+  await usable("刷新", "no-tasks");
 
   await seed("params");
   await seed("main");
@@ -997,7 +1008,7 @@ async function sources() {
     ["目标/基准单件成本：8.58", ...rates],
     true,
   );
-  await source(number("目标 七项同时冲击 月利润"), "stressed-monthly-profit", [
+  await source(number("目标 压力 月利润"), "stressed-monthly-profit", [
     ...rates,
     params("screen_rule/top5_target_factor", -400),
     params("screen_rule/sensitivity_first_leg_change", -400),
@@ -1179,13 +1190,22 @@ async function secondVersion() {
       latestShip("air", 30, 80) === day(71),
     "latest-ship-date-recalculated",
   );
-  await source(() => figure("生命周期 sea 最晚发货日"), "latest-ship", [
-    `最晚发货日 ${day(50)} 属于淡季，按淡季报价时效 ${day(73)} 到仓：23 天`,
-    `${day(73)} 到仓，收货后 ${day(80)} 上架：7 天`,
-    params("freight_quote/sea/off_peak", -400, 60),
-    params("cost_rule/season", -400, 90),
-    params("replenish_rule/receive_days", -400),
-  ]);
+  const detail = await source(
+    () => figure("生命周期 sea 最晚发货日"),
+    "latest-ship",
+    [
+      `最晚发货日 ${day(50)} 属于淡季，按淡季报价时效 ${day(73)} 到仓：23 天`,
+      `${day(73)} 到仓，收货后 ${day(80)} 上架：7 天`,
+      params("freight_quote/sea/off_peak", -400, 60),
+      params("cost_rule/season", -400, 90),
+      params("replenish_rule/receive_days", -400),
+    ],
+  );
+  await verify(
+    !detail.includes("是=1"),
+    "latest-ship-hides-internal-codes",
+    detail,
+  );
 
   const form = await generateForm({}, "same");
   await verify(
@@ -1328,6 +1348,7 @@ async function gateStrip() {
       [3, 6, 8].includes(index),
     );
   await gateContrast("all-passed");
+  await usable("打开选品简化表", "below-the-gates");
 }
 
 async function teamReviews() {
@@ -1744,6 +1765,16 @@ async function versionsAfterRate(before, texts) {
     "comparison-names-the-rate-behind-every-scenario",
     profits.map((row) => row.join(" | ")).join("\n"),
   );
+  // 同一个数字，对比和正文用同样的名称，例如「目标 压力 月利润」。
+  const renamed = profits.filter(([name]) => {
+    const [label, , , tier, , kind] = name.split(" ");
+    return !figure(`${tier} ${kind} ${label}`);
+  });
+  await verify(
+    !renamed.length && visible("压力（七项冲击同时发生）："),
+    "comparison-and-report-use-the-same-names",
+    renamed.map(([name]) => name).join("\n"),
+  );
   const side = (no) => () =>
     figure(`第 ${no} 版 成本结构 · air · 淡季 FBA 配送费`);
   await source(side(2), "old-side", [params(FEE, -400, 45)]);
@@ -1994,8 +2025,28 @@ async function release(item, tag) {
     tag + "-released",
   );
 }
-const ONE_OUT =
-  "这个产品已被风险规则排除，不能选「留」，也不再生成新版本，原因见选品简化表。能放行的，重新放行后继续评审；确定不做就选「砍」，任务不用再等它。";
+const UNRELEASED = "P1 电子产品：没有放行，备注：说明里提到配套充电底座";
+const TO_RELEASE = "在选品简化表写理由放行后可以继续评审";
+/**
+ * 有报告之后才被排除的产品：写明是哪条风险、为什么、接下来能做什么，并说明下面第 no 版的门禁
+ * 和数字仍是生成时的结果。next 为空表示已经没有下一步。
+ */
+async function explainsExclusion(who, reason, next, no, tag) {
+  const text = head();
+  const parts = [
+    who + "已被风险规则排除，不能选「留」，也不再生成新版本。",
+    "这个产品的排除原因（风险分级规则）： " + reason,
+    next,
+    `下面的门禁和数字仍是第 ${no} 版生成时的结果，没有算入排除和之后的变化。`,
+  ];
+  await verify(
+    parts.every((part) => text.includes(part)) &&
+      (next || ![TO_RELEASE, "不能改判"].some((part) => text.includes(part))) &&
+      !button("生成新版本"),
+    tag,
+    [...parts.filter((part) => !text.includes(part)), text].join("\n"),
+  );
+}
 
 /** 评审中撤销放行：其余产品都有结论时任务当时就往下走，重新放行后继续评审。 */
 async function revokeAndRelease() {
@@ -2018,11 +2069,18 @@ async function revokeAndRelease() {
   await click("打开报告", "revoked-from-board", card(RELEASE, "排雷中"));
   await wait(() => button("刷新") && head(), "revoked-report");
   await open(RELEASE, BOX, 1, "revoked");
-  await verify(
-    head().includes(ONE_OUT) &&
-      !button("生成新版本") &&
-      field("候选产品").textContent.includes("（已排除）"),
+  await explainsExclusion(
+    "这个产品",
+    UNRELEASED,
+    TO_RELEASE + "；确定不做就选「砍」，任务不用再等它。",
+    1,
     "report-explains-the-exclusion",
+  );
+  await verify(
+    field("候选产品").textContent.includes("（已排除）") &&
+      gates()[1] === "G2 场景与类目 通过",
+    "gates-stay-as-generated",
+    gates().join("\n"),
   );
   await views("excluded");
   const form = await openVerdict(BOX, "excluded-verdict");
@@ -2114,11 +2172,19 @@ async function excludeByP2() {
   );
   await boardShows(JUDGE, "待定", "p2-exclusion-moves-the-task-on");
   await open(JUDGE, TRAY, 2, "tray-out");
+  await explainsExclusion(
+    "这个产品",
+    "P2 液体、膏体或粉末：判为「排除」，理由：凝胶不能按普货发。",
+    "P2 判为「排除」后不能改判，也不能放行。任务不等这个产品，不用再处理。",
+    2,
+    "report-explains-the-p2-exclusion",
+  );
   await verify(
     head().includes("待定") &&
-      head().includes("这个产品已被风险规则排除，不能选「留」") &&
-      !button("生成新版本"),
-    "report-explains-the-p2-exclusion",
+      !head().includes(TO_RELEASE) &&
+      gates()[5] === "G6 准入与实现 待处理",
+    "p2-exclusion-offers-no-release",
+    [head(), ...gates()].join("\n"),
   );
   await views("excluded-by-p2");
 }
@@ -2129,10 +2195,12 @@ async function onlyProduct() {
   await revoke(LAMP, "lamp");
   await boardShows(ONLY, "待评审", "only-product-out-keeps-the-stage");
   await open(ONLY, LAMP, 1, "lamp-out");
-  await verify(
-    head().includes(
-      "所有产品都已被风险规则排除，不能选「留」，也不再生成新版本，原因见选品简化表。任务不会自动结束。能放行的，重新放行后继续评审；确定不做就选「砍」，或在任务看板取消任务。",
-    ),
+  await explainsExclusion(
+    "所有产品都",
+    UNRELEASED,
+    TO_RELEASE +
+      "。任务不会自动结束，确定都不做就选「砍」，或在任务看板取消任务。",
+    1,
     "every-product-out-is-explained",
   );
   await snap("every-product-out");
@@ -2159,6 +2227,13 @@ async function onlyProduct() {
         button(name),
       ),
     "dropping-while-excluded-ends-the-task",
+  );
+  await explainsExclusion(
+    "所有产品都",
+    UNRELEASED,
+    "",
+    1,
+    "dropped-product-needs-nothing-more",
   );
   await views("dropped-while-excluded");
   await boardShows(ONLY, "已砍", "board-shows-dropped");
@@ -2906,10 +2981,10 @@ async function outdatedVersions() {
     form,
     "保存结论",
     () => button("保存结论", form()),
-    () => alertIn(form()),
+    () => field("留", form()),
   );
   await verify(
-    refused(form(), "数据或参数已变化，请先生成新版本。") &&
+    blamed(field("留", form()), "数据或参数已变化，请先生成新版本。") &&
       field("留", form()).checked &&
       (await count("ops_report_decisions")) === before,
     "keep-rejected-after-data-changed",
@@ -2984,7 +3059,14 @@ async function missingStates() {
     () => visible("这个任务已没有候选产品。") && button("刷新"),
     "vanished-shown",
   );
-  await verify(!button("生成报告"), "state-no-candidate");
+  await verify(
+    !button("生成报告") &&
+      visible(
+        "这个任务已没有候选产品。在任务看板重跑，由 Agent 重新提交候选产品。",
+      ),
+    "state-no-candidate",
+    clean(document.querySelector("main").innerText),
+  );
   await views("no-candidate");
 
   await open(STATES, SPARSE, 1, "sparse");
@@ -3052,14 +3134,21 @@ async function missingStates() {
 async function reportAfterRelease() {
   await choose(STATES, WAITING, "waiting");
   await wait(
-    () =>
-      visible("这个候选产品被风险规则排除，不生成报告。原因见选品简化表。") &&
-      button("刷新"),
+    () => visible("这个候选产品被风险规则排除，不生成报告。") && button("刷新"),
     "excluded-without-report",
   );
-  await verify(!button("生成报告"), "state-excluded-without-report");
-  await snap("excluded-without-report");
-  await nav("ops-shortlist");
+  await verify(
+    !button("生成报告") &&
+      visible(UNRELEASED) &&
+      visible("在选品简化表写理由放行后，才能生成报告。") &&
+      Boolean(button("打开选品简化表")),
+    "state-excluded-without-report",
+    clean(document.querySelector("main").innerText),
+  );
+  await views("excluded-without-report");
+  await usable("打开选品简化表", "excluded-without-report");
+  if (button("打开选品简化表")) await openShortlist("waiting");
+  else await nav("ops-shortlist");
   await pick("选品任务", STATES + "（", "waiting-shortlist");
   await release(WAITING, "waiting");
   await choose(STATES, WAITING, "waiting-back");
@@ -3075,10 +3164,13 @@ async function reportAfterRelease() {
     "state-no-report-yet",
   );
   await views("no-report-yet");
+  await usable("生成报告", "no-report-yet");
   await click("生成报告", "first-open");
   const first = await wait(() => region("生成报告"), "first-form");
   await verify(
-    field(SHIP, first).value === day(0) && !visible("旧版", first),
+    field(SHIP, first).value === day(0) &&
+      !visible("旧版", first) &&
+      visible("生成后再评分、评审和给出结论。", first),
     "first-report-from-today",
     clean(first.innerText),
   );
@@ -3703,7 +3795,8 @@ const phases = [
 
 run(async () => {
   if (PHASE > 1) await seed("state");
-  // 调试：出错也接着跑下一个阶段，问题一次看全。调通之后去掉。
+  const earlier = lab?.failures ?? {};
+  // 停在第一个失败的阶段会漏掉后面的问题，所以每个阶段都走完，最后一个阶段一起判失败。
   try {
     await phases[PHASE - 1]();
   } catch (error) {
@@ -3715,6 +3808,16 @@ run(async () => {
     "tables-that-say-they-scroll-" + wider.size,
     [...wider].map((line) => line.join(" ")).join("\n"),
   );
-  stage = "failed-" + failed.length;
   await mark("phase-failures-" + failed.length, failed.join("\n"));
+  if (PHASE < phases.length) {
+    await seed(`failures-${PHASE}-${failed.length}`);
+    return;
+  }
+  // 哪个阶段没有留下记录也算失败。
+  const counts = phases.map((_, index) =>
+    index + 1 < PHASE ? earlier[index + 1] : failed.length,
+  );
+  stage = "failed-phases";
+  if (counts.some((count) => count !== 0)) throw Error(counts.join("-"));
+  await mark("every-phase-passed-" + counts.length);
 });
