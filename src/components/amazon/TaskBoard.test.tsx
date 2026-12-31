@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { listAgentJobs } from "@/lib/agent-jobs";
 import * as api from "@/lib/amazon-ops";
 import type { BoardCard } from "@/lib/amazon-ops";
 import { listTaskConversations } from "@/lib/chat";
@@ -15,6 +16,10 @@ vi.mock("@/lib/amazon-ops", async (original) => ({
   estimateQuota: vi.fn(),
   createSelectionTask: vi.fn(),
   actOnTask: vi.fn(),
+}));
+vi.mock("@/lib/agent-jobs", async (original) => ({
+  ...(await original<typeof import("@/lib/agent-jobs")>()),
+  listAgentJobs: vi.fn(),
 }));
 vi.mock("@/lib/chat", async (original) => ({
   ...(await original<typeof import("@/lib/chat")>()),
@@ -50,6 +55,7 @@ function column(name: string) {
 }
 
 beforeEach(() => {
+  vi.mocked(listAgentJobs).mockResolvedValue({ running: null, latest: [] });
   vi.mocked(api.estimateQuota).mockResolvedValue({
     kind: "unavailable",
     reason: "2026-12-10 没有已生效的参数 selection.quotaEstimate/category",
@@ -65,7 +71,7 @@ it("shows loading, then a failure with retry, then the empty board", async () =>
   vi.mocked(api.listBoard)
     .mockRejectedValueOnce("运营数据操作失败，请重试。")
     .mockResolvedValueOnce([]);
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   expect(screen.getByRole("status")).toHaveTextContent("正在读取任务看板");
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "读取任务看板失败：运营数据操作失败",
@@ -79,7 +85,7 @@ it("keeps the last board when a refresh fails, without doubling the full stop", 
   vi.mocked(api.listBoard)
     .mockResolvedValueOnce([card({ id: "a" })])
     .mockRejectedValueOnce("运营数据操作失败，请重试。");
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await screen.findByRole("region", { name: "任务看板" });
   await user.click(screen.getByRole("button", { name: "刷新" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -103,7 +109,7 @@ it("lays tasks out by status, with exceptions and cancellations in their own col
     card({ id: "d", status: "reviewing", hold: "cancelled" }),
     card({ id: "e", status: "kept" }),
   ]);
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await screen.findByRole("region", { name: "任务看板" });
   const headings = within(screen.getByRole("region", { name: "任务看板" }))
     .getAllByRole("heading", { level: 2 })
@@ -156,7 +162,7 @@ it("filters by status, assignee and agent and can clear the filters", async () =
     }),
   ]);
   const user = userEvent.setup();
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await screen.findByRole("region", { name: "任务看板" });
   await chooseSelectOption("负责人", "乙");
   const board = screen.getByRole("region", { name: "任务看板" });
@@ -187,7 +193,7 @@ it("shows the quota estimate before creating a task and validates the ASIN field
   );
   vi.mocked(api.createSelectionTask).mockResolvedValue(undefined);
   const user = userEvent.setup();
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await user.click(await screen.findByRole("button", { name: "新建任务" }));
   expect(await screen.findByText(/暂无法预估次数消耗/)).toBeInTheDocument();
   await user.click(screen.getByRole("radio", { name: "竞品 ASIN" }));
@@ -220,7 +226,7 @@ it("keeps the form and shows the error when creating fails", async () => {
     "ASIN 应为 10 位字母或数字，例如 B0XXXXXXXX。",
   );
   const user = userEvent.setup();
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await user.click(await screen.findByRole("button", { name: "新建任务" }));
   await user.type(screen.getByRole("textbox", { name: "类目节点" }), "Kitchen");
   await user.click(screen.getByRole("button", { name: "创建任务" }));
@@ -243,7 +249,7 @@ it("pauses, resolves exceptions, and confirms before cancelling or rerunning", a
   ]);
   vi.mocked(api.actOnTask).mockResolvedValue(undefined);
   const user = userEvent.setup();
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await screen.findByRole("region", { name: "任务看板" });
   const screening = column("screening");
   await user.click(within(screening).getByRole("button", { name: "暂停" }));
@@ -284,7 +290,7 @@ it("assigns an owner and agent, and shows a stale-version error on the card", as
     "记录不存在或已被更新，请刷新后重试。",
   );
   const user = userEvent.setup();
-  render(<TaskBoard />);
+  render(<TaskBoard onOpenSettings={vi.fn()} />);
   await screen.findByRole("region", { name: "任务看板" });
   await user.click(screen.getByRole("button", { name: "指派" }));
   const form = within(
@@ -315,7 +321,7 @@ it("hands a task to the chat, and opens the chats attached to it", async () => {
   });
   const onAsk = vi.fn();
   const user = userEvent.setup();
-  render(<TaskBoard onAsk={onAsk} />);
+  render(<TaskBoard onAsk={onAsk} onOpenSettings={vi.fn()} />);
   const actions = within(
     await screen.findByRole("group", {
       name: "操作：类目节点：Kitchen（待领取）",

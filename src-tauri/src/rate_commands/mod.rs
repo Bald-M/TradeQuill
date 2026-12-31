@@ -1,7 +1,7 @@
 //! 物流费率的桌面边界。前端只持有原件预览编号；身份取自系统凭据库。
 mod ocr;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod xlsx;
 
 use crate::{
@@ -52,6 +52,15 @@ fn fail(message: &'static str) -> Error {
 }
 fn unavailable() -> Error {
     Error::new("rate_unavailable", "无法访问本机费率库，请稍后重试。")
+}
+fn expired() -> Error {
+    Error::new("preview_expired", "预览已失效，请重新选择文件。")
+}
+fn check_pasted(text: &str) -> Response<()> {
+    if text.trim().is_empty() || text.len() > 64 * 1024 {
+        return Err(fail("请填写 64 KiB 内的原文或费率来源。"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn task<T: Send + 'static>(
@@ -191,10 +200,18 @@ pub(crate) struct Prepared {
     view: Inspection,
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct Previews(Arc<Mutex<Option<(String, Source)>>>);
+/// 最近一次选择的原件，只留在内存里。
+struct Preview {
+    token: String,
+    source: Source,
+    /// 本机提取的文字，交给模型识别时用。表格和认不出文字的原件没有。
+    text: Option<String>,
+}
 
-#[derive(Deserialize)]
+#[derive(Default, Clone)]
+pub(crate) struct Previews(Arc<Mutex<Option<Preview>>>);
+
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Original {
     Text {
@@ -216,20 +233,47 @@ impl Previews {
             content: bytes,
             mapping: None,
         };
-        *self.0.lock().map_err(|_| unavailable())? = Some((token.clone(), source));
+        *self.0.lock().map_err(|_| unavailable())? = Some(Preview {
+            token: token.clone(),
+            source,
+            text: view.text.clone(),
+        });
         Ok(Prepared { token, view })
     }
+    /// 交给模型识别的文字：用户粘贴的原文，或选择文件时提取的。不消耗预览。
+    pub(crate) fn text(&self, original: &Original) -> Response<String> {
+        let text = match original {
+            Original::Text { text } => Some(text.clone()),
+            Original::File { token, .. } => {
+                let guard = self.0.lock().map_err(|_| unavailable())?;
+                let preview = guard.as_ref().filter(|preview| preview.token == *token);
+                let preview = preview.ok_or_else(expired)?;
+                // 写入时会被拒绝的原件，不必发送。
+                preview.source.validate()?;
+                preview.text.clone()
+            }
+        };
+        let text = text.filter(|text| !text.trim().is_empty()).ok_or_else(|| {
+            Error::new(
+                "text_missing",
+                "没有可发送的文字，请粘贴报价原文，或换用能提取出文字的原件。",
+            )
+        })?;
+        if matches!(original, Original::Text { .. }) {
+            check_pasted(&text)?;
+        }
+        Source::check_text(text.as_bytes())?;
+        Ok(text)
+    }
     /// 领取与写入串行化。失败后同一份预览可以重试，成功后其他并发请求不能再用它。
-    fn with_original<T>(
+    pub(crate) fn with_original<T>(
         &self,
         original: Original,
         save: impl FnOnce(Source) -> Response<T>,
     ) -> Response<T> {
         match original {
             Original::Text { text } => {
-                if text.trim().is_empty() || text.len() > 64 * 1024 {
-                    return Err(fail("请填写 64 KiB 内的原文或费率来源。"));
-                }
+                check_pasted(&text)?;
                 save(Source {
                     name: "报价原文.txt".into(),
                     content: text.into_bytes(),
@@ -239,10 +283,8 @@ impl Previews {
             }
             Original::File { token, mapping } => {
                 let mut guard = self.0.lock().map_err(|_| unavailable())?;
-                let (_, source) = guard
-                    .as_ref()
-                    .filter(|(id, _)| id == &token)
-                    .ok_or_else(|| Error::new("preview_expired", "预览已失效，请重新选择文件。"))?;
+                let preview = guard.as_ref().filter(|preview| preview.token == token);
+                let source = &preview.ok_or_else(expired)?.source;
                 let saved = save(Source {
                     name: source.name.clone(),
                     content: source.content.clone(),
@@ -256,7 +298,7 @@ impl Previews {
     }
     fn release(&self, token: &str) -> Response<()> {
         let mut guard = self.0.lock().map_err(|_| unavailable())?;
-        if guard.as_ref().is_some_and(|(id, _)| id == token) {
+        if guard.as_ref().is_some_and(|preview| preview.token == token) {
             *guard = None;
         }
         Ok(())

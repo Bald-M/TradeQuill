@@ -14,6 +14,7 @@ mod review;
 pub use cost::{Options, Preview as CostPreview};
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
+pub use review::excluded;
 pub(crate) use review::{report_exclusions, risk_reviews};
 
 use std::collections::BTreeMap;

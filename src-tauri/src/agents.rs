@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod dispatch;
+pub mod jobs;
 pub mod probe;
 pub mod registry;
 pub mod server;
@@ -58,6 +59,27 @@ pub enum AuditResult {
     Error,
 }
 
+/// 内置 Agent 的后台任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobKind {
+    /// 选品任务，从当前阶段做到交人评审。
+    Task,
+    /// 报价识别。
+    Quote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// 应用在运行中退出。
+    Interrupted,
+}
+
 macro_rules! text_enum {
     ($t:ty { $($v:path => $s:literal),+ $(,)? }) => {
         impl $t {
@@ -88,6 +110,17 @@ text_enum!(AgentStatus {
 text_enum!(Platform {
     Platform::Macos => "macos",
     Platform::Windows => "windows",
+});
+text_enum!(JobKind {
+    JobKind::Task => "task",
+    JobKind::Quote => "quote",
+});
+text_enum!(JobStatus {
+    JobStatus::Running => "running",
+    JobStatus::Succeeded => "succeeded",
+    JobStatus::Failed => "failed",
+    JobStatus::Cancelled => "cancelled",
+    JobStatus::Interrupted => "interrupted",
 });
 text_enum!(AuditResult {
     AuditResult::Ok => "ok",
@@ -150,4 +183,4 @@ pub struct AgentOverview {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

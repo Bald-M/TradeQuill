@@ -13,6 +13,7 @@ mod report;
 mod rules;
 pub(crate) mod submit;
 mod work;
+pub use work::release;
 
 use crate::Actor;
 use rusqlite::{Connection, Transaction, TransactionBehavior};

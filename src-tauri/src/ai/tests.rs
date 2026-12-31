@@ -2,7 +2,7 @@ use super::*;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
 };
@@ -54,37 +54,43 @@ pub(super) fn serve(
     let mut left = responses.len();
     let answer = move |response: String| {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let read = stream.read(&mut buffer).unwrap();
-            request.extend_from_slice(&buffer[..read]);
-            let text = String::from_utf8_lossy(&request);
-            if let Some(split) = text.find("\r\n\r\n") {
-                let length = text
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                if request.len() >= split + 4 + length {
-                    break;
-                }
-            }
-            if read == 0 {
-                break;
-            }
-        }
+        let request = receive(&mut stream);
         let _ = stream.write_all(response.as_bytes());
         left -= 1;
         if hold && left == 0 {
-            let _ = stream.read(&mut buffer);
+            let _ = stream.read(&mut [0]);
         }
-        String::from_utf8_lossy(&request).into_owned()
+        request
     };
     (
         url,
         thread::spawn(move || responses.into_iter().map(answer).collect()),
     )
+}
+
+/// Reads one whole request from a loopback connection.
+pub(super) fn receive(stream: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let read = stream.read(&mut buffer).unwrap();
+        request.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&request);
+        if let Some(split) = text.find("\r\n\r\n") {
+            let length = text
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= split + 4 + length {
+                break;
+            }
+        }
+        if read == 0 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
 }
 
 fn ready(plan: TestPlan) -> std::future::Ready<Result<TestPlan, String>> {

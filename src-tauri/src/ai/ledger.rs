@@ -21,10 +21,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 use tauri::async_runtime::{spawn_blocking, JoinHandle};
+
+mod jobs;
+pub(super) use jobs::job_cost;
 
 /// 金额以微美元记账，即 6 位小数的美元。
 const USD_PLACES: u32 = 6;
@@ -40,7 +43,7 @@ pub struct Error {
 type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -89,9 +92,13 @@ fn open(dir: &Path) -> Result<Connection> {
 
 // ---- 发送前预留，收到用量后结算 ----
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Purpose {
     Chat,
+    /// 内置 Agent 在后台做选品任务。
+    Task,
+    /// 内置 Agent 在后台识别报价。
+    Quote,
     Generation,
     Test,
 }
@@ -100,6 +107,8 @@ impl Purpose {
     fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::Task => "task",
+            Self::Quote => "quote",
             Self::Generation => "generation",
             Self::Test => "test",
         }
@@ -111,6 +120,10 @@ pub(super) struct Ledger {
     /// 数据目录。只有测试可以留空，表示不记账。
     dir: Option<PathBuf>,
     purpose: Purpose,
+    /// 后台任务的编号。对话的回复保存后才有编号，由 [`link`] 补记。
+    reference: Option<String>,
+    /// 第一次没有获准发送的错误码。
+    refused: OnceLock<&'static str>,
 }
 
 struct Request {
@@ -119,6 +132,7 @@ struct Request {
     model: String,
     body_bytes: u64,
     max_output: u64,
+    reference: Option<String>,
 }
 
 /// 厂商返回的模型和计费 token 数。没有返回的项为空，不按 0 计。
@@ -134,6 +148,8 @@ impl Ledger {
         Self {
             dir: Some(dir.to_owned()),
             purpose,
+            reference: None,
+            refused: OnceLock::new(),
         }
     }
 
@@ -142,7 +158,24 @@ impl Ledger {
         Self {
             dir: None,
             purpose: Purpose::Test,
+            reference: None,
+            refused: OnceLock::new(),
         }
+    }
+
+    fn request(&self, provider: Provider, model: &str, body: &Value) -> Result<Request> {
+        let limit = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
+            .into_iter()
+            .find_map(|name| body[name].as_u64());
+        Ok(Request {
+            purpose: self.purpose,
+            provider,
+            model: model.into(),
+            // 一个 token 至少对应一个字节，请求体的字节数不会低估输入。
+            body_bytes: body.to_string().len() as u64,
+            max_output: limit.ok_or_else(Error::unavailable)?,
+            reference: self.reference.clone(),
+        })
     }
 
     /// 发送前调用。返回错误时不得发送请求，说明以 `NOTHING_SENT` 结尾。
@@ -155,41 +188,29 @@ impl Ledger {
         let Some(dir) = self.dir.clone() else {
             return Ok(Reservation(None));
         };
-        let limit = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
-            .into_iter()
-            .find_map(|name| body[name].as_u64());
-        let request = Request {
-            purpose: self.purpose,
-            provider,
-            model: model.into(),
-            // 一个 token 至少对应一个字节，请求体的字节数不会低估输入。
-            body_bytes: body.to_string().len() as u64,
-            max_output: limit.ok_or_else(Error::unavailable)?,
-        };
+        let request = self.request(provider, model, body)?;
         spawn_blocking(move || Ok(Reservation(Some(reserve(&dir, &request, Utc::now())?))))
             .await
             .unwrap_or_else(|_| Err(Error::unavailable()))
-            .map_err(|error| Error {
-                message: format!("{}{NOTHING_SENT}", error.message),
-                ..error
+            .map_err(|error| {
+                let _ = self.refused.set(error.code);
+                Error {
+                    message: format!("{}{NOTHING_SENT}", error.message),
+                    ..error
+                }
             })
     }
 }
 
-/// 检查上限和登记预留在同一个写事务里，并发请求不能同时用掉最后一笔额度。
-fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
-    let today = local_date(now);
-    let provider = request.provider.account();
-    let price = business(dir, |db| {
-        model_prices::resolve(db, (provider, &request.model), today)
-            .map_err(|_| Error::unavailable())
-    })?;
-    let estimate = price
-        .as_ref()
-        .and_then(|price| price.cost(request.body_bytes, request.max_output));
-    let mut db = open(dir)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let (Some(cap), _) = policy(&tx)? {
+/// 核对上限，返回最高可能费用；没有单价时为空。
+fn admit(
+    db: &Connection,
+    request: &Request,
+    price: Option<&Price>,
+    today: NaiveDate,
+) -> Result<Option<i64>> {
+    let estimate = price.and_then(|price| price.cost(request.body_bytes, request.max_output));
+    if let (Some(cap), _) = policy(db)? {
         let Some(estimate) = estimate else {
             return Err(Error::new(
                 "MODEL_PRICE_MISSING",
@@ -199,10 +220,10 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
                 ),
             ));
         };
-        let left = remaining(cap, spent(&tx, today)?);
+        let left = remaining(cap, spent(db, today)?);
         if estimate > left {
             let fits = |body_bytes, max_output| {
-                let cost = price.as_ref().and_then(|p| p.cost(body_bytes, max_output));
+                let cost = price.and_then(|price| price.cost(body_bytes, max_output));
                 cost.is_some_and(|cost| cost <= left)
             };
             let plain = chat::MAX_OUTPUT_TOKENS.into();
@@ -227,7 +248,29 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
                 ),
             ));
         }
+    } else if matches!(request.purpose, Purpose::Task | Purpose::Quote) {
+        return Err(Error::new(
+            "MODEL_CAP_REQUIRED",
+            "后台任务需要先设每月上限。请在设置页的「模型用量与费用」中填写。",
+        ));
     }
+    Ok(estimate)
+}
+
+fn price(dir: &Path, request: &Request, today: NaiveDate) -> Result<Option<Price>> {
+    let key = (request.provider.account(), request.model.as_str());
+    business(dir, |db| {
+        model_prices::resolve(db, key, today).map_err(|_| Error::unavailable())
+    })
+}
+
+/// 检查上限和登记预留在同一个写事务里，并发请求不能同时用掉最后一笔额度。
+fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
+    let today = local_date(now);
+    let price = price(dir, request, today)?;
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let estimate = admit(&tx, request, price.as_ref(), today)?;
     let entry = Entry {
         dir: dir.to_owned(),
         uid: uuid::Uuid::now_v7().to_string(),
@@ -238,12 +281,12 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
     let price = entry.price.as_ref();
     tx.execute(
         "INSERT INTO model_requests(uid,purpose,provider,model,started_at,local_date,
-            estimated_micros,input_price,output_price,price_uid,price_version,status)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending')",
+            estimated_micros,input_price,output_price,price_uid,price_version,reference,status)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'pending')",
         params![
             entry.uid,
             request.purpose.as_str(),
-            provider,
+            request.provider.account(),
             request.model,
             stamp(now),
             today.to_string(),
@@ -252,6 +295,7 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
             price.map(|p| p.output.to_string()),
             price.map(|p| p.id.as_str()),
             price.map(|p| p.version),
+            request.reference,
         ],
     )?;
     tx.commit()?;

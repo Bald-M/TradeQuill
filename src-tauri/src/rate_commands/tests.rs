@@ -5,8 +5,13 @@ use std::{
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-fn workbook(data: &str) -> Vec<u8> {
+pub(crate) fn workbook(data: &str) -> Vec<u8> {
     make_book(data, false)
+}
+
+/// 选择一份原件，返回预览编号。
+pub(crate) fn preview(previews: &Previews, name: &str, bytes: Vec<u8>) -> String {
+    previews.prepare(name.into(), bytes).unwrap().token
 }
 
 fn make_book(data: &str, old_epoch: bool) -> Vec<u8> {
@@ -114,6 +119,65 @@ fn preview_tokens_are_single_use_and_source_bytes_are_not_from_the_submitter() {
         .unwrap();
     assert_eq!(original.content, data);
     assert!(previews.with_original(file(second.token), Ok).is_err());
+}
+
+#[test]
+fn the_extracted_text_stays_with_the_preview_and_reading_it_does_not_use_it_up() {
+    let previews = Previews::default();
+    let text = |original: &Original| previews.text(original).map_err(|error| error.code);
+    let prepare = |name: &str, bytes: Vec<u8>| {
+        let shown = previews.prepare(name.into(), bytes).unwrap();
+        let file = Original::File {
+            token: shown.token,
+            mapping: None,
+        };
+        (file, shown.view.text)
+    };
+    // 界面显示的就是要发送的，读几次都可以，之后照样能写入。
+    let (file, shown) = prepare("示例.txt", "合成空派 9.5 元/kg".into());
+    for _ in 0..2 {
+        assert_eq!(text(&file), Ok(shown.clone().unwrap()));
+    }
+    let saved = previews.with_original(file.clone(), Ok).unwrap();
+    assert_eq!(saved.content, shown.unwrap().into_bytes());
+    assert_eq!(text(&file), Err("preview_expired"));
+
+    // 表格没有提取文字。换了原件，前一份就失效。
+    let (first, _) = prepare("示例.txt", b"21 kg".into());
+    let (sheet, _) = prepare("示例.xlsx", workbook(r#"<c r="C2"><v>10</v></c>"#));
+    assert_eq!(text(&first), Err("preview_expired"));
+    assert_eq!(text(&sheet), Err("text_missing"));
+}
+
+#[test]
+fn pasted_text_is_checked_before_it_is_sent_by_the_same_rules_as_when_it_is_saved() {
+    let previews = Previews::default();
+    let paste = |text: &str| Original::Text { text: text.into() };
+    let text = |original: &Original| previews.text(original).map_err(|error| error.code);
+    assert_eq!(text(&paste(" 21 kg\n")), Ok(" 21 kg\n".into()));
+    assert_eq!(text(&paste(" \n")), Err("text_missing"));
+    for refused in ["价".repeat(30_000), "api_key: synthetic-fixture".into()] {
+        let original = paste(&refused);
+        assert!(text(&original).is_err());
+        let saved = previews.with_original(original, |source| {
+            Source::check_text(&source.content).map(|_| ())
+        });
+        assert!(saved.is_err());
+    }
+}
+
+#[test]
+fn a_file_that_could_not_be_saved_later_is_refused_before_its_text_is_sent() {
+    let previews = Previews::default();
+    // 文件名里疑似有密钥，写入时会被拒绝。
+    let token = preview(&previews, "sk-synthetic.txt", b"21 kg".into());
+    let file = Original::File {
+        token,
+        mapping: None,
+    };
+    let error = previews.text(&file).unwrap_err();
+    let saved = previews.with_original(file, |source| source.validate());
+    assert_eq!(error.message, saved.unwrap_err().message);
 }
 
 #[derive(Default)]

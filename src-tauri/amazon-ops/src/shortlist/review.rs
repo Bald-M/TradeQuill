@@ -145,6 +145,12 @@ pub(crate) fn risk_reviews(
     Ok(reviews)
 }
 
+/// 已被风险规则或人工判定排除的候选。待判定的 P2 不算排除。
+pub fn excluded(conn: &Connection, task_id: &str) -> Result<BTreeSet<String>, String> {
+    let review = risk_reviews(conn, Some(task_id))?.remove(task_id);
+    Ok(review.unwrap_or_default().excluded)
+}
+
 pub(crate) fn report_exclusions(
     conn: &Connection,
     task_id: &str,

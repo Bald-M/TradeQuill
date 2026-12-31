@@ -401,7 +401,7 @@ export function AgentAccessCard() {
                           <span className="font-medium">{agent.name}</span>
                           <span className="block text-xs text-muted-foreground">
                             {agent.client === "builtin"
-                              ? "应用自带 · 对话中只读"
+                              ? "应用自带 · 对话中只读，后台任务可提交"
                               : PERMISSION_LABELS[agent.permission]}{" "}
                             · {since(agent.lastCallAt)}
                           </span>
@@ -429,7 +429,7 @@ export function AgentAccessCard() {
               {selected?.client === "builtin" ? (
                 <p className="text-sm leading-6 text-muted-foreground">
                   内置 Agent
-                  是应用自己的身份，没有令牌，外部程序不能用它接入，也不需要配置。对话附带任务或候选时，模型用它读取平台数据，每次调用都写审计。停用后，普通对话照常，附带资料的对话不能发送。后台任务尚未实现。
+                  是应用自己的身份，没有令牌，外部程序不能用它接入，也不需要配置。对话附带任务或候选时，模型用它读取平台数据；后台任务用它提交候选、报告草稿和费率草稿，都由人确认。平台工具的每次调用都写审计。停用后，普通对话照常，附带资料的对话不能发送，后台任务不能开始，运行中的会停止。
                 </p>
               ) : (
                 <>

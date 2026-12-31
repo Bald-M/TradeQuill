@@ -4,6 +4,7 @@ import {
   useGuardedNavigation,
   useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
+import type { SettingsPage } from "./AgentJobDialog";
 import { TaskBoard, type OnAsk } from "./TaskBoard";
 import { WorkflowPanel } from "./WorkflowPanel";
 
@@ -13,7 +14,13 @@ const sections = [
 ] as const;
 
 /** 任务看板页：人建的选品任务和事件生成的流程任务分开看，只有选品任务能附带到对话。 */
-export function OpsBoard({ onAsk }: { onAsk?: OnAsk }) {
+export function OpsBoard({
+  onAsk,
+  onOpenSettings,
+}: {
+  onAsk?: OnAsk;
+  onOpenSettings: (page: SettingsPage) => void;
+}) {
   const [section, setSection] =
     useState<(typeof sections)[number][0]>("selection");
   const guard = useGuardedNavigation();
@@ -36,7 +43,7 @@ export function OpsBoard({ onAsk }: { onAsk?: OnAsk }) {
         ))}
       </nav>
       {section === "selection" ? (
-        <TaskBoard onAsk={onAsk} />
+        <TaskBoard onAsk={onAsk} onOpenSettings={onOpenSettings} />
       ) : (
         <WorkflowPanel />
       )}

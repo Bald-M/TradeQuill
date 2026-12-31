@@ -9,6 +9,7 @@ type Relation = (&'static str, &'static str, &'static str, &'static str);
 pub(crate) const AGENT_RELATIONS: &[(i64, Relation)] = &[
     (2, ("ops_audit_log", "agent_id", "ops_agents", "uid")),
     (3, ("source_requests", "agent_id", "ops_agents", "uid")),
+    (5, ("agent_jobs", "agent_id", "ops_agents", "uid")),
 ];
 
 const RELATIONS: &[(i64, &[Relation])] = &[

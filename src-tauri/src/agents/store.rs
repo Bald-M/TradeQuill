@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 const DATABASE: &str = "agent-access.sqlite3";
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 const UPDATED_BY: &str = "local-user";
 
 fn now() -> String {
@@ -98,6 +98,10 @@ fn migrate(
             [now()],
         )
         .map_err(db_error)?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("schema_v5.sql"))
+            .map_err(db_error)?;
     }
     if version < SCHEMA_VERSION {
         for &(since, (child, column, parent, key)) in crate::storage::AGENT_RELATIONS {

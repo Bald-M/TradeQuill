@@ -7,6 +7,7 @@ import {
   useDraftChanged,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
+import type { AgentJob } from "@/lib/agent-jobs";
 import {
   previewRateFile,
   rateError,
@@ -20,8 +21,11 @@ import {
   type RateKind,
   type RateLibraryData,
 } from "@/lib/logistics-rates";
+import type { SettingsPage } from "../AgentJobDialog";
+import type { useAgentJobs } from "../useAgentJobs";
 import { ExcelMapping } from "./ExcelMapping";
 import { SavedOriginal, SourceView } from "./Original";
+import { QuoteDialog } from "./QuoteAgent";
 import { RateFields } from "./RateFields";
 import { PickField, kinds, toolNames } from "./controls";
 import { asDraft, formFor, type RateForm } from "./forms";
@@ -53,9 +57,21 @@ type Props = {
   lib: RateLibraryData;
   saved: () => Promise<boolean>;
   back: () => void;
+  jobs: ReturnType<typeof useAgentJobs>;
+  onQuoteStarted: (job: AgentJob) => void;
+  onOpenSettings: (page: SettingsPage) => void;
 };
 
-export function RateEditor({ kind, entry, lib, saved, back }: Props) {
+export function RateEditor({
+  kind,
+  entry,
+  lib,
+  saved,
+  back,
+  jobs,
+  onQuoteStarted,
+  onOpenSettings,
+}: Props) {
   const [forms, setForms] = useState<RateForm[]>(() => [
     formFor(kind, lib.today, entry?.draft),
   ]);
@@ -69,6 +85,8 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [fileAttempt, setFileAttempt] = useState(0);
+  const [identifying, setIdentifying] = useState(false);
+  const modelButton = useRef<HTMLButtonElement>(null);
   const auto = useRef<{
     initial: FreightFields;
     values: Partial<FreightFields>;
@@ -79,12 +97,19 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   const dirty = useDraftChanged({ forms, text, token: file?.token, mapping });
   const showFields = !file?.sheet || mapped || kind !== "freight";
   const token = file?.token;
+  // 平台只留一份预览，识别任务写入草稿时还要用它：结束前不释放，也不能再选文件或保存。
+  const quoting = jobs.running?.kind === "quote";
+  const locked = quoting && !entry;
+  const inUse = useRef(quoting);
+  inUse.current = quoting;
   useEffect(
     () => () => {
-      if (token) void releaseRateFile(token).catch(() => {});
+      if (token && !inUse.current) void releaseRateFile(token).catch(() => {});
     },
     [token],
   );
+  // 「结束后才能保存」只在识别期间成立。
+  useEffect(() => setError(""), [locked]);
   useUnsavedChanges({ dirty, busy, save });
   function change(next: RateForm) {
     if (
@@ -195,6 +220,10 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   }
   async function save() {
     if (busy) return false;
+    if (locked) {
+      fail(new FieldError("正在用模型识别，结束后才能保存。"), "");
+      return false;
+    }
     setSaving(true);
     setError("");
     try {
@@ -232,6 +261,27 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
       setSaving(false);
     }
   }
+  const newQuote = kind === "freight" && !entry;
+  const source = file ? file.text : text;
+  const modelHint = !file
+    ? `${text.trim() ? "" : "粘贴原文后可用。"}「提取报价」只在本机处理，「用模型识别」会把全文发给你选的模型厂商。`
+    : file.sheet
+      ? "表格请按列生成草稿，没有可发送给模型的文字。"
+      : file.text?.trim()
+        ? "会把上面的原件文字发给你选的模型厂商。"
+        : "没有从原件提取出文字，不能用模型识别。请对照原件填写。";
+  const recognize = (
+    <Button
+      type="button"
+      ref={modelButton}
+      disabled={!source?.trim()}
+      aria-describedby="rate-model-hint"
+      variant="outline"
+      onClick={() => setIdentifying(true)}
+    >
+      用模型识别
+    </Button>
+  );
   return (
     <Card className="min-w-0">
       {/* 日期行按可用宽度分列：停靠的对话栏会让这里比窗口窄得多。 */}
@@ -250,9 +300,17 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
           </Button>
         </div>
         <p className="text-muted-foreground">
-          仅在本机处理。请勿导入客户或订单资料。保存后进入待确认，负责人对照原件确认后才参与成本计算。
+          {newQuote
+            ? "原件在本机读取和提取，点「用模型识别」并确认后才会把文字发给你选的模型厂商。"
+            : "仅在本机处理。"}
+          请勿导入客户或订单资料。保存后进入待确认，负责人对照原件确认后才参与成本计算。
         </p>
-        <fieldset disabled={busy} className="grid min-w-0 gap-4">
+        {locked && (
+          <p className="rounded-md bg-muted p-3">
+            内置 Agent 正在识别报价，结束前不能录入新的报价或费率。
+          </p>
+        )}
+        <fieldset disabled={busy || locked} className="grid min-w-0 gap-4">
           {entry ? (
             <SavedOriginal entry={entry} />
           ) : (
@@ -300,6 +358,14 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
                       apply={applyColumns}
                     />
                   )}
+                  {newQuote && !mapped && (
+                    <div className="grid justify-items-start gap-2">
+                      {recognize}
+                      <p id="rate-model-hint" className="text-muted-foreground">
+                        {modelHint}
+                      </p>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="grid gap-2">
@@ -322,15 +388,22 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
                     }}
                   />
                   {kind === "freight" && (
-                    <Button
-                      type="button"
-                      disabled={!text.trim()}
-                      variant="outline"
-                      className="justify-self-start"
-                      onClick={() => extract(text)}
-                    >
-                      提取报价
-                    </Button>
+                    <>
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          disabled={!text.trim()}
+                          variant="outline"
+                          onClick={() => extract(text)}
+                        >
+                          提取报价
+                        </Button>
+                        {recognize}
+                      </div>
+                      <p id="rate-model-hint" className="text-muted-foreground">
+                        {modelHint}
+                      </p>
+                    </>
                   )}
                 </div>
               )}
@@ -386,7 +459,7 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
           <div className="flex flex-wrap justify-end gap-3">
             <Button
               type="button"
-              disabled={reading}
+              disabled={reading || locked}
               aria-disabled={saving}
               onClick={() => void save()}
             >
@@ -399,6 +472,33 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
                     : "保存到待确认"}
             </Button>
           </div>
+        )}
+        {identifying && source && (
+          <QuoteDialog
+            text={source}
+            original={
+              file
+                ? { kind: "file", token: file.token, mapping: null }
+                : { kind: "text", text }
+            }
+            blocked={
+              !jobs.running
+                ? ""
+                : quoting
+                  ? "内置 Agent 正在识别报价。"
+                  : "内置 Agent 正在处理选品任务。"
+            }
+            onStarted={(job) => {
+              setIdentifying(false);
+              onQuoteStarted(job);
+            }}
+            onFailed={() => void jobs.refresh()}
+            onOpenSettings={onOpenSettings}
+            onClose={() => {
+              setIdentifying(false);
+              requestAnimationFrame(() => modelButton.current?.focus());
+            }}
+          />
         )}
       </CardContent>
     </Card>
