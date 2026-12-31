@@ -461,7 +461,8 @@ export function ReportForm({
       className="space-y-3 rounded-md border bg-muted/30 p-4"
       onSubmit={(event) => {
         event.preventDefault();
-        void onSubmit();
+        // 处理中再点提交没有反应，需要二次确认的也不再弹出确认框。
+        if (!form.busy) void onSubmit();
       }}
     >
       <p id={id} className="text-sm font-medium">

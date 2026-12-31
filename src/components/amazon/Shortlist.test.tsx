@@ -1013,6 +1013,17 @@ it("leaves what is being typed beside the page alone when an override is slow to
   expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
 });
 
+it("moves into each form it opens when nothing is typed elsewhere", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view());
+  const user = userEvent.setup();
+  render(<Shortlist />);
+  await user.click(await screen.findByRole("button", { name: "放行" }));
+  expect(screen.getByLabelText(/放行理由/)).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: /去判定.*液体/ }));
+  expect(screen.getAllByRole("radio")[0]).toHaveFocus();
+});
+
 it.each(["放行", "判定"])(
   "opens the %s form without taking over what is being typed beside the page",
   async (next) => {

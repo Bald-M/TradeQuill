@@ -1,4 +1,5 @@
-//! 产品被排除、数据过期、发货日已过或评分规则换版之后，哪些结论还能给，任务阶段怎么走。
+//! 产品被排除、数据过期、发货日已过或评分规则换版之后，以及两个窗口同时评审时，
+//! 哪些结论还能给，任务阶段怎么走。
 use super::*;
 
 /// 标一条 P1 风险并放行，返回这次放行。
@@ -535,7 +536,13 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
     let error = finalize(&mut case, &input).unwrap_err();
     assert!(error.message.contains("请重新评分"), "{}", error.message);
 
-    let again = scoring(&report, STRONG);
+    // 规则换过以后，旧窗口重发相同分数不能代替看过本次评分后重新确认。
+    let mut again = scoring(&report, STRONG);
+    let before = fingerprint(&case.db);
+    let error = reports::score(&mut case.db, &human(), &again).unwrap_err();
+    assert_eq!(error.code, "OPS_REPORT_CHANGED");
+    assert_eq!(fingerprint(&case.db), before);
+    again.calculation_id = shown_id(&shown["score"]["calculationId"]);
     reports::score(&mut case.db, &human(), &again).unwrap();
     assert_eq!(gate(&view(&mut case.db, &report), "G8")["status"], "pass");
     // 满分或最低分换版，同样要重新评分；旧版按当时的规则显示。
@@ -601,4 +608,75 @@ fn the_checklist_comes_from_the_last_kept_verdict() {
     assert_eq!(done(&carried), [true, false, false, false, false]);
     assert_eq!(carried["vetting"][0]["note"], "按第 1 版核对");
     assert_eq!(carried["vetting"][3]["note"], "");
+}
+
+/// 结论没有带动任务阶段时任务版本不变，只核对它发现不了另一个窗口刚给的结论。
+#[test]
+fn a_verdict_from_another_window_is_not_replaced_unseen() {
+    // 甲还没有结论；或者甲已定款，乙一选「砍」任务就结束，不能再改回来。
+    for finalized in [false, true] {
+        let mut case = reviewing();
+        if finalized {
+            let first = vet(&mut case, 0);
+            conclude(&mut case, 1, Verdict::Undecided).unwrap();
+            let input = finalizing(&case, &first, &COMPETITORS);
+            finalize(&mut case, &input).unwrap();
+        }
+        let (report, _) = latest(&case.db, &case.candidates[1]);
+        // 两个窗口读到的内容相同。
+        let keep = verdict(&case.db, &case.task, &report, Verdict::Keep);
+        let mut stale = verdict(&case.db, &case.task, &report, Verdict::Drop);
+        let save = |db: &mut Connection, input: &ConcludeInput| {
+            reports::conclude(db, &LocalKey, &human(), input, date(TODAY))
+        };
+        save(&mut case.db, &keep).unwrap();
+        let task = tasks::get(&case.db, &case.task).unwrap();
+        assert_eq!(task.version, stale.task_version, "任务版本发现不了");
+        let (before, shown) = (fingerprint(&case.db), view(&mut case.db, &report));
+
+        let error = save(&mut case.db, &stale).unwrap_err();
+        assert_eq!(error.code, "OPS_REPORT_CHANGED");
+        assert_eq!(error.message, "结论已被更新，请刷新后重试。");
+        assert_eq!(fingerprint(&case.db), before);
+        assert_eq!(view(&mut case.db, &report), shown, "结论和清单都没有变");
+        assert_eq!(now_at(&case), task.status);
+        // 同一窗口原样重复提交仍然接受，不另存。
+        save(&mut case.db, &keep).unwrap();
+        assert_eq!(fingerprint(&case.db), before);
+
+        // 看过那次结论之后可以改。
+        stale.decision_id = shown_id(&shown["decision"]["id"]);
+        save(&mut case.db, &stale).unwrap();
+        let expected = [Stage::Reviewing, Stage::Finalized][usize::from(finalized)];
+        assert_eq!(now_at(&case), expected);
+    }
+}
+
+#[test]
+fn a_score_from_another_window_is_not_replaced_unseen() {
+    let mut case = reviewing();
+    let (report, _) = latest(&case.db, &case.candidates[0]);
+    // 两个窗口都显示「未评分」，先保存的一份有一个维度低于最低分。
+    let low = scoring(&report, ["1", "13", "13", "17", "17", "9"]);
+    let mut stale = scoring(&report, STRONG);
+    reports::score(&mut case.db, &human(), &low).unwrap();
+    let (before, shown) = (fingerprint(&case.db), view(&mut case.db, &report));
+    assert_eq!(gate(&shown, "G8")["status"], "review");
+
+    let error = reports::score(&mut case.db, &human(), &stale).unwrap_err();
+    assert_eq!(error.code, "OPS_REPORT_CHANGED");
+    assert_eq!(error.message, "评分已被更新，请刷新后重试。");
+    assert_eq!(fingerprint(&case.db), before);
+    assert_eq!(view(&mut case.db, &report), shown);
+    // 原样重发不新增计算记录，也不让已经读到这份评分的窗口失效。
+    reports::score(&mut case.db, &human(), &low).unwrap();
+    assert_eq!(fingerprint(&case.db), before);
+    assert_eq!(view(&mut case.db, &report), shown);
+
+    // 看过那次评分之后可以重新评分。
+    let shown = view(&mut case.db, &report);
+    assert_eq!(shown["score"]["total"], "70");
+    stale.calculation_id = shown_id(&shown["score"]["calculationId"]);
+    reports::score(&mut case.db, &human(), &stale).unwrap();
+    assert_eq!(gate(&view(&mut case.db, &report), "G8")["status"], "pass");
 }

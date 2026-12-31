@@ -12,6 +12,7 @@ import {
 } from "react";
 import { Dialog } from "radix-ui";
 import { Button } from "@/components/ui/button";
+import { focused } from "@/lib/focus";
 
 export type UnsavedForm = {
   /** The form holds input that has not been written yet. */
@@ -62,6 +63,15 @@ export function useNavigationSaving() {
   return useContext(GuardContext).saving;
 }
 
+// 展开的选项会随选择框关闭而移除。WebKit 点击按钮时还可能先把焦点移给主内容区。
+function returnTarget() {
+  const target = focused();
+  return target instanceof HTMLElement &&
+    !target.matches('body, main[tabindex="-1"]')
+    ? target
+    : null;
+}
+
 export function UnsavedChangesProvider({ children }: { children: ReactNode }) {
   const forms = useRef(new Map<string, RefObject<UnsavedForm>>());
   const [busy, setBusy] = useState(false);
@@ -75,9 +85,10 @@ export function UnsavedChangesProvider({ children }: { children: ReactNode }) {
 
   // WebKit does not focus clicked buttons, so remember the last focused field.
   useEffect(() => {
-    const remember = (event: FocusEvent) => {
-      if (event.target instanceof HTMLElement && !pendingRef.current)
-        lastFocus.current = event.target;
+    const remember = () => {
+      if (pendingRef.current) return;
+      const target = returnTarget();
+      if (target) lastFocus.current = target;
     };
     document.addEventListener("focusin", remember);
     return () => document.removeEventListener("focusin", remember);
@@ -116,11 +127,7 @@ export function UnsavedChangesProvider({ children }: { children: ReactNode }) {
       action();
       return;
     }
-    const active = document.activeElement;
-    returnFocus.current =
-      active instanceof HTMLElement && active !== document.body
-        ? active
-        : lastFocus.current;
+    returnFocus.current = returnTarget() ?? lastFocus.current;
     pendingRef.current = { action };
     setPending(pendingRef.current);
   }, []);

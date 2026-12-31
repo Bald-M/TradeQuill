@@ -63,6 +63,10 @@ function SelectField({
       <SelectPrimitive.Portal>
         <SelectPrimitive.Content
           data-slot="select-content"
+          // 选项已在 keydown 确认。别让同一次回车再按下刚弹出的对话框里的按钮。
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.preventDefault();
+          }}
           position="popper"
           sideOffset={4}
           collisionPadding={8}

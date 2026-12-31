@@ -105,6 +105,8 @@ export function Reports({
   const [unread, setUnread] = useState(false);
   const [message, setMessage] = useState("");
   const request = useRef(0);
+  /** 最近一次读取的选择。选「保存后离开」时刷新在保存之后才执行，点击时的 selection 可能是旧版。 */
+  const latest = useRef<Selection | null>(null);
   const guard = useGuardedNavigation();
 
   const load = useCallback(
@@ -113,6 +115,7 @@ export function Reports({
       { refreshTasks = false, saved = false } = {},
     ): Promise<boolean> => {
       const current = ++request.current;
+      latest.current = target;
       setSelection(target);
       setLoading(true);
       setLoadError("");
@@ -130,6 +133,7 @@ export function Reports({
           }
           if (task.id !== target.taskId) {
             wanted = { taskId: task.id, candidateId: null, reportId: null };
+            latest.current = wanted;
             setSelection(wanted);
           }
         }
@@ -350,7 +354,7 @@ export function Reports({
           guard(() => {
             setMessage("");
             setForm("");
-            void load(selection, { refreshTasks: true });
+            void load(latest.current ?? selection, { refreshTasks: true });
           })
         }
       />
@@ -395,7 +399,7 @@ export function Reports({
       ) : loadError ? (
         <Failure
           text={`读取选品报告失败：${loadError}`}
-          onRetry={() => void load(selection)}
+          onRetry={() => select(selection, true)}
         />
       ) : loading || !overview ? (
         <p role="status" className="text-sm text-muted-foreground">

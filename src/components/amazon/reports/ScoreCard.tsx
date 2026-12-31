@@ -261,6 +261,7 @@ function ScoreForm({ report, editor }: { report: ReportView; editor: Editor }) {
           score: score.trim(),
           reason: reason.trim(),
         })),
+        report.score?.calculationId ?? null,
       ),
     editor,
   });

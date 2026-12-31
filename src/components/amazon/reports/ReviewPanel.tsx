@@ -361,6 +361,7 @@ function VerdictForm({
         decision: verdict as Verdict,
         reason: reason.trim(),
         taskVersion: report.task.version,
+        decisionId: report.decision?.id ?? null,
         ownerConfirmed,
       }),
     editor,

@@ -1813,7 +1813,18 @@ it("opens the candidate that a report asked for, then goes back to the list", as
   ).toBeVisible();
   expect(screen.getByRole("status")).toHaveTextContent("正在读取首批方案");
   expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
-  await act(async () => pending.resolve(detail({ latest: saved() })));
+  // 方案读到的候选原名可能是英文，报告里展示的是中文名。
+  await act(async () =>
+    pending.resolve(
+      detail({
+        entry: entry({ title: "Silicone baking mat" }),
+        latest: saved(),
+      }),
+    ),
+  );
+  expect(
+    screen.getByRole("heading", { level: 2, name: "硅胶烘焙垫" }),
+  ).toBeVisible();
   expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
   expect(calls("get_ops_first_batch")).toEqual([{ candidateId: "c1" }]);
   // 列表没有显示，不提前读取。
@@ -1911,6 +1922,34 @@ it("does not ask for data or a trial when an ended task never had a plan", async
   expect(screen.queryByText(/资料不全|缺少单件重量/)).toBeNull();
   expect(screen.queryByRole("button", { name: /载入/ })).toBeNull();
   expectReadOnly();
+});
+
+it("keeps a refused edit until the user explicitly discards it to see the finalized plan", async () => {
+  serve({
+    get_ops_first_batch: [
+      detail({ latest: saved() }),
+      detail({ closedReason: productFinalized, latest: saved() }),
+    ],
+    save_ops_first_batch: [fail(productFinalized, "task_closed")],
+  });
+  const user = mount(undefined, target);
+  const adCost = await screen.findByLabelText("单件广告费（USD）");
+  await user.type(adCost, "1.25");
+  await user.click(button("保存方案"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    `保存失败：${productFinalized}输入已保留。`,
+  );
+  await user.click(button("刷新"));
+  expect(button("继续编辑")).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(adCost).toHaveValue("1.25");
+  expect(calls("get_ops_first_batch")).toHaveLength(1);
+  await user.click(button("刷新"));
+  await user.click(button("放弃并离开"));
+  expect(await screen.findByText(productFinalized)).toBeVisible();
+  expectReadOnly();
+  expect(calls("get_ops_first_batch")).toHaveLength(2);
+  expect(calls("save_ops_first_batch")).toHaveLength(1);
 });
 
 it("says why saving is refused and turns read-only when the product was finalized meanwhile", async () => {

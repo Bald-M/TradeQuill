@@ -279,6 +279,11 @@ fn cited(lines: &Value) -> std::collections::BTreeMap<String, Value> {
         .collect()
 }
 
+/// 页面读到的编号，还没有时为空。
+fn shown_id(value: &Value) -> Option<String> {
+    value.as_str().map(String::from)
+}
+
 fn gate(view: &Value, code: &str) -> Value {
     let gates = array(&view["gates"]);
     gates.iter().find(|g| g["gate"] == code).unwrap().clone()
@@ -297,6 +302,7 @@ fn scoring(report: &str, values: [&str; 6]) -> ScoreInput {
     ];
     ScoreInput {
         report_id: report.into(),
+        calculation_id: None,
         scores: codes
             .into_iter()
             .zip(values)
@@ -309,12 +315,16 @@ fn scoring(report: &str, values: [&str; 6]) -> ScoreInput {
     }
 }
 
+/// 照页面现在显示的内容填好的结论输入，包括产品现有的结论。
 fn verdict(db: &Connection, task: &str, report: &str, decision: Verdict) -> ConcludeInput {
+    let shown = "SELECT max(d.uid) FROM ops_report_decisions d
+         JOIN ops_reports r ON r.candidate_id = d.candidate_id WHERE r.uid=?1 AND d.deleted=0";
     ConcludeInput {
         report_id: report.into(),
         decision,
         reason: "按报告结论".into(),
         task_version: tasks::get(db, task).unwrap().version,
+        decision_id: db.query_row(shown, [report], |r| r.get(0)).unwrap(),
         owner_confirmed: true,
     }
 }
@@ -767,8 +777,9 @@ fn scores_are_totalled_by_the_platform_and_never_offset_a_failed_gate() {
     assert_eq!(scored["version"]["total"], "87");
 
     // 总分够高，但一个维度低于最低分。
-    let low = ["20", "15", "9", "20", "20", "10"];
-    reports::score(&mut case.db, &human(), &scoring(&report, low)).unwrap();
+    let mut low = scoring(&report, ["20", "15", "9", "20", "20", "10"]);
+    low.calculation_id = shown_id(&scored["score"]["calculationId"]);
+    reports::score(&mut case.db, &human(), &low).unwrap();
     let low = view(&mut case.db, &report);
     assert_eq!(low["score"]["total"], "94");
     assert_eq!(low["score"]["g8Pass"], false);

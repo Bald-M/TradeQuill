@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -346,6 +346,13 @@ function FinalizeForm({
 }) {
   const id = useId();
   const { access, gates, handoff } = report;
+  // 选「保存后离开」时，刚保存的内容可能让本版不能定款了，这时不打开，回到「定款」，原因就在下面。
+  // 只在打开时判断：已经填到一半的表单不收起，免得丢掉内容。
+  const blocked = accessReasons[access] || report.blockers[0]?.message;
+  const [canOpen] = useState(() => !blocked);
+  useEffect(() => {
+    if (!canOpen) editor.close();
+  }, [canOpen, editor]);
   const { competitorMin: min, competitorMax: max, plan } = handoff;
   const judged = gates.filter((gate) => gate.status === "review");
   const { competitors } = report.content.sample;
@@ -361,6 +368,8 @@ function FinalizeForm({
     id,
     dirty: chosen.length > 0 || reason.trim() !== "" || ownerConfirmed,
     check: () => {
+      // 另存后重新读到的方案可能超限。保留草稿，但不再要求确认无法提交的定款。
+      if (blocked) return blocked;
       if (chosen.length < min || chosen.length > max)
         return {
           field: `${id}-competitors`,
@@ -404,6 +413,7 @@ function FinalizeForm({
     },
     editor,
   });
+  if (!canOpen) return null;
   return (
     <ReportForm
       form={form}

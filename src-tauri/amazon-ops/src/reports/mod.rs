@@ -653,6 +653,8 @@ pub struct DimensionInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScoreInput {
     pub report_id: String,
+    /// 读取时的评分，本版还没有评分时为空。
+    pub calculation_id: Option<String>,
     pub scores: Vec<DimensionInput>,
 }
 
@@ -697,6 +699,17 @@ pub fn score(conn: &mut Connection, actor: &Actor, input: &ScoreInput) -> Result
                 code: code.clone(),
                 score,
             });
+        }
+        let basis = json!(basis);
+        let last = scored(tx, &target.task.id, &target.report.id)?;
+        // 原样重发不另存评分。换过规则后必须先读到当前评分，再由人重新确认。
+        if last.as_ref().is_some_and(|last| {
+            last.input["scores"] == basis && !target.rescore(Some(last), &snapshot)
+        }) {
+            return Ok(());
+        }
+        if last.as_ref().map(|last| &last.id) != input.calculation_id.as_ref() {
+            return Err(changed("评分已被更新，请刷新后重试。"));
         }
         let Calculation {
             result,

@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -53,4 +59,24 @@ it("saves drafts marked saveFirst before drafts registered earlier", async () =>
   await user.click(screen.getByRole("button", { name: "保存后离开" }));
   await waitFor(() => expect(onLeave).toHaveBeenCalledOnce());
   expect(order).toEqual(["shipment", "stage"]);
+});
+
+it("returns to the edited field when WebKit focused the main area on a button click", async () => {
+  const user = userEvent.setup();
+  render(
+    <UnsavedChangesProvider>
+      <main tabIndex={-1}>
+        <Draft save={async () => true} />
+        <input aria-label="评审意见" />
+        <Leave onLeave={vi.fn()} />
+      </main>
+    </UnsavedChangesProvider>,
+  );
+  const field = screen.getByLabelText("评审意见");
+  await user.type(field, "还没写完");
+  screen.getByRole("main").focus();
+  fireEvent.click(screen.getByRole("button", { name: "离开" }));
+  await user.click(screen.getByRole("button", { name: "继续编辑" }));
+  await waitFor(() => expect(field).toHaveFocus());
+  expect(field).toHaveValue("还没写完");
 });

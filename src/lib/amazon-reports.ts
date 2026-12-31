@@ -422,11 +422,15 @@ export function generateReport(
   return invoke("generate_ops_report", { candidateId, options });
 }
 
+/** `calculationId` 是读到的本版评分，还没有评分时为 null。 */
 export function scoreReport(
   reportId: string,
   scores: DimensionInput[],
+  calculationId: string | null,
 ): Promise<unknown> {
-  return invoke("score_ops_report", { input: { reportId, scores } });
+  return invoke("score_ops_report", {
+    input: { reportId, calculationId, scores },
+  });
 }
 
 /** 新评审人的 `version` 为 null，修改已有评分时带回读到的版本。 */
@@ -440,11 +444,13 @@ export function reviewReport(input: {
   return invoke("review_ops_report", { input });
 }
 
+/** `decisionId` 是读到的结论，还没有结论时为 null。 */
 export function concludeReport(input: {
   reportId: string;
   decision: Verdict;
   reason: string;
   taskVersion: number;
+  decisionId: string | null;
   ownerConfirmed: boolean;
 }): Promise<unknown> {
   return invoke("conclude_ops_report", { input });

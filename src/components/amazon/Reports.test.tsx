@@ -187,6 +187,32 @@ it("shows loading, a failure with retry, then the empty state", async () => {
   expect(api.getReportOverview).not.toHaveBeenCalled();
 });
 
+it("moves focus to the report when a keyboard retry removes its button", async () => {
+  vi.mocked(api.getReport).mockRejectedValueOnce("暂时无法读取");
+  const user = userEvent.setup();
+  renderPage();
+  (await screen.findByRole("button", { name: "重试" })).focus();
+  await user.keyboard("{Enter}");
+  expect(
+    await screen.findByRole("heading", { name: "硅胶烘焙垫" }),
+  ).toHaveFocus();
+});
+
+it("leaves focus in the chat when the retry finishes later", async () => {
+  vi.mocked(api.getReport).mockRejectedValueOnce("暂时无法读取");
+  const pending = hold(api.getReport);
+  const user = userEvent.setup();
+  renderPage();
+  await user.click(await screen.findByRole("button", { name: "重试" }));
+  const message = besideChat();
+  await user.type(message, "还在输入");
+  await pending.answer(sample.report());
+  expect(
+    await screen.findByRole("heading", { name: "硅胶烘焙垫" }),
+  ).toBeVisible();
+  expect(message).toHaveFocus();
+});
+
 it("does not grey out the buttons next to a grey explanation", async () => {
   const user = userEvent.setup({ delay: null });
   const [candidate] = sample.overview().candidates;
@@ -841,6 +867,7 @@ it("validates six scores with reasons and leaves the total to the platform", asy
       score: index === 0 ? "18" : "9.5",
       reason: "有依据",
     })),
+    null,
   );
   expect(api.getReport).toHaveBeenCalledTimes(2);
   expect(press("评分", "综合评分")).toHaveFocus();
@@ -1661,6 +1688,38 @@ it("asks before an unsaved rating is lost to another selection", async () => {
   expect(api.getReport).toHaveBeenCalledTimes(1);
 });
 
+it.each(["Enter", "Space"])(
+  "keeps the draft and returns to the version picker after choosing with %s",
+  async (key) => {
+    twoVersions();
+    const user = await show(
+      sample.report({
+        version: sample.version({ id: "report-2", reportNo: 2 }),
+      }),
+    );
+    await user.click(press("添加评分", "团队评审"));
+    await user.type(screen.getByLabelText("评审人姓名（自填）"), "评审甲");
+    const picker = screen.getByRole("combobox", { name: "版本" });
+    picker.focus();
+    await user.keyboard("{Enter}");
+    const previous = await screen.findByRole("option", { name: /第 1 版/ });
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(previous).toHaveFocus());
+    // WebView 会把未拦下的回车继续送给新得到焦点的「继续编辑」。
+    const allowed = fireEvent.keyDown(previous, {
+      key: key === "Enter" ? "Enter" : " ",
+      code: key,
+    });
+    expect(allowed).toBe(false);
+    const stay = await screen.findByRole("button", { name: "继续编辑" });
+    expect(stay).toHaveFocus();
+    await user.click(stay);
+    await waitFor(() => expect(picker).toHaveFocus());
+    expect(picker).toHaveTextContent("第 2 版");
+    expect(screen.getByLabelText("评审人姓名（自填）")).toHaveValue("评审甲");
+  },
+);
+
 it("does not send a rating twice when only the refresh after it failed", async () => {
   const user = await show();
   await user.click(press("添加评分", "团队评审"));
@@ -2005,6 +2064,7 @@ it("cannot keep a candidate while a hard gate failed", async () => {
     decision: "undecided",
     reason: "等放行复核",
     taskVersion: 7,
+    decisionId: null,
     ownerConfirmed: false,
   });
 });
@@ -2578,6 +2638,26 @@ it("shows the plan saved meanwhile and keeps the input for another confirmation"
   expect(api.finalizeCandidate).toHaveBeenCalledTimes(2);
 });
 
+it("keeps the draft but does not confirm a replacement plan over the cap", async () => {
+  const user = await show(sample.kept());
+  await fillFinalize(user);
+  const message = "首批方案资金占用已超过上限。";
+  vi.mocked(api.finalizeCandidate).mockRejectedValueOnce(savedAgain);
+  vi.mocked(api.getReport).mockResolvedValue({
+    ...replanned(),
+    blockers: [{ code: "planNotFinalizable", message }],
+  });
+  await user.click(press("提交定款", "定款交接"));
+  await user.click(press("确认定款"));
+  const panel = within(region("定款交接"));
+  expect(await panel.findByRole("alert")).toHaveTextContent("已重新读取");
+  expect(panel.getByLabelText("定款理由（必填）")).toHaveValue("清单已完成");
+  await user.click(press("提交定款", "定款交接"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(panel.getByRole("alert")).toHaveTextContent(message);
+  expect(api.finalizeCandidate).toHaveBeenCalledTimes(1);
+});
+
 it("keeps the input and reads again on the next try when the new plan could not be read", async () => {
   const user = await show(sample.kept());
   await fillFinalize(user);
@@ -2673,4 +2753,121 @@ it("moves focus to a chosen part of the page", async () => {
   const jumps = screen.getByRole("group", { name: "跳转到" });
   await user.click(within(jumps).getByRole("button", { name: "团队评审" }));
   expect(screen.getByRole("heading", { name: "团队评审" })).toHaveFocus();
+});
+
+it.each([
+  ["定款", "定款交接"],
+  ["砍掉", "负责人结论"],
+])(
+  "does not ask to confirm %s again while it is being written",
+  async (action, part) => {
+    const user = await show(sample.kept());
+    if (action === "定款") await fillFinalize(user);
+    else {
+      await user.click(press("修改结论", part));
+      await user.click(screen.getByRole("radio", { name: "砍" }));
+      await user.type(screen.getByLabelText("理由（必填）"), "头部集中");
+    }
+    await user.click(press(/^(提交定款|保存结论)$/, part));
+    const write =
+      action === "定款" ? api.finalizeCandidate : api.concludeReport;
+    const writing = hold(write);
+    await user.click(press(`确认${action}`));
+    await user.click(press("正在处理…", part));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // 被拒绝时原因就在表单里，没有被确认框盖住。
+    await writing.refuse("运营数据操作失败，请重试。");
+    expect(within(region(part)).getByRole("alert")).toHaveFocus();
+    expect(write).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([
+  ["生成新版本", "硅胶烘焙垫", "目标日销", "30", "请在本版重新给出结论。"],
+  ["重新评分", "综合评分", "市场与 Top5 理由", "头部集中", "综合评分未通过。"],
+  ["重新评分", "综合评分", "市场与 Top5 理由", "需求稳定", ""],
+])(
+  "opens the finalizing form after saving %s first only when it can still be finalized (%#)",
+  async (open, part, field, text, blocker) => {
+    const user = await show(sample.kept());
+    await user.click(press(open, part));
+    await user.type(screen.getByLabelText(field), text);
+    await user.click(press("定款", "定款交接"));
+    twoVersions();
+    vi.mocked(api.generateReport).mockResolvedValue({
+      id: "report-2",
+      reportNo: 2,
+      created: true,
+    });
+    vi.mocked(api.getReport).mockImplementation(async (id) =>
+      sample.kept({
+        version: sample.version({ id }),
+        blockers: blocker ? [{ code: "after", message: blocker }] : [],
+      }),
+    );
+    await user.click(press("保存后离开"));
+    // 保存期间不能离开这一页，按钮恢复时接着要做的事已经做完。
+    await waitFor(() =>
+      expect(press("打开补货计划", "定款交接")).toBeEnabled(),
+    );
+    expect(api.getReport).toHaveBeenCalledTimes(2);
+    const reason = screen.queryByLabelText("定款理由（必填）");
+    if (!blocker) {
+      expect(reason).toBeVisible();
+      return;
+    }
+    expect(region("定款交接")).toHaveTextContent(`还不能定款：${blocker}`);
+    expect(reason).toBeNull();
+    const button = press("定款", "定款交接");
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    // 还是同一版时焦点回到点过的「定款」，原因就在下面。
+    if (open === "重新评分") expect(button).toHaveFocus();
+  },
+);
+
+it("stays on the version it just generated when a refresh waited for the save", async () => {
+  const user = await show(sample.kept());
+  // 在第 1 版保存过之后，页面固定看这一版。
+  const update = "更新「试发布观察 2–3 天」";
+  await user.click(press(update, "定款前排雷清单"));
+  await user.click(press("保存", "定款前排雷清单"));
+  await ready(update, "定款前排雷清单");
+  await user.click(press("生成新版本", "硅胶烘焙垫"));
+  await user.type(screen.getByLabelText("目标日销"), "30");
+  await user.click(press("刷新"));
+  twoVersions();
+  vi.mocked(api.generateReport).mockResolvedValue({
+    id: "report-2",
+    reportNo: 2,
+    created: true,
+  });
+  vi.mocked(api.getReport).mockImplementation(async (id) =>
+    sample.kept({ version: sample.version({ id }) }),
+  );
+  await user.click(press("保存后离开"));
+  await waitFor(() => expect(ops.listBoard).toHaveBeenCalledTimes(2));
+  await ready("生成新版本", "硅胶烘焙垫");
+  expect(api.getReport).toHaveBeenLastCalledWith("report-2");
+  expect(screen.getByRole("combobox", { name: "版本" })).toHaveTextContent(
+    "第 2 版",
+  );
+});
+
+it("says which score and verdict it was reading when it replaces them", async () => {
+  const user = await show(sample.kept());
+  await user.click(press("重新评分", "综合评分"));
+  await user.click(press("保存评分", "综合评分"));
+  expect(api.scoreReport).toHaveBeenCalledWith(
+    "report-1",
+    expect.any(Array),
+    "calc-score",
+  );
+  await ready("修改结论", "负责人结论");
+  await user.click(press("修改结论", "负责人结论"));
+  await user.click(screen.getByRole("radio", { name: "待定" }));
+  await user.type(screen.getByLabelText("理由（必填）"), "再看一周");
+  await user.click(press("保存结论", "负责人结论"));
+  expect(api.concludeReport).toHaveBeenCalledWith(
+    expect.objectContaining({ decisionId: "decision-1" }),
+  );
 });

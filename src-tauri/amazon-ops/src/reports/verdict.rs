@@ -142,6 +142,8 @@ pub struct ConcludeInput {
     pub reason: String,
     /// 读取时的任务版本。
     pub task_version: i64,
+    /// 读取时的结论，还没有结论时为空。
+    pub decision_id: Option<String>,
     pub owner_confirmed: bool,
 }
 
@@ -178,6 +180,10 @@ pub(crate) fn conclude_in(
     });
     if !unchanged {
         same_task(&target.task, input.task_version)?;
+        // 结论没有带动任务阶段时任务版本不变，另一个窗口刚给的结论要单独核对。
+        if previous.as_ref().map(|last| &last.id) != input.decision_id.as_ref() {
+            return Err(changed("结论已被更新，请刷新后重试。"));
+        }
     }
     if input.decision == Verdict::Keep {
         let score = scored(tx, &target.task.id, &target.report.id)?;

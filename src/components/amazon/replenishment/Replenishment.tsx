@@ -92,6 +92,7 @@ export function Replenishment({
         <PlanDetail
           key={open.candidateId}
           entry={open}
+          reportTitle={open === initialTarget ? open.title : null}
           onRetry={() => container.current?.focus()}
           onBack={() =>
             guard(() => {

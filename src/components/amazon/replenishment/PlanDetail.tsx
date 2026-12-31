@@ -30,10 +30,13 @@ const sameDraft = (a: Draft, b: Draft) =>
 
 export function PlanDetail({
   entry,
+  reportTitle,
   onBack,
   onRetry,
 }: {
   entry: FirstBatchTarget;
+  /** 从报告直接打开时沿用报告品名，候选原名可能只有英文。 */
+  reportTitle: string | null;
   onBack: () => void;
   /** 点「重试」时先调用：按钮随提示移除，焦点要交给整个视图。 */
   onRetry: () => void;
@@ -176,7 +179,7 @@ export function PlanDetail({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 leading-6">
           <h2 className="text-lg font-semibold wrap-anywhere">
-            {title ?? asin}
+            {reportTitle ?? title ?? asin}
           </h2>
           <p className="text-muted-foreground wrap-anywhere">
             {asin} · {taskTitle} · {stageLabels[stage]}
