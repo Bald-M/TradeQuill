@@ -27,6 +27,7 @@ import {
   type ShortlistView,
   type ShortlistOptions,
 } from "@/lib/amazon-ops";
+import { taskContext, type ChatContext } from "@/lib/chat";
 import { type Focus } from "./shortlist/common";
 import { MainTable } from "./shortlist/MainTable";
 import { GateTable } from "./shortlist/GateTable";
@@ -44,7 +45,15 @@ type Tasks =
       tasks: BoardCard[];
     };
 
-export function Shortlist() {
+export function Shortlist({
+  onSelect,
+  onAsk,
+}: {
+  /** 当前查看的任务，供对话栏提示附带。 */
+  onSelect?: (context: ChatContext) => void;
+  /** 在对话栏里提供一个候选；`opener` 是关闭对话栏后取回焦点的按钮。 */
+  onAsk?: (context: ChatContext, opener: HTMLElement) => void;
+}) {
   const [tasks, setTasks] = useState<Tasks>({ kind: "loading" });
   const [taskId, setTaskId] = useState("");
   const [asOf, setAsOf] = useState(localDateValue());
@@ -149,6 +158,13 @@ export function Shortlist() {
     tasks.kind === "ready"
       ? tasks.tasks.find((t) => t.id === taskId)
       : undefined;
+  const selectedId = selected?.id;
+  const selectedTitle = selected?.title;
+  // 只在换任务时提示：刷新同一任务不能把正在问的候选改回整个任务。
+  useEffect(() => {
+    if (selectedId && selectedTitle)
+      onSelect?.(taskContext(selectedId, selectedTitle));
+  }, [selectedId, selectedTitle, onSelect]);
   const current = result?.view.taskId === taskId ? result.view : null;
   // 切换参数到下一次 IPC 成功之间只允许查阅，防止用旧结论写入判定。
   const readOnly =
@@ -273,7 +289,25 @@ export function Shortlist() {
               ) : (
                 <>
                   <Legend />
-                  <MainTable view={current} onFocus={openFocus} />
+                  <MainTable
+                    view={current}
+                    onFocus={openFocus}
+                    onAsk={
+                      onAsk &&
+                      selected &&
+                      ((row, opener) =>
+                        onAsk(
+                          {
+                            taskId: selected.id,
+                            taskTitle: selected.title,
+                            candidateId: row.id,
+                            candidateAsin: row.asin,
+                            candidateTitle: row.title,
+                          },
+                          opener,
+                        ))
+                    }
+                  />
                   <GateTable
                     readOnly={readOnly}
                     key={current.taskId}
@@ -284,7 +318,16 @@ export function Shortlist() {
                   />
                 </>
               )}
-              {focus && <Provenance focus={focus} onClose={closeFocus} />}
+              {focus && (
+                <Provenance
+                  focus={focus}
+                  closed={
+                    selected?.status === "finalized" ||
+                    selected?.status === "dropped"
+                  }
+                  onClose={closeFocus}
+                />
+              )}
             </>
           )}
         </>
@@ -325,8 +368,9 @@ function ParamBar({
   const id = useId();
   return (
     <Card className="shadow-none">
-      <CardContent className="space-y-3">
-        <div className="grid grid-cols-[minmax(0,1fr)_minmax(14rem,1fr)_auto] items-end gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto] [&>div]:min-w-0">
+      {/* 按可用宽度排列：停靠的对话栏会让这里比窗口窄得多。 */}
+      <CardContent className="@container space-y-3">
+        <div className="grid grid-cols-[minmax(0,1fr)_minmax(14rem,1fr)_auto] items-end gap-3 @4xl:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto] [&>div]:min-w-0">
           <div className="space-y-1.5">
             <label id={`${id}-task`} className="text-sm font-medium">
               选品任务
@@ -341,7 +385,7 @@ function ParamBar({
               onValueChange={onTask}
             />
           </div>
-          <div className="col-span-2 space-y-1.5 xl:col-span-1">
+          <div className="col-span-2 space-y-1.5 @4xl:col-span-1">
             <label htmlFor={`${id}-date`} className="text-sm font-medium">
               计划发货日期
             </label>

@@ -1,17 +1,19 @@
 //! 排期和逐日模拟。批次按编号先进先出，后一批只接前面各批没满足的需求，
 //! 所以逐批往后排即可，不用重算前面的批次。
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
+use super::plan::grouped;
 use super::rules::{Rules, Whole, HORIZON, MAX_DAYS};
 use super::{FirstBatchInput, Issue, SalesPhase, Search, Split};
 use crate::cost::detail::{ascending, invalid, Detail, Figure, Result};
 use crate::cost::freight::{check_cartons, terms, Terms};
 use crate::cost::{price_batch, validate, Carton, Cost, Inventory, Season};
-use crate::{Currency, ParamSnapshot};
+use crate::{Currency, ParamKey, ParamSnapshot};
 
 /// 三条销量线：正常、乐观、保守。
 pub(super) const EXPECTED: usize = 0;
@@ -36,6 +38,7 @@ pub(super) struct Planner<'a> {
     pub rounded: Option<Decimal>,
     /// 与方案无关、每个方案都要带的提醒。
     pub notices: Vec<Issue>,
+    pub lacking: RefCell<BTreeSet<ParamKey>>,
     quotes: Vec<[Result<Terms>; 2]>,
     demand: [Vec<Decimal>; 3],
 }
@@ -111,17 +114,20 @@ pub(super) fn add(date: NaiveDate, days: u32) -> Result<NaiveDate> {
         .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))
 }
 
-/// 每天的需求保留 6 位小数，逐日扣减时不累积倍数除不尽的误差。
+/// 每天的需求由累计件数保留 6 位小数后相减得到。
+/// 逐日取整会累积误差，正好卖完的那天会晚算一天，后面的批次跟着发晚。
 fn demand(sales: &[SalesPhase], factor: Decimal) -> Vec<Decimal> {
     let mut days = Vec::with_capacity(HORIZON);
+    let (mut total, mut counted) = (Decimal::ZERO, Decimal::ZERO);
     for (index, phase) in sales.iter().enumerate() {
         let until = sales
             .get(index + 1)
             .map_or(HORIZON, |next| HORIZON.min(next.from_day as usize));
-        days.resize(
-            until.max(days.len()),
-            (phase.daily_units * factor).round_dp(6),
-        );
+        for _ in days.len()..until {
+            total += phase.daily_units * factor;
+            days.push(total.round_dp(6) - counted);
+            counted = total.round_dp(6);
+        }
     }
     days
 }
@@ -223,6 +229,7 @@ impl<'a> Planner<'a> {
             cartons,
             rounded,
             notices,
+            lacking: RefCell::default(),
             quotes,
             demand,
             rules,
@@ -501,6 +508,7 @@ fn order(
     needed: Decimal,
 ) -> Result<(u32, Option<Issue>)> {
     let minimum = input.minimum_order.unwrap_or(0);
+    let count = |units: u32| grouped(&units.to_string());
     let whole = |units: u32| {
         let cartons = units.div_ceil(per_carton);
         cartons
@@ -516,7 +524,7 @@ fn order(
         if total < minimum {
             return Err(invalid(
                 "order_units",
-                &format!("下单 {total} 件，低于起订量 {minimum} 件"),
+                &format!("下单 {} 件，低于起订量 {} 件", count(total), count(minimum)),
             ));
         }
         return Ok((cartons, None));
@@ -527,6 +535,11 @@ fn order(
         return Ok((cartons, None));
     }
     let (cartons, raised) = whole(minimum)?;
-    let message = format!("按销量只需 {total} 件，不足起订量 {minimum} 件，已提高到 {raised} 件");
+    let message = format!(
+        "按销量只需 {} 件，不足起订量 {} 件，已提高到 {} 件",
+        count(total),
+        count(minimum),
+        count(raised)
+    );
     Ok((cartons, Some(Issue::note("minimum_order", None, message))))
 }

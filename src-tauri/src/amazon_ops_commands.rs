@@ -76,15 +76,15 @@ pub(crate) async fn list_ops_candidates(
 // 与系统通知等业务 IPC 一致，成功直接返回业务数据，失败通过 Tauri 的错误分支返回稳定错误码。
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct OpsError {
-    code: &'static str,
-    message: String,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 fn failure(code: &'static str) -> impl FnOnce(String) -> OpsError {
     move |message| OpsError { code, message }
 }
 
-fn check_id(id: &str) -> Result<(), OpsError> {
+pub(crate) fn check_id(id: &str) -> Result<(), OpsError> {
     if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() {
         return Err(failure("OPS_INVALID_ID")("请刷新后选择有效的记录。".into()));
     }
@@ -525,6 +525,7 @@ mod tests {
         amazon_ops::migrate_usage_runs(&tx).unwrap();
         amazon_ops::migrate_workflow(&tx).unwrap();
         amazon_ops::migrate_products(&tx).unwrap();
+        amazon_ops::migrate_conversations(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
         assert_eq!(detail["paramRefs"][0]["version"], 3);

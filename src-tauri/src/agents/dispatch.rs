@@ -100,7 +100,7 @@ async fn execute(
 }
 
 /// 按结果写一条审计。成功的调用同时更新该 Agent 的最近调用时间。
-pub(super) async fn audit(
+pub(crate) async fn audit(
     dir: Arc<PathBuf>,
     agent_id: String,
     name: &str,
@@ -110,7 +110,9 @@ pub(super) async fn audit(
     let reason = error.map(|e| e.code);
     let result = match reason {
         None => AuditResult::Ok,
-        Some("permission_denied" | "lease_invalid") => AuditResult::Denied,
+        Some("permission_denied" | "lease_invalid" | "scope_denied" | "AGENT_DISABLED") => {
+            AuditResult::Denied
+        }
         Some(_) => AuditResult::Error,
     };
     let entry = AuditEntry {

@@ -15,7 +15,7 @@ export function RateFields({
 }) {
   return (
     <>
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2 @4xl:grid-cols-3">
         <DayField
           label="生效日"
           value={f.effectiveFrom}

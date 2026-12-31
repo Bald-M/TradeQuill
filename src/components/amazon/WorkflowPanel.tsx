@@ -47,6 +47,7 @@ import {
   type FlowTask,
   type Receipt,
 } from "@/lib/workflow";
+import { fillingOutside, focused } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 import { shortTime } from "./shortlist/common";
 
@@ -69,19 +70,6 @@ type Run = (
 const noticeId = "flow-notice";
 const countId = "flow-count";
 const taskRowId = (id: string) => `flow-task-${id}`;
-
-/** 焦点所在的元素。展开的选项挂在页面末尾，按打开它的选择框算。 */
-function focused() {
-  const active = document.activeElement;
-  const list = active?.closest("[role=listbox]");
-  return list ? document.querySelector(`[aria-controls="${list.id}"]`) : active;
-}
-
-/** 用户正在 area 以外填写：焦点在输入框、选择框或展开的选项里。这时不抢焦点，也不滚动页面。 */
-function fillingOutside(area?: Element | null) {
-  const field = focused()?.closest("input, textarea, [role=combobox]");
-  return field != null && !area?.contains(field);
-}
 
 /** 处理中的按钮保留焦点、忽略点击：WebKit 会让被禁用的焦点按钮失去焦点。 */
 function ActionButton({

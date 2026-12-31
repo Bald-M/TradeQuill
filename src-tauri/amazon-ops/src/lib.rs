@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod candidates;
+pub mod conversations;
 pub mod evidence;
 pub mod model_prices;
 pub mod params;
@@ -93,6 +94,10 @@ pub const PRODUCT_RELATIONS: &[(&str, &str, &str, &str)] = &[
     ("ops_store_skus", "variant_id", "ops_variants", "uid"),
     ("ops_store_skus", "replaces_id", "ops_store_skus", "uid"),
 ];
+
+/// schema 24 新增的关联：附到任务的对话（#70）。
+pub const CONVERSATION_RELATIONS: &[(&str, &str, &str, &str)] =
+    &[("ops_task_conversations", "task_id", "ops_tasks", "uid")];
 
 /// 写操作的发起者，存入 `updated_by` 并进审计日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +186,11 @@ pub fn migrate_workflow(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// schema 23：商品档案的款式、子款、店铺、厂家与编码映射（#170）。在 [`migrate_workflow`] 之后执行。
 pub fn migrate_products(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(include_str!("products/schema.sql"))
+}
+
+/// schema 24：附到任务的对话（#70）。在 [`migrate_products`] 之后执行。
+pub fn migrate_conversations(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(include_str!("conversations.sql"))
 }
 
 fn new_id() -> String {
