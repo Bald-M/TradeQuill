@@ -1441,7 +1441,10 @@ async function overCap() {
 
 async function withinCap() {
   await openPlan("B0TEST0001", "fill");
-  const { affordableUnits: units } = await saved();
+  const {
+    affordableUnits: units,
+    plan: { units: wanted },
+  } = await saved();
   await calculate("试算", "不可定款", "fill-try");
   await click(`填入 ${pieces(units)}`, "fill-in", shownPlan());
   await check(
@@ -1461,6 +1464,15 @@ async function withinCap() {
     "affordable-plan",
   );
   await onScreen(trial, "affordable-plan");
+  // 逐箱试到原来的件数，没有更大的件数也不超上限。
+  const larger = [];
+  for (
+    let next = units + GOODS.perCarton;
+    next <= wanted;
+    next += GOODS.perCarton
+  )
+    if ((await preview({ orderUnits: next })).finalizable) larger.push(next);
+  await equal(larger, [], "no-larger-order-stays-within-the-cap");
   const more = await preview({ orderUnits: units + 1 });
   await check(
     mine.units === units && mine.peak <= 2000000n && trial.finalizable,
@@ -2099,33 +2111,6 @@ const phases = {
   5: [keyboardOnly, agentReads, backupAndRestore],
   6: [gate, exactCap],
 };
-// 调试用：记下每一处失败后继续，正式运行前删掉。
 run(async () => {
-  for (const work of phases[PHASE]) {
-    const start = Date.now();
-    try {
-      await work();
-    } catch (error) {
-      const reached = `${stage} ${error?.code ?? error?.message ?? error}`;
-      await mark("shot-soft-" + work.name);
-      await mark("soft-" + work.name, `${reached}\n${document.body.innerText}`);
-      for (const step of [
-        "release",
-        "heal-ops_candidates",
-        "savesok-ops_calculations",
-        "savesok-ops_params",
-      ])
-        await mark(step).catch(() => {});
-      const leaving = () =>
-        ["关闭", "放弃并离开", "取消"]
-          .map((name) => button(name, dialog()))
-          .find(Boolean);
-      if (dialog()) await press(leaving());
-      await press(navButton("overview"));
-      if (dialog()) await press(leaving());
-      await size(false);
-      await theme(false);
-    }
-    await mark(`took-${work.name}-${Math.round((Date.now() - start) / 1000)}`);
-  }
+  for (const work of phases[PHASE]) await work();
 });
