@@ -18,7 +18,7 @@ const MAX_HISTORY: usize = 60_000;
 /// A reply longer than this stops reading and is kept as truncated.
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 /// Sent with every request, so its highest possible cost is known beforehand.
-const MAX_OUTPUT_TOKENS: u32 = 8192;
+pub(super) const MAX_OUTPUT_TOKENS: u32 = 8192;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reasoning models can stay silent for a while before the first visible text.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);

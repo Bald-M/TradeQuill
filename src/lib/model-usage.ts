@@ -45,6 +45,8 @@ export interface ModelUsage {
   pending: string;
   /** 上限减去已用和预留，最小为 0；null 表示未设上限。 */
   remaining: string | null;
+  /** 剩余额度不够用设置里所选的模型再发一次对话或生成，至少要预留 `minimum`；够用或无法判断时为 null。 */
+  shortfall: (ModelChoice & { minimum: string }) | null;
   unknownCount: number;
   unpricedCount: number;
   byModel: ModelUsageRow[];

@@ -241,10 +241,18 @@ function MonthSummary({
             {usage.unpricedCount} 次请求{UNPRICED}，不在已用金额里。
           </p>
         )}
-        {usage.remaining !== null && isZero(usage.remaining) && (
+        {usage.remaining !== null && isZero(usage.remaining) ? (
           <p role="alert" className="font-medium text-destructive">
             已达每月上限，不再发送新的模型请求。请核对用量，或调高上限。
           </p>
+        ) : (
+          usage.shortfall && (
+            <p role="alert" className="font-medium text-destructive">
+              剩余额度不够用 {modelName(usage.shortfall)} 再发一次对话或 AI
+              生成，发送前至少要预留 ${usage.shortfall.minimum}
+              。请核对用量，或调高上限。
+            </p>
+          )
         )}
       </div>
       {usage.byModel.length ? (

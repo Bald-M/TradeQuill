@@ -37,6 +37,7 @@ const empty: ModelUsage = {
   used: "0",
   pending: "0",
   remaining: null,
+  shortfall: null,
   unknownCount: 0,
   unpricedCount: 0,
   byModel: [],
@@ -226,16 +227,34 @@ it("shows usage that has not arrived as unknown or unsettled, never as zero", as
   });
 });
 
-it("warns when the monthly cap is used up", async () => {
-  vi.mocked(getModelUsage).mockResolvedValue({
+it("warns when the cap is used up or cannot cover another message", async () => {
+  const shortfall = {
+    provider: "deepseek" as const,
+    model: "sample-a",
+    minimum: "0.0082",
+  };
+  vi.mocked(getModelUsage).mockResolvedValueOnce({
     ...used,
     used: "4.999",
     pending: "0.001",
     remaining: "0",
+    shortfall,
   });
   render(<ModelUsageCard />);
+  // 用完时只说已达上限，不重复提示。
   expect(await screen.findByRole("alert")).toHaveTextContent(
     /已达每月上限.*不再发送/,
+  );
+  vi.mocked(getModelUsage).mockResolvedValueOnce({
+    ...used,
+    remaining: "0.008",
+    shortfall,
+  });
+  await userEvent.click(screen.getByRole("button", { name: "刷新用量" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /^剩余额度不够用 DeepSeek · sample-a 再发一次对话或 AI 生成，发送前至少要预留 \$0\.0082。请核对用量，或调高上限。$/,
+    ),
   );
 });
 

@@ -60,6 +60,12 @@ impl Device {
         save_policy(self.path(), policy).unwrap();
     }
 
+    /// 某一时刻的用量，不含单价。
+    fn month(&self, now: DateTime<Utc>) -> ModelUsage {
+        let db = open(self.path()).unwrap();
+        summary(&db, now, || Ok(Prices::default())).unwrap()
+    }
+
     /// 每行一次请求：用途 状态 预留 结算 输入/输出，没有的值写 `-`。
     fn rows(&self) -> Vec<String> {
         open(self.path())
@@ -308,7 +314,7 @@ fn each_request_keeps_the_price_it_was_reserved_with() {
         )
         .unwrap();
     assert_eq!(copied, ("3".into(), "15.5".into(), first.id, 2));
-    let december = summary(&db, at("2026-12-31T12:00:00"), vec![]).unwrap();
+    let december = device.month(at("2026-12-31T12:00:00"));
     assert_eq!(december.used, "0.000298");
 
     // 改价后的新请求才用新单价。
@@ -342,13 +348,12 @@ fn missing_usage_stays_counted_and_unpriced_requests_are_still_recorded() {
             "chat pending 120 - -/-",
         ]
     );
-    let usage = summary(&open(device.path()).unwrap(), now, vec![]).unwrap();
     assert_eq!(
-        serde_json::to_value(&usage).unwrap(),
+        serde_json::to_value(device.month(now)).unwrap(),
         json!({
             "policy":{"monthlyCap":null,"revision":1},
             "month":"2026-12","used":"0","pending":"0.00048","remaining":null,
-            "unknownCount":3,"unpricedCount":1,
+            "shortfall":null,"unknownCount":3,"unpricedCount":1,
             "byModel":[{"provider":"deepseek","model":MODEL,"requests":5,"inputTokens":40,
                 "outputTokens":10,"missingUsageCount":3,"used":"0","unknownCount":3,
                 "unpricedCount":1}],
@@ -406,8 +411,7 @@ fn a_request_without_a_result_is_unverified_after_fifteen_minutes() {
     device.price("1", "2", "2026-12-10");
     let late = send();
     let month = |after: TimeDelta| {
-        let db = open(device.path()).unwrap();
-        let mut usage = summary(&db, started + after, vec![]).unwrap();
+        let mut usage = device.month(started + after);
         let row = usage.by_model.remove(0);
         (
             row.unknown_count,
@@ -473,9 +477,8 @@ fn the_cap_covers_one_local_month_and_concurrent_requests_cannot_share_the_last_
 
     // 按本机日期进入新的一个月后重新计算，上个月的记录不变。
     assert!(reserve(device.path(), &request(100, 100), next).is_ok());
-    let db = open(device.path()).unwrap();
     let month = |now| {
-        let usage = summary(&db, now, vec![]).unwrap();
+        let usage = device.month(now);
         [
             usage.month,
             usage.used,
@@ -626,6 +629,8 @@ fn requests_that_cannot_be_budgeted_never_reach_the_network() {
         for error in [test, generated, outcome.error.unwrap()] {
             assert!(error.contains(reason), "{error}");
             assert!(error.ends_with("未发送任何请求。"), "{error}");
+            // 只算输出就不够，缩短内容没有用。
+            assert!(!error.contains("更短"), "{error}");
             assert!(!error.contains(device.path().to_str().unwrap()), "{error}");
         }
         assert!(untouched(&listener));
@@ -697,6 +702,98 @@ fn a_second_message_is_refused_once_the_first_used_the_cap() {
             ("hello", None),
         ]
     );
+}
+
+#[test]
+fn a_refusal_suggests_shorter_content_only_where_it_helps() {
+    let device = Device::new();
+    let store = device.enable();
+    // 输出最多花费 8192 微美元，剩下的够发约 1.1 万字节。
+    device.price("1", "1", "2020-01-01");
+    device.cap("0.02");
+    let runtime = AiRuntime::default();
+    let mut db = storage::open(device.path().into()).unwrap();
+    let mut send = |session: i64, text: &str, url: &str| {
+        chat::add_user_message(&mut db, session, text, &choice()).unwrap();
+        let (turns, target) = chat::history(&db, session, false).unwrap();
+        let plan = to(url, chat::plan(device.path(), &store, choice()));
+        let (outcome, target) = block_on(chat::run(
+            &runtime,
+            async { Ok((plan, turns, target)) },
+            |_| {},
+        ))
+        .unwrap();
+        let sent = chat::save_reply(device.path(), &mut db, target, outcome);
+        sent.unwrap().error.unwrap_or_default()
+    };
+    let session = || {
+        let db = storage::open(device.path().into()).unwrap();
+        chat::create_session(&db, choice()).unwrap().id
+    };
+    // 被拒的长消息留在会话里，之后的短消息会和它一起发送，新建会话才有用。
+    let first = session();
+    let (url, listener) = silent();
+    for text in ["长".repeat(5000).as_str(), "短"] {
+        let error = send(first, text, &url);
+        assert!(
+            error.ends_with("调高上限，也可以新建会话发送更短的内容。未发送任何请求。"),
+            "{error}"
+        );
+    }
+    assert!(untouched(&listener));
+    let (url, server) = serve_once(stream(9, 4));
+    assert_eq!(send(session(), "短", &url), "");
+    server.join().unwrap();
+
+    // 连接测试的内容是固定的，AI 生成也不是会话。
+    for purpose in [Purpose::Test, Purpose::Generation] {
+        let request = Request {
+            purpose,
+            ..request(20_000, 8192)
+        };
+        let error = reserve(device.path(), &request, Utc::now()).err().unwrap();
+        assert!(error.message.ends_with("调高上限。"), "{}", error.message);
+    }
+}
+
+#[test]
+fn the_summary_says_when_the_rest_cannot_cover_another_message() {
+    let device = Device::new();
+    device.enable();
+    let shortfall =
+        |usage: Result<ModelUsage>| serde_json::to_value(usage.unwrap().shortfall).unwrap();
+    let price = |output: &str| {
+        let input = PriceInput {
+            provider: Provider::Deepseek,
+            model: MODEL.into(),
+            input: "3".into(),
+            output: output.into(),
+            effective_from: "2020-01-01".into(),
+        };
+        shortfall(save_price(device.path(), input))
+    };
+    let cap = |cap: &str| {
+        let policy = Policy {
+            monthly_cap: Some(cap.into()),
+            revision: usage(device.path()).unwrap().policy.revision,
+        };
+        shortfall(save_policy(device.path(), policy))
+    };
+    let low = |minimum: &str| json!({"provider":"deepseek","model":MODEL,"minimum":minimum});
+    // 没有上限不会不够；没有单价时算不出要多少。
+    assert_eq!(price("1"), json!(null));
+    assert_eq!(cap("0.008192"), json!(null));
+    assert_eq!(cap("0.008191"), low("0.008192"));
+    assert_eq!(shortfall(usage(device.path())), low("0.008192"));
+    // 保存单价后立即按新单价判断。
+    assert_eq!(price("0.5"), json!(null));
+    assert_eq!(price("2"), low("0.016384"));
+    let settings = AiSettings {
+        model: "sample-unpriced".into(),
+        ..load_settings(device.path()).unwrap()
+    };
+    save_settings(device.path(), settings).unwrap();
+    assert_eq!(shortfall(usage(device.path())), json!(null));
 }
 
 #[test]

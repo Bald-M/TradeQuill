@@ -1,7 +1,10 @@
 //! 模型用量账本与每月上限（#70）。每次计费请求先按最高可能费用预留，收到用量后按实际结算。
 //! 账本在接入记录库里，只属于本机；单价在业务库里，随业务备份恢复，记账时抄进账本。
 
-use super::{chat::Message, normalize, AiSettings, Provider};
+use super::{
+    chat::{self, Message},
+    generation, load_settings, normalize, AiSettings, Provider,
+};
 use crate::{
     agents::store,
     storage::{self, commerce::money},
@@ -197,10 +200,19 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
         };
         let left = remaining(cap, spent(&tx, today)?);
         if estimate > left {
+            // 会话里的历史会一起发送，要新建会话才能缩短。只算输出也不够时，再短也发不出。
+            let output = price.and_then(|price| price.cost(0, request.max_output));
+            let shorter = matches!(request.purpose, Purpose::Chat)
+                && output.is_some_and(|output| output <= left);
+            let advice = if shorter {
+                "，也可以新建会话发送更短的内容"
+            } else {
+                ""
+            };
             return Err(Error::new(
                 "MODEL_BUDGET_EXCEEDED",
                 format!(
-                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。请在设置页核对用量或调高上限，也可以缩短内容。",
+                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。请在设置页核对用量或调高上限{advice}。",
                     usd(estimate),
                     usd(left)
                 ),
@@ -353,10 +365,21 @@ pub struct ModelUsage {
     pub used: String,
     pub pending: String,
     pub remaining: Option<String>,
+    pub shortfall: Option<Shortfall>,
     pub unknown_count: u32,
     pub unpriced_count: u32,
     pub by_model: Vec<ModelRow>,
     pub prices: Vec<PriceView>,
+}
+
+/// 剩余额度不够用设置里所选的模型再发一次对话或生成。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shortfall {
+    pub provider: Provider,
+    pub model: String,
+    /// 至少要预留的金额，只算输出，加上输入还会更高。
+    pub minimum: String,
 }
 
 /// 一个模型的合计。token 只加已收到的部分，一次都没有收到时为空，不按 0 计。
@@ -416,7 +439,12 @@ fn remaining(cap: i64, (used, pending): (i64, i64)) -> i64 {
     cap.saturating_sub(used.saturating_add(pending)).max(0)
 }
 
-fn summary(db: &Connection, now: DateTime<Utc>, prices: Vec<PriceView>) -> Result<ModelUsage> {
+/// `prices` 在读完账本后才调用。
+fn summary(
+    db: &Connection,
+    now: DateTime<Utc>,
+    prices: impl FnOnce() -> Result<Prices>,
+) -> Result<ModelUsage> {
     let today = local_date(now);
     let (cap, revision) = policy(db)?;
     let (used, pending) = spent(db, today)?;
@@ -446,6 +474,16 @@ fn summary(db: &Connection, now: DateTime<Utc>, prices: Vec<PriceView>) -> Resul
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let left = cap.map(|cap| remaining(cap, (used, pending)));
+    let (prices, minimum) = prices()?;
+    let shortfall = match (left, minimum) {
+        (Some(left), Some((settings, minimum))) if left < minimum => Some(Shortfall {
+            provider: settings.provider,
+            model: settings.model,
+            minimum: usd(minimum),
+        }),
+        _ => None,
+    };
     Ok(ModelUsage {
         policy: Policy {
             monthly_cap: cap.map(usd),
@@ -454,7 +492,8 @@ fn summary(db: &Connection, now: DateTime<Utc>, prices: Vec<PriceView>) -> Resul
         month,
         used: usd(used),
         pending: usd(pending),
-        remaining: cap.map(|cap| usd(remaining(cap, (used, pending)))),
+        remaining: left.map(usd),
+        shortfall,
         unknown_count: by_model.iter().map(|row| row.unknown_count).sum(),
         unpriced_count: by_model.iter().map(|row| row.unpriced_count).sum(),
         by_model,
@@ -462,10 +501,24 @@ fn summary(db: &Connection, now: DateTime<Utc>, prices: Vec<PriceView>) -> Resul
     })
 }
 
-fn prices(dir: &Path, today: NaiveDate) -> Result<Vec<PriceView>> {
+/// 单价列表，以及用设置里所选的模型发一次对话或生成至少要预留的金额。
+type Prices = (Vec<PriceView>, Option<(AiSettings, i64)>);
+
+fn prices(dir: &Path, today: NaiveDate) -> Result<Prices> {
     business(dir, |db| {
-        model_prices::list(db, today).map_err(|_| Error::unavailable())
+        let prices = model_prices::list(db, today).map_err(|_| Error::unavailable())?;
+        Ok((prices, minimum(dir, db, today)))
     })
+}
+
+/// 没有生效的单价，或设置读不出来时为空。
+fn minimum(dir: &Path, db: &Connection, today: NaiveDate) -> Option<(AiSettings, i64)> {
+    let settings = load_settings(dir).ok()?;
+    let model = (settings.provider.account(), settings.model.as_str());
+    let price = model_prices::resolve(db, model, today).ok()??;
+    let output = chat::MAX_OUTPUT_TOKENS.min(generation::MAX_OUTPUT_TOKENS);
+    let minimum = price.cost(0, output.into())?;
+    Some((settings, minimum))
 }
 
 pub fn usage(dir: &Path) -> Result<ModelUsage> {
@@ -473,7 +526,7 @@ pub fn usage(dir: &Path) -> Result<ModelUsage> {
     let prices = prices(dir, local_date(now))?;
     let mut db = open(dir)?;
     let tx = db.transaction()?;
-    summary(&tx, now, prices)
+    summary(&tx, now, || Ok(prices))
 }
 
 pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
@@ -506,7 +559,7 @@ pub fn save_policy(dir: &Path, input: Policy) -> Result<ModelUsage> {
             "上限已在其他窗口变更，请刷新后重试。",
         ));
     }
-    let result = summary(&tx, now, prices)?;
+    let result = summary(&tx, now, || Ok(prices))?;
     tx.commit()?;
     Ok(result)
 }
@@ -529,13 +582,16 @@ pub fn save_price(dir: &Path, input: PriceInput) -> Result<ModelUsage> {
     )
     .map_err(invalid)?;
     let now = Utc::now();
+    let today = local_date(now);
     // 先读账本再写单价，写入成功后不会因为读取失败而报错。
-    let mut result = summary(&open(dir)?, now, vec![])?;
-    result.prices = business(dir, |db| {
-        model_prices::save(db, price, local_date(now))
-            .map_err(|_| Error::new("MODEL_PRICE_SAVE_FAILED", "保存单价失败，请刷新后重试。"))
-    })?;
-    Ok(result)
+    summary(&open(dir)?, now, || {
+        business(dir, |db| {
+            let prices = model_prices::save(db, price, today).map_err(|_| {
+                Error::new("MODEL_PRICE_SAVE_FAILED", "保存单价失败，请刷新后重试。")
+            })?;
+            Ok((prices, minimum(dir, db, today)))
+        })
+    })
 }
 
 // ---- 每条对话回复的费用 ----
