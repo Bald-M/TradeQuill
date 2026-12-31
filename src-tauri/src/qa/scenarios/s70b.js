@@ -311,13 +311,16 @@ const overflowing = () =>
     },
   );
 const beside = () => matchMedia("(min-width: 80rem)").matches;
-/** 对话栏与页面并排的宽度。总是显示滚动条的 macOS 上 1280 还不够，见步骤 wide。 */
-async function large() {
-  await size(false);
-  if (beside()) return;
+/** 页面有没有滚动条都并排的宽度，见步骤 wide。 */
+async function wide() {
   await mark("wide");
   await wait(beside, "wide-window");
   await pause(300);
+}
+/** 对话栏与页面并排的宽度。总是显示滚动条的 macOS 上，页面有滚动条时 1280 还不够。 */
+async function large() {
+  await size(false);
+  if (!beside()) await wide();
 }
 const spill = new Set();
 /** 每种窗口和主题各一张，[窄窗口, 深色]。before 在每张图之前滚动或核对。 */
@@ -1835,6 +1838,8 @@ async function neitherSideInterrupts() {
   const typed = "保存返回前已经在输入";
   /** 点 name 后不等返回，马上到 other 里输入。ended 为真表示已经返回。 */
   const during = async (tag, name, scope, other, ended) => {
+    // 换页和保存后页面高度会变，出现滚动条时也要并排。
+    await wide();
     await held(async () => {
       await click(name, tag, scope);
       fill(other(), typed);
