@@ -268,16 +268,21 @@ fn perform(app: &tauri::AppHandle, dir: &Path, step: &str) -> Result<Option<Stri
             return Ok(Some(format!("[{}]", recent.join(","))));
         }
         "model" => save(&dir.join("model-behavior"), rest)?,
-        "small" => resize(&window, false, 0)?,
-        "large" => resize(&window, true, 0)?,
+        "small" => resize(&window, 900, 600)?,
+        "large" => resize(&window, 1280, 820)?,
+        // 滚动条占宽度时，WebKit 按剩下的宽度比较断点，1280 的窗口不算 1280 宽。
+        "wide" => resize(&window, 1320, 820)?,
         "size" => {
             let (which, gap) = rest.split_once('-').unwrap_or_default();
             let gap = gap
-                .parse()
+                .parse::<u32>()
                 .ok()
                 .filter(|gap| *gap <= 80)
                 .ok_or(fault("QA_WINDOW", "窗口高度修正值不合法。"))?;
-            resize(&window, which == "large", gap)?;
+            match which {
+                "large" => resize(&window, 1280, 820 + gap)?,
+                _ => resize(&window, 900, 600 + gap)?,
+            }
         }
         // 隐藏后页面对 WebKit 不可见，和锁屏、合盖时一样。
         "hide" => window
@@ -370,11 +375,10 @@ fn unused(dir: &Path, step: &str) -> PathBuf {
         .unwrap()
 }
 
-/// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用 `gap` 补上。
-fn resize(window: &tauri::WebviewWindow, large: bool, gap: u32) -> Result<(), StepError> {
-    let (width, height) = if large { (1280, 820) } else { (900, 600) };
+/// 逻辑尺寸。macOS 的内容区包含标题栏，页面量出差值后用步骤 `size-` 补上。
+fn resize(window: &tauri::WebviewWindow, width: u32, height: u32) -> Result<(), StepError> {
     window
-        .set_size(tauri::LogicalSize::new(width, height + gap))
+        .set_size(tauri::LogicalSize::new(width, height))
         .map_err(logged("QA_WINDOW", "无法调整窗口尺寸。"))
 }
 

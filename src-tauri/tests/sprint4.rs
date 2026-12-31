@@ -142,21 +142,22 @@ fn scenario(plan: &Plan, evidence: &Path) -> Result<usize, String> {
     let model = model::start(root).unwrap();
 
     clear(evidence);
-    let mut result = Ok(());
-    for phase in 1..=plan.phases {
-        result = plan
-            .prepare
-            .iter()
-            .filter(|(at, _)| *at == phase)
-            .try_for_each(|(_, seed)| prepare(seed, root))
-            .and_then(|()| launch(&plan.name, phase, root, files.path(), port, model))
-            .map_err(|reason| format!("第 {phase} 阶段{reason}"));
-        if result.is_err() {
-            break;
-        }
-    }
+    // 一个阶段失败后仍做后面的，一次运行能看到更多问题。
+    let failures: Vec<String> = (1..=plan.phases)
+        .filter_map(|phase| {
+            plan.prepare
+                .iter()
+                .filter(|(at, _)| *at == phase)
+                .try_for_each(|(_, seed)| prepare(seed, root))
+                .and_then(|()| launch(&plan.name, phase, root, files.path(), port, model))
+                .err()
+                .map(|reason| format!("第 {phase} 阶段{reason}"))
+        })
+        .collect();
     let shots = collect(root, evidence);
-    result?;
+    if !failures.is_empty() {
+        return Err(failures.join("；"));
+    }
     let blank: Vec<&str> = shots
         .iter()
         .filter(|(_, size)| *size < SMALLEST_SHOT)
