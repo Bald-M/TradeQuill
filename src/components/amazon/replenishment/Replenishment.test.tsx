@@ -21,6 +21,7 @@ import type {
   FirstBatchEntry,
   FirstBatchPage,
   PlanBatch,
+  PlanInput,
 } from "@/lib/first-batch";
 import { Replenishment } from "./Replenishment";
 
@@ -205,14 +206,7 @@ function firstBatch(overrides: Partial<FirstBatch> = {}): FirstBatch {
         reference: param,
         evidenceId: null,
       },
-      {
-        label: "下单件数",
-        value: "540",
-        unit: "件",
-        origin: "manual",
-        reference: null,
-        evidenceId: null,
-      },
+      manual("下单件数", "540", "件"),
     ],
     lines: [
       { item: "单件完整成本", value: "6.4321", unit: "USD", params: [param] },
@@ -220,6 +214,15 @@ function firstBatch(overrides: Partial<FirstBatch> = {}): FirstBatch {
     ...overrides,
   };
 }
+
+const manual = (label: string, value: string, unit: string): PlanInput => ({
+  label,
+  value,
+  unit,
+  origin: "manual",
+  reference: null,
+  evidenceId: null,
+});
 
 const saved = (overrides: Partial<FirstBatch> = {}) =>
   firstBatch({
@@ -560,6 +563,20 @@ it("says a missing default is unknown instead of showing zero", async () => {
   expect(screen.queryByText(/默认值 0/)).toBeNull();
 });
 
+it("stops quoting the default units once the sales or the minimum order differ", async () => {
+  const user = await openPlan();
+  const units = screen.getByLabelText("下单件数（件）");
+  expect(units).toHaveAccessibleDescription("留空用默认值 540 件");
+  await user.type(screen.getByLabelText("起订量（件）"), "1000");
+  expect(units).toHaveAccessibleDescription("留空由平台按预测销量计算");
+  await user.clear(screen.getByLabelText("起订量（件）"));
+  expect(units).toHaveAccessibleDescription("留空用默认值 540 件");
+  await user.click(button("自定义日销"));
+  expect(units).toHaveAccessibleDescription("留空由平台按预测销量计算");
+  await user.click(button("恢复默认日销"));
+  expect(units).toHaveAccessibleDescription("留空用默认值 540 件");
+});
+
 it("sends the manual values as decimal text without rounding", async () => {
   const user = await openPlan({ preview_ops_first_batch: [firstBatch()] });
   await user.type(screen.getByLabelText("下单件数（件）"), "600");
@@ -747,11 +764,13 @@ it("blocks sizing when the peak exceeds the limit, says why and offers the affor
     preview_ops_first_batch: [overLimit(), firstBatch()],
   });
   await user.click(button("试算"));
-  expect(await screen.findByText("不可定款")).toBeVisible();
-  expect(screen.getByText(/超过上限 50,000 元/)).toHaveTextContent(
+  const conclusion = within(
+    (await screen.findByText("不可定款")).parentElement!,
+  );
+  expect(conclusion.getByText(/超过上限 50,000 元/)).toHaveTextContent(
     "超出 11,230 元",
   );
-  expect(screen.getByText("减少首批件数")).toBeVisible();
+  expect(conclusion.getByText("减少首批件数")).toBeVisible();
   // 超上限的方案只是各拆法里相对最好的，不能标成推荐。
   expect(screen.getByText("相对最优")).toBeVisible();
   expect(screen.queryByText("推荐")).toBeNull();
@@ -821,6 +840,51 @@ it("draws the capital curve with its limit and lists the same figures in a table
   expect(last).toHaveTextContent("-3,159.75");
 });
 
+it("plots each day's amount, the limit and the peak at their true position", async () => {
+  const user = await openPlan({ preview_ops_first_batch: [firstBatch()] });
+  await user.click(button("试算"));
+  const chart = await screen.findByRole("img", { name: /资金占用曲线/ });
+  // 由纵轴刻度反推每个高度代表的金额。
+  const top = (text: string) =>
+    parseFloat(within(chart).getByText(text).style.top);
+  const perUnit = (top("0") - top("20,000")) / 20_000;
+  expect(perUnit).toBeGreaterThan(0);
+  const amount = (y: string) => (top("0") - Number(y)) / perUnit;
+  const path = (selector: string) =>
+    chart.querySelector(selector)?.getAttribute("d") ?? "";
+
+  const steps = [
+    ...path('path[stroke-width="2"]').matchAll(/H([\d.]+)V([\d.]+)/g),
+  ];
+  const expected = [
+    [0, 1944],
+    [7, 6480],
+    [28, 13140.5],
+    [51, 11040.25],
+    [93, -3159.75],
+  ];
+  expect(steps).toHaveLength(expected.length);
+  steps.forEach(([, x, y], index) => {
+    expect((Number(x) / 100) * 93).toBeCloseTo(expected[index][0]);
+    expect(amount(y)).toBeCloseTo(expected[index][1]);
+  });
+
+  const [, limit] = /^M0 ([\d.]+)H100$/.exec(path("path[stroke-dasharray]"))!;
+  expect(amount(limit)).toBeCloseTo(50_000);
+  const peak = within(chart).getByText(/^最高 13,140\.50 CNY/);
+  expect(peak).toHaveTextContent("2027-01-28");
+  expect(peak).not.toHaveTextContent("超过上限");
+  expect((parseFloat(peak.style.left) / 100) * 93).toBeCloseTo(28);
+});
+
+it("writes on the chart that the peak is over the limit", async () => {
+  const user = await openPlan({ preview_ops_first_batch: [overLimit()] });
+  await user.click(button("试算"));
+  const chart = await screen.findByRole("img", { name: /资金占用曲线/ });
+  const peak = within(chart).getByText(/^最高 61,230\.00 CNY/);
+  expect(peak).toHaveTextContent("2027-01-28，超过上限");
+});
+
 it("compares each split with shipping everything at once", async () => {
   const user = await openPlan({ preview_ops_first_batch: [firstBatch()] });
   await user.click(button("试算"));
@@ -840,6 +904,44 @@ it("compares each split with shipping everything at once", async () => {
   expect(all).toHaveTextContent("540 件 · 示例货代|海运慢船|美西");
   expect(all).toHaveTextContent("对比");
   expect(screen.getByText(/没有有效报价/)).toBeVisible();
+});
+
+it("writes every plan's blocking reasons in the comparison", async () => {
+  const rounded =
+    "第 1 批上架后 91 天才卖完，超过 90 天（首单按 90 天销量 2611 件向上凑满整箱到 2620 件，多卖 1 天）";
+  const result = overLimit();
+  result.alternatives = [];
+  result.baseline = {
+    ...baseline,
+    issues: [
+      { code: "sell_out", blocking: true, batch: 1, message: rounded },
+      {
+        code: "cover_high",
+        blocking: false,
+        batch: 1,
+        message: "第 1 批上架当天按保守销量够卖 120 天，高于 60 天，容易压货",
+      },
+      {
+        code: "funding_cap",
+        blocking: true,
+        batch: null,
+        message: "资金占用最高 52,000 元，超过上限 50,000 元，超出 2,000 元",
+      },
+    ],
+  };
+  const user = await openPlan({ preview_ops_first_batch: [result] });
+  await user.click(button("试算"));
+  const table = within(await screen.findByRole("table", { name: "方案对比" }));
+  const all = within(table.getByRole("row", { name: /一次全部发出/ }));
+  // 提醒不算阻止项。
+  expect(all.getByText("2 项阻止定款")).toBeVisible();
+  expect(all.getByText(rounded)).toBeVisible();
+  expect(all.getByText(/超出 2,000 元/)).toBeVisible();
+  expect(all.getByText("1 种提醒")).toBeVisible();
+  expect(all.queryByText(/容易压货/)).toBeNull();
+  const best = within(table.getByRole("row", { name: /相对最优/ }));
+  expect(best.getByText("1 项阻止定款")).toBeVisible();
+  expect(best.getByText(/超出 11,230 元/)).toBeVisible();
 });
 
 it("counts reminders by kind, the way the platform ranks the plans", async () => {
@@ -866,9 +968,10 @@ it("counts reminders by kind, the way the platform ranks the plans", async () =>
   const chosen = table.getByRole("row", { name: /推荐/ });
   expect(chosen).toHaveTextContent("2 种提醒");
   expect(chosen).not.toHaveTextContent("项提醒");
-  expect(
-    screen.getByText(/依次比较阻止项个数、提醒种类数和单件完整成本/),
-  ).toBeVisible();
+  expect(chosen).toHaveTextContent("没有阻止项");
+  expect(screen.getByText(/^选方案时先比阻止项个数/)).toHaveTextContent(
+    "选方案时先比阻止项个数，少的优先。个数相同时，不超资金上限的优先，都超上限时最高占用低的优先。再依次比提醒种类数和单件完整成本，取低的。仍相同时取批次少的。",
+  );
 });
 
 it("keeps input after a failed save, saves once and records who saved it", async () => {
@@ -907,6 +1010,50 @@ it("ignores repeated clicks while a save is running", async () => {
   await act(async () => pending.resolve(saved()));
   expect(await screen.findByText(/方案已保存/)).toBeVisible();
 });
+
+it.each([
+  [
+    "succeeds",
+    (late: ReturnType<typeof deferred<FirstBatch>>) =>
+      late.resolve(overLimit()),
+  ],
+  [
+    "fails",
+    (late: ReturnType<typeof deferred<FirstBatch>>) =>
+      late.reject({
+        code: "plan_unavailable",
+        message: "按当前销量无法在两年内卖完。",
+      }),
+  ],
+] as const)(
+  "saves and leaves during a trial, and ignores the trial when it %s later",
+  async (_, finish) => {
+    const late = deferred<FirstBatch>();
+    const leave = vi.fn();
+    const user = await openPlan(
+      {
+        preview_ops_first_batch: [late.promise],
+        save_ops_first_batch: [saved()],
+      },
+      leave,
+    );
+    await user.type(screen.getByLabelText("下单件数（件）"), "600");
+    await user.click(button("试算"));
+    expect(button("正在试算…")).toHaveAttribute("aria-disabled", "true");
+    await user.click(button("去其他页面"));
+    await user.click(button("保存后离开"));
+    await waitFor(() => expect(leave).toHaveBeenCalledTimes(1));
+    expect(calls("save_ops_first_batch")).toEqual([
+      { candidateId: "c1", options: { ...defaults, orderUnits: 600 } },
+    ]);
+    await act(async () => finish(late));
+    expect(screen.getByRole("status")).toHaveTextContent("方案已保存，可定款");
+    expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+    expect(screen.queryByText("不可定款")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(button("试算")).toHaveAttribute("aria-disabled", "false");
+  },
+);
 
 it("does not save again when only the list refresh fails after saving", async () => {
   const user = await openPlan({
@@ -982,24 +1129,137 @@ it("does not call a stale saved plan ready and explains what changed", async () 
   expect(screen.queryByText("可定款")).toBeNull();
 });
 
-it("warns that a reopened plan does not bring its manual values back into the form", async () => {
+/** 提示里还列着的项；整块提示不在时为 `null`。填好的项只隐藏，不算在内。 */
+function pending() {
+  const box = screen.queryByRole("group", { name: "上次人工填写的值" });
+  if (!box) return null;
+  return within(box)
+    .queryAllByRole("listitem")
+    .map((item) => item.textContent);
+}
+
+it("lists the manual values of a reopened plan until each one is filled in again", async () => {
   const user = await openPlan({
-    get_ops_first_batch: [detail({ latest: saved({ stale: true }) })],
-    save_ops_first_batch: [saved({ inputs: [] })],
+    get_ops_first_batch: [
+      detail({
+        latest: saved({
+          inputs: [
+            ...firstBatch().inputs,
+            manual("定金比例", "50", "%"),
+            manual("上架后第 0 天起日销", "5", "件/天"),
+            manual("上架后第 14 天起日销", "9.5", "件/天"),
+          ],
+        }),
+      }),
+    ],
   });
-  expect(screen.getByLabelText("下单件数（件）")).toHaveValue("");
-  const warning = screen.getByText(/上次保存时人工填写了/);
-  expect(warning).toHaveTextContent("下单件数 540 件");
-  // 只提示人工填写的项，证据和参数会按最新值重新取。
-  expect(warning).not.toHaveTextContent("生产天数");
-  await user.type(screen.getByLabelText("下单件数（件）"), "5");
-  expect(screen.queryByText(/上次保存时人工填写了/)).toBeNull();
-  await user.clear(screen.getByLabelText("下单件数（件）"));
-  expect(screen.getByText(/上次保存时人工填写了/)).toBeVisible();
-  // 确实改用默认值保存后，提示不再适用。
+  const units = screen.getByLabelText("下单件数（件）");
+  const status = screen.getByRole("status");
+  expect(units).toHaveValue("");
+  // 只提醒人工填写的项，证据和参数会按最新值重新取。
+  expect(pending()).toEqual([
+    "下单件数 540 件",
+    "定金比例 50 %",
+    "上架后第 0 天起日销 5 件/天",
+    "上架后第 14 天起日销 9.5 件/天",
+  ]);
+  expect(screen.getByText(/要沿用请重新填写/)).toBeVisible();
+  expect(status).toHaveTextContent("还有 4 项没有填回");
+  expect(screen.queryByText(/表单已改动/)).toBeNull();
+
+  // 边看边填，填完一项才少一项。
+  await user.type(units, "5");
+  expect(pending()).toContain("下单件数 540 件");
+  expect(screen.getByText(/表单已改动/)).toBeVisible();
+  await user.type(units, "40");
+  expect(pending()).toHaveLength(3);
+  expect(pending()).not.toContain("下单件数 540 件");
+  // 换成别的数就是不沿用，不再提醒。
+  await user.type(screen.getByLabelText("定金比例（%）"), "3");
+  expect(pending()).not.toContain("定金比例 50 %");
+  // 打开日销时填的是默认值，要逐段改回来。
+  await user.click(button("自定义日销"));
+  expect(pending()).toHaveLength(2);
+  const fill = async (label: string, value: string) => {
+    await user.clear(screen.getByLabelText(label));
+    await user.type(screen.getByLabelText(label), value);
+  };
+  await fill("第 1 段日销（件/天）", "5");
+  expect(pending()).toEqual(["上架后第 14 天起日销 9.5 件/天"]);
+  expect(status).toHaveTextContent("还有 1 项没有填回");
+  await fill("第 2 段日销（件/天）", "9.5");
+  expect(pending()).toEqual([]);
+  expect(screen.getByText(/都已重新填写/)).toBeVisible();
+  expect(status).toHaveTextContent(/^试算不写入记录/);
+  // 又清空了，还是要提醒。
+  await user.clear(units);
+  expect(pending()).toEqual(["下单件数 540 件"]);
+});
+
+it("drops the reminder once the plan is saved again without the old manual values", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({
+        latest: saved({
+          inputs: [
+            manual("起订量", "300", "件"),
+            manual("生产天数", "20", "天"),
+            manual("单件广告费", "1.25", "USD"),
+          ],
+        }),
+      }),
+    ],
+    save_ops_first_batch: [saved({ inputs: [manual("生产天数", "20", "天")] })],
+    preview_ops_first_batch: [firstBatch()],
+  });
+  const days = screen.getByLabelText("生产天数（天）");
+  await user.type(days, "20");
+  await user.click(button("试算"));
+  await screen.findByText(/^试算完成/);
+  // 试算没有写入记录，还没填回的值继续提醒。
+  expect(pending()).toEqual(["起订量 300 件", "单件广告费 1.25 USD"]);
   await user.click(button("保存方案"));
-  expect(await screen.findByText(/方案已保存/)).toBeVisible();
-  expect(screen.queryByText(/上次保存时人工填写了/)).toBeNull();
+  await screen.findByText(/^方案已保存/);
+  expect(pending()).toBeNull();
+  // 保存之后自己清空的，不是忘了填。
+  await user.clear(days);
+  expect(pending()).toBeNull();
+});
+
+it("says which manual values the affordable units still depend on", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({
+        latest: overLimit({
+          calculationId: "calc1",
+          calculatedAt: "2026-12-31T08:00:00.000Z",
+          calculatedBy: "human:local",
+          inputs: [
+            manual("下单件数", "1800", "件"),
+            manual("定金比例", "50", "%"),
+            manual("上架后第 0 天起日销", "50", "件/天"),
+          ],
+        }),
+      }),
+    ],
+    preview_ops_first_batch: [overLimit({ affordableUnits: 1200 })],
+  });
+  await user.click(button("填入 1,410 件"));
+  expect(screen.getByLabelText("下单件数（件）")).toHaveValue("1410");
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "已填入 1,410 件。这个件数是按上次人工填写的值算出的，请先填回表单上方列出的值，再试算。",
+  );
+  expect(pending()).toEqual(["定金比例 50 %", "上架后第 0 天起日销 50 件/天"]);
+  expect(screen.getByText(/表单已改动/)).toBeVisible();
+  // 试算后的件数按当前表单算出，不再依赖上次的人工值。
+  await user.click(button("试算"));
+  await user.click(
+    await screen.findByRole("button", { name: "填入 1,200 件" }),
+  );
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "已填入 1,200 件，请重新试算。",
+  );
+  expect(pending()).toHaveLength(2);
 });
 
 it("opens inputs with their evidence and parameter versions on demand", async () => {
@@ -1052,6 +1312,155 @@ it("keeps the form and saved plan when a detail refresh fails", async () => {
   expect(screen.getByText("可定款")).toBeVisible();
   await user.click(button("刷新"));
   expect(await screen.findByText(/费率已更新/)).toBeVisible();
+});
+
+it("drops a trial's verdict when a refresh brings back the blocked saved plan", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail({
+        latest: overLimit({
+          calculationId: "calc1",
+          calculatedAt: "2026-12-31T08:00:00.000Z",
+          calculatedBy: "human:local",
+          inputs: [],
+        }),
+      }),
+    ],
+    preview_ops_first_batch: [firstBatch()],
+  });
+  await user.click(button("填入 1,410 件"));
+  await user.click(button("试算"));
+  await screen.findByText(/^试算完成，可定款/);
+  await user.click(button("刷新"));
+  await user.click(button("放弃并离开"));
+  expect(await screen.findByText("不可定款")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+  expect(screen.getByLabelText("下单件数（件）")).toHaveValue("");
+  expect(screen.getByRole("status")).toHaveTextContent(/^试算不写入记录/);
+  expect(screen.queryByText(/表单已改动/)).toBeNull();
+});
+
+it("says nothing about a trial that a refresh has cleared", async () => {
+  const user = await openPlan({ preview_ops_first_batch: [firstBatch()] });
+  await user.click(button("试算"));
+  await screen.findByText(/^试算完成/);
+  await user.click(button("刷新"));
+  expect(await screen.findByText(/^还没有保存过方案/)).toBeVisible();
+  expect(screen.queryByText("可定款")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent(/^试算不写入记录/);
+});
+
+it("clears a failed save's message once a refresh succeeds", async () => {
+  const user = await openPlan({
+    save_ops_first_batch: [
+      fail("测算期间证据或参数有更新，这次没有保存，请再试一次。"),
+    ],
+  });
+  await user.click(button("保存方案"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
+  await user.click(button("刷新"));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});
+
+it("does not keep calling a plan ready after a refresh finds it stale", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail(),
+      detail({
+        latest: saved({ stale: true, staleReason: "费率已更新。", inputs: [] }),
+      }),
+    ],
+    save_ops_first_batch: [saved({ inputs: [] })],
+  });
+  await user.click(button("保存方案"));
+  await screen.findByText(/^方案已保存，可定款/);
+  await user.click(button("刷新"));
+  expect(await screen.findByText("已过期，需要重新测算")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent(/^试算不写入记录/);
+});
+
+it.each([
+  ["succeeds", detail(), []],
+  [
+    "fails",
+    fail("本机运营库暂时无法读取。"),
+    ["刷新失败：本机运营库暂时无法读取。下面是上次读取的内容。"],
+  ],
+] as const)(
+  "does not claim the input was kept after discarding it for a refresh that %s",
+  async (_, reply, alerts) => {
+    const user = await openPlan({
+      get_ops_first_batch: [detail(), reply],
+      save_ops_first_batch: [fail("报价已过期，请先更新报价。")],
+    });
+    await user.type(screen.getByLabelText("下单件数（件）"), "600");
+    await user.click(button("保存方案"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("输入已保留");
+    await user.click(button("刷新"));
+    await user.click(button("放弃并离开"));
+    await waitFor(() =>
+      expect(screen.queryAllByRole("alert").map((x) => x.textContent)).toEqual(
+        alerts,
+      ),
+    );
+    expect(screen.getByLabelText("下单件数（件）")).toHaveValue("");
+  },
+);
+
+it.each(["试算", "保存方案"])(
+  "clears an old refresh failure once %s succeeds",
+  async (action) => {
+    const user = await openPlan({
+      get_ops_first_batch: [detail(), fail("本机运营库暂时无法读取。")],
+      preview_ops_first_batch: [firstBatch()],
+      save_ops_first_batch: [saved()],
+    });
+    await user.click(button("刷新"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("刷新失败");
+    await user.click(button(action));
+    expect(await screen.findByText("可定款")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  },
+);
+
+it("shows the outcome of whichever was asked for last, a refresh or a save", async () => {
+  const refresh = deferred<FirstBatchDetail>();
+  const trial = deferred<FirstBatch>();
+  const user = await openPlan({
+    get_ops_first_batch: [detail(), detail(), refresh.promise],
+    preview_ops_first_batch: [trial.promise],
+    save_ops_first_batch: [saved()],
+  });
+  await user.click(button("试算"));
+  await user.click(button("刷新"));
+  await act(async () => trial.resolve(firstBatch()));
+  expect(screen.queryByText("可定款")).toBeNull();
+  expect(screen.getByText(/^还没有保存过方案/)).toBeVisible();
+  // 保存之前发出的读取还不知道新方案，晚到了也不能盖掉它。
+  await user.click(button("刷新"));
+  await user.click(button("保存方案"));
+  await screen.findByText(/^方案已保存/);
+  await act(async () => refresh.resolve(detail()));
+  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("方案已保存，可定款");
+});
+
+it("shows the task and stage returned by the latest read", async () => {
+  const user = await openPlan({
+    get_ops_first_batch: [
+      detail(),
+      detail({
+        entry: entry({ stage: "kept", taskTitle: "类目节点：Bakeware" }),
+      }),
+    ],
+  });
+  expect(
+    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 排雷中"),
+  ).toBeVisible();
+  await user.click(button("刷新"));
+  expect(
+    await screen.findByText("B0TEST0001 · 类目节点：Bakeware · 已留"),
+  ).toBeVisible();
 });
 
 it("retries a candidate that could not be opened and can go back", async () => {

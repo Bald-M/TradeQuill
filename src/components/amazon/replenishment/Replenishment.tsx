@@ -164,11 +164,11 @@ function CandidateTable({
       tabIndex={0}
       className={scroller}
     >
-      <table className="w-full leading-6 tabular-nums">
+      <table className="w-full leading-5 tabular-nums">
         <caption className="sr-only">候选产品与最近的首批方案</caption>
         <thead className="bg-muted/60">
           <tr>
-            {["候选产品", "任务与阶段", "最近方案", "结论", "操作"].map(
+            {["候选产品", "任务与阶段", "最近方案与结论", "操作"].map(
               (label) => (
                 <th key={label} scope="col" className={th}>
                   {label}
@@ -183,9 +183,10 @@ function CandidateTable({
             const name = entry.title ?? entry.asin;
             return (
               <tr key={entry.candidateId} className="border-t">
+                {/* 标题常有一两百个字符，列太窄时一个候选就占满一屏。 */}
                 <th
                   scope="row"
-                  className={`${tdWrap} min-w-32 text-left font-medium`}
+                  className={`${tdWrap} min-w-56 text-left font-medium`}
                 >
                   {name}
                   {entry.title && (
@@ -194,28 +195,13 @@ function CandidateTable({
                     </span>
                   )}
                 </th>
-                <td className={`${tdWrap} min-w-32`}>
+                <td className={`${tdWrap} min-w-28`}>
                   {entry.taskTitle}
                   <span className="block text-xs text-muted-foreground">
                     {stageLabels[entry.stage]}
                   </span>
                 </td>
-                <td className={`${tdWrap} min-w-32`}>
-                  {latest ? (
-                    <>
-                      {units(latest.units)} · {latest.batches} 批
-                      <span className="block text-xs text-muted-foreground">
-                        资金最高占用 {money(latest.peak)}
-                      </span>
-                      <span className="block text-xs text-muted-foreground">
-                        单件完整成本 {money(latest.completePerUnit)}
-                      </span>
-                    </>
-                  ) : (
-                    <span className="text-muted-foreground">尚未测算</span>
-                  )}
-                </td>
-                <td className={td}>
+                <td className={`${tdWrap} min-w-36`}>
                   {latest ? (
                     <>
                       <span
@@ -233,12 +219,21 @@ function CandidateTable({
                             ? "可定款"
                             : "不可定款"}
                       </span>
+                      <span className="block">
+                        {units(latest.units)} · {latest.batches} 批
+                      </span>
                       <span className="block text-xs text-muted-foreground">
-                        {shortTime(latest.calculatedAt)}
+                        资金最高占用 {money(latest.peak)}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        单件完整成本 {money(latest.completePerUnit)}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        {shortTime(latest.calculatedAt)} 保存
                       </span>
                     </>
                   ) : (
-                    <span className="text-muted-foreground">—</span>
+                    <span className="text-muted-foreground">尚未测算</span>
                   )}
                 </td>
                 <td className={td}>

@@ -411,11 +411,18 @@ function Comparison({ result }: { result: FirstBatch }) {
                       {row.stockOutDays.conservative} 天
                     </p>
                   </td>
-                  <td className={td}>
+                  <td className={`${tdWrap} min-w-64 xl:min-w-48`}>
                     {blocking.length ? (
-                      <span className="text-destructive">
-                        {blocking.length} 项阻止定款
-                      </span>
+                      <>
+                        <p className="text-destructive">
+                          {blocking.length} 项阻止定款
+                        </p>
+                        <ul className="list-disc pl-5">
+                          {blocking.map((issue, index) => (
+                            <li key={index}>{issue.message}</li>
+                          ))}
+                        </ul>
+                      </>
                     ) : (
                       "没有阻止项"
                     )}
@@ -430,7 +437,7 @@ function Comparison({ result }: { result: FirstBatch }) {
         </table>
       </div>
       <p className={small}>
-        选方案时依次比较阻止项个数、提醒种类数和单件完整成本，取最低的。都超资金上限时先比最高占用。
+        选方案时先比阻止项个数，少的优先。个数相同时，不超资金上限的优先，都超上限时最高占用低的优先。再依次比提醒种类数和单件完整成本，取低的。仍相同时取批次少的。
       </p>
       {skipped.length > 0 && (
         <div className={small}>
