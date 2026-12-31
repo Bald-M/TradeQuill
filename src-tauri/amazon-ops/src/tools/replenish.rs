@@ -101,7 +101,10 @@ pub(super) fn report_row(tx: &Transaction<'_>, task_id: &str, candidate_id: &str
     let brief = replenish::brief(tx, task_id, candidate_id, &records, today).map_err(tool_error)?;
     let label = "首批方案单件完整成本（含预计在库仓储费）";
     Ok(match brief {
-        Some(plan) => json!({"label":label,"status":"ready","plan":plan}),
+        Some(plan) => {
+            let closed = replenish::closed_reason(tx, candidate_id).map_err(tool_error)?;
+            json!({"label":label,"status":"ready","plan":plan,"closedReason":closed})
+        }
         None => json!({"label":label,"status":"missing","message":"尚未测算首批方案"}),
     })
 }

@@ -180,20 +180,20 @@ macOS Apple Silicon，分支上还没有合入 [#168](https://github.com/Bald-M/
 
 ### 审查后的修正
 
-2026-12-31 独立审查后修正四处，受测代码为提交 `662896d`，之后只改了文档。新增和改写的用例在修改前按预期失败，后端 8 项，前端 9 项，修改后都通过。
+2026-12-31 独立审查后修正四处，受测代码为提交 `4deaeb4`，前端检查在 `662896d` 上运行，之后没有改前端代码。新增和改写的用例在修改前按预期失败，后端 9 项，前端 9 项，修改后都通过。
 
 - 打开报告之后又另存过方案，原来会直接按新方案定款，而确认框里还是旧数字。现在提交时带上页面显示的方案编号，不一致就拒绝。页面随即重新读取，已填的竞品和理由保留，再次确认时显示新方案的数字。
 - 重算期间过了零点，原来仍按提交那天的日期核对。现在写入前重新取本地日期，测试从定款的正式入口跑。
 - 任务结束而产品没有定款时，报告原来仍提示方案过期、要求重新测算，或引导去补一份方案，照做也会被拒绝。现在与补货计划说法一致，只写明最后保存的方案。能否定款的判断没有放宽。
-- 打开已定款、已淘汰产品的补货计划，原来仍写「可定款」，也能试算和保存，算完才被拒绝。现在写明已经结束，没有试算和保存，`replenish_plan_get` 用 `closedReason` 说明。
+- 打开已定款、已淘汰产品的补货计划，原来仍写「可定款」，也能试算和保存，算完才被拒绝。现在写明已经结束，没有试算和保存。`replenish_plan_get` 和 `data_query` 报告成本段附的方案用 `closedReason` 说明。
 
-| 命令                                                                                                                                                      | 结果                                 |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops`                                                                                  | 通过 273 项，失败 0 项               |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- report_commands amazon_ops_commands`                                                   | 主程序的接口测试通过 6 项，失败 0 项 |
-| `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` | 通过，没有警告                       |
-| `pnpm exec vitest run --maxWorkers=3`                                                                                                                     | 47 个文件，通过 693 项，失败 0 项    |
-| `pnpm typecheck`、`pnpm format:check`                                                                                                                     | 通过                                 |
+| 命令                                                                                                                                                      | 结果                                                                |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked -p amazon-ops`                                                                                  | 通过 273 项，失败 0 项                                              |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- report_commands amazon_ops_commands agents::`                                          | 主程序的接口和 Agent 接入测试通过 50 项，失败 0 项，按设置跳过 1 项 |
+| `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` | 通过，没有警告                                                      |
+| `pnpm exec vitest run --maxWorkers=3`                                                                                                                     | 47 个文件，通过 693 项，失败 0 项                                   |
+| `pnpm typecheck`、`pnpm format:check`                                                                                                                     | 通过                                                                |
 
 - 前端全量跑了两轮，表里是第二轮。第一轮时电脑负载约 60，有 13 项没有通过：12 项超过 5 秒时限，1 项在 1 秒内没有等到页面内容。按原时限单独重跑这 3 个文件，153 项全部通过。用例和时限都没有改。
 - 页面用无头 Chrome 和合成数据检查过，**不能替代桌面验收**。任务结束后有方案、方案有阻止项、没有方案三种报告，以及已定款、已淘汰的补货计划，在 900 × 600 浅色和深色、1280 × 820 浅色下文字正确，都没有页面级横向滚动。另存方案后被拒绝再确认的过程在 900 × 600 浅色和深色下走过一遍，焦点停在原因上，输入还在，第二次确认框里是新的数字。
