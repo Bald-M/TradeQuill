@@ -5,7 +5,7 @@ use chrono::{Days, Months, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use super::schedule::{add, Planner, Sold, Step, CONSERVATIVE, EXPECTED, OPTIMISTIC};
-use super::{Batch, CashEvent, CashPoint, Issue, Plan, StockOutDays, FUNDING_CAP};
+use super::{Batch, CashEvent, CashPoint, Issue, Plan, Split, StockOutDays, FUNDING_CAP};
 use crate::cost::detail::{checked, invalid, Result};
 use crate::{Currency, Money};
 
@@ -121,6 +121,29 @@ impl Planner<'_> {
             issues: self.issues(steps, &batches, cash.peak, slow.peak, stock_out_days)?,
             batches,
         })
+    }
+
+    /// 首次结算前要付的钱已经超过上限：全部货款，加上已排各批在那之前的费用。后面的批次只会更多。
+    pub fn over_before_payout(&self, split: &Split, steps: &[Rc<Step>]) -> bool {
+        let paid = || {
+            let payout = add(steps[0].leg.dates.shelf_on, self.rules.payout_days.n)?;
+            let batches = (0..steps.len())
+                .map(|index| self.batch(index, steps))
+                .collect::<Result<Vec<_>>>()?;
+            let mut paid = Decimal::ZERO;
+            for event in self.payments(&batches)? {
+                if event.on < payout {
+                    paid -= event.amount.amount;
+                }
+            }
+            for cartons in &split.cartons[steps.len()..] {
+                let units = Decimal::from(cartons * self.carton.units);
+                paid += cents(times(self.input.cost.product.purchase.amount, units)?);
+            }
+            Ok(paid)
+        };
+        let paid: Result<_> = paid();
+        paid.is_ok_and(|paid| paid > self.rules.funding_cap.value)
     }
 
     fn batch(&self, index: usize, steps: &[Rc<Step>]) -> Result<Batch> {

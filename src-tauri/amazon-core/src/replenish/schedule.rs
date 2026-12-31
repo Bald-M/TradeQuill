@@ -1,5 +1,6 @@
 //! 排期和逐日模拟。批次按编号先进先出，后一批只接前面各批没满足的需求，
 //! 所以逐批往后排即可，不用重算前面的批次。
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use chrono::{Days, NaiveDate};
@@ -96,11 +97,14 @@ pub(super) struct Leg {
 
 pub(super) struct Step {
     pub leg: Leg,
-    pub quote: Terms,
-    pub cost: Cost,
+    pub quote: Rc<Terms>,
+    pub cost: Rc<Cost>,
     /// 保守线的成本，与正常线只差在库时间。
-    pub slow: Cost,
+    pub slow: Rc<Cost>,
 }
+
+/// 粗算过的报价和费用，按渠道、发货和上架时段、箱数记。
+pub(super) type Rough = BTreeMap<(usize, [u8; 2], u32), (Rc<Terms>, Rc<Cost>)>;
 
 pub(super) fn add(date: NaiveDate, days: u32) -> Result<NaiveDate> {
     date.checked_add_days(Days::new(days.into()))
@@ -319,6 +323,12 @@ impl<'a> Planner<'a> {
                 Ok(Some(step)) => {
                     let mut steps = steps.to_vec();
                     steps.push(Rc::new(step));
+                    // 粗算找到一个就够；首次结算前就超上限的不用再往下排。
+                    if search.rough.is_some()
+                        && (!search.found.is_empty() || self.over_before_payout(split, &steps))
+                    {
+                        continue;
+                    }
                     self.extend(split, &steps, &left, search);
                 }
                 Ok(None) => {}
@@ -381,19 +391,50 @@ impl<'a> Planner<'a> {
                 Sold::sell(conservative, start, units)?,
             ],
         };
+        if let Some(known) = search.rough {
+            let (quote, cost) = self.rough(&leg, &mut known.borrow_mut())?;
+            let slow = cost.clone();
+            return Ok(Some(Step {
+                leg,
+                quote,
+                cost,
+                slow,
+            }));
+        }
         let first = steps.first().map_or(dates, |s| s.leg.dates);
         let mut quiet = Detail::quiet(self.params)?;
         Ok(Some(Step {
-            quote: terms(
-                &[self.packed(cartons)],
-                self.channel(channel),
-                self.season(ship_on),
-                self.params,
-            )?,
-            cost: self.price(first, &leg, EXPECTED, &mut quiet)?,
-            slow: self.price(first, &leg, CONSERVATIVE, &mut quiet)?,
+            quote: Rc::new(self.quote(&leg)?),
+            cost: Rc::new(self.price(first, &leg, EXPECTED, &mut quiet)?),
+            slow: Rc::new(self.price(first, &leg, CONSERVATIVE, &mut quiet)?),
             leg,
         }))
+    }
+
+    fn quote(&self, leg: &Leg) -> Result<Terms> {
+        terms(
+            &[self.packed(leg.cartons)],
+            self.channel(leg.channel),
+            self.season(leg.dates.ship_on),
+            self.params,
+        )
+    }
+
+    /// 不含仓储费和低库存费的费用，用它算出的占用只会偏低。其余费用与具体日期无关，
+    /// 渠道、时段和箱数相同的只算一次。
+    fn rough(&self, leg: &Leg, known: &mut Rough) -> Result<(Rc<Terms>, Rc<Cost>)> {
+        let seasons = [leg.dates.ship_on, leg.dates.shelf_on].map(|day| self.season(day) as u8);
+        let key = (leg.channel, seasons, leg.cartons);
+        if let Some(found) = known.get(&key) {
+            return Ok(found.clone());
+        }
+        let (stock, mut quiet) = (vec![leg.units.into()], Detail::quiet(self.params)?);
+        let mut cost = self.stocked(leg, stock, leg.dates.arrive_on, &mut quiet)?;
+        cost.fulfillment.amount -= cost.low_inventory.amount;
+        cost.months.clear();
+        let found = (Rc::new(self.quote(leg)?), Rc::new(cost));
+        known.insert(key, found.clone());
+        Ok(found)
     }
 
     /// 按一条销量线的每日在库件数给一批货计价，`first` 是第 1 批的日期。
@@ -405,11 +446,22 @@ impl<'a> Planner<'a> {
         let waiting = (opened - leg.dates.arrive_on).num_days() as usize;
         let mut levels = vec![units; waiting];
         levels.extend(&sold.stock);
+        let received = first.arrive_on.min(leg.dates.arrive_on);
+        self.stocked(leg, levels, received, detail)
+    }
+
+    /// 给一批货计价，`levels` 是到仓后每天开始时的在库件数，`received` 是店铺首次到货日。
+    fn stocked(
+        &self,
+        leg: &Leg,
+        levels: Vec<Decimal>,
+        received: NaiveDate,
+        detail: &mut Detail,
+    ) -> Result<Cost> {
         let mut cost = self.input.cost.clone();
         cost.ship_on = leg.dates.ship_on;
         cost.cartons = vec![self.packed(leg.cartons)];
         cost.inventory = Inventory::Daily(levels);
-        let received = first.arrive_on.min(leg.dates.arrive_on);
         cost.seller.first_received_on = cost.seller.first_received_on.or(Some(received));
         price_batch(
             &cost,

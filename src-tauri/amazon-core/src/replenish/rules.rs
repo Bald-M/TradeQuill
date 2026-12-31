@@ -29,7 +29,7 @@ const MAX_SPLITS: usize = 10;
 /// 每条参数 id 为 `replenish_rule.<键>`、版本 1、已生效、长期有效；负责人之后按生效期修改。
 pub fn default_replenish_rules(effective_from: NaiveDate, source: ParamSource) -> Vec<ParamRecord> {
     let numbers = [
-        // 总览第 1 节启动资金。5 万与选品风险上限 7 万的关系仍【待确认】，先做成参数。
+        // 总览第 3 节启动资金。5 万与选品风险上限 7 万的关系仍【待确认】，先做成参数。
         ("funding_cap_cny", "50000"),
         // 04 第 4.2、3 节【建议】
         ("safety_days", "7"),

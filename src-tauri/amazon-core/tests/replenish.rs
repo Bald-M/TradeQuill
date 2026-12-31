@@ -705,6 +705,226 @@ fn affordable_units_fit_the_cap_and_one_more_carton_does_not() {
 }
 
 #[test]
+fn affordable_units_are_the_largest_even_when_a_freight_band_makes_more_units_cheaper() {
+    // 首次结算前每件付 10 + 4 + 3.5 = 17.5 元，另付头程：不到 501 kg 每件 14 元，501 kg 起每件 7 元。
+    // 440 件 13,860 元，450–500 件都超过 14,000 元，510 件又降到 12,495 元，570 件 13,965 元，580 件 14,210 元。
+    let mut p = split_records(json!([["1"]]));
+    set(&mut p, "funding_cap_cny", json!("14000"));
+    let mut air = quote("14", 10);
+    air["bands"] = json!([{"from":"0","rate":"14"},{"from":"501","rate":"7"}]);
+    change(&mut p, "freight_quote", "air/off_peak").value = ParamValue::Json(air);
+    let out = run(&input(), &p);
+    assert_eq!(out.affordable_units, Some(570));
+    assert_eq!(
+        out.suggestions,
+        ["减少首批：570 件分 1 批（air），资金占用最高 13,965 元"]
+    );
+}
+
+/// 渠道、按计费重分档的单价（起点 kg、元/kg）和淡季时效。
+type Banded<'a> = (&'a str, &'a [(&'a str, &'a str)], u32);
+
+/// 接近默认规则的合成场景：售价 24.99 美元，每箱 30 件 13.5 kg，头程分档降价，旺季慢 3 天。
+fn banded(daily: &str, purchase: &str, quotes: &[Banded]) -> (FirstBatchInput, Vec<ParamRecord>) {
+    let mut p = records();
+    let mut i = input();
+    let side = |cm: &str| Length::from_cm(d(cm));
+    i.cost.product.dimensions = Dimensions {
+        length: side("20"),
+        width: side("15"),
+        height: side("8"),
+    };
+    i.cost.product.weight = Weight::from_g(d("420"));
+    i.cost.product.price = usd("24.99");
+    i.cost.product.purchase = cny(purchase);
+    i.cost.product.boxing = cny("0.3");
+    i.cost.product.labeling_and_packing = cny("0.5");
+    i.cost.cartons[0] = Carton {
+        count: 1,
+        units: 30,
+        dimensions: Dimensions {
+            length: side("50"),
+            width: side("40"),
+            height: side("30"),
+        },
+        gross_weight: Weight::from_kg(d("13.5")),
+    };
+    let daily = d(daily);
+    i.sales = [(0, "0.3"), (14, "0.6"), (28, "1")]
+        .map(|(from_day, share)| SalesPhase {
+            from_day,
+            daily_units: daily * d(share),
+        })
+        .to_vec();
+    i.optimistic = d("1.238095");
+    i.conservative = d("0.666667");
+    i.seasons = [
+        ("2026-03-02", Season::OffPeak),
+        ("2026-10-15", Season::Peak),
+        ("2027-01-15", Season::OffPeak),
+        ("2027-10-15", Season::Peak),
+        ("2028-01-15", Season::OffPeak),
+    ]
+    .map(|(from, season)| SeasonFrom {
+        from: date(from),
+        season,
+    })
+    .to_vec();
+    change(&mut p, "cost_rule", "fuel_rate").value = ParamValue::Number(d("0.035"));
+    change(&mut p, "inbound_placement", "box/optimized_usd").value =
+        ParamValue::Json(json!([{"max_lb":"20", "usd":"0.30"}]));
+    for (season, fee) in [("off_peak", "4.90"), ("peak", "5.19")] {
+        change(
+            &mut p,
+            "fba_fulfillment_fee",
+            &format!("general/box/{season}_usd"),
+        )
+        .value = ParamValue::Json(
+            json!([{"max_lb":"3", "low_usd":fee, "regular_usd":fee, "high_usd":fee, "step":null}]),
+        );
+    }
+    let ParamValue::Json(storage) = &mut change(&mut p, "storage_monthly", "standard").value else {
+        panic!("仓储费应为 JSON")
+    };
+    for (month, fee) in storage["per_ft3_usd"].as_object_mut().unwrap() {
+        *fee = json!(if month[5..] >= *"10" { "2.40" } else { "0.78" });
+    }
+    p.retain(|r| r.key.table != "freight_quote");
+    for (channel, bands, days) in quotes {
+        for (season, late) in [("off_peak", 0), ("peak", 3)] {
+            let mut value = quote("0", days + late);
+            value["billing"] = json!({"kg":{"divisor_cm3":"6000"}});
+            value["minimum"] = json!("21");
+            value["bands"] = bands
+                .iter()
+                .map(|(from, rate)| json!({"from":from, "rate":rate}))
+                .collect();
+            p.push(entry(
+                "freight_quote",
+                &format!("{channel}/{season}"),
+                value,
+            ));
+        }
+    }
+    channels(&mut i, &quotes.iter().map(|q| q.0).collect::<Vec<_>>());
+    (i, p)
+}
+
+/// 从当前件数往下逐箱重算整份方案，返回第一个不超上限的件数。
+fn first_fit(i: &FirstBatchInput, p: &[ParamRecord], below: u32) -> Option<u32> {
+    let (mut i, per_carton) = (i.clone(), i.cost.cartons[0].units);
+    (1..below / per_carton)
+        .rev()
+        .map(|cartons| cartons * per_carton)
+        .find(|units| {
+            i.order_units = Some(*units);
+            let out = first_batch(&i, &snapshot(p, i.cost.ship_on));
+            out.is_ok_and(|out| issue(&out.result.plan, "funding_cap").is_none())
+        })
+}
+
+#[test]
+fn affordable_units_match_trying_every_carton() {
+    let sea: &[_] = &[
+        ("0", "12"),
+        ("101", "10"),
+        ("301", "9"),
+        ("501", "8.5"),
+        ("1001", "7.5"),
+    ];
+    let (mut i, mut p) = banded(
+        "30",
+        "14",
+        &[("sea", sea, 35), ("air", &[("0", "42"), ("101", "38")], 12)],
+    );
+    i.order_units = Some(2730);
+    let out = run(&i, &p);
+    assert_eq!(out.affordable_units, first_fit(&i, &p, 2730));
+    assert_eq!(out.affordable_units, Some(2700));
+    i.order_units = Some(1200);
+    for cap in ["9000", "14000", "19000"] {
+        set(&mut p, "funding_cap_cny", json!(cap));
+        let out = run(&i, &p);
+        assert!(out.affordable_units.is_some(), "上限 {cap}");
+        assert_eq!(out.affordable_units, first_fit(&i, &p, 1200), "上限 {cap}");
+    }
+
+    let sea: &[_] = &[("0", "12"), ("101", "10"), ("301", "8.5"), ("501", "7.5")];
+    (i, p) = banded("10", "12", &[("sea", sea, 35)]);
+    set(&mut p, "funding_cap_cny", json!("16000"));
+    for units in [1020, 1200] {
+        i.order_units = Some(units);
+        let out = run(&i, &p);
+        assert_eq!(out.affordable_units, first_fit(&i, &p, units));
+        assert_eq!(out.affordable_units, Some(990));
+    }
+}
+
+#[test]
+fn affordable_units_start_from_the_fewest_cartons_the_splits_allow() {
+    // 没有「1 批」的拆法时，1 箱排不出方案，不等于超过上限。
+    let sea: &[_] = &[("0", "12"), ("101", "10")];
+    let (mut i, mut p) = banded("10", "12", &[("sea", sea, 35), ("air", &[("0", "42")], 12)]);
+    set(&mut p, "funding_cap_cny", json!("16000"));
+    set(
+        &mut p,
+        "split_options",
+        json!([["0.3", "0.7"], ["0.2", "0.3", "0.5"]]),
+    );
+    i.order_units = Some(1200);
+    let out = run(&i, &p);
+    assert_eq!(out.affordable_units, first_fit(&i, &p, 1200));
+    assert_eq!(out.affordable_units, Some(870));
+    assert!(out.suggestions[0].starts_with("减少首批：870 件"));
+    // 只剩一种件数能排出方案时也要找到；连它都超上限才留空。
+    i.order_units = Some(90);
+    set(&mut p, "funding_cap_cny", json!("1400"));
+    assert_eq!(run(&i, &p).affordable_units, Some(60));
+    set(&mut p, "funding_cap_cny", json!("1000"));
+    assert_eq!(run(&i, &p).affordable_units, None);
+}
+
+#[test]
+fn equal_complete_cost_prefers_fewer_batches_despite_division_noise() {
+    // 工厂已贴标，各批同一天走同一渠道，单件完整成本相同，只差除法留下的末位误差。
+    let (mut i, mut p) = banded("60", "12", &[("sea", &[("0", "12")], 35)]);
+    i.cost.product.factory_labeled = true;
+    i.cost.cartons[0].gross_weight = Weight::from_kg(d("21"));
+    set(
+        &mut p,
+        "split_options",
+        json!([
+            ["0.3", "0.7"],
+            ["0.2", "0.3", "0.5"],
+            ["0.1", "0.2", "0.3", "0.4"]
+        ]),
+    );
+    i.order_units = Some(120);
+    let out = run(&i, &p);
+    let units: Vec<_> = out.plan.batches.iter().map(|b| b.units).collect();
+    assert_eq!(units, [30, 90]);
+    for units in (150..=900).step_by(30) {
+        i.order_units = Some(units);
+        let out = run(&i, &p);
+        let key = |plan: &Plan| {
+            let (blocking, notes): (Vec<_>, Vec<_>) = plan.issues.iter().partition(|i| i.blocking);
+            let kinds: BTreeSet<_> = notes.iter().map(|issue| issue.code).collect();
+            (
+                blocking.len(),
+                kinds.len(),
+                plan.complete.amount.round_dp(10),
+            )
+        };
+        let equal = out
+            .alternatives
+            .iter()
+            .filter(|plan| key(plan) == key(&out.plan));
+        let fewest = equal.map(|plan| plan.batches.len()).min();
+        assert_eq!(Some(out.plan.batches.len()), fewest, "{units} 件");
+    }
+}
+
+#[test]
 fn suggestions_offer_more_batches_or_cheaper_channels_only_when_the_peak_drops() {
     // 2,000 件、乐观日销 20：两批各 1,000 件，第 1 批卖 100 天，第 2 批第 43 天上架、第 200 天卖完；
     // 三批多一个超过 90 天的批次，阻止项更多，但第 2 次付款少一半，最高占用更低。
