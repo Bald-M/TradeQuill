@@ -22,6 +22,10 @@ pub(in crate::ai::agent) struct Platform {
 impl Platform {
     /// 一个已有证据、指标和采购价的合成候选，规则和成本参数齐全。
     pub fn new() -> Self {
+        Self::with_channels(2)
+    }
+
+    pub fn with_channels(count: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut db = crate::storage::open(dir.path().to_path_buf()).unwrap();
         let owner = Actor::local_human();
@@ -33,6 +37,23 @@ impl Platform {
         ))
         .unwrap();
         tables.extend(costs);
+        for i in 2..count {
+            let channel = format!("air{i}");
+            let plan = tables
+                .get_mut("selection.costPlan")
+                .unwrap()
+                .get_mut("US/B0TEST0001")
+                .unwrap();
+            plan["channels"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(channel));
+            let quotes = tables.get_mut("freight_quote").unwrap();
+            for season in ["off_peak", "peak"] {
+                let quote = quotes[&format!("air/{season}")].clone();
+                quotes.insert(format!("{channel}/{season}"), quote);
+            }
+        }
         for (table, entries) in tables {
             for (key, value) in entries {
                 let content = match value.as_str() {
@@ -167,7 +188,7 @@ impl Platform {
         candidates::list(&self.db, &self.task).unwrap()
     }
 
-    fn cost(&mut self) -> (Value, Vec<Fact>) {
+    pub fn cost(&mut self) -> (Value, Vec<Fact>) {
         let args = json!({"candidateId":self.candidate,"shipOn":"2026-05-01"});
         self.read("cost_estimate", args)
     }
@@ -565,6 +586,17 @@ fn percentages_match_ratios_only() {
         "",
         &[("3 成", Sourced), ("7成", Unverified)],
     );
+    // 英文百分号写法同样缩放，不能把 0.30 percent 当成三成。
+    for unit in ["比例", ""] {
+        let ratio = [fact("0.30", unit)];
+        for written in ["30 percent", "30 pct", "30 PCT"] {
+            check(written, &ratio, "", &[(written, Sourced)]);
+        }
+        for written in ["0.30 percent", "0.30 pct"] {
+            check(written, &ratio, "", &[(written, Unverified)]);
+        }
+    }
+    check("30 percent", &[], "30%", &[("30 percent", User)]);
     // 区间只在末尾写一次百分号时，两头都是百分比。
     check(
         "垄断系数 30-45%",
@@ -917,12 +949,23 @@ const SPELLINGS: &str = r#"
 4 || 4 batches || 不标注
 3; 4 || 3 of 4 || 不标注
 
+# 数字旁明确标出的单位不能退回只比较数值
+60 天 || 60 dB || 未核实
+100 件 || 100 GB || 未核实
+12 cm || 12 qux || 未核实
+12 cm || 12 (in) || 未核实
+12 cm || 12' || 未核实
+12 USD || 12 块 || 未核实
+12 cm || 12-inch || 未核实
+12 in || 12-inch || 有出处
+120.5 g || 重量 120.5（oz） || 未核实
+120.5 oz || 重量 120.5（oz） || 有出处
+12 cm || 12 (含包装) || 有出处
+
 # 这次没有处理，见 docs/validation/issue70.md 的已知限制
 12.39 USD || | 项目 | 金额（CNY） |\n| --- | --- |\n| 售价 | 12.39 | || 有出处
 18 cm || | 长 (in) |\n| --- |\n| 18 | || 有出处
 12.39 USD || 售价（CNY）：12.39 || 有出处
-120.5 g || 重量 120.5（oz） || 有出处
-12 cm || 12-inch || 有出处
 "#;
 
 #[test]

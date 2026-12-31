@@ -74,7 +74,7 @@ fn converse(root: &TempData) -> (i64, String) {
         ..chat::Outcome::default()
     };
     chat::save_outcome(&mut db, target, outcome).unwrap();
-    context::attach(&mut db, id, &task, &[question.id]).unwrap();
+    context::attach(&mut db, id, &task, &[question.id], "公开的提问").unwrap();
     (id, task)
 }
 

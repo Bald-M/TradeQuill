@@ -192,6 +192,10 @@ function disclosure(session: ChatSession, messages: Load<ChatMessage[]>) {
 }
 
 /** Vendors that can be used now: AI is enabled and the vendor's key is saved. */
+function replyChoice({ provider, model, taskId, candidateId }: ChatSession) {
+  return { provider, model, taskId, candidateId };
+}
+
 function usableProviders(status: AiStatus): AiProvider[] {
   if (!status.settings.enabled) return [];
   return providers.filter(
@@ -244,7 +248,7 @@ export function ChatWorkspace({
   const [attaching, setAttaching] = useState<number | null>(null);
   const [attached, setAttached] = useState<{
     sessionId: number;
-    replyId: number;
+    messageIds: number[];
     to: string;
   }>();
   const attachOpener = useRef<HTMLElement | null>(null);
@@ -254,6 +258,8 @@ export function ChatWorkspace({
   const atEnd = useRef(true);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sessionRead = useRef(0);
+  const messageRead = useRef(0);
   const selectedRef = useRef<number | null>(null);
   selectedRef.current = selectedId;
 
@@ -263,6 +269,7 @@ export function ChatWorkspace({
   const session = sessionList.find((s) => s.id === selectedId) ?? null;
   const missing = session?.contextMissing ?? false;
   const running = pending !== null;
+  const locked = busy || running || background;
   const draft = selectedId !== null ? (drafts[selectedId] ?? "") : "";
   const setDraftFor = (id: number, value: string) =>
     setDrafts((current) => ({ ...current, [id]: value }));
@@ -276,8 +283,11 @@ export function ChatWorkspace({
   }, []);
 
   const refreshSessions = useCallback(async () => {
+    const read = ++sessionRead.current;
     try {
       const data = await listChatSessions();
+      // A completed edit can supersede a refresh started when the last reply ended.
+      if (read !== sessionRead.current) return;
       setSessions({ kind: "ready", data });
       setSelectedId((current) =>
         current !== null && data.some((s) => s.id === current)
@@ -285,19 +295,22 @@ export function ChatWorkspace({
           : (data[0]?.id ?? null),
       );
     } catch (error) {
-      setSessions({ kind: "error", message: errorText(error) });
+      if (read === sessionRead.current)
+        setSessions({ kind: "error", message: errorText(error) });
     }
   }, []);
 
   const refreshMessages = useCallback(async (sessionId: number) => {
+    const read =
+      selectedRef.current === sessionId ? ++messageRead.current : null;
+    const current = () =>
+      read === messageRead.current && selectedRef.current === sessionId;
     try {
       const data = await listChatMessages(sessionId);
-      if (selectedRef.current === sessionId)
-        setMessages({ kind: "ready", data });
+      if (current()) setMessages({ kind: "ready", data });
       return data;
     } catch (error) {
-      if (selectedRef.current === sessionId)
-        setMessages({ kind: "error", message: errorText(error) });
+      if (current()) setMessages({ kind: "error", message: errorText(error) });
       return null;
     }
   }, []);
@@ -323,10 +336,39 @@ export function ChatWorkspace({
     if (ready && sessions.kind === "loading") void refreshSessions();
   }, [ready, sessions.kind, refreshSessions]);
 
+  // After a WebView reload the old event channel is gone. Only poll while a reply
+  // is still being saved. Asking it to stop does not mean the write has finished.
   useEffect(() => {
-    if (!ready) return;
-    chatReplyRunning().then(setBackground, () => undefined);
-  }, [ready]);
+    if (!ready || running) return;
+    let closed = false;
+    let waiting = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function checkReply() {
+      try {
+        const active = await chatReplyRunning();
+        if (closed) return;
+        if (!active) {
+          if (waiting) {
+            const id = selectedRef.current;
+            if (id !== null) await refreshMessages(id);
+            if (!closed) void refreshSessions();
+          }
+          if (!closed) setBackground(false);
+          return;
+        }
+        waiting = true;
+        setBackground(true);
+      } catch {
+        if (closed || !waiting) return;
+      }
+      timer = setTimeout(checkReply, 500);
+    }
+    void checkReply();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+    };
+  }, [ready, running, refreshMessages, refreshSessions]);
 
   // Returns focus to a control after the element that held it was replaced.
   useEffect(() => {
@@ -335,7 +377,8 @@ export function ChatWorkspace({
       `[data-focus-key="${focusKey}"]`,
     );
     if (target) {
-      target.focus();
+      if (focusKey !== "message" || !fillingOutside(rootRef.current))
+        target.focus();
       setFocusKey(null);
     }
   }, [focusKey, sessions, renaming, deleting]);
@@ -456,16 +499,18 @@ export function ChatWorkspace({
       const model = await defaultModel(provider);
       if (!model) return;
       const created = await createChatSession({ provider, model });
+      sessionRead.current++;
       setSessions((current) =>
         current.kind === "ready"
           ? { kind: "ready", data: [created, ...current.data] }
           : current,
       );
       setSelectedId(created.id);
-      focusInput();
+      setFocusKey("message");
     });
 
-  const replaceSession = (next: ChatSession) =>
+  const replaceSession = (next: ChatSession) => {
+    sessionRead.current++;
     setSessions((current) =>
       current.kind === "ready"
         ? {
@@ -474,6 +519,7 @@ export function ChatWorkspace({
           }
         : current,
     );
+  };
 
   const changeModel = (choice: ModelChoice) =>
     act(async () => {
@@ -493,7 +539,7 @@ export function ChatWorkspace({
 
   /** Later messages only. The button that was clicked disappears, so focus goes to the input. */
   const changeContext = (context: ChatContext | null) => {
-    if (!session || busy || running) return;
+    if (!session || locked) return;
     void act(async () => {
       replaceSession(
         await setChatContext(
@@ -585,30 +631,26 @@ export function ChatWorkspace({
 
   const send = () => {
     const content = draft;
-    if (!session || missing || running || background || !content.trim()) return;
+    if (!session || missing || locked || !content.trim()) return;
     setDraftFor(session.id, "");
-    const choice = { provider: session.provider, model: session.model };
+    const choice = replyChoice(session);
     void reply(session.id, content, (onEvent) =>
       sendChatMessage(session.id, content, choice, onEvent),
     );
   };
 
   const regenerate = () => {
-    if (!session || running || background) return;
+    if (!session || missing || locked) return;
     // The button that was clicked disappears; from the input, Escape still stops the reply.
     inputRef.current?.focus();
-    const choice = { provider: session.provider, model: session.model };
+    const choice = replyChoice(session);
     void reply(session.id, null, (onEvent) =>
       regenerateChatReply(session.id, choice, onEvent),
     );
   };
 
-  const stop = () => void stopChatReply();
-  const stopBackground = async () => {
-    await stopChatReply().catch(() => undefined);
-    setBackground(false);
-    if (selectedId !== null) void refreshMessages(selectedId);
-  };
+  const stop = () =>
+    void stopChatReply().catch(() => failAction("停止回复失败，请重试。"));
 
   const copy = async (message: ChatMessage) => {
     setActionError("");
@@ -894,7 +936,7 @@ export function ChatWorkspace({
                   panel ? "flex-1 basis-32" : "w-auto min-w-36 flex-none"
                 }
                 value={session.provider}
-                disabled={busy || running}
+                disabled={locked}
                 options={providers.map((provider) => ({
                   value: provider,
                   label: usable.includes(provider)
@@ -914,7 +956,7 @@ export function ChatWorkspace({
                     : "w-auto min-w-44 flex-none basis-48"
                 }
                 value={session.model}
-                disabled={busy || running}
+                disabled={locked}
                 options={modelOptions.map((m) => ({
                   value: m.id,
                   label: m.label,
@@ -992,12 +1034,14 @@ export function ChatWorkspace({
                     key={message.id}
                     message={message}
                     copied={copied === message.id}
-                    attached={attached?.replyId === message.id}
+                    attached={
+                      attached?.messageIds.includes(message.id) ?? false
+                    }
                     onCopy={() => void copy(message)}
                     onRegenerate={
                       message === last &&
                       message.role === "assistant" &&
-                      !running &&
+                      !locked &&
                       !missing
                         ? regenerate
                         : undefined
@@ -1038,11 +1082,7 @@ export function ChatWorkspace({
                   <span className="min-w-0 flex-1">
                     之前的一条回复仍在后台生成，完成后才能发送新消息。
                   </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void stopBackground()}
-                  >
+                  <Button size="sm" variant="outline" onClick={stop}>
                     <Square aria-hidden="true" />
                     停止
                   </Button>
@@ -1054,7 +1094,7 @@ export function ChatWorkspace({
                   className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
                 >
                   <span className="min-w-0 flex-1">{sessionError.message}</span>
-                  {sessionError.retry && last && !running && !missing && (
+                  {sessionError.retry && last && !locked && !missing && (
                     <Button size="sm" variant="outline" onClick={regenerate}>
                       <RefreshCw aria-hidden="true" />
                       {last.role === "user" ? "重试" : "重新生成"}
@@ -1146,7 +1186,7 @@ export function ChatWorkspace({
                         variant="ghost"
                         className="aria-disabled:opacity-50"
                         aria-label="移除附带的资料"
-                        aria-disabled={busy || running}
+                        aria-disabled={locked}
                         onClick={() => changeContext(null)}
                       >
                         <X aria-hidden="true" />
@@ -1159,7 +1199,7 @@ export function ChatWorkspace({
                       size="xs"
                       variant="outline"
                       className="max-w-full min-w-30 shrink-9 aria-disabled:opacity-50"
-                      aria-disabled={busy || running}
+                      aria-disabled={locked}
                       onClick={() => changeContext(offer)}
                     >
                       <Paperclip aria-hidden="true" />
@@ -1173,6 +1213,7 @@ export function ChatWorkspace({
               <div className="flex items-end gap-2">
                 <Textarea
                   ref={inputRef}
+                  data-focus-key="message"
                   aria-label="消息"
                   aria-describedby={disclosureId}
                   rows={2}
@@ -1187,15 +1228,9 @@ export function ChatWorkspace({
                 {/* One element for both actions keeps keyboard focus when it switches. */}
                 <Button
                   variant={shownPending ? "outline" : "default"}
-                  className="h-10"
+                  className="h-10 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                   aria-disabled={
-                    shownPending
-                      ? false
-                      : missing ||
-                        running ||
-                        background ||
-                        busy ||
-                        !draft.trim()
+                    !shownPending && (missing || locked || !draft.trim())
                   }
                   onClick={shownPending ? stop : send}
                 >
@@ -1225,8 +1260,8 @@ export function ChatWorkspace({
           taskId={session.taskId ?? suggestion?.taskId ?? null}
           returnFocus={attachOpener}
           onClose={() => setAttaching(null)}
-          onAttached={(to) => {
-            setAttached({ sessionId: session.id, replyId: attaching, to });
+          onAttached={(to, messageIds) => {
+            setAttached({ sessionId: session.id, messageIds, to });
             setAttaching(null);
           }}
         />

@@ -447,6 +447,31 @@ fn a_result_over_the_limit_becomes_an_error_instead_of_a_cut_one() {
 }
 
 #[test]
+fn a_complete_sixteen_channel_cost_estimate_reaches_the_model() {
+    let (cost, _) = provenance::tests::Platform::with_channels(16).cost();
+    assert_eq!(cost["output"]["rows"].as_array().unwrap().len(), 16);
+    assert!(cost.to_string().len() > MAX_RESULT_BYTES);
+    let requests = vec![
+        round("", &[("cost_estimate", ARGUMENTS)]),
+        round("结论", &[]),
+    ];
+    let talk = talk(requests, |_| Ok(cost.clone()));
+    let results = talk.results(1);
+    assert_eq!(results[0]["data"]["calculationId"], cost["calculationId"]);
+    assert_eq!(results[0]["data"]["output"]["rows"], cost["output"]["rows"]);
+    assert!(!talk.answer.facts.is_empty());
+
+    // 历史试算即使按页只读一条也超过 32 KiB，整轮上限仍要遵守。
+    let page = json!({ "items": [cost], "hasMore": false });
+    let mut calls = Calls::default();
+    assert!(calls.admit("data_query", page.clone()).is_ok());
+    assert!(calls.admit("cache_lookup", page.clone()).is_err());
+    calls.bytes = MAX_TOTAL_BYTES - MAX_RESULT_BYTES;
+    assert!(calls.admit("data_query", page).is_err());
+    assert!(calls.full);
+}
+
+#[test]
 fn results_stop_at_the_total_and_the_next_round_answers() {
     let full = [("rules_get", "{}"); 8];
     let replies = vec![
@@ -524,6 +549,27 @@ fn the_same_failure_in_three_rounds_running_stops_the_reply() {
         assert_eq!(talk.answer.error, None);
     }
 
+    // 只读其他工具的一轮打断连续失败。
+    let fail = round("", &[("cost_estimate", ARGUMENTS)]);
+    let skip = round("", &[("rules_get", "{}")]);
+    let skipped = talk(
+        vec![
+            fail.clone(),
+            skip.clone(),
+            fail.clone(),
+            skip,
+            fail,
+            round("结论", &[]),
+        ],
+        |name| {
+            if name == "rules_get" {
+                Ok(json!({}))
+            } else {
+                failure("rate_unavailable")
+            }
+        },
+    );
+    assert_eq!(skipped.status(), Some(Status::Complete));
     // 同一轮里并行的失败只算一次，模型还没有机会改正。
     let calls = [("cost_estimate", ARGUMENTS); 4];
     let parallel = talk(
@@ -891,16 +937,30 @@ fn the_time_limit_covers_the_whole_reply() {
 }
 
 #[test]
+fn a_slow_error_body_obeys_the_reply_deadline() {
+    let slow = Setup {
+        hold: true,
+        limit: Some(Duration::from_secs(2)),
+        ..setup(vec![
+            "HTTP/1.1 500 Server Error\r\ncontent-length: 9999\r\n\r\n{".into(),
+        ])
+    };
+    let talk = run(slow, |_| unreachable!());
+    assert!(talk.error().contains("时间上限"), "{}", talk.error());
+    assert!(talk.answer.reply.is_none());
+}
+
+#[test]
 fn numbers_are_checked_against_this_reply_earlier_ones_and_the_user() {
     let ask = round("", &[("cost_estimate", ARGUMENTS)]);
     let text = "到岸成本 1.36 美元，毛利率 40.1%，目标 35%，广告费 2.75 美元。";
     let talk = talk(vec![ask, round(text, &[])], |_| Ok(landed()));
     let earlier = provenance::cite(
-        "毛利率 40.1%",
+        "毛利率 40.1%，到岸成本 1.36 美元",
         &provenance::collect(
             "cost_estimate",
             &json!({ "calculationId": "k0", "calculatedAt": "2026-12-30T08:00:00Z",
-                "output": { "margin": "0.4012" } }),
+                "output": { "margin": "0.4012", "landed": { "amount": "1.36", "currency": "USD" } } }),
             &[],
         ),
         "",

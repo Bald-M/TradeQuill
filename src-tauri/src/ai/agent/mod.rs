@@ -105,11 +105,10 @@ impl Answer {
         let Some(reply) = &self.reply else {
             return Vec::new();
         };
-        let mut facts = self.facts.clone();
-        facts.extend(earlier.iter().filter_map(Citation::fact));
+        let earlier: Vec<_> = earlier.iter().filter_map(Citation::fact).collect();
         let entered = turns.iter().filter(|turn| turn.role == "user");
         let entered: Vec<_> = entered.map(|turn| turn.content.as_str()).collect();
-        provenance::cite(&reply.text, &facts, &entered.join("\n"))
+        provenance::cite_with_history(&reply.text, &self.facts, &earlier, &entered.join("\n"))
     }
 }
 
@@ -281,7 +280,7 @@ impl Calls {
                 Ok(arguments) => host.call(&call.name, arguments).await,
             };
             let stopped = interrupt.check();
-            let outcome = outcome.and_then(|data| self.admit(data));
+            let outcome = outcome.and_then(|data| self.admit(&call.name, data));
             let code = outcome.as_ref().err().map(|error| error.code);
             let state = match code {
                 None => ToolState::Done,
@@ -308,7 +307,7 @@ impl Calls {
                     content
                 }
                 Err(error) => {
-                    if error.code == AGENT_DISABLED {
+                    if matches!(error.code, AGENT_DISABLED | "workspace_changed") {
                         return Err(error.message.into());
                     }
                     if self.repeated(name, error.code, round) {
@@ -330,10 +329,19 @@ impl Calls {
     }
 
     /// 把结果写成交给模型的内容。太大时换成错误，不截断：半截 JSON 会让模型读错。
-    fn admit(&mut self, data: Value) -> Result<Value, ToolError> {
+    fn admit(&mut self, name: &str, data: Value) -> Result<Value, ToolError> {
+        // 一次试算（最多 16 个渠道、淡旺季各一份）不能再按行分页。只对这一种
+        // 平台记录放宽单条限制，仍计入整次回复上限，普通查询和外部证据不变。
+        let calculation = match name {
+            "cost_estimate" => data["kind"] == "cost.estimate",
+            "data_query" => data["items"].as_array().is_some_and(|items| {
+                matches!(items.as_slice(), [one] if one["kind"] == "cost.estimate" && one["calculationId"].is_string())
+            }),
+            _ => false,
+        };
         let content = json!({ "ok": true, "data": data });
         let size = content.to_string().len();
-        if size > MAX_RESULT_BYTES {
+        if !calculation && size > MAX_RESULT_BYTES {
             return Err(ToolError::new(
                 "result_too_large",
                 "结果超过 32 KiB，请用 page、pageSize 分页，或缩小范围后重新调用。",
@@ -354,7 +362,7 @@ impl Calls {
     /// 模型还没有看到错误，不是在重试。
     fn repeated(&mut self, tool: String, code: &'static str, round: u32) -> bool {
         let last = self.failures.entry(tool).or_insert((code, 0, 0));
-        if last.0 != code {
+        if last.0 != code || round > last.2 + 1 {
             *last = (code, 0, 0);
         }
         if last.2 != round {

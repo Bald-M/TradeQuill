@@ -30,6 +30,7 @@ struct Desk {
     platform: Platform,
     runtime: AiRuntime,
     choice: ModelChoice,
+    scope: (Option<String>, Option<String>),
     session: i64,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -72,6 +73,7 @@ impl Desk {
             platform,
             runtime: AiRuntime::default(),
             choice: ModelChoice { provider, model },
+            scope: (None, None),
             session: 0,
             _serial,
         };
@@ -96,7 +98,9 @@ impl Desk {
         let task = task.then(|| self.platform.task.clone());
         let dir = self.platform.dir.path();
         let (runtime, db) = (&self.runtime, &mut self.platform.db);
-        context::set(runtime, dir, db, self.session, task.as_deref(), candidate).unwrap();
+        let saved =
+            context::set(runtime, dir, db, self.session, task.as_deref(), candidate).unwrap();
+        self.scope = (saved.task_id, saved.candidate_id);
     }
 
     fn send(&self, content: &str, replies: Vec<String>) -> Sent {
@@ -126,13 +130,18 @@ impl Desk {
             Ok(TestPlan { endpoint, ..plan })
         };
         let mut events = Vec::new();
+        let choice = chat::exchange::ReplyChoice {
+            model: self.choice.clone(),
+            task_id: self.scope.0.clone(),
+            candidate_id: self.scope.1.clone(),
+        };
         let result = block_on(respond(
             &self.runtime,
             self.dir().into(),
             plan,
             self.session,
             content.map(Into::into),
-            self.choice.clone(),
+            choice,
             |event| {
                 let event = json!(event);
                 on_event(&event);
@@ -303,11 +312,27 @@ fn later_replies_may_repeat_a_platform_number_but_not_one_from_the_reply_they_re
     let source = &first["citations"][0]["source"];
     assert_eq!(source["kind"], "calculation");
 
+    // 同一任务的另一个候选不能沿用原候选的成本。
+    let sibling = desk
+        .platform
+        .add_candidate(&desk.platform.task.clone(), "B0TEST0002", "15");
+    desk.carry(true, Some(&sibling));
+    let (other, _) = desk.send("再说一遍", repeated()).saved();
+    assert_eq!(other["citations"][0]["state"], "unverified");
+
     // 改为附带整个任务，之前的数字仍有出处。
     desk.carry(true, None);
     let (second, _) = desk.send("再说一遍", repeated()).saved();
     assert_eq!(&second["citations"][0]["source"], source);
     assert_eq!(second["tools"], json!([]));
+
+    // 超出历史窗口的记录没有随本轮问题发给模型，不能再用来核对。
+    for _ in 0..3 {
+        desk.send(&"问".repeat(20_000), vec![round("好", &[])])
+            .saved();
+    }
+    let (forgotten, _) = desk.send("再说一遍", repeated()).saved();
+    assert_eq!(forgotten["citations"][0]["state"], "unverified");
 
     // 数字只在被替换的那条回复里有过出处，模型这次也没有查，就是未核实。
     desk.start();
@@ -767,6 +792,99 @@ fn nothing_is_stored_or_sent_while_the_attached_data_cannot_be_used() {
             assert_eq!(json!(stored[1]), reply);
         }
     }
+}
+
+#[test]
+fn a_wider_scope_than_the_one_in_the_composer_cannot_be_sent() {
+    for content in [Some("仅看这个候选"), None] {
+        let desk = Desk::new(Provider::Deepseek);
+        desk.send(QUESTION, vec![round("好。", &[])]).saved();
+        let before = desk.messages();
+        let sent = desk.exchange(
+            content,
+            Vec::new(),
+            |dir| {
+                let db = storage::open(dir.into()).unwrap();
+                db.execute("UPDATE chat_sessions SET candidate_id = NULL", [])
+                    .unwrap();
+            },
+            |_| {},
+        );
+        assert_eq!(sent.result.unwrap_err().code, "CHAT_CONTEXT_CHANGED");
+        assert!(sent.requests.is_empty());
+        assert_eq!(desk.messages(), before);
+    }
+}
+
+/// 加载同一会话的副本，连创建时间都相同。
+fn load_copy(dir: &Path) {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("copy.sqlite3");
+    let db = storage::open(dir.into()).unwrap();
+    db.execute("VACUUM INTO ?1", [file.to_str().unwrap()])
+        .unwrap();
+    drop(db);
+    storage::import_database(dir.into(), &file).unwrap();
+}
+
+#[test]
+fn replacing_the_workspace_during_key_lookup_does_not_save_the_question() {
+    let mut desk = Desk::new(Provider::Deepseek);
+    desk.platform.db = rusqlite::Connection::open_in_memory().unwrap();
+    let sent = desk.exchange(Some(QUESTION), Vec::new(), load_copy, |_| {});
+    assert_eq!(sent.result.unwrap_err().code, "CHAT_WORKSPACE_CHANGED");
+    assert!(sent.requests.is_empty());
+    desk.platform.db = storage::open(desk.dir().into()).unwrap();
+    assert!(desk.messages().is_empty());
+}
+
+#[test]
+fn replacing_the_workspace_while_streaming_keeps_the_original_reply() {
+    let mut desk = Desk::new(Provider::Deepseek);
+    desk.send(QUESTION, vec![round("原回复", &[])]).saved();
+    let before = desk.messages();
+    desk.platform.db = rusqlite::Connection::open_in_memory().unwrap();
+    let mut loaded = false;
+    let sent = desk.exchange(
+        None,
+        vec![round("旧请求的迟到回复", &[])],
+        |_| {},
+        |event| {
+            if !loaded && event["kind"] == "text" {
+                load_copy(desk.dir());
+                loaded = true;
+            }
+        },
+    );
+    assert!(loaded);
+    assert_eq!(sent.result.unwrap_err().code, "CHAT_WORKSPACE_CHANGED");
+    desk.platform.db = storage::open(desk.dir().into()).unwrap();
+    assert_eq!(desk.messages(), before);
+}
+
+#[test]
+fn a_tool_waiting_to_run_must_not_read_the_replacement_workspace() {
+    let mut desk = Desk::new(Provider::Deepseek);
+    desk.platform.db = rusqlite::Connection::open_in_memory().unwrap();
+    let sent = desk.exchange(
+        Some(QUESTION),
+        vec![round("", &[ESTIMATE])],
+        |_| {},
+        |event| {
+            if event["state"] == "running" {
+                load_copy(desk.dir());
+            }
+        },
+    );
+    assert_eq!(sent.result.unwrap_err().code, "CHAT_WORKSPACE_CHANGED");
+    assert_eq!(desk.audit(), ["cost_estimate error workspace_changed"]);
+    let db = storage::open(desk.dir().into()).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM ops_calculations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[test]

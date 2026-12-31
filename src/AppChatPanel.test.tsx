@@ -552,6 +552,34 @@ it("stays open beside the page, whatever has the focus there", async () => {
   expect(ask).toHaveFocus();
 });
 
+it.each(["流程任务", "运营总览"])(
+  "stops offering the previous selection after navigating to %s",
+  async (next) => {
+    vi.mocked(listFlows).mockResolvedValue({
+      entries: [],
+      total: 0,
+      pendingEvents: 0,
+      page: 1,
+      pageSize: 30,
+    });
+    const user = await openBoard();
+    await user.click(screen.getByRole("button", { name: "在对话里问" }));
+    await screen.findByRole("button", { name: /附带当前任务/ });
+    const box = await input();
+    await user.type(box, "保留输入");
+    await user.click(
+      next === "流程任务"
+        ? within(
+            screen.getByRole("navigation", { name: "任务类型" }),
+          ).getByRole("button", { name: next })
+        : nav(next),
+    );
+    expect(screen.queryByRole("button", { name: /附带当前任务/ })).toBeNull();
+    expect(box).toHaveValue("保留输入");
+    expect(setChatContext).not.toHaveBeenCalled();
+  },
+);
+
 it("offers the task asked about without attaching it, and returns to its card", async () => {
   const user = await openBoard();
   const ask = screen.getByRole("button", { name: "在对话里问" });

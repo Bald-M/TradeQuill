@@ -575,6 +575,20 @@ fn history_keeps_the_newest_turns_within_the_budget() {
 }
 
 #[test]
+fn merging_unanswered_questions_counts_the_separators_against_the_budget() {
+    let mut db = database();
+    let pick = choice(Provider::Deepseek, "deepseek-chat");
+    let session = create_session(&db, pick.clone()).unwrap();
+    for ch in ["甲", "乙", "丙"] {
+        add_user_message(&mut db, session.id, &ch.repeat(20_000), &pick).unwrap();
+    }
+    let (turns, _) = history(&db, session.id, false).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].content.chars().count(), 40_002);
+    assert!(turns[0].content.starts_with('乙'));
+}
+
+#[test]
 fn a_reply_is_not_saved_into_a_replaced_database() {
     let mut db = database();
     let pick = choice(Provider::Deepseek, "deepseek-chat");

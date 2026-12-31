@@ -131,7 +131,11 @@ function Workspace() {
   const formSaving = useNavigationSaving();
   const [page, setPageNow] = useState<Page>("overview");
   const setPage = (next: Page) => {
-    if (next !== page) guard(() => setPageNow(next));
+    if (next !== page)
+      guard(() => {
+        setPageNow(next);
+        setChatSuggestion(null);
+      });
   };
   const [storage, setStorage] = useState<StorageState>({ kind: "loading" });
   const [chatOpened, setChatOpened] = useState(false);
@@ -914,7 +918,11 @@ function Workspace() {
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <OpsBoard key={attempt} onAsk={askInChat} />
+            <OpsBoard
+              key={attempt}
+              onAsk={askInChat}
+              onLeaveSelection={() => setChatSuggestion(null)}
+            />
           )}
 
           {page === "ops-shortlist" && storage.kind === "ready" && (

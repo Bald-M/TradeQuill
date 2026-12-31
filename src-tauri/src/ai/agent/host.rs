@@ -61,6 +61,7 @@ enum Limit {
 
 /// 以内置 Agent 的只读身份调用平台工具，范围固定为附带的任务或候选。
 pub(crate) struct ScopedHost {
+    workspace: storage::Workspace,
     dir: Arc<PathBuf>,
     agent: String,
     allowed: Vec<(&'static str, Limit)>,
@@ -144,6 +145,7 @@ impl ScopedHost {
             })
         });
         Ok(Self {
+            workspace: storage::Workspace::current(),
             dir: Arc::new(dir.to_owned()),
             agent,
             tools: tools.collect(),
@@ -219,6 +221,7 @@ impl ScopedHost {
             return Ok(result);
         };
         let dir = self.dir.clone();
+        let workspace = self.workspace;
         let narrowed = tokio::task::spawn_blocking(move || {
             let items = result.get_mut("items").and_then(Value::as_array_mut);
             let mut originals = items
@@ -228,6 +231,12 @@ impl ScopedHost {
                 .peekable();
             if originals.peek().is_some() {
                 let _access = storage::shared_access()?;
+                if !workspace.is_current() {
+                    return Err(ToolError::new(
+                        "workspace_changed",
+                        "本地数据已被替换，请重新选择资料。",
+                    ));
+                }
                 let db = storage::open((*dir).clone())?;
                 for item in originals {
                     let id = item["evidenceId"].as_str().unwrap_or_default();
@@ -282,7 +291,9 @@ impl ToolHost for ScopedHost {
         let started = Instant::now();
         match self.admit(name, &mut arguments).await {
             Ok(identity) => {
-                let result = dispatch::call(self.dir.clone(), &identity, name, arguments).await?;
+                let result =
+                    dispatch::call_in(self.dir.clone(), &identity, name, arguments, self.workspace)
+                        .await?;
                 self.narrow(result).await
             }
             Err(error) => {

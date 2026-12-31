@@ -29,7 +29,7 @@ export function AttachDialog({
   taskId: string | null;
   returnFocus: RefObject<HTMLElement | null>;
   onClose: () => void;
-  onAttached: (taskTitle: string) => void;
+  onAttached: (taskTitle: string, messageIds: number[]) => void;
 }) {
   const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
@@ -58,8 +58,20 @@ export function AttachDialog({
   }, [attempt]);
 
   const cards = tasks.kind === "ready" ? tasks.cards : [];
+  // 同一关键词可以开多个任务。重名时给出负责人和编号，避免把私有消息附到另一条。
+  const titles = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { title } of cards) {
+    if (titles.has(title)) repeated.add(title);
+    titles.add(title);
+  }
+  const label = (card: BoardCard) =>
+    repeated.has(card.title)
+      ? `${card.title} · ${card.assignee || "未指派"} · ${card.id}`
+      : card.title;
   const task = cards.find((card) => card.id === target);
-  const blocked = busy || !task || chosen.length === 0;
+  const tooMany = chosen.length > 2048;
+  const blocked = busy || !task || chosen.length === 0 || tooMany;
 
   async function attach() {
     if (blocked) return;
@@ -67,8 +79,8 @@ export function AttachDialog({
     setError("");
     try {
       const ids = messages.map((m) => m.id).filter((m) => chosen.includes(m));
-      await attachChat(session.id, task.id, ids);
-      onAttached(task.title);
+      await attachChat(session.id, task.id, ids, session.title);
+      onAttached(label(task), ids);
     } catch (failure) {
       setError(errorText(failure));
       setBusy(false);
@@ -139,11 +151,16 @@ export function AttachDialog({
                       : [{ value: "", label: "请选择任务", disabled: true }]),
                     ...cards.map((card) => ({
                       value: card.id,
-                      label: card.title,
+                      label: label(card),
                     })),
                   ]}
                   onValueChange={setTarget}
                 />
+                {task && repeated.has(task.title) && (
+                  <p className="wrap-anywhere text-xs text-muted-foreground">
+                    将附到 {label(task)}
+                  </p>
+                )}
               </div>
             ))}
 
@@ -161,6 +178,11 @@ export function AttachDialog({
               全选
             </Button>
           </div>
+          {tooMany && (
+            <p role="alert" className="text-destructive">
+              一次最多选择 2048 条消息，请减少后重试。
+            </p>
+          )}
           <div
             role="group"
             aria-labelledby={`${id}-preview`}

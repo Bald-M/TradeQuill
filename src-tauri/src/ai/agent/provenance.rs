@@ -126,10 +126,19 @@ pub(crate) fn collect(tool: &str, result: &Value, candidates: &[Candidate]) -> V
     facts
 }
 
-/// 核对回复里的数字。facts 先放本轮的工具结果，再放之前回复里已有出处的数字；
-/// user_text 是用户自己写的内容。依次认：与平台数字完全相等、与用户写的数相等、
-/// 平台数字四舍五入后相等。
+#[cfg(test)]
 pub(crate) fn cite(text: &str, facts: &[Fact], user_text: &str) -> Vec<Citation> {
+    cite_with_history(text, facts, &[], user_text)
+}
+
+/// 先用本轮工具结果核对，只有找不到匹配时才从可见历史里找。各自优先取精确值，
+/// 用户输入过的数字不能仅凭四舍五入就认作平台给出的。
+pub(crate) fn cite_with_history(
+    text: &str,
+    current: &[Fact],
+    earlier: &[Fact],
+    user_text: &str,
+) -> Vec<Citation> {
     let entered = scan(user_text);
     let chars: Vec<char> = text.chars().collect();
     let mut offsets = vec![0];
@@ -143,8 +152,11 @@ pub(crate) fn cite(text: &str, facts: &[Fact], user_text: &str) -> Vec<Citation>
         .filter(|mention| !recent_period(&chars, mention))
         .map(|mention| {
             let from_user = entered.iter().any(|other| mention.same(other));
-            let fact = mention
-                .best(facts)
+            let (matching, facts) = match mention.best(current) {
+                Some(best) => (Some(best), current),
+                None => (mention.best(earlier), earlier),
+            };
+            let fact = matching
                 .filter(|(exact, _)| *exact || !from_user)
                 .map(|(_, fact)| fact);
             let state = if fact.is_some() {
@@ -353,7 +365,7 @@ const MAX_OTHERS: usize = 9;
 
 /// 单位的各种写法和平台记录里的单位，币种也可以写在数字前面。平台键名末尾的单位也按它认。
 /// “个”“名”“星”不列入：它们多用来计数或排序，跟着的单个数字不必核对。
-const UNITS: [(&str, &str); 87] = [
+const UNITS: [(&str, &str); 88] = [
     ("$", "USD"),
     ("US$", "USD"),
     ("USD", "USD"),
@@ -367,6 +379,7 @@ const UNITS: [(&str, &str); 87] = [
     ("人民币", "CNY"),
     ("元", "CNY"),
     ("块钱", "CNY"),
+    ("块", "CNY"),
     ("€", "EUR"),
     ("EUR", "EUR"),
     ("euros", "EUR"),
@@ -535,7 +548,7 @@ const MORE_UNITS: [(&str, &str); 91] = [
     ("dozen|doz|打", "打"),
     ("pallet|pallets|plt|plts|托", "托"),
     ("pp|percentage points", "百分点"),
-    ("percent|pct", "percent"),
+    ("percent|pct", "%"),
     ("‰", "‰"),
     ("watt|watts|瓦", "瓦"),
     ("V|volt|volts|伏", "伏"),
@@ -826,7 +839,7 @@ fn half_width(text: &str) -> Vec<char> {
     chars.iter().enumerate().map(convert).collect()
 }
 
-/// 紧跟在数字后面的引号是英寸，换成“″”。一对引号的收尾不换，如“"12"”“"首批 800"”。
+/// 数字后的单、双引号分别是英尺和英寸。一对引号的收尾不换，如“"首批 800"”。
 fn mark_inches(mut chars: Vec<char>) -> Vec<char> {
     // 这一行里打开的引号要等哪个符号来收尾。
     let mut closing = None;
@@ -834,7 +847,16 @@ fn mark_inches(mut chars: Vec<char>) -> Vec<char> {
         match chars[i] {
             '\n' | '\r' => closing = None,
             '“' => closing = Some('”'),
-            c @ ('"' | '”') if closing == Some(c) => closing = None,
+            c if closing == Some(c) => closing = None,
+            '\'' if i > 0 && chars[i - 1].is_ascii_digit() => {
+                // 两个相邻的单引号也表示英寸，留给单位表判断。
+                if chars.get(i + 1) != Some(&'\'') {
+                    chars[i] = '′';
+                }
+            }
+            '\'' if i == 0 || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '\'' => {
+                closing = Some('\'');
+            }
             '"' | '”' if i > 0 && chars[i - 1].is_ascii_digit() => chars[i] = '″',
             c @ ('"' | '”') => closing = Some(c),
             _ => {}
@@ -921,29 +943,29 @@ fn read_number(chars: &[char], floor: usize, first: usize) -> Mention {
     }
     let next = skip_gap(chars, end);
     // “$12.39 CAD”以后面写的币种为准。
-    let written_unit = unit_at(chars, next).filter(|(_, name)| unit.is_none() || is_currency(name));
+    let written_unit =
+        following_unit(chars, next).filter(|(_, name)| unit.is_none() || is_currency(name));
     let letters = chars[end..].iter().take_while(|c| c.is_ascii_alphabetic());
     let letters = letters.count();
     let by = letters == 1 && matches!(chars[end], 'x' | 'X') && digits(chars, end + 1) > 0;
     let suffix = latin(chars, next);
     let ratio = match chars.get(next) {
-        Some('%') => Some(-2),
+        Some('%') => Some((-2, 1)),
         // “3 成”是 30%，“3 成本项”不是。
-        Some('成') if !NOT_QUANTITIES.iter().any(|word| reads(chars, next, word)) => Some(-1),
-        _ => None,
+        Some('成') if !NOT_QUANTITIES.iter().any(|word| reads(chars, next, word)) => Some((-1, 1)),
+        _ => written_unit
+            .filter(|(_, name)| *name == "%")
+            .map(|(length, _)| (-2, length)),
     };
-    if let (Some(power), None, 0) = (ratio, unit, exponent) {
-        (unit, exponent, end) = (Some("%"), power, next + 1);
+    if let (Some((power, length)), None, 0) = (ratio, unit, exponent) {
+        (unit, exponent, end) = (Some("%"), power, next + length);
     } else if let Some((length, name)) = written_unit {
         (unit, end) = (Some(name), next + length);
     } else if letters > 0 && !by {
         // “1.2k”“100GB”：不认识后缀，就不能只拿前面的数去比。
         (number, end) = (None, end + letters);
-    } else if ["K", "M", "B", "W", "mn", "bn"]
-        .iter()
-        .any(|word| suffix.eq_ignore_ascii_case(word))
-    {
-        // “$1.2 M”“5 w”也一样，w 可能是万，也可能是瓦。
+    } else if unknown_suffix(&suffix) {
+        // “$1.2 M”“5 w”“60 dB”也一样，w 可能是万，也可能是瓦。
         (number, end) = (None, next + suffix.len());
     }
 
@@ -960,6 +982,32 @@ fn read_number(chars: &[char], floor: usize, first: usize) -> Mention {
         one_digit,
         written: chars[start..end].iter().collect(),
     }
+}
+
+/// 括号或短横线里的单位也限定前面的数字，例如“120 (oz)”和“12-inch”。
+fn following_unit(chars: &[char], at: usize) -> Option<(usize, &'static str)> {
+    match chars.get(at) {
+        Some('-') => unit_at(chars, at + 1).map(|(length, unit)| (length + 1, unit)),
+        Some('(') => {
+            let start = skip_gap(chars, at + 1);
+            let (length, unit) = unit_at(chars, start)?;
+            let close = skip_gap(chars, start + length);
+            (chars.get(close) == Some(&')')).then_some((close + 1 - at, unit))
+        }
+        _ => unit_at(chars, at),
+    }
+}
+
+/// 未识别的短缩写可能是单位。排除介词、乘号以及常见的业务字段和材料名。
+fn unknown_suffix(word: &str) -> bool {
+    const PROSE: &str =
+        "a an and are as at but by for if in is of on or out per the to try vs was x
+        sku fba moq bsr roi pp pc t";
+    (1..=3).contains(&word.len())
+        && word.bytes().all(|b| b.is_ascii_alphabetic())
+        && !PROSE
+            .split_whitespace()
+            .any(|item| item.eq_ignore_ascii_case(word))
 }
 
 /// 紧贴数字或币种的负号。
@@ -991,7 +1039,7 @@ fn currency_before(chars: &[char], floor: usize, at: usize) -> Option<(usize, &'
     let (start, unit) = ALIASES
         .iter()
         // “元”总是跟在数字后面。
-        .filter(|(alias, unit)| is_currency(unit) && *alias != "元")
+        .filter(|(alias, unit)| is_currency(unit) && !matches!(*alias, "元" | "块" | "块钱"))
         .filter_map(|(alias, unit)| Some((end.checked_sub(alias.chars().count())?, alias, *unit)))
         .filter(|(start, alias, _)| *start >= floor && spells(chars, *start, alias))
         // “hrs 5”里没有卢比的 Rs。
