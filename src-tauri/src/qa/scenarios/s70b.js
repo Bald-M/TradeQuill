@@ -9,7 +9,7 @@
 // 4：停止、断开、额度不够、停用内置 Agent、保存失败。
 // 5：重启后仍能看到；读取失败；附到任务，在任务卡片查看和撤回。
 // 6：后台仍在生成；生成途中恢复备份、加载数据库、改模型设置；窄窗口的焦点；流程任务。
-// 7：附带的任务已删除。
+// 7：附带的任务已删除；页面和对话栏并排时，一边保存完不打断另一边的输入。
 
 const MODEL = "qa-model";
 const KEY = "qa-synthetic-key";
@@ -1830,6 +1830,85 @@ async function deletedTask() {
   );
 }
 
+/** 并排时，一边的保存还没返回就到另一边输入：返回后焦点和输入都不动。 */
+async function neitherSideInterrupts() {
+  const typed = "保存返回前已经在输入";
+  /** 点 name 后不等返回，马上到 other 里输入。ended 为真表示已经返回。 */
+  const during = async (tag, name, scope, other, ended) => {
+    await held(async () => {
+      await click(name, tag, scope);
+      fill(other(), typed);
+      await check(!ended(), tag + "-has-not-returned");
+    });
+    await wait(ended, tag + "-returned");
+    // 焦点最晚在返回后的下一帧移动，多等一会儿再看。
+    await pause(500);
+    await check(
+      beside() && focused(other()) && other().value === typed,
+      tag + "-leaves-the-other-side-alone",
+    );
+  };
+
+  const style = () => region("新建款式");
+  const code = () => field("款式编号", style());
+  const create = async (tag) => {
+    await click("新建款式", tag + "-open");
+    fill(await wait(() => style() && code(), tag + "-form"), "SAMPLE-A");
+    fill(field("款式名称", style()), "合成样品");
+  };
+  await nav("ops-products");
+  await create("style");
+  await click("保存款式", "style-save", style());
+  await wait(() => visible("已新建款式。"), "style-saved");
+  await click("返回商品列表", "style-back");
+  await create("duplicate");
+  await newChat();
+  const refused = "款式编号已被使用，请换一个。";
+  await during("duplicate-style", "保存款式", style(), box, () =>
+    visible(refused, style()),
+  );
+  // 焦点没有移过去，错误要另外播报，而且只播报一次。
+  const alerts = find('[role="alert"]').filter(
+    (el) => clean(el.textContent) === refused,
+  );
+  await check(
+    code().value === "SAMPLE-A" &&
+      alerts.length === 1 &&
+      code().getAttribute("aria-describedby").split(" ").includes(alerts[0].id),
+    "duplicate-style-is-refused-under-the-code",
+  );
+  await capture(
+    "duplicate-style",
+    [
+      [false, false],
+      [false, true],
+    ],
+    () => code().scrollIntoView({ block: "center" }),
+  );
+  await during(
+    "slow-chat",
+    "新建对话",
+    chat(),
+    () => field("款式名称", style()),
+    () => !box().value && visible("在下方输入第一条消息。", chat()),
+  );
+
+  await press(navButton("ops-board"));
+  await click("放弃并离开", "style-discard", await wait(dialog, "style-leave"));
+  await click("新建任务", "task-open");
+  const task = () => region("新建选品任务");
+  // 单选项和输入框的标签都是「类目节点」，这里要的是输入框。
+  const node = () => task() && find('input:not([type="radio"])', task())[0];
+  fill(await wait(node, "task-form"), "合成类目");
+  await during(
+    "slow-task",
+    "创建任务",
+    task(),
+    box,
+    () => !task() && onCard("类目节点：合成类目"),
+  );
+}
+
 // —— 各阶段 ——
 
 /** 一步失败后先记下并截图，再做后面的，一次运行能看到更多问题；这个阶段仍算失败。 */
@@ -1911,5 +1990,8 @@ run(async () => {
       flowsStayApart,
       () => usageMatches("replaced"),
     );
-  else await each(deletedTask, () => usageMatches("deleted"));
+  else
+    await each(deletedTask, neitherSideInterrupts, () =>
+      usageMatches("deleted"),
+    );
 });
