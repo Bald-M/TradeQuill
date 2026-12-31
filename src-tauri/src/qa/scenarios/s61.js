@@ -37,6 +37,14 @@ const FILLED = {
   depositPercent: "40",
   adCostUsd: "2.5",
 };
+/** 重新打开后，页面列出的上次人工填写的值。 */
+const TYPED_ONCE = [
+  "起订量 100 件",
+  "生产天数 10 天",
+  "定金比例 40 %",
+  "单件广告费 2.5 USD",
+];
+const BLANK = Object.fromEntries(Object.keys(LABELS).map((name) => [name, ""]));
 /** 独立核算的输入。DEFAULTS 是表单全部留空时应取的值，后两个是改动后的。 */
 const DEFAULTS = {
   price: "12.39",
@@ -346,9 +354,9 @@ const row = (asin) =>
   list() && find("tbody tr", list()).find((el) => el.innerText.includes(asin));
 const says = (...texts) =>
   texts.every((text) => clean(pane().innerText).includes(text));
-/** 列表里这个候选的结论：尚未测算时为「—」。 */
+/** 列表里这个候选的结论：可定款、不可定款、已过期或尚未测算。 */
 const verdict = (asin) =>
-  clean(find("td", row(asin))[2].innerText).split(" ")[0];
+  clean(find("td", row(asin))[1].innerText).split(" ")[0];
 const rowSays = (asin, ...texts) =>
   texts.every((text) => clean(row(asin).innerText).includes(text));
 /** 结果里的一节：提醒、分批发货计划、资金占用曲线、方案对比。 */
@@ -377,6 +385,11 @@ const values = () =>
       .filter((el) => el.value)
       .map((el) => [el.name, el.value]),
   );
+/** 上次人工填写、还没有填回的值。填回的只是隐藏，innerText 为空。 */
+const unfilled = () =>
+  find("li", region("上次人工填写的值"))
+    .map((el) => clean(el.innerText))
+    .filter(Boolean);
 const noteOf = (el) =>
   document.getElementById(el.getAttribute("aria-describedby"));
 /** 每个填错的项和它的提示。 */
@@ -903,6 +916,27 @@ async function onScreen(data, tag) {
     ].filter((text) => !rows[index + 1]?.includes(text)),
   );
   await equal([rows.length, absent], [total + 1, []], tag + "-batches");
+  const compared = find("tbody tr", region("方案对比，可左右滚动")).map((el) =>
+    clean(el.innerText),
+  );
+  const parts = (item) => [
+    money(item.completePerUnit),
+    money(item.storagePerUnit),
+    `${money(item.peak)} ${item.peakOn}`,
+    ...item.issues
+      .filter(({ blocking }) => blocking)
+      .map(({ message }) => message),
+  ];
+  await equal(
+    [plan, ...data.alternatives, data.baseline]
+      .map(parts)
+      .filter(
+        (texts) =>
+          !compared.some((row) => texts.every((text) => row.includes(text))),
+      ),
+    [],
+    tag + "-comparison",
+  );
   await equal(
     nameOf(find('[role="img"]', part("资金占用曲线"))[0]),
     `资金占用曲线：${cash[0].on} 至 ${cash.at(-1).on}，最高 ${money(plan.peak)}（${plan.peakOn}），上限 ${money(data.cap)}`,
@@ -982,8 +1016,7 @@ async function candidates() {
   await openList("candidates");
   await check(
     Object.entries(TITLE).every(
-      ([asin, title]) =>
-        rowSays(asin, title, "尚未测算") && verdict(asin) === "—",
+      ([asin, title]) => rowSays(asin, title) && verdict(asin) === "尚未测算",
     ),
     "candidates-are-listed-as-not-planned",
   );
@@ -1186,7 +1219,11 @@ async function fillTrySave() {
     "default-sales-say-where-they-come-from",
   );
   enter(FILLED);
-  await equal(values(), FILLED, "the-form-takes-the-input");
+  await equal(
+    [values(), clean(noteOf(input("orderUnits")).innerText)],
+    [FILLED, "留空由平台按预测销量计算"],
+    "the-form-takes-the-input-and-drops-the-default-units",
+  );
   const before = [
     await count("ops_calculations"),
     await count("ops_audit_log"),
@@ -1227,10 +1264,13 @@ async function reopened() {
   );
   await views("list-saved");
   await open("B0TEST0001", "reopened");
-  await check(
-    says(
-      "上次保存时人工填写了起订量 100 件、生产天数 10 天、定金比例 40 %、单件广告费 2.5 USD。表单不会带回这些值",
-    ) && !Object.keys(values()).length,
+  await equal(
+    [values(), unfilled(), notice()],
+    [
+      {},
+      TYPED_ONCE,
+      "上次人工填写的值还有 4 项没有填回，留空的项会按默认值计算。",
+    ],
     "reopening-says-which-values-were-typed",
   );
   await recomputed(latest, FROM_FORM, "saved-plan");
@@ -1244,11 +1284,10 @@ async function reopened() {
   const atOnce = find("tbody tr", region("方案对比，可左右滚动")).find((el) =>
     clean(el.innerText).startsWith("一次全部发出"),
   );
+  const [reason] = latest.baseline.issues.filter(({ blocking }) => blocking);
   await check(
-    clean(atOnce.innerText).includes("1 项阻止定款") &&
-      latest.baseline.issues.some(
-        ({ code, blocking }) => code === "sell_out" && blocking,
-      ),
+    reason.code === "sell_out" &&
+      clean(atOnce.innerText).includes(`1 项阻止定款 ${reason.message}`),
     "one-big-shipment-breaks-the-90-day-limit",
   );
 }
@@ -1359,6 +1398,22 @@ async function kept() {
   await onScreen(latest, "plan-after-restart");
   await snap("restarted");
   await snapPlan("restarted-plan");
+  // 逐项填回，提醒跟着减少。表单和方案不对应时提示重新试算。
+  enter({ minimumOrder: "100", depositPercent: "4" });
+  await equal(
+    [unfilled(), says(EDITED)],
+    [TYPED_ONCE.slice(1), true],
+    "typing-a-value-again-ticks-it-off",
+  );
+  await snap("refilling");
+  enter(FILLED);
+  await check(
+    !unfilled().length &&
+      says("上次保存时人工填写的值都已重新填写。") &&
+      notice().startsWith("试算不写入记录。"),
+    "typing-every-value-again-ends-the-reminder",
+  );
+  enter(BLANK);
 }
 
 /** 列表和详情都标为已过期，并写明原因。 */
@@ -1617,25 +1672,36 @@ async function workFailures() {
   await views("save-failed", form);
   await mark("savesok-ops_calculations");
 
-  for (const [action, text, tag] of [
-    ["试算", "正在试算…", "try-busy"],
-    ["保存方案", "正在保存…", "save-busy"],
-  ]) {
-    await held(async () => {
-      await press(button(action, form()));
-      const buttons = () =>
-        find('button[aria-disabled="true"]', form()).map((el) =>
-          clean(el.textContent),
-        );
-      await wait(() => buttons().includes(text), tag, 3000);
-      await check(buttons().length === 2, tag + "-locks-both-buttons");
-      await snap(tag, false);
-    });
-    await wait(() => /^(试算完成|方案已保存)，/.test(notice()), tag + "-done");
-  }
+  const locked = () =>
+    find('button[aria-disabled="true"]', form()).map((el) =>
+      clean(el.textContent),
+    );
+  await held(async () => {
+    await press(button("试算", form()));
+    await wait(() => locked().length, "try-busy", 3000);
+    await equal(locked(), ["正在试算…"], "a-running-trial-can-be-saved");
+    await snap("try-busy", false);
+  });
+  await wait(() => notice().startsWith("试算完成，"), "try-busy-done");
+  // 试算还没有结果就保存：只留下保存的结果，迟到的试算不顶替它。
+  await held(async () => {
+    await press(button("试算", form()));
+    await wait(() => locked().length, "save-over-try", 3000);
+    await press(button("保存方案", form()));
+    await wait(() => locked().length === 2, "save-busy", 3000);
+    await equal(locked(), ["试算", "正在保存…"], "saving-locks-both-buttons");
+    await snap("save-busy", false);
+  });
+  await wait(() => notice().startsWith("方案已保存，"), "save-busy-done");
+  await pause(1000);
   await equal(
-    [await count("ops_calculations"), problem()],
-    [rows + 1, ""],
+    [
+      notice(),
+      shownPlan() === region(SAVED),
+      await count("ops_calculations"),
+      problem(),
+    ],
+    ["方案已保存，可定款。结果在下方。", true, rows + 1, ""],
     "saving-again-writes-one-plan",
   );
 
@@ -1660,13 +1726,6 @@ async function workFailures() {
 }
 
 async function fieldErrors() {
-  // 刷新后方案重新读取，不再和表单对应。改动表单还会不会提示重新试算，只记录。
-  enter({ orderUnits: "900" });
-  await mark("edited-after-refresh", `提示重新试算：${says(EDITED)}`);
-  form().scrollIntoView({ block: "start" });
-  await snap("edited-after-refresh", false);
-  enter({ orderUnits: "" });
-  await calculate("试算", "可定款", "errors-base");
   enter({
     orderUnits: "0",
     minimumOrder: "1.5",
@@ -1691,7 +1750,7 @@ async function fieldErrors() {
     "the-first-wrong-field-gets-focus-and-the-old-result-is-marked",
   );
   await views("field-errors", form);
-  enter(Object.fromEntries(Object.keys(LABELS).map((name) => [name, ""])));
+  enter(BLANK);
 }
 
 async function customSales() {
@@ -2004,11 +2063,28 @@ async function backupAndRestore() {
 
   await setCap("20000");
   await openPlan("B0TEST0001", "after-backup");
+  enter({ depositPercent: "50" });
   await calculate("保存方案", "不可定款", "after-backup-save");
+  const { calculationId, affordableUnits } = await saved();
   await check(
-    (await saved()).calculationId !== before.calculationId,
+    calculationId !== before.calculationId,
     "the-plan-changes-after-the-backup",
   );
+  // 可下件数是按上次填写的定金比例算的，重新打开后填入时要提醒先填回。
+  await openPlan("B0TEST0001", "fill-typed");
+  const fits = pieces(affordableUnits);
+  await click(`填入 ${fits}`, "fill-typed", shownPlan());
+  await equal(
+    [values(), notice(), unfilled()],
+    [
+      { orderUnits: String(affordableUnits) },
+      `已填入 ${fits}。这个件数是按上次人工填写的值算出的，请先填回表单上方列出的值，再试算。`,
+      ["定金比例 50 %"],
+    ],
+    "filling-in-reminds-of-the-typed-values",
+  );
+  await snap("filled-in-typed", false);
+  enter(BLANK);
 
   await nav("data");
   await click("从备份恢复", "restore-choose");
