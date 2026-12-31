@@ -5,6 +5,8 @@
 
 mod s168;
 mod s168up;
+mod s170;
+mod s170up;
 mod s70a;
 mod s70b;
 mod s70bup;
@@ -25,6 +27,7 @@ pub(super) fn run(name: &str, dir: &Path) -> Result<Option<String>, StepError> {
             let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
             Ok(Some(version.to_string()))
         }
+        "s170" => s170::personal(dir),
         _ => match name.split_once('-') {
             Some(("s70a", step)) => s70a::run(step, dir),
             Some(("s70b", step)) => s70b::run(step, dir),
@@ -35,6 +38,7 @@ pub(super) fn run(name: &str, dir: &Path) -> Result<Option<String>, StepError> {
             Some(("s70up", step)) => s70up::run(step, dir),
             Some(("s168", step)) => s168::run(step, dir),
             Some(("s168up", step)) => s168up::run(step, dir),
+            Some(("s170up", step)) => s170up::run(step, dir),
             _ => Err(fault("QA_SEED", "没有这个种子。")),
         },
     }

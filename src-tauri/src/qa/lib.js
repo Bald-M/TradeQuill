@@ -189,17 +189,134 @@ async function size(small) {
   if (small && (innerWidth > 901 || innerHeight > 601)) throw Error("viewport");
 }
 
+/** 结束过渡动画。窗口在后台时 WebKit 会暂停它们，颜色和位置会停在半路。 */
+function settle() {
+  for (const animation of document.getAnimations())
+    if (animation.effect?.getComputedTiming().endTime !== Infinity)
+      animation.finish();
+}
+
+let canvas;
+/** 在 1×1 的画布上叠一层颜色，返回叠加后的 [r, g, b]。 */
+function paint(color, alpha = 1) {
+  canvas ??= document
+    .createElement("canvas")
+    .getContext("2d", { willReadFrequently: true });
+  // 浏览器不认识的颜色会被忽略，仍是前一个颜色，这里要能发现。
+  canvas.fillStyle = "#010203";
+  canvas.fillStyle = color;
+  if (canvas.fillStyle === "#010203") throw Error("unknown-color");
+  canvas.globalAlpha = alpha;
+  canvas.fillRect(0, 0, 1, 1);
+  return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
+}
+/** WCAG 2 的对比度，从 1 到 21。 */
+function contrast(...colors) {
+  const [low, high] = colors
+    .map((rgb) => {
+      const [r, g, b] = rgb.map((value) => {
+        const part = value / 255;
+        return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    })
+    .sort((a, b) => a - b);
+  return (high + 0.05) / (low + 0.05);
+}
+/** 量过的文字：页面、位置、主题和两种颜色都相同的合成一条，见 measureText。 */
+const measured = new Map();
+/**
+ * 量当前页面上每段文字与背景的对比度。背景按层叠加，包括半透明的。不可用的控件不要求对比度。
+ * WebKit 不给出占位文字的颜色，读到的与输入文字相同，这时不记。
+ */
+function measureText() {
+  const dark = document.documentElement.classList.contains("dark");
+  const page = document
+    .querySelector('button[data-tour^="nav-"][aria-current="page"]')
+    ?.dataset.tour.slice(4);
+  for (const el of find("body *")) {
+    if (el.closest(".sr-only, :disabled, [aria-disabled='true']")) continue;
+    const style = getComputedStyle(el);
+    let { color } = style;
+    let text = clean(
+      [...el.childNodes]
+        .map((node) => (node.nodeType === Node.TEXT_NODE ? node.data : ""))
+        .join(""),
+    );
+    if (el.matches("input[type='text'], input:not([type]), textarea")) {
+      text = clean(el.value || el.placeholder);
+      if (!el.value) {
+        color = getComputedStyle(el, "::placeholder").color;
+        if (!color || color === style.color) continue;
+      }
+    }
+    if (!text || style.visibility !== "visible") continue;
+    const layers = [];
+    for (let node = el; node; node = node.parentElement) layers.unshift(node);
+    let [back, alpha] = [paint("#fff"), 1];
+    for (const layer of layers) {
+      const { backgroundColor, opacity } = getComputedStyle(layer);
+      alpha *= Number(opacity);
+      back = paint(backgroundColor, alpha);
+    }
+    const front = paint(color, alpha);
+    const place = el.closest("[role$='dialog'], [role='listbox']")
+      ? "弹窗"
+      : el.closest("main")
+        ? "正文"
+        : "框架";
+    const danger = Boolean(el.closest("button[class~='bg-destructive/10']"));
+    // 指针停在哪里因机器而异，正好停在按钮上时量到的是悬停的颜色。
+    const hover = Boolean(el.closest("button:hover"));
+    const key = [page, place, dark, front, back, danger, hover].join();
+    const row = measured.get(key) ?? {
+      ...{ page, place, dark, front, back, danger, hover, text, times: 0 },
+      ratio: contrast(front, back),
+    };
+    row.times++;
+    measured.set(key, row);
+  }
+}
+/**
+ * 把量到的对比度写进 notes.txt，由低到高，每行一种颜色搭配，比值舍去第三位小数。
+ * 然后核对这个页面的正文和弹窗都不低于 4.5。共用的危险按钮（button.tsx，早于 #170）在浅色主题里
+ * 和悬停时不够，已经上报，只记录。
+ */
+async function textContrast(page) {
+  const rows = [...measured.values()].sort((a, b) => a.ratio - b.ratio);
+  const lines = rows.map((row) =>
+    [
+      (Math.floor(row.ratio * 100) / 100).toFixed(2),
+      row.dark ? "深色" : "浅色",
+      `文字 ${row.front} 背景 ${row.back}`,
+      `${row.page} ${row.place}${row.danger ? " 危险按钮" : ""}${row.hover ? " 悬停" : ""}`,
+      `${row.times} 次，例如「${row.text.slice(0, 40)}」`,
+    ].join(" · "),
+  );
+  await mark("contrast", lines.join("\n"));
+  const wanted = rows.filter(
+    (row) =>
+      row.page === page &&
+      row.place !== "框架" &&
+      !(row.danger && (row.hover || !row.dark)),
+  );
+  await check(
+    wanted.length > 0 && wanted[0].ratio >= 4.5,
+    "text-contrast-except-danger-button",
+  );
+}
+/** 每张截图之前做的检查，由场景决定，例如 measureText。 */
+let inspect = () => {};
+
 /** 截图，同时检查页面没有横向溢出、弹窗没有超出视口。top 为 false 时保持滚动位置。 */
 async function snap(name, top = true) {
   stage = "shot-" + name;
   if (!document.body.innerText.trim()) throw Error("blank");
   if (top) window.scrollTo(0, 0);
   await pause(250);
-  // 窗口在后台时 WebKit 会暂停过渡动画，先结束它们再截图。
-  for (const animation of document.getAnimations())
-    if (animation.effect?.getComputedTiming().endTime !== Infinity)
-      animation.finish();
+  settle();
   await pause(100);
+  inspect();
   if (document.documentElement.scrollWidth > innerWidth + 1)
     throw Error("page-overflow");
   const box = dialog()?.getBoundingClientRect();
