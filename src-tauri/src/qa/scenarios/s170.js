@@ -1125,7 +1125,7 @@ async function longContent() {
   const form = await wait(() => region("更正店铺 SKU"), "long-small-form");
   form.scrollIntoView({ block: "start" });
   await mark(
-    "small-form-selects",
+    "selects-in-small-form",
     find('[data-slot="select-trigger"]', form)
       .map((el) => `${el.offsetHeight} ${clean(el.innerText)}`)
       .join("\n"),
