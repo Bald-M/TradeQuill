@@ -124,11 +124,11 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub(super) fn blocking(&self) -> impl Iterator<Item = &str> {
-        self.issues
-            .iter()
-            .filter(|issue| issue.blocking)
-            .map(|issue| issue.message.as_str())
+    /// 阻止定款的原因。
+    pub(super) fn blocking(&self) -> String {
+        let blocking = self.issues.iter().filter(|issue| issue.blocking);
+        let reasons: Vec<_> = blocking.map(|issue| issue.message.as_str()).collect();
+        reasons.join("；")
     }
 }
 
@@ -296,7 +296,7 @@ pub struct PlanInput {
 pub(super) struct SeasonView {
     from: String,
     season: String,
-    reference: ParamRefView,
+    pub reference: ParamRefView,
 }
 
 impl From<&(SeasonFrom, ParamRef)> for SeasonView {

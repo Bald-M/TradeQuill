@@ -323,7 +323,7 @@ fn daily_stock_must_start_full_and_never_grow() {
 
 fn records() -> Vec<ParamRecord> {
     let mut records = cost_records();
-    records.extend(default_replenish_rules(date("2026-01-01"), source()));
+    records.extend(default_replenish_rules(date("2026-01-01"), |_| source()));
     records
 }
 
@@ -337,7 +337,7 @@ fn set(p: &mut [ParamRecord], key: &str, value: Value) {
 
 #[test]
 fn default_rules_match_the_approved_table() {
-    let rules = default_replenish_rules(date("2026-01-01"), source());
+    let rules = default_replenish_rules(date("2026-01-01"), |_| source());
     let numbers = [
         ("funding_cap_cny", "50000"),
         ("safety_days", "7"),

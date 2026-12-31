@@ -88,7 +88,6 @@ pub mod metric {
 }
 
 const DEFAULT_RULES_DOCUMENT: &str = "需求-01 第 6 节（选品约束 V1.1）默认值";
-const REPLENISH_RULES_DOCUMENT: &str = "需求-04 第 1–7 节（首批补货）默认值";
 
 // ---------- 写入 ----------
 
@@ -687,10 +686,7 @@ pub(crate) fn missing_defaults(records: &[ParamRecord], from: NaiveDate) -> Vec<
     };
     default_screen_rules(from, source(DEFAULT_RULES_DOCUMENT))
         .into_iter()
-        .chain(default_replenish_rules(
-            from,
-            source(REPLENISH_RULES_DOCUMENT),
-        ))
+        .chain(default_replenish_rules(from, source))
         .filter(|default| {
             !latest_by_id(records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
         })

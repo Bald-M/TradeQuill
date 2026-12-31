@@ -855,7 +855,9 @@ it("adds the saved plan's complete cost to the cost details and reads its source
 
 it("says when the saved plan is out of date instead of presenting its cost as current", async () => {
   const { box } = await openCost({ ...firstBatch, stale: true });
-  expect(box.getByText(/已过期/)).toHaveTextContent(/「补货计划」重新测算/);
+  expect(box.getByText(/已过期/)).toHaveTextContent(
+    /「补货计划」查看原因并重新测算/,
+  );
   expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
 });
 

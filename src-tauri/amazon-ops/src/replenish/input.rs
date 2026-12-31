@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::view::{season_text, text, Origin, PlanInput, SeasonView};
 use super::{core_error, storage, Candidate, Error, Result};
-use crate::shortlist::{self, metric};
+use crate::shortlist::{self, metric, ParamRefView};
 use crate::tools::cost::{cost_metric, plan_for, COST_METRICS};
 use crate::tools::{for_candidate, verified, Metric};
 
@@ -163,6 +163,25 @@ pub(super) struct Record {
     pub metrics: Vec<Value>,
     pub inputs: Vec<PlanInput>,
     pub seasons: Vec<SeasonView>,
+    /// 各候选渠道当时有效的报价，淡旺季都算。没有被选中的也记下，之后有增减或改动才看得出来。
+    pub quotes: Vec<ParamRefView>,
+}
+
+impl Record {
+    /// 用到的证据指标、参数和候选报价的名称。人工填写的值没有来源，不在里面。
+    pub fn sources(&self) -> BTreeSet<String> {
+        let metrics = self.metrics.iter().filter_map(|m| m["name"].as_str());
+        let params = self.inputs.iter().filter_map(|i| i.reference.as_ref());
+        metrics
+            .map(|name| metric_label(name).into())
+            .chain(params.chain(&self.quotes).map(param_name))
+            .collect()
+    }
+}
+
+/// 参数在提示里的写法，与计算引擎报错时一致。
+pub(super) fn param_name(param: &ParamRefView) -> String {
+    format!("{}/{}", param.table, param.key)
 }
 
 /// 取到的全部输入。
@@ -188,6 +207,8 @@ pub struct Defaults {
 }
 
 pub(super) struct Gathered {
+    /// 候选现在的全部有效指标，证据校验不通过时为空。
+    pub metrics: Vec<Metric>,
     /// 不补就算不了的缺口。
     pub gaps: Vec<Gap>,
     /// 日销推算不出来时，人可以自己填，所以单独放。
@@ -395,8 +416,8 @@ impl Gatherer<'_> {
         Some((cost, source))
     }
 
-    /// 淡旺季分段，以及当前时段至少一个渠道有报价。
-    fn seasons(&mut self, records: &[ParamRecord], channels: &[String]) -> Seasons {
+    /// 淡旺季分段，以及当前时段至少一个渠道有报价。没有成本方案时不知道有哪些渠道，不查报价。
+    fn seasons(&mut self, records: &[ParamRecord], channels: Option<&[String]>) -> Seasons {
         let found = match seasons(records, self.snapshot.as_of()) {
             Ok(found) => found,
             Err(error) => {
@@ -409,16 +430,27 @@ impl Gatherer<'_> {
             let label = format!("{} 起", segment.from);
             self.inputs.push(PlanInput::label(label, name, source));
         }
-        let period = season_text(found.0[0].0.season).0;
-        let quoted = |channel: &String| {
-            let key = ParamKey::new("freight_quote", format!("{channel}/{period}"));
-            self.snapshot.json(&key).is_ok()
-        };
-        if !channels.iter().any(quoted) {
-            let message = format!("缺少有效的头程报价（{}）", channels.join("、"));
-            self.gap("rate_unavailable", message);
+        if let Some(channels) = channels {
+            let season = found.0[0].0.season;
+            if self.quotes(channels, &[season]).is_empty() {
+                let message = format!("缺少有效的头程报价（{}）", channels.join("、"));
+                self.gap("rate_unavailable", message);
+            }
         }
         found
+    }
+
+    /// 各渠道在这些时段里有效的报价。
+    fn quotes(&self, channels: &[String], seasons: &[Season]) -> Vec<ParamRefView> {
+        let keys = channels.iter().flat_map(|channel| {
+            let key = move |season: &Season| format!("{channel}/{}", season_text(*season).0);
+            seasons.iter().map(key)
+        });
+        keys.filter_map(|key| {
+            let quote = self.snapshot.json(&ParamKey::new("freight_quote", key));
+            quote.ok().map(|(_, source)| (&source).into())
+        })
+        .collect()
     }
 
     /// 目标日销：有市场证据时按进入前五的目标月销量，否则按成本方案的日销；再按爬坡比例分段。
@@ -497,10 +529,11 @@ impl Gatherer<'_> {
             let reason = core_error(&error).message;
             let message = format!("无法推算日销（{reason}），请自定义日销");
             self.defaults.sales_source = format!("{message}。");
-            Gap {
-                code: "evidence_missing",
-                message,
-            }
+            let code = match error {
+                CoreError::InvalidInput { .. } => "evidence_missing",
+                _ => "rules_unavailable",
+            };
+            Gap { code, message }
         })?;
         // 表单只收三位小数，计算仍用完整的数。
         let shown = phases.iter().map(|phase| Phase {
@@ -515,10 +548,10 @@ impl Gatherer<'_> {
     fn multiples(&mut self) -> CoreResult<[Decimal; 2]> {
         let (target, target_ref) = self.snapshot.number(&screen(TARGET_FACTOR))?;
         let mut multiples = [Decimal::ONE; 2];
-        for (slot, (label, key)) in multiples.iter_mut().zip([
-            ("乐观", "scenario_upside_factor"),
-            ("保守", "scenario_conservative_factor"),
-        ]) {
+        for (slot, (label, key)) in multiples
+            .iter_mut()
+            .zip([("乐观", UPSIDE_FACTOR), ("保守", CONSERVATIVE_FACTOR)])
+        {
             let (factor, source) = self.snapshot.number(&screen(key))?;
             let value = factor.checked_div(target).map(|v| v.round_dp(6));
             *slot = value.ok_or_else(|| CoreError::InvalidParamValue {
@@ -609,9 +642,25 @@ impl Gatherer<'_> {
 }
 
 const TARGET_FACTOR: &str = "top5_target_factor";
+const UPSIDE_FACTOR: &str = "scenario_upside_factor";
+const CONSERVATIVE_FACTOR: &str = "scenario_conservative_factor";
+/// 任何方案都要读的选品规则。
+const FACTORS: [&str; 3] = [TARGET_FACTOR, UPSIDE_FACTOR, CONSERVATIVE_FACTOR];
+/// 只在按市场证据推算日销时读，缺了可以自己填日销。
+const MARKET_TIERS: [&str; 2] = ["market_small_min_units", "market_mid_large_min_units"];
 
 fn screen(key: &str) -> ParamKey {
     ParamKey::new(SCREEN_RULE_TABLE, key)
+}
+
+/// 首批会读、参数表里还没有的默认规则。补货参数整组检查，选品规则只看用得到的。
+pub(super) fn missing_rules(records: &[ParamRecord], today: NaiveDate) -> Vec<ParamKey> {
+    let missing = shortlist::missing_defaults(records, today).into_iter();
+    let read = |key: &ParamKey| {
+        let screens = FACTORS.iter().chain(&MARKET_TIERS);
+        key.table == REPLENISH_RULE_TABLE || screens.into_iter().any(|k| *key == screen(k))
+    };
+    missing.map(|rule| rule.key).filter(read).collect()
 }
 
 /// 读取候选当前的证据和 `today` 生效的参数。
@@ -637,21 +686,29 @@ pub(super) fn gather(
         defaults: Defaults::default(),
     };
     let raw = g.goods()?;
-    let missing = shortlist::missing_defaults(records, today);
-    for (table, message) in [
-        (REPLENISH_RULE_TABLE, "缺少首批补货参数"),
-        (SCREEN_RULE_TABLE, "缺少选品规则参数"),
-    ] {
-        if missing.iter().any(|r| r.key.table == table) {
-            g.gap("rules_unavailable", message);
-        }
+    let missing = missing_rules(records, today);
+    let unloaded = missing.iter().any(|key| key.table == REPLENISH_RULE_TABLE);
+    if unloaded {
+        g.gap("rules_unavailable", "缺少首批补货参数");
+    }
+    let factors: Vec<_> = FACTORS
+        .into_iter()
+        .map(screen)
+        .filter(|key| missing.contains(key))
+        .map(|key| key.to_string())
+        .collect();
+    if !factors.is_empty() {
+        let message = format!("缺少选品规则参数：{}", factors.join("、"));
+        g.gap("rules_unavailable", message);
     }
     let plan = g.cost_plan(raw);
-    let channels = plan.as_ref().map(|(cost, _)| cost.channels.clone());
-    let (segments, season_until) = g.seasons(records, &channels.unwrap_or_default());
-    // 默认参数没有载入时已经整组列出，不再逐个键重复报。
-    let (Some((cost, plan_ref)), true) = (plan, missing.is_empty()) else {
+    let channels = plan.as_ref().map(|(cost, _)| cost.channels.as_slice());
+    let (segments, season_until) = g.seasons(records, channels);
+    // 上面已经列出的规则，后面读到时不再重复报。
+    let listed = unloaded || !factors.is_empty();
+    let (Some((cost, plan_ref)), false) = (plan, listed) else {
         return Ok(Gathered {
+            metrics: g.metrics,
             gaps: g.gaps,
             sales_gap: None,
             defaults: g.defaults,
@@ -681,6 +738,7 @@ pub(super) fn gather(
         Err(gap) => (Vec::new(), Some(gap)),
     };
     let [optimistic, conservative] = multiples.unwrap_or([Decimal::ONE; 2]);
+    let quotes = g.quotes(&cost.channels, &[Season::OffPeak, Season::Peak]);
     let inputs = Inputs {
         task_id: candidate.task_id.clone(),
         core: FirstBatchInput {
@@ -705,12 +763,14 @@ pub(super) fn gather(
             metrics: g.used,
             inputs: g.inputs,
             seasons: segments.iter().map(SeasonView::from).collect(),
+            quotes,
         },
         lines: g.lines,
         season_until,
         snapshot: snapshot.clone(),
     };
     Ok(Gathered {
+        metrics: g.metrics,
         gaps: g.gaps,
         sales_gap,
         defaults: g.defaults,
