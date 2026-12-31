@@ -127,7 +127,7 @@ export function HandOverDialog({
         <>
           <p className="rounded-md bg-muted/50 p-3 leading-6 wrap-anywhere">
             将发送给 {vendor}：任务「{card.title}
-            」的候选、指标、证据原文、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，以及你填写的补充资料。不发送客户、询盘、客户报价、样品和订单。
+            」的候选、指标、证据原文、成本试算、首批方案、报告草稿、用量记录、已确认的货代报价和筛选规则，以及你填写的补充资料。不发送客户、询盘、客户报价、样品和订单。
           </p>
           <div className="flex gap-2">
             <Checkbox
