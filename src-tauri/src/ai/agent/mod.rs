@@ -84,7 +84,7 @@ pub(crate) struct ToolRun {
 /// 一次回复的全部结果，供保存。
 #[derive(Debug)]
 pub(crate) struct Answer {
-    /// 正文、状态、模型和合计用量。没有收到正文，或模型拒绝时为空。
+    /// 正文、状态、模型和合计用量。没有正文时标为已中断；连工具也没有执行过才为空。
     pub reply: Option<Reply>,
     /// 没有正常答完的原因，可以直接显示。
     pub error: Option<String>,
@@ -217,9 +217,13 @@ async fn converse(
             Err(reason) => break (Status::Interrupted, Some(reason)),
         }
     };
-    reply.status = status;
+    let silent = reply.text.trim().is_empty();
+    if silent {
+        reply.text.clear();
+    }
+    reply.status = if silent { Status::Interrupted } else { status };
     Answer {
-        reply: (!reply.text.trim().is_empty()).then_some(reply),
+        reply: (!silent || !calls.runs.is_empty()).then_some(reply),
         error,
         requests,
         tools: calls.runs,

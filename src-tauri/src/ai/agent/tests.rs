@@ -626,7 +626,11 @@ fn a_refusal_withdraws_everything_shown() {
         sse(&[chunk(json!({ "content": "这个" }))]) + &ending(Provider::Deepseek, "content_filter");
     let ask = round("先查规则。", &[("rules_get", "{}")]);
     let talk = talk(vec![ask, http("200 OK", &refused)], |_| Ok(landed()));
-    assert!(talk.answer.reply.is_none());
+    // 查过的工具留着，说过的话不留。
+    assert_eq!(
+        (talk.text(), talk.status()),
+        ("", Some(Status::Interrupted))
+    );
     assert_eq!(talk.error(), REFUSED);
     assert_eq!(talk.answer.tools.len(), 1);
     assert_eq!(talk.answer.citations(Vec::new(), &[]), []);

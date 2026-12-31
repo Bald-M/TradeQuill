@@ -512,6 +512,13 @@ fn a_chat_without_attached_data_sends_the_same_request_as_before() {
 
 #[test]
 fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
+    // 第一轮只调用工具、没有文字时，工具记录和费用同样保存。
+    for started in ["先试算，大约 2.75 美元。", ""] {
+        ends_however(started);
+    }
+}
+
+fn ends_however(started: &str) {
     type Hook = fn(&Desk, &Value);
     let stop: Hook = |desk, event| {
         if event["state"] == "running" {
@@ -523,7 +530,6 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
             disable(desk.dir());
         }
     };
-    let started = "先试算，大约 2.75 美元。";
     let asks = || round(started, &[ESTIMATE]);
     let rules = || round("", &[("rules_get", "{}")]);
     let failed = http(
@@ -592,12 +598,17 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
         let (reply, shown) = sent.saved();
         assert!(shown.contains(error), "{shown}");
         assert_eq!(reply["content"], started, "{error}");
-        assert_eq!(reply["status"], status, "{error}");
-        let citation = &reply["citations"][0];
-        assert_eq!(
-            (citation["text"].as_str(), citation["state"].as_str()),
-            (Some("2.75 美元"), Some("unverified"))
-        );
+        if started.is_empty() {
+            assert_eq!(reply["status"], "interrupted", "{error}");
+            assert_eq!(reply["citations"], json!([]));
+        } else {
+            assert_eq!(reply["status"], status, "{error}");
+            let citation = &reply["citations"][0];
+            assert_eq!(
+                (citation["text"].as_str(), citation["state"].as_str()),
+                (Some("2.75 美元"), Some("unverified"))
+            );
+        }
         let tools = tools
             .iter()
             .map(|(tool, code)| json!({ "tool": tool, "ok": code.is_none(), "errorCode": code }));
@@ -615,31 +626,72 @@ fn what_arrived_is_saved_and_checked_however_the_reply_ends() {
 #[test]
 fn a_second_round_over_the_cap_is_not_sent_and_the_first_is_kept() {
     let mut desk = Desk::new(Provider::Deepseek);
-    let asks = || round("先试算。", &[ESTIMATE]);
-    desk.send(QUESTION, vec![asks(), round("好。", &[])])
-        .saved();
+    let asks = round("先试算。", &[ESTIMATE]);
+    desk.send(QUESTION, vec![asks, round("好。", &[])]).saved();
     let first = "SELECT estimated_micros FROM model_requests ORDER BY id LIMIT 1";
     let local = store::open(desk.dir()).unwrap();
     let first: u32 = local.query_row(first, [], |row| row.get(0)).unwrap();
-    // 上限正好够再问一次同样的问题。第一轮结算后剩下的，不够带着工具结果的第二轮。
-    let policy = Policy {
-        monthly_cap: Some(format!("0.{:06}", 2 * 999 + first)),
-        revision: 1,
-    };
-    save_policy(desk.dir(), policy).unwrap();
-    desk.start();
-    let sent = desk.send(QUESTION, vec![asks()]);
+    for (settled, text) in [(2, "先试算。"), (3, "")] {
+        // 上限正好够再问一次同样的问题。第一轮结算后剩下的，不够带着工具结果的第二轮。
+        let policy = Policy {
+            monthly_cap: Some(format!("0.{:06}", settled * 999 + first)),
+            revision: settled - 1,
+        };
+        save_policy(desk.dir(), policy).unwrap();
+        desk.start();
+        let sent = desk.send(QUESTION, vec![round(text, &[ESTIMATE])]);
 
-    assert_eq!(sent.requests.len(), 1);
-    let (reply, error) = sent.saved();
-    assert!(error.contains("每月上限只剩"), "{error}");
-    assert!(error.ends_with("已停在这里，后续请求没有发送。"), "{error}");
-    assert_eq!(reply["content"], "先试算。");
-    assert_eq!(reply["status"], "interrupted");
-    let tool = json!({ "tool": "cost_estimate", "ok": true, "errorCode": null });
-    assert_eq!(reply["tools"], json!([tool]));
-    assert_eq!(desk.messages()[1]["costUsd"], "0.000999");
-    assert_eq!(ledger_rows(desk.dir()), ["chat settled 123/42"; 3]);
+        assert_eq!(sent.requests.len(), 1);
+        let (reply, error) = sent.saved();
+        assert!(error.contains("每月上限只剩"), "{error}");
+        assert!(error.ends_with("已停在这里，后续请求没有发送。"), "{error}");
+        assert_eq!(reply["content"], text);
+        assert_eq!(reply["status"], "interrupted");
+        let tool = json!({ "tool": "cost_estimate", "ok": true, "errorCode": null });
+        assert_eq!(reply["tools"], json!([tool]));
+        assert_eq!(desk.messages()[1]["costUsd"], "0.000999");
+        let rows = vec!["chat settled 123/42"; settled as usize + 1];
+        assert_eq!(ledger_rows(desk.dir()), rows);
+    }
+}
+
+/// 只留下工具记录的回复没有内容可发，前后两次提问合成一条，三家的请求都合法。
+#[test]
+fn a_reply_without_text_is_left_out_of_the_next_request() {
+    for provider in Provider::ALL {
+        let desk = Desk::new(provider);
+        let silent = one_call(provider, ESTIMATE.1).replace("我来试算。", "");
+        let asks = http(
+            "200 OK",
+            &(silent + &ending(provider, calls_tools(provider))),
+        );
+        let failed = http("500 Internal Server Error", "{}");
+        let (reply, error) = desk.send(QUESTION, vec![asks, failed]).saved();
+        assert_eq!((&reply["content"], error.is_empty()), (&json!(""), false));
+
+        let text = http("200 OK", &finished(provider, "好。"));
+        let sent = desk.send("再试一次", vec![text]);
+        let body = &sent.requests[0].1;
+        let messages = body.get("messages").or(body.get("input")).unwrap();
+        let mut messages = messages.as_array().unwrap().clone();
+        // 规则说明在 OpenAI 里的角色是 developer。
+        messages.retain(|message| message["role"] != "system" && message["role"] != "developer");
+        assert_eq!(messages.len(), 1, "{provider:?} {messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+        let both = json!(format!("{QUESTION}\n\n再试一次")).to_string();
+        assert!(messages[0].to_string().contains(&both), "{messages:?}");
+
+        // 重新生成又没有正文时，留着原来的回复。
+        let (latest, _) = sent.saved();
+        let failed = http("500 Internal Server Error", "{}");
+        let silent = one_call(provider, ESTIMATE.1).replace("我来试算。", "");
+        let asks = http(
+            "200 OK",
+            &(silent + &ending(provider, calls_tools(provider))),
+        );
+        assert_eq!(desk.regenerate(vec![asks, failed]).saved().0, Value::Null);
+        assert_eq!(desk.messages().last().unwrap()["id"], latest["id"]);
+    }
 }
 
 #[test]

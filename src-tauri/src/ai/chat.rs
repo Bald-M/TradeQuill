@@ -171,7 +171,7 @@ pub struct Trail {
 }
 
 /// What the command reports once the user message is stored: the saved reply, if any
-/// text arrived, and the error that ended the request, if one did.
+/// text arrived or any tool ran, and the error that ended the request, if one did.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendResult {
@@ -543,8 +543,8 @@ pub struct Reply {
 }
 
 /// Stores how a reply ended: one with text replaces `replace` (the previous last reply when
-/// regenerating) together with its trail. Without text nothing changes, so a failed
-/// regenerate keeps the old reply.
+/// regenerating) together with its trail. One without text is stored only for the tools it
+/// ran, and never in place of an old reply, so a failed regenerate keeps that one.
 pub fn save_outcome(
     connection: &mut Connection,
     target: Target,
@@ -555,7 +555,9 @@ pub fn save_outcome(
         created_at,
         replace,
     } = target;
-    let Some(reply) = outcome.reply.filter(|reply| !reply.text.is_empty()) else {
+    let ran_tools = replace.is_none() && !outcome.trail.tools.is_empty();
+    let kept = |reply: &Reply| !reply.text.is_empty() || ran_tools;
+    let Some(reply) = outcome.reply.filter(kept) else {
         return Ok(SendResult {
             message: None,
             error: outcome.error,

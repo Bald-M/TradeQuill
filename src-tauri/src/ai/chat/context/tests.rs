@@ -322,14 +322,15 @@ fn a_reply_keeps_its_numbers_and_tools_until_it_is_replaced_or_deleted() {
         (&calls, &first.citations)
     );
 
-    // 没有收到文字时，旧回复和它的记录都不动。
+    // 重新生成没有收到文字时，不论有没有执行过工具，旧回复和它的记录都不动。
     let (_, target) = history(&desk.db, desk.session, true).unwrap();
     let failed = Outcome {
         error: Some("凭据无效".into()),
-        trail: trail(vec![call("rules_get", None)]),
         ..Outcome::default()
     };
     save_outcome(&mut desk.db, target, failed).unwrap();
+    let ran = trail(vec![call("rules_get", None)]);
+    assert!(desk.answer(true, "", ran).unwrap().is_none());
     assert_eq!(messages(&desk.db, desk.session).unwrap()[1].tools, calls);
 
     let again = vec![call("rules_get", None)];
@@ -340,6 +341,20 @@ fn a_reply_keeps_its_numbers_and_tools_until_it_is_replaced_or_deleted() {
     assert_eq!(messages(&desk.db, desk.session).unwrap()[1].tools, again);
     assert_eq!(desk.count("SELECT count(*) FROM chat_tool_calls"), 1);
     assert_ne!(second.id, first.id);
+
+    // 新的回复没有文字但执行过工具时，记录照样保存；什么都没有就不保存。
+    desk.ask("再查一次");
+    let nothing = desk.answer(false, "", Trail::default());
+    assert!(nothing.unwrap().is_none());
+    let ran = Trail {
+        tools: again.clone(),
+        ..Trail::default()
+    };
+    let silent = desk.answer(false, "", ran).unwrap().unwrap();
+    assert_eq!((silent.content.as_str(), &silent.tools), ("", &again));
+    let third = desk.answer(true, "查到了", trail(vec![])).unwrap().unwrap();
+    let stored = messages(&desk.db, desk.session).unwrap();
+    assert_eq!((stored.len(), stored[3].id), (4, third.id));
 
     // 删除会话只删它自己的记录。
     let kept = desk.session;
