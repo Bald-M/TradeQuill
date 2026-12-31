@@ -182,6 +182,7 @@ function row(overrides: Partial<ShortlistRow> = {}): ShortlistRow {
       status: "exclude",
       reasons: ["垄断系数：品牌口径超过上限", "CPC：CPC × 倍数不低于售价"],
     },
+    firstBatch: null,
     ...overrides,
   };
 }
@@ -788,6 +789,81 @@ it("renders F2 fields, seasonal costs, expiry and scoped source details", async 
   expect(amount).toHaveFocus();
   await user.click(screen.getByRole("button", { name: /旺季 头程/ }));
   expect(screen.getByRole("dialog")).toHaveTextContent("2026-05-02 过期");
+});
+
+const firstBatchLabel = "首批方案单件完整成本（含预计在库仓储费）";
+
+async function openCost(firstBatch: ShortlistRow["firstBatch"]) {
+  const user = userEvent.setup();
+  const data = costView();
+  data.rows[0].firstBatch = firstBatch;
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(data);
+  vi.mocked(api.getEvidence).mockReturnValue(new Promise(() => {}));
+  // 报价过期、算不出成本时也能看到这一行。
+  render(<Shortlist />);
+  await user.click(
+    await screen.findByRole("button", { name: /旺季 到岸成本/ }),
+  );
+  const box = within(screen.getByRole("group", { name: firstBatchLabel }));
+  return { user, box };
+}
+
+const firstBatch: NonNullable<ShortlistRow["firstBatch"]> = {
+  calculationId: "plan1",
+  calculatedAt: "2026-12-31T08:00:00.000Z",
+  units: 2620,
+  batches: 4,
+  peak: { amount: "23288.8", currency: "CNY" },
+  completePerUnit: {
+    amount: "7.453067796301681196159612187",
+    currency: "USD",
+  },
+  finalizable: true,
+  stale: false,
+};
+
+it("adds the saved plan's complete cost to the cost details and reads its source on request", async () => {
+  invoke
+    .mockRejectedValueOnce({
+      code: "OPS_CALCULATION_UNAVAILABLE",
+      message: "找不到该计算记录。",
+    })
+    .mockResolvedValueOnce({
+      id: "plan1",
+      kind: "replenish.firstBatch",
+      asOf: "2026-12-31",
+      paramRefs: [{ ...param, table: "replenish_rule", key: "safety_days" }],
+      calculatedBy: "human:local",
+      calculatedAt: "2026-12-31T08:00:00.000Z",
+    });
+  const { user, box } = await openCost(firstBatch);
+  expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+  expect(box.getByText(/2,620 件，分 4 批/)).toBeVisible();
+  expect(box.queryByText(/已过期/)).toBeNull();
+  expect(invoke).not.toHaveBeenCalled();
+  await user.click(box.getByRole("button", { name: "查看方案出处" }));
+  expect(await box.findByRole("alert")).toHaveTextContent("找不到该计算记录");
+  await user.click(box.getByRole("button", { name: "重试" }));
+  expect(
+    await box.findByText(/平台计算（replenish\.firstBatch/),
+  ).toHaveTextContent("replenish_rule/safety_days 第 1 版");
+  expect(invoke).toHaveBeenLastCalledWith("get_ops_calculation_source", {
+    calculationId: "plan1",
+  });
+});
+
+it("says when the saved plan is out of date instead of presenting its cost as current", async () => {
+  const { box } = await openCost({ ...firstBatch, stale: true });
+  expect(box.getByText(/已过期/)).toHaveTextContent(/「补货计划」重新测算/);
+  expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+});
+
+it("says no plan has been calculated yet and never shows zero for it", async () => {
+  const { box } = await openCost(null);
+  expect(box.getByText("尚未测算首批方案")).toBeVisible();
+  expect(box.queryByText(/USD|\d/)).toBeNull();
+  expect(box.queryByRole("button")).toBeNull();
 });
 
 it("recalculates with a positive daily target and prevents acting on stale results", async () => {

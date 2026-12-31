@@ -78,10 +78,7 @@ export function PlanResult({
         ) : (
           <ul className="list-disc space-y-1 pl-5 leading-6">
             {reminders.map((issue, index) => (
-              <li key={index}>
-                {issue.batch !== null && `第 ${issue.batch} 批：`}
-                {issue.message}
-              </li>
+              <li key={index}>{issue.message}</li>
             ))}
           </ul>
         )}
@@ -176,10 +173,7 @@ function Conclusion({
           {result.plan.issues
             .filter(({ blocking }) => blocking)
             .map((issue, index) => (
-              <li key={index}>
-                {issue.batch !== null && `第 ${issue.batch} 批：`}
-                {issue.message}
-              </li>
+              <li key={index}>{issue.message}</li>
             ))}
         </ul>
         {suggestions.length > 0 && (
@@ -293,7 +287,8 @@ function BatchTable({ result }: { result: FirstBatch }) {
               <td className={td}>
                 {units(batch.units)}
                 <p className={small}>
-                  {batch.cartons} 箱 · 计费 {count(batch.billableKg)} kg
+                  {batch.cartons} 箱 · 计费 {count(batch.billable.value)}{" "}
+                  {batch.billable.unit}
                 </p>
               </td>
               <td className={td}>

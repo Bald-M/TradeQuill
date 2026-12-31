@@ -41,7 +41,7 @@ function batch(overrides: Partial<PlanBatch> = {}): PlanBatch {
     channel: "示例货代|空派|美西",
     units: 180,
     cartons: 6,
-    billableKg: "72",
+    billable: { value: "72", unit: "kg" },
     labelBy: "2027-01-19",
     latestShipOn: null,
     shipOn: "2027-01-20",
@@ -77,6 +77,7 @@ function plan(overrides: Partial<BatchPlan> = {}): BatchPlan {
         latestShipOn: "2027-01-28",
         shipOn: "2027-01-28",
         arriveOn: "2027-02-22",
+        billable: { value: "0.346", unit: "m³" },
         shelfOn: "2027-03-01",
         soldOutOn: "2027-04-20",
         daysToSell: 50,
@@ -94,7 +95,8 @@ function plan(overrides: Partial<BatchPlan> = {}): BatchPlan {
         code: "minimum_billable",
         blocking: false,
         batch: 1,
-        message: "计费重量低于起运量，按最低 80 kg 收费。",
+        message:
+          "第 1 批计费量 72 kg，低于渠道 示例货代|空派|美西 的起运量 80 kg，按起运量收费",
       },
     ],
     ...overrides,
@@ -239,14 +241,14 @@ function overLimit(overrides: Partial<FirstBatch> = {}) {
           code: "funding_cap",
           blocking: true,
           batch: null,
-          message:
-            "资金占用最高 61,230 元，超过上限 50,000 元，超出 11,230 元。",
+          message: "资金占用最高 61,230 元，超过上限 50,000 元，超出 11,230 元",
         },
         {
           code: "cover_low",
           blocking: false,
           batch: 1,
-          message: "上架当天只够卖 21 天，低于 28 天。",
+          message:
+            "第 1 批上架当天按乐观销量只够卖 21 天，低于 28 天，容易断货",
         },
       ],
     }),
@@ -624,6 +626,49 @@ it("explains invalid input beside the field and does not call the platform", asy
   expect(units).not.toHaveAttribute("aria-invalid", "true");
 });
 
+it("applies the platform's own limits beside each field before calling it", async () => {
+  const user = await openPlan({ preview_ops_first_batch: [firstBatch()] });
+  const days = screen.getByLabelText("生产天数（天）");
+  await user.type(days, "366");
+  await user.click(button("自定义日销"));
+  const start = screen.getByLabelText("第 3 段从第几天起");
+  const sold = screen.getByLabelText("第 1 段日销（件/天）");
+  await user.clear(start);
+  await user.type(start, "730");
+  await user.clear(sold);
+  await user.type(sold, "0");
+  await user.click(button("试算"));
+  expect(days).toHaveAccessibleDescription(/0 到 365/);
+  expect(start).toHaveAccessibleDescription(/不超过 729/);
+  expect(sold).toHaveAccessibleDescription(/大于 0/);
+  expect(calls("preview_ops_first_batch")).toHaveLength(0);
+  for (const [field, value] of [
+    [days, "365"],
+    [start, "729"],
+    [sold, "0.001"],
+  ] as const) {
+    await user.clear(field);
+    await user.type(field, value);
+  }
+  await user.click(button("试算"));
+  await waitFor(() =>
+    expect(calls("preview_ops_first_batch")).toEqual([
+      {
+        candidateId: "c1",
+        options: {
+          ...defaults,
+          productionDays: 365,
+          sales: [
+            { fromDay: 0, dailyUnits: "0.001" },
+            { fromDay: 14, dailyUnits: "6" },
+            { fromDay: 729, dailyUnits: "10" },
+          ],
+        },
+      },
+    ]),
+  );
+});
+
 it("edits sales phases by keyboard, checks their order and restores the default curve", async () => {
   const user = await openPlan({ preview_ops_first_batch: [firstBatch()] });
   button("自定义日销").focus();
@@ -680,7 +725,10 @@ it("shows units, batches, channels, latest ship dates and the capital peak of a 
   const first = table.getByRole("row", { name: /第 1 批/ });
   expect(first).toHaveTextContent("备齐即发");
   expect(first).toHaveTextContent("示例货代|空派|美西");
+  expect(first).toHaveTextContent("6 箱 · 计费 72 kg");
   const second = table.getByRole("row", { name: /第 2 批/ });
+  // 按体积计费的渠道是立方米，不能写成公斤。
+  expect(second).toHaveTextContent("12 箱 · 计费 0.346 m³");
   for (const text of [
     "2027-01-28",
     "示例货代|海运快船|美西",
@@ -690,7 +738,8 @@ it("shows units, batches, channels, latest ship dates and the capital peak of a 
     "7,560.00 CNY",
   ])
     expect(second).toHaveTextContent(text);
-  expect(result.getByText(/按最低 80 kg 收费/)).toHaveTextContent("第 1 批");
+  // 平台给的原因里已经写了批次，不再重复。
+  expect(result.getByText(/按起运量收费/)).toHaveTextContent(/^第 1 批计费量/);
 });
 
 it("blocks sizing when the peak exceeds the limit, says why and offers the affordable size", async () => {

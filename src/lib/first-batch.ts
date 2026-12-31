@@ -22,6 +22,19 @@ export interface FirstBatchOptions {
   sales: SalesPhase[] | null;
 }
 
+/** 最近一次由人保存的方案，列表和初筛简化表共用。 */
+export interface FirstBatchBrief {
+  calculationId: string;
+  calculatedAt: string;
+  units: number;
+  batches: number;
+  peak: Money;
+  /** 已含预计在库仓储费。 */
+  completePerUnit: Money;
+  finalizable: boolean;
+  stale: boolean;
+}
+
 export interface FirstBatchEntry {
   candidateId: string;
   taskId: string;
@@ -29,16 +42,7 @@ export interface FirstBatchEntry {
   stage: Stage;
   asin: string;
   title: string | null;
-  latest: {
-    calculationId: string;
-    calculatedAt: string;
-    units: number;
-    batches: number;
-    peak: Money;
-    completePerUnit: Money;
-    finalizable: boolean;
-    stale: boolean;
-  } | null;
+  latest: FirstBatchBrief | null;
 }
 
 export interface FirstBatchPage {
@@ -60,7 +64,8 @@ export interface PlanBatch {
   channel: string;
   units: number;
   cartons: number;
-  billableKg: string;
+  /** 计费量。单位为 kg 或 m³，按渠道的计费方式。 */
+  billable: { value: string; unit: string };
   /** 工厂代贴标时为空。 */
   labelBy: string | null;
   /** 第 1 批备齐即发，没有倒推的最晚日期。 */
@@ -155,7 +160,7 @@ export function previewFirstBatch(
   });
 }
 
-/** 平台在同一事务里重新计算并保存，返回保存后的方案。 */
+/** 平台重新计算，确认证据和参数没有变后保存，返回保存后的方案。 */
 export function saveFirstBatch(
   candidateId: string,
   options: FirstBatchOptions,

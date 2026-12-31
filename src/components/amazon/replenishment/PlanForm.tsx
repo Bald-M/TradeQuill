@@ -42,7 +42,7 @@ function toShare(text: string) {
   );
 }
 
-/** 只检查格式，件数、日期和资金是否可行由平台判断。 */
+/** 只检查格式和范围（与平台一致），件数、日期和资金是否可行由平台判断。 */
 export function readDraft(draft: Draft): {
   options: FirstBatchOptions;
   errors: Errors;
@@ -70,14 +70,17 @@ export function readDraft(draft: Draft): {
   const sales = draft.sales?.map((phase, index) => {
     if (index > 0) {
       const day = Number(phase.fromDay);
-      if (!/^\d{1,4}$/.test(phase.fromDay))
-        errors[`day-${index}`] = "请填写整数天数。";
+      if (!/^\d{1,3}$/.test(phase.fromDay) || day > 729)
+        errors[`day-${index}`] = "请填写不超过 729 的整数天数。";
       else if (day <= previous)
         errors[`day-${index}`] = "要晚于上一段的起始天数。";
       else previous = day;
     }
-    if (!/^\d{1,6}(\.\d{1,3})?$/.test(phase.dailyUnits))
-      errors[`units-${index}`] = "请填写不小于 0 的日销，最多三位小数。";
+    if (
+      !/^\d{1,6}(\.\d{1,3})?$/.test(phase.dailyUnits) ||
+      Number(phase.dailyUnits) === 0
+    )
+      errors[`units-${index}`] = "请填写大于 0 的日销，最多三位小数。";
     return { fromDay: Number(phase.fromDay), dailyUnits: phase.dailyUnits };
   });
   return {
@@ -89,8 +92,8 @@ export function readDraft(draft: Draft): {
       productionDays: integer(
         text(
           "productionDays",
-          (value) => /^\d{1,3}$/.test(value),
-          "请填写不超过三位的整数天数。",
+          (value) => /^\d{1,3}$/.test(value) && Number(value) <= 365,
+          "请填写 0 到 365 之间的整数天数。",
         ),
       ),
       minimumOrder: integer(
