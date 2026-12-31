@@ -503,7 +503,8 @@ mod tests {
                 "destination": destination, "period": "both", "quote": quote })
         };
         let good = draft("ont8", quote("43", 12));
-        assert_eq!(read(text).missing(&[good.clone()]), Vec::<Value>::new());
+        let found = std::slice::from_ref(&good);
+        assert_eq!(read(text).missing(found), Vec::<Value>::new());
         let mut bad = draft("LGB8", quote("42", 14));
         bad["effectiveTo"] = json!("2027-01-15");
         assert_eq!(
