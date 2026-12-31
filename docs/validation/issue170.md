@@ -35,7 +35,7 @@ macOS 与 Windows 原生桌面已在 GitHub 的机器上实测通过，见 [macO
 
 当时商品档案的迁移是 schema 22。下面的数量不含 #168 的测试，也不含上表 `schema_23.rs` 里新增的 `workflow_data_is_kept_and_continues_after_product_tables_are_added` 和 `every_starting_point_reaches_the_same_ops_schema`。
 
-2026-12-31，macOS 15.2（Apple Silicon），Node.js 22.22.2，pnpm 11.19.0，Rust 1.98.0。代码为提交 `1457bfe`，之后只改了文档。
+2026-12-31，macOS 15.2（Apple Silicon），Node.js 22.22.2，pnpm 11.19.0，Rust 1.98.0。代码为提交 `1457bfe`，之后的修复见后面几节。
 
 - `pnpm format:check`、`pnpm typecheck` 和 `cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` 通过，`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` 没有警告。
 - 本机前端全量测试 40 个文件共 447 项，其中商品档案页面 40 项。当时负载很高，有 5 项超过 5 秒时限，都不在商品档案。这 5 个文件单独重跑，86 项全部通过。
