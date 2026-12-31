@@ -25,11 +25,11 @@ use tauri_plugin_dialog::DialogExt;
 
 type Response<T> = Result<T, Error>;
 const MAX_BYTES: usize = 5 * 1024 * 1024;
-const OWNER: Keychain<NamedKeyring> = Keychain(NamedKeyring {
+pub(crate) const OWNER: Keychain<NamedKeyring> = Keychain(NamedKeyring {
     service: "com.tradequill.desktop.rate-owner",
 });
 
-struct Keychain<S>(S);
+pub(crate) struct Keychain<S>(S);
 
 impl<S: SecretStore> OwnerStore for Keychain<S> {
     fn register(&self, id: &str) -> Result<String, String> {

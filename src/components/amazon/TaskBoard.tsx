@@ -18,6 +18,7 @@ import {
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
 import { jobResult } from "@/lib/agent-jobs";
+import { REPORT_STAGES } from "@/lib/amazon-reports";
 import {
   STAGES,
   actOnTask,
@@ -124,9 +125,11 @@ function distinct(values: (string | null)[]) {
 }
 
 export function TaskBoard({
+  onOpenReport,
   onAsk,
   onOpenSettings,
 }: {
+  onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
   onOpenSettings: (page: SettingsPage) => void;
 }) {
@@ -399,6 +402,7 @@ export function TaskBoard({
               cards={visible}
               filtered={filtered}
               onChanged={load}
+              onOpenReport={onOpenReport}
               onAsk={onAsk}
               agent={{ jobs, handOver, focus: focusTask, hold }}
             />
@@ -471,12 +475,14 @@ function Columns({
   cards,
   filtered,
   onChanged,
+  onOpenReport,
   onAsk,
   agent,
 }: {
   cards: BoardCard[];
   filtered: boolean;
   onChanged: () => Promise<void>;
+  onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
   agent: BoardAgent;
 }) {
@@ -520,6 +526,7 @@ function Columns({
                         key={card.version}
                         card={card}
                         onChanged={onChanged}
+                        onOpenReport={onOpenReport}
                         onAsk={onAsk}
                         agent={agent}
                       />
@@ -540,11 +547,13 @@ type Confirming = "cancel" | "rerun" | null;
 function TaskCard({
   card,
   onChanged,
+  onOpenReport,
   onAsk,
   agent: { jobs, handOver, focus, hold },
 }: {
   card: BoardCard;
   onChanged: () => Promise<void>;
+  onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
   agent: BoardAgent;
 }) {
@@ -717,6 +726,16 @@ function TaskCard({
             aria-label={`操作：${label}`}
             role="group"
           >
+            {onOpenReport && REPORT_STAGES.includes(card.status) && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => onOpenReport(card.id)}
+              >
+                打开报告
+              </Button>
+            )}
             {claimable(card) && jobs.running?.taskId !== card.id && (
               <div className="basis-full">
                 <Button

@@ -57,7 +57,7 @@ impl Input for Rules {
                 "version": 1, "sections": SECTIONS, "checks": report::CHECKS,
                 "prompts": {
                     "product":"产品基本情况、类目和选择理由，附六项判断和理由。",
-                    "cost":"用 calculationIds 引用本候选的有效成本试算，按渠道和淡旺季说明物流组合和信息缺口。",
+                    "cost":"用 calculationIds 引用本候选的有效成本试算，可同时引用首批方案，按渠道和淡旺季说明物流组合和信息缺口。",
                     "competition":"核对需求、销量、关键词、集中度和自营份额。",
                     "lifecycle":"结合搜索趋势判断生命周期和季节风险。",
                     "ip":"商标库结果和需要人工核查的专利。",

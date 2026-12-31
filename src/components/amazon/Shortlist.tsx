@@ -45,20 +45,28 @@ type Tasks =
       tasks: BoardCard[];
     };
 
+/** 从选品报告打开时沿用报告的任务、发货日、渠道和日销。 */
+export interface ShortlistPreset extends ShortlistOptions {
+  taskId: string;
+  asOf: string;
+}
+
 export function Shortlist({
+  preset,
   onSelect,
   onAsk,
 }: {
+  preset?: ShortlistPreset;
   /** 当前查看的任务，供对话栏提示附带。 */
   onSelect?: (context: ChatContext) => void;
   /** 在对话栏里提供一个候选；`opener` 是关闭对话栏后取回焦点的按钮。 */
   onAsk?: (context: ChatContext, opener: HTMLElement) => void;
 }) {
   const [tasks, setTasks] = useState<Tasks>({ kind: "loading" });
-  const [taskId, setTaskId] = useState("");
-  const [asOf, setAsOf] = useState(localDateValue());
-  const [channel, setChannel] = useState("");
-  const [daily, setDaily] = useState("");
+  const [taskId, setTaskId] = useState(preset?.taskId ?? "");
+  const [asOf, setAsOf] = useState(preset?.asOf ?? localDateValue());
+  const [channel, setChannel] = useState(preset?.channel ?? "");
+  const [daily, setDaily] = useState(preset?.dailySales ?? "");
   const validDaily =
     daily === "" ||
     (/^\d{1,9}(\.\d{1,3})?$/.test(daily) && /[1-9]/.test(daily));
@@ -318,7 +326,16 @@ export function Shortlist({
                   />
                 </>
               )}
-              {focus && <Provenance focus={focus} onClose={closeFocus} />}
+              {focus && (
+                <Provenance
+                  focus={focus}
+                  closed={
+                    selected?.status === "finalized" ||
+                    selected?.status === "dropped"
+                  }
+                  onClose={closeFocus}
+                />
+              )}
             </>
           )}
         </>
@@ -483,10 +500,15 @@ function RulesUnavailable({
   );
 }
 
-function DefaultRulesButton({
+export function DefaultRulesButton({
+  label = "载入 V1.1 默认规则",
   onLoaded,
+  onMessage,
 }: {
+  label?: string;
   onLoaded?: () => Promise<boolean>;
+  /** 刷新后会移除这个按钮的页面，用它自己保存成功提示。 */
+  onMessage?: (message: string) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -506,9 +528,11 @@ function DefaultRulesButton({
     try {
       const count = await loadDefaultRules();
       setConfirming(false);
-      setMessage(
-        count ? `已载入 ${count} 条默认规则。` : "已有规则，未重复写入。",
-      );
+      const text = count
+        ? `已载入 ${count} 条默认规则。`
+        : "已有规则，未重复写入。";
+      setMessage(text);
+      onMessage?.(text);
       await onLoaded?.();
     } catch (failure) {
       setError(errorText(failure));
@@ -521,16 +545,14 @@ function DefaultRulesButton({
     return message ? (
       <p role="status">{message}</p>
     ) : (
-      <Button onClick={() => guard(() => setConfirming(true))}>
-        载入 V1.1 默认规则
-      </Button>
+      <Button onClick={() => guard(() => setConfirming(true))}>{label}</Button>
     );
   }
   return (
     <div className="space-y-2">
       <p>
         将把选品约束 V1.1
-        的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
+        和首批补货参数的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
       </p>
       <div className="flex flex-wrap gap-2">
         <Button

@@ -89,7 +89,7 @@ const SEASONS = [
   ["peak", "旺季"],
 ] as const;
 
-function OfferLink({ url }: { url: string }) {
+export function OfferLink({ url }: { url: string }) {
   const [state, setState] = useState<"idle" | "ok" | "failed">("idle");
   return (
     <div>

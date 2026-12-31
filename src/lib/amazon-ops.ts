@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { FirstBatchBrief } from "./first-batch";
 
 /** 选品看板状态列（需求-01 第 4.2 节），顺序即看板列顺序。 */
 export const STAGES = [
@@ -343,6 +344,8 @@ export interface ShortlistRow {
     status: "pass" | "review" | "pending" | "exclude";
     reasons: string[];
   };
+  /** 最近一次由人保存的首批方案，没有时为空。 */
+  firstBatch: FirstBatchBrief | null;
 }
 
 export interface LegacyP2 {

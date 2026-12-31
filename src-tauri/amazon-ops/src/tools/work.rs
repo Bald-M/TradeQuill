@@ -277,6 +277,9 @@ impl Input for Progress {
             check_transition(tx, &task, &excluded)?;
             if stage == Stage::Reviewing {
                 super::report::require_complete(tx, &task, &excluded)?;
+                // 与进入评审同一事务，任何一份报告存不下就整体回滚。
+                crate::reports::generate_for_review(tx, &task.id, &excluded)
+                    .map_err(|_| ToolError::unavailable())?;
                 tasks::end_run(tx, &run, &actor, None)?;
                 return Ok(json!({"taskId":task.id,"stage":stage,"leaseId":null}));
             }

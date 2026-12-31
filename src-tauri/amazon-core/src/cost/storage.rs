@@ -115,21 +115,34 @@ pub(super) struct Storage {
 }
 
 /// 等差数列求和，日初库存为当日销售前的件数。结束日不计入占用。
-struct Stock {
+struct Stock<'a> {
     arrival: NaiveDate,
     units: Decimal,
     daily: Decimal,
+    /// 给出逐日在库件数时直接求和，不用日销推算。
+    levels: Option<&'a [Decimal]>,
 }
 
-impl Stock {
+impl Stock<'_> {
     fn at(&self, day: NaiveDate) -> Result<Decimal> {
         let age = (day - self.arrival).num_days();
+        if let Some(levels) = self.levels {
+            let level = usize::try_from(age).ok().and_then(|age| levels.get(age));
+            return level.copied().ok_or_else(date_error);
+        }
         Ok(self.units - checked(self.daily.checked_mul(age.into()))?)
     }
 
     fn average(&self, start: NaiveDate, end: NaiveDate, days_in_month: Decimal) -> Result<Decimal> {
         if start >= end {
             return Ok(Decimal::ZERO);
+        }
+        if self.levels.is_some() {
+            let mut total = Decimal::ZERO;
+            for day in start.iter_days().take_while(|day| *day < end) {
+                total = checked(total.checked_add(self.at(day)?))?;
+            }
+            return Ok(total / days_in_month);
         }
         let last = end.pred_opt().ok_or_else(date_error)?;
         let total = (self.at(start)? + self.at(last)?) * Decimal::from((end - start).num_days())
@@ -160,8 +173,8 @@ pub(super) fn calculate(
     detail: &mut Detail,
 ) -> Result<Storage> {
     let arrival = shipment.freight.arrival_on;
-    let (days, daily) = match input.inventory {
-        Inventory::HoldDays(days) => (days, Decimal::ZERO),
+    let (days, daily, levels) = match &input.inventory {
+        Inventory::HoldDays(days) => (*days, Decimal::ZERO, None),
         Inventory::SellThrough => {
             // 单日最多售完整批，避免极高日销下商值下溢，漏掉到仓当天的库存。
             let daily = input.daily_sales.min(Decimal::from(units));
@@ -169,6 +182,24 @@ pub(super) fn calculate(
             (
                 u16::try_from(days).map_err(|_| invalid("daily_sales", "预计售罄天数超出范围"))?,
                 daily,
+                None,
+            )
+        }
+        Inventory::Daily(levels) => {
+            if levels.first() != Some(&Decimal::from(units))
+                || !levels.is_sorted_by(|a, b| a >= b)
+                || levels.iter().any(|n| *n < Decimal::ZERO)
+            {
+                return Err(invalid(
+                    "inventory",
+                    "每日在库件数须从整批件数开始，逐日不增且不为负",
+                ));
+            }
+            let days = levels.iter().take_while(|n| !n.is_zero()).count();
+            (
+                u16::try_from(days).map_err(|_| invalid("inventory", "在库天数超出范围"))?,
+                Decimal::ZERO,
+                Some(levels.as_slice()),
             )
         }
     };
@@ -176,6 +207,7 @@ pub(super) fn calculate(
         arrival,
         units: units.into(),
         daily,
+        levels,
     };
     let end = arrival
         .checked_add_days(Days::new(days.into()))

@@ -4,7 +4,9 @@
 
 [Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的自动测试，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级和备份恢复。真实的 v0.2.0 旧库、中文输入法和读屏软件仍未验证。
 
-[Issue #70 内置 Agent](validation/issue70.md)记录第一次交付（模型用量与每月上限）的自动检查、浏览器预览和 macOS、Windows 桌面实测，第二次交付（附带资料的对话）的自动检查和浏览器预览，以及第三次交付（后台运行选品任务和识别报价）的自动检查和浏览器预览。后两次交付的桌面验收尚未执行，三次都没有验证真实模型请求。
+[Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审，以及用首批方案定款的检查，桌面验收待完成。
+
+[Issue #70 内置 Agent](validation/issue70.md)记录三次交付的自动检查和浏览器预览，以及前两次交付在 macOS 与 Windows 桌面的实测结果。第一次是模型用量与每月上限，第二次是附带资料的对话，第三次是后台运行选品任务和识别报价，桌面验收待完成。三次都只用本机假服务器，没有验证真实模型请求、厂商账单和读屏软件。
 
 环境：macOS Apple Silicon；Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
 
@@ -16,7 +18,7 @@
 
 [Issue #168 事件与流程任务](validation/issue168.md)记录四类合成事件、去重、汇总和中断恢复的自动测试与界面检查，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级、强制结束后恢复和备份。真实的 v0.2.0 旧库和安装包升级仍未验证。
 
-核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)和 [Issue #60 选品门禁与压力测试](validation/issue60.md)。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
+核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)、[Issue #60 选品门禁与压力测试](validation/issue60.md)和 [Issue #61 首批备货分批方案](validation/issue61.md)（合成数据，macOS 与 Windows 桌面已实测，真实产品和货代报价待验收）。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
 
 ## 已通过
 

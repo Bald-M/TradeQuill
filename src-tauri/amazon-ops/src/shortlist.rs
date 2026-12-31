@@ -12,23 +12,25 @@ mod legacy;
 mod product;
 mod review;
 pub use cost::{Options, Preview as CostPreview};
+pub(crate) use finance::{plan_key, planned_ad_cost, sensitivity_input};
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
 pub use review::excluded;
-pub(crate) use review::{report_exclusions, risk_reviews};
+pub(crate) use review::{report_exclusions, risk_reviews, risk_reviews_on, RiskReview};
 
 use std::collections::BTreeMap;
 
+use amazon_core::replenish::default_replenish_rules;
 use amazon_core::selection::{
     amazon_retail, concentration, cpc, default_screen_rules, market_tier, risk_screen,
     AmazonRetailInput, ConcentrationBand, ConcentrationInput, CpcInput, MarketInput, MarketTier,
-    RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share,
+    RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share, SCREEN_RULE_TABLE,
 };
 use amazon_core::{
-    Breakdown, Calculation, CoreError, Currency, Money, ParamRef, ParamSnapshot, ParamSource,
-    ParamStatus,
+    Breakdown, Calculation, CoreError, Currency, Money, ParamRecord, ParamRef, ParamSnapshot,
+    ParamSource, ParamStatus,
 };
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -39,7 +41,8 @@ use crate::candidates::{self, Metric};
 use crate::suggestions::{self, Basis, Decision, DecisionInput, NewSuggestion};
 use crate::tasks::P2_REVIEW_KIND;
 use crate::{
-    audit, db_error, expect_current, new_id, now, params as param_store, required, write, Actor,
+    audit, db_error, expect_current, new_id, now, params as param_store, replenish, required,
+    write, Actor,
 };
 
 /// 手册六项（需求-01 F2），由 Agent 判断并给一句理由。
@@ -115,7 +118,7 @@ fn check_row(r: &Row<'_>) -> rusqlite::Result<Check> {
 
 const CHECK_COLUMNS: &str = "uid, code, passed, reason, version, updated_by, updated_at";
 
-fn review_reason(reason: &str, label: &str) -> Result<String, String> {
+pub(crate) fn review_reason(reason: &str, label: &str) -> Result<String, String> {
     let reason = required(reason, label)?;
     if !crate::tools::text_ok(&reason, 1000) {
         return Err(format!("{label}不能超过 1000 字或包含凭据。"));
@@ -204,7 +207,7 @@ pub struct NewRisk {
     pub note: Option<String>,
 }
 
-fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
+pub(crate) fn candidate_task(conn: &Connection, candidate_id: &str) -> Result<String, String> {
     conn.query_row(
         "SELECT c.task_id FROM ops_candidates c JOIN ops_tasks t ON t.uid = c.task_id
          WHERE c.uid = ?1 AND c.deleted = 0 AND t.deleted = 0 AND t.module = 'selection'",
@@ -330,7 +333,7 @@ pub struct Override {
 }
 
 // 只比较放行所依据的输入和规则，避免其他列的刷新影响人工决定。
-fn review_key(basis: Value) -> String {
+pub(crate) fn review_key(basis: Value) -> String {
     format!("{:x}", Sha256::digest(basis.to_string()))
 }
 
@@ -454,6 +457,9 @@ pub fn override_with_options(
             "released": released,
         });
         audit::created_with(tx, actor, ("ops_rule_overrides", &id, 1), &detail)?;
+        if input.rule == "risk" {
+            crate::reports::recheck_stage(tx, actor, &task_id)?;
+        }
         read_override(tx, &id).map(|(_, o, _)| o)
     })
 }
@@ -488,7 +494,7 @@ pub fn revoke_override(
         return Err("放行版本无效，请刷新后重试。".into());
     }
     write(conn, |tx| {
-        let (_, before, _) = read_override(tx, &input.id)?;
+        let (candidate_id, before, _) = read_override(tx, &input.id)?;
         let changed = tx
             .execute(
                 "UPDATE ops_rule_overrides SET deleted = 1, version = version + 1,
@@ -500,7 +506,11 @@ pub fn revoke_override(
         expect_current(changed)?;
         let (_, after, _) = read_override(tx, &input.id)?;
         let entity = ("ops_rule_overrides", after.id.as_str(), after.version);
-        audit::updated(tx, actor, entity, &before, &after)
+        audit::updated(tx, actor, entity, &before, &after)?;
+        if before.rule == "risk" {
+            crate::reports::recheck_stage(tx, actor, &candidate_task(tx, &candidate_id)?)?;
+        }
+        Ok(())
     })
 }
 
@@ -587,7 +597,7 @@ pub fn decide_p2(
                 tx,
                 actor,
                 NewSuggestion {
-                    task_id: Some(task_id),
+                    task_id: Some(task_id.clone()),
                     kind: P2_REVIEW_KIND.into(),
                     params: json!({ "candidateId": before.candidate_id, "code": before.code }),
                     basis: Basis {
@@ -626,6 +636,7 @@ pub fn decide_p2(
         let after = read_risk(tx, &input.risk_id)?;
         let entity = ("ops_candidate_risks", after.id.as_str(), after.version);
         audit::updated(tx, actor, entity, &before, &after)?;
+        crate::reports::recheck_stage(tx, actor, &task_id)?;
         Ok(decided)
     })
 }
@@ -674,7 +685,24 @@ fn p2_decision(text: Option<&str>) -> Option<P2Decision> {
     serde_json::from_value(value["decision"].clone()).ok()
 }
 
-/// 把选品约束 V1.1 的默认规则以「已生效」写入参数表，只补参数表里还没有的键。
+/// 参数表里还没有的默认规则：选品约束 V1.1 和首批补货参数。已作废的键视为没有。
+pub(crate) fn missing_defaults(records: &[ParamRecord], from: NaiveDate) -> Vec<ParamRecord> {
+    let source = |document: &str| ParamSource {
+        document: Some(document.into()),
+        entered_by: String::new(),
+        confirmed_by: None,
+        confirmed_at: None,
+    };
+    default_screen_rules(from, source(DEFAULT_RULES_DOCUMENT))
+        .into_iter()
+        .chain(default_replenish_rules(from, source))
+        .filter(|default| {
+            !latest_by_id(records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
+        })
+        .collect()
+}
+
+/// 把默认规则以「已生效」写入参数表，只补参数表里还没有的键。
 /// 返回写入的条数。
 pub fn load_default_rules(
     conn: &mut Connection,
@@ -682,33 +710,23 @@ pub fn load_default_rules(
     today: NaiveDate,
 ) -> Result<usize, String> {
     actor.require_human("载入默认规则")?;
-    let source = ParamSource {
-        document: Some(DEFAULT_RULES_DOCUMENT.into()),
-        entered_by: actor.to_string(),
-        confirmed_by: Some(actor.to_string()),
-        confirmed_at: Some(param_store::confirmed_now()),
-    };
+    let confirmed_at = param_store::confirmed_now();
     write(conn, |tx| {
-        let existing = param_store::records(tx)?;
-        let mut loaded = 0;
-        for mut record in default_screen_rules(today, source.clone()) {
-            let present = latest_by_id(&existing)
-                .any(|r| r.key == record.key && r.status != ParamStatus::Voided);
-            if present {
-                continue;
-            }
+        let missing = missing_defaults(&param_store::records(tx)?, today);
+        let loaded = missing.len();
+        for mut record in missing {
             record.id = new_id();
+            record.source.entered_by = actor.to_string();
+            record.source.confirmed_by = Some(actor.to_string());
+            record.source.confirmed_at = Some(confirmed_at);
             param_store::insert_version(tx, actor, record, false)?;
-            loaded += 1;
         }
         Ok(loaded)
     })
 }
 
-fn latest_by_id(
-    records: &[amazon_core::ParamRecord],
-) -> impl Iterator<Item = &amazon_core::ParamRecord> {
-    let mut latest: BTreeMap<&str, &amazon_core::ParamRecord> = BTreeMap::new();
+fn latest_by_id(records: &[ParamRecord]) -> impl Iterator<Item = &ParamRecord> {
+    let mut latest: BTreeMap<&str, &ParamRecord> = BTreeMap::new();
     for record in records {
         let slot = latest.entry(record.id.as_str()).or_insert(record);
         if record.version > slot.version {
@@ -744,7 +762,7 @@ impl From<&ParamRef> for ParamRefView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineView {
     pub item: String,
@@ -753,7 +771,7 @@ pub struct LineView {
     pub params: Vec<ParamRefView>,
 }
 
-fn lines(breakdown: &Breakdown) -> Vec<LineView> {
+pub(crate) fn lines(breakdown: &Breakdown) -> Vec<LineView> {
     breakdown
         .lines
         .iter()
@@ -800,7 +818,7 @@ impl RuleCell {
 
     /// 放行后的结论。失效的放行不算。风险的放行只解除放行时的 P0/P1，已在规则里按放行
     /// 计算，新标记的风险和 P2 仍须处理，所以不再整体按通过计。
-    fn effective(&self, rule: &str) -> &'static str {
+    pub(crate) fn effective(&self, rule: &str) -> &'static str {
         match self.status {
             "review" | "exclude"
                 if rule != "risk" && self.override_.as_ref().is_some_and(|o| !o.stale) =>
@@ -934,6 +952,8 @@ pub struct ShortlistRow {
     pub risks: Vec<RiskView>,
     pub rules: Rules,
     pub conclusion: Conclusion,
+    /// 最近一次由人保存的首批方案（#61），没有时为空。
+    pub first_batch: Option<replenish::Brief>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -943,14 +963,14 @@ pub struct ShortlistView {
     pub as_of: String,
     /// 生效日未就绪的规则参数，仅影响实际使用它们的门槛。
     pub rules_unavailable: Vec<String>,
-    /// 参数表里还没有某些默认规则的键，可以一键载入。
+    /// 参数表里还没有某些选品规则的键，可以一键载入。补货参数不影响简化表，在补货计划页提示。
     pub can_load_defaults: bool,
     pub channels: Vec<String>,
     pub legacy_p2: Vec<LegacyP2>,
     pub rows: Vec<ShortlistRow>,
 }
 
-const RULE_LABELS: [(&str, &str); 6] = [
+pub(crate) const RULE_LABELS: [(&str, &str); 6] = [
     ("market", "市场分层"),
     ("concentration", "垄断系数"),
     ("cpc", "CPC"),
@@ -998,6 +1018,18 @@ impl Metrics<'_> {
     }
 }
 
+/// 参数缺失、过期、未生效或内容不可用时没有计算，与数据本身有误分开。
+pub(crate) fn error_status(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::MissingParam { .. }
+        | CoreError::ExpiredParam { .. }
+        | CoreError::NotYetEffective { .. }
+        | CoreError::ConflictingParams { .. }
+        | CoreError::InvalidParamValue { .. } => "unavailable",
+        _ => "error",
+    }
+}
+
 fn evaluated<T>(
     calc: Result<Calculation<T>, CoreError>,
     status: impl Fn(&T) -> RuleStatus,
@@ -1015,17 +1047,7 @@ fn evaluated<T>(
             inputs: Vec::new(),
             override_: None,
         },
-        Err(error) => {
-            let status = match error {
-                CoreError::MissingParam { .. }
-                | CoreError::ExpiredParam { .. }
-                | CoreError::NotYetEffective { .. }
-                | CoreError::ConflictingParams { .. }
-                | CoreError::InvalidParamValue { .. } => "unavailable",
-                _ => "error",
-            };
-            RuleCell::bare(status, vec![error.to_string()])
-        }
+        Err(error) => RuleCell::bare(error_status(&error), vec![error.to_string()]),
     }
 }
 
@@ -1062,7 +1084,7 @@ fn usd(amount: Decimal) -> Money {
     Money::new(amount, Currency::Usd)
 }
 
-fn d(value: Decimal) -> String {
+pub(crate) fn d(value: Decimal) -> String {
     value.normalize().to_string()
 }
 
@@ -1364,20 +1386,12 @@ pub fn view_with_options(
     let records = param_store::records(conn)?;
     let params = ParamSnapshot::resolve(&records, as_of);
     let unavailable = rules_unavailable(&params, as_of);
-    let can_load_defaults = default_screen_rules(
-        as_of,
-        ParamSource {
-            document: None,
-            entered_by: String::new(),
-            confirmed_by: None,
-            confirmed_at: None,
-        },
-    )
-    .iter()
-    .any(|default| {
-        !latest_by_id(&records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
-    });
+    let can_load_defaults = missing_defaults(&records, as_of)
+        .iter()
+        .any(|rule| rule.key.table == SCREEN_RULE_TABLE);
 
+    // 方案是否过期看当天的参数，和计划发货日期无关。
+    let today = Local::now().date_naive();
     let candidates = candidates::list(conn, task_id)?;
     let mut checks = by_candidate(
         conn,
@@ -1558,7 +1572,9 @@ pub fn view_with_options(
             }
             legacy::apply(&legacy_p2, &candidate.id, &mut rules.risk);
             let conclusion = conclude(&rules);
-            ShortlistRow {
+            let first_batch = replenish::brief(conn, task_id, &candidate.id, &records, today)
+                .map_err(|error| error.message)?;
+            Ok(ShortlistRow {
                 id: candidate.id,
                 asin: candidate.asin,
                 marketplace: candidate.marketplace,
@@ -1570,9 +1586,10 @@ pub fn view_with_options(
                 risks: risks.into_iter().map(|(risk, _)| risk).collect(),
                 rules,
                 conclusion,
-            }
+                first_batch,
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok(ShortlistView {
         task_id: task_id.into(),
         as_of: as_of.to_string(),

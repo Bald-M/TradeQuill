@@ -77,7 +77,7 @@ pub trait OwnerStore {
     fn identity(&self, id: &str) -> std::result::Result<Option<String>, String>;
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Access {
     Unbound,
@@ -86,7 +86,7 @@ pub enum Access {
     Unavailable,
 }
 
-fn access(conn: &Connection, store: &impl OwnerStore) -> Result<Access> {
+pub(crate) fn access(conn: &Connection, store: &impl OwnerStore) -> Result<Access> {
     let owner: Option<(String, String)> = conn
         .query_row(
             "SELECT uid,identity_ref FROM ops_rate_owner WHERE id=1",

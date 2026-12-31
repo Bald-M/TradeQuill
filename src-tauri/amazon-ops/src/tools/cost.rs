@@ -6,7 +6,9 @@ use super::{
 };
 use crate::params;
 use amazon_core::{
-    cost::{self, Carton, Cost, CostInput, Declaration, Inventory, Product, Season, Seller},
+    cost::{
+        self, Carton, Cost, CostInput, CostMatrix, Declaration, Inventory, Product, Season, Seller,
+    },
     BreakdownLine, Calculation, CoreError, Currency, Dimensions, Length, Money, ParamKey,
     ParamSnapshot, Weight,
 };
@@ -122,7 +124,7 @@ struct Account {
     supply_days90: String,
 }
 
-fn bad_plan() -> ToolError {
+pub(super) fn bad_plan() -> ToolError {
     ToolError::new(
         "cost_plan_unavailable",
         "请负责人核对该 ASIN 的已生效装箱、销售和渠道方案。",
@@ -153,6 +155,19 @@ pub(crate) const COST_METRICS: [(&str, &str, &str); 6] = [
     ("price", "USD", "sellersprite"),
     ("purchase_price", "CNY", "1688"),
 ];
+
+/// 成本口径的一项原始数据：名称、单位和来源都要对上，且为正数。
+pub(crate) fn cost_metric<'a>(
+    metrics: &'a [query::Metric],
+    (name, unit, source): (&str, &str, &str),
+) -> Option<&'a query::Metric> {
+    metrics.iter().find(|m| {
+        m.name == name
+            && m.unit == unit
+            && m.data["origin"]["source"] == source
+            && m.value > Decimal::ZERO
+    })
+}
 
 pub(crate) fn valid_channel(key: &str) -> bool {
     text_ok(key, 128) && key.trim() == key
@@ -295,8 +310,12 @@ impl Input for Estimate {
 /// 费率变动预览只试算，确认重算时才与 MCP 走同一个保存入口。
 pub(crate) struct Trial {
     task_id: String,
+    /// 人另填了目标日销的试算单独归类，不当作该产品最新的成本试算。
+    kind: &'static str,
     pub(crate) input: Value,
     pub(crate) calculation: Calculation<Value>,
+    pub(crate) cost_input: CostInput,
+    pub(crate) matrix: CostMatrix,
 }
 
 impl Trial {
@@ -305,7 +324,19 @@ impl Trial {
             tx,
             actor,
             Some(self.task_id.clone()),
-            "cost.estimate",
+            self.kind,
+            &self.input,
+            &self.calculation,
+        )?)
+    }
+
+    /// 报告引用的试算。已有相同记录时不再另存。
+    pub(crate) fn save_once(&self, tx: &Transaction<'_>, actor: &crate::Actor) -> Result<String> {
+        Ok(params::record_once_in(
+            tx,
+            actor,
+            &self.task_id,
+            self.kind,
             &self.input,
             &self.calculation,
         )?)
@@ -317,32 +348,34 @@ pub(crate) fn estimate(
     candidate_id: &str,
     snapshot: &ParamSnapshot,
 ) -> Result<Trial> {
+    estimate_with(tx, candidate_id, snapshot, None)
+}
+
+/// `daily_sales` 为空时用已确认方案的日销。
+pub(crate) fn estimate_with(
+    tx: &Transaction<'_>,
+    candidate_id: &str,
+    snapshot: &ParamSnapshot,
+    daily_sales: Option<Decimal>,
+) -> Result<Trial> {
     let ship_on = snapshot.as_of();
     let metrics = query::for_candidate(tx, candidate_id)?;
     let mut inputs = Vec::new();
-    let mut get = |name: &str, unit: &str, source: &str| -> Result<Decimal> {
-        let m = metrics
-            .iter()
-            .find(|m| {
-                m.name == name
-                    && m.unit == unit
-                    && m.data["origin"]["source"] == source
-                    && m.value > Decimal::ZERO
-            })
-            .ok_or_else(evidence_missing)?;
-        inputs.push(&m.data);
-        Ok(m.value)
-    };
     let mut raw = [Decimal::ZERO; 6];
-    for (slot, (name, unit, source)) in raw.iter_mut().zip(COST_METRICS) {
-        *slot = get(name, unit, source)?;
+    for (slot, key) in raw.iter_mut().zip(COST_METRICS) {
+        let m = cost_metric(&metrics, key).ok_or_else(evidence_missing)?;
+        inputs.push(&m.data);
+        *slot = m.value;
     }
     let (task_id,asin):(String,String) = tx.query_row(
             "SELECT task_id,asin FROM ops_candidates WHERE uid=?1 AND marketplace='US' AND deleted=0",
             [candidate_id],|r|Ok((r.get(0)?,r.get(1)?)),
         ).optional()?.ok_or_else(evidence_missing)?;
     let (plan, reference) = plan_for(snapshot, &asin)?;
-    let input = plan.build(ship_on, raw)?;
+    let mut input = plan.build(ship_on, raw)?;
+    if let Some(units) = daily_sales {
+        input.daily_sales = units;
+    }
     let Calculation {
         result,
         mut breakdown,
@@ -361,7 +394,12 @@ pub(crate) fn estimate(
             .unwrap_or_else(bad_plan));
     }
     breakdown.lines.push(BreakdownLine {
-        item: "试算方案的日销假设".into(),
+        item: if daily_sales.is_some() {
+            "本次输入的目标日销"
+        } else {
+            "试算方案的日销假设"
+        }
+        .into(),
         value: input.daily_sales,
         unit: "件/日".into(),
         params: vec![reference],
@@ -380,13 +418,25 @@ pub(crate) fn estimate(
         })
         .collect::<Vec<_>>();
     let output = json!({"plannedSeason":season,"rows":rows,"warnings":result.warnings});
+    let mut request =
+        json!({"candidateId":candidate_id,"shipOn":ship_on.to_string(),"metrics":inputs});
+    if let Some(units) = daily_sales {
+        request["dailySales"] = json!(units.normalize().to_string());
+    }
     Ok(Trial {
         task_id,
-        input: json!({"candidateId":candidate_id,"shipOn":ship_on.to_string(),"metrics":inputs}),
+        kind: if daily_sales.is_some() {
+            "selection.reportCost"
+        } else {
+            "cost.estimate"
+        },
+        input: request,
         calculation: Calculation {
             result: output,
             breakdown,
         },
+        cost_input: input,
+        matrix: result,
     })
 }
 

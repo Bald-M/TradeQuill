@@ -1,12 +1,12 @@
-//! 亚马逊运营的业务 IPC（#62、#66、#67、#168）。界面只能读取，以及以本机操作人身份新建任务、在看板上
+//! 亚马逊运营的业务 IPC（#61、#62、#66、#67、#168）。界面只能读取，以及以本机操作人身份新建任务、在看板上
 //! 指派/暂停/继续/取消/重跑/处理异常、保存参数和处理建议，以及在选品简化表上放行门槛、
-//! 判定 P2 风险、载入默认规则，以及完成流程任务或报告失败、继续未处理完的事件、回放合成样例；
-//! 事件与流程任务的生成、状态推进、证据、指标、六项打勾、风险标记、计算记录、用量和审计
-//! 只由 Rust 端写入。
+//! 判定 P2 风险、载入默认规则，测算并保存首批方案，以及完成流程任务或报告失败、继续未处理完的
+//! 事件、回放合成样例；事件与流程任务的生成、状态推进、证据、指标、六项打勾、风险标记、
+//! 计算记录、用量和审计只由 Rust 端写入。
 
 use crate::{app_data_dir, storage, storage_task};
 use amazon_ops::{
-    audit, candidates, evidence, params, shortlist, suggestions, tasks, workflow, Actor,
+    audit, candidates, evidence, params, replenish, shortlist, suggestions, tasks, workflow, Actor,
 };
 
 async fn ops_task<T: Send + 'static>(
@@ -82,6 +82,12 @@ pub(crate) struct OpsError {
 
 fn failure(code: &'static str) -> impl FnOnce(String) -> OpsError {
     move |message| OpsError { code, message }
+}
+
+impl From<OpsError> for amazon_ops::reports::Error {
+    fn from(error: OpsError) -> Self {
+        Self::new(error.code, error.message)
+    }
 }
 
 pub(crate) fn check_id(id: &str) -> Result<(), OpsError> {
@@ -161,14 +167,17 @@ pub(crate) async fn get_ops_calculation_source(
         .map_err(failure("OPS_CALCULATION_UNAVAILABLE"))
 }
 
-// 物流费率库要对照原试算与重算的输入、明细和矩阵。其他计算只提供出处摘要。
+// 物流费率库要对照原试算与重算的输入、明细和矩阵，首批方案要能核对每一步。其他计算只提供出处摘要。
 fn calculation_details(
     db: &rusqlite::Connection,
     id: &str,
 ) -> Result<params::CalculationRecord, String> {
     let record = params::get_calculation(db, id)?;
-    if record.kind != "cost.estimate" {
-        return Err("找不到该成本试算记录。".into());
+    if !matches!(
+        record.kind.as_str(),
+        "cost.estimate" | "replenish.firstBatch"
+    ) {
+        return Err("找不到该成本试算或首批方案。".into());
     }
     Ok(record)
 }
@@ -244,7 +253,7 @@ pub(crate) async fn get_ops_shortlist(
     .map_err(failure("OPS_SHORTLIST_UNAVAILABLE"))
 }
 
-fn ship_date(value: &str) -> Result<chrono::NaiveDate, OpsError> {
+pub(crate) fn ship_date(value: &str) -> Result<chrono::NaiveDate, OpsError> {
     value
         .parse::<chrono::NaiveDate>()
         .ok()
@@ -417,6 +426,62 @@ pub(crate) async fn replay_ops_event_sample(
     .await
 }
 
+/// 测算可能要几秒，放在阻塞线程里；服务层只在取数和保存时各开一个短事务，其他页面照常读写。
+async fn first_batch_task<T: Send + 'static>(
+    app: tauri::AppHandle,
+    operation: impl FnOnce(&mut rusqlite::Connection, chrono::NaiveDate) -> Result<T, replenish::Error>
+        + Send
+        + 'static,
+) -> Result<T, replenish::Error> {
+    let today = chrono::Local::now().date_naive();
+    // 打开数据库的错误可能带路径，转换时只留「暂不可用」。
+    ops_task(app, move |conn| Ok(operation(conn, today))).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_ops_first_batches(
+    app: tauri::AppHandle,
+    page: u32,
+) -> Result<replenish::Page, replenish::Error> {
+    first_batch_task(app, move |conn, today| replenish::list(conn, page, today)).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_ops_first_batch(
+    app: tauri::AppHandle,
+    candidate_id: String,
+) -> Result<replenish::Detail, replenish::Error> {
+    first_batch_task(app, move |conn, today| {
+        replenish::detail(conn, &candidate_id, today)
+    })
+    .await
+}
+
+/// 只试算，不写入记录。
+#[tauri::command]
+pub(crate) async fn preview_ops_first_batch(
+    app: tauri::AppHandle,
+    candidate_id: String,
+    options: replenish::Options,
+) -> Result<replenish::FirstBatch, replenish::Error> {
+    first_batch_task(app, move |conn, today| {
+        replenish::preview(conn, &candidate_id, &options, today)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn save_ops_first_batch(
+    app: tauri::AppHandle,
+    candidate_id: String,
+    options: replenish::Options,
+) -> Result<replenish::FirstBatch, replenish::Error> {
+    first_batch_task(app, move |conn, today| {
+        replenish::record(conn, &Actor::local_human(), &candidate_id, &options, today)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_impact_can_read_cost_inputs_and_results_but_not_unrelated_calculations() {
+    fn cost_estimates_and_first_batches_can_be_read_in_full_but_not_other_calculations() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
         amazon_ops::migrate(&tx).unwrap();
@@ -467,6 +532,7 @@ mod tests {
         amazon_ops::migrate_workflow(&tx).unwrap();
         amazon_ops::migrate_products(&tx).unwrap();
         amazon_ops::migrate_conversations(&tx).unwrap();
+        amazon_ops::migrate_reports(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
         assert_eq!(detail["paramRefs"][0]["version"], 3);
@@ -486,6 +552,15 @@ mod tests {
             assert!(source.get(field).is_none(), "摘要不应包含 {field}");
         }
 
+        tx.execute(
+            "UPDATE ops_calculations SET kind='replenish.firstBatch'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            calculation_details(&tx, &id).unwrap().breakdown[0]["item"],
+            "头程"
+        );
         tx.execute("UPDATE ops_calculations SET kind='selection.screen'", [])
             .unwrap();
         assert!(calculation_details(&tx, &id).is_err());

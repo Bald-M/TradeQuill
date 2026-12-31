@@ -30,6 +30,7 @@ fn test_database(rates: bool) -> Connection {
     migrate_workflow(&tx).unwrap();
     migrate_products(&tx).unwrap();
     migrate_conversations(&tx).unwrap();
+    migrate_reports(&tx).unwrap();
     tx.commit().unwrap();
     conn
 }
@@ -261,6 +262,67 @@ fn write_everything(conn: &mut Connection) {
     };
     crate::workflow::replay_sample(conn, &human(), sample).unwrap();
     products::write_archive(conn);
+    write_report(conn);
+}
+
+/// 另一个任务的报告、评审、结论、排雷清单和定款。
+fn write_report(conn: &mut Connection) {
+    let task_id = task(conn);
+    let candidate_id = candidate(conn, &task_id);
+    for stage in [
+        Stage::Screening,
+        Stage::Shortlisted,
+        Stage::Reporting,
+        Stage::Reviewing,
+    ] {
+        advance(conn, &agent(), &task_id, stage).unwrap();
+    }
+    let options = reports::ReportOptions {
+        ship_on: date("2026-06-01"),
+        channel: None,
+        daily_sales: None,
+        peak_start_on: None,
+    };
+    let report = reports::generate(conn, &human(), &candidate_id, &options).unwrap();
+    let review = |rating, version| reports::ReviewInput {
+        report_id: report.id.clone(),
+        reviewer: "甲".into(),
+        rating,
+        comment: String::new(),
+        version,
+    };
+    reports::review(conn, &human(), &review(4, None)).unwrap();
+    reports::review(conn, &human(), &review(5, Some(1))).unwrap();
+    let keep = reports::ConcludeInput {
+        report_id: report.id.clone(),
+        decision: reports::Verdict::Keep,
+        reason: "先拿样".into(),
+        task_version: tasks::get(conn, &task_id).unwrap().version,
+        owner_confirmed: true,
+    };
+    let tx = conn.transaction().unwrap();
+    let today = date("2026-06-01");
+    reports::conclude_in(&tx, &human(), reports::Access::Unbound, &keep, today).unwrap();
+    tx.commit().unwrap();
+    let item: String = conn
+        .query_row("SELECT uid FROM ops_vetting_items LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let tick = reports::VettingInput {
+        id: item,
+        version: 1,
+        done: true,
+        note: "已观察".into(),
+    };
+    reports::update_vetting(conn, &human(), &tick).unwrap();
+    let plan: String = conn
+        .query_row("SELECT uid FROM ops_calculations LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let (report, shown, none) = (&report.id, json!({}), json!([]));
+    let tx = conn.transaction().unwrap();
+    reports::record_finalization(&tx, &human(), report, &plan, &shown, &none, "试卖").unwrap();
+    tx.commit().unwrap();
 }
 
 fn date(text: &str) -> chrono::NaiveDate {
@@ -272,7 +334,7 @@ fn every_row_has_uuid7_and_sync_columns() {
     let mut conn = db();
     write_everything(&mut conn);
     let tables = ops_tables(&conn);
-    assert_eq!(tables.len(), 22);
+    assert_eq!(tables.len(), 27);
     for table in tables {
         assert!(table.starts_with("ops_"), "{table}");
         let rows: Vec<String> = conn
@@ -722,14 +784,26 @@ fn stages_follow_the_board_and_humans_decide() {
             .unwrap_err()
             .contains("人确认"));
     }
+    // 排雷中还可以改结论。
     for stage in [
         Stage::Undecided,
         Stage::Kept,
         Stage::Vetting,
-        Stage::Finalized,
+        Stage::Undecided,
+        Stage::Kept,
+        Stage::Vetting,
     ] {
         advance(&mut conn, &human(), &id, stage).unwrap();
     }
+    // 单步推进到不了定款，只有报告模块核对后可以。
+    assert!(advance(&mut conn, &human(), &id, Stage::Finalized)
+        .unwrap_err()
+        .contains("选品报告"));
+    let version = tasks::get(&conn, &id).unwrap().version;
+    let mut finalize =
+        |actor: &Actor| write(&mut conn, |tx| tasks::finalize_in(tx, actor, &id, version));
+    assert!(finalize(&agent()).unwrap_err().contains("人确认"));
+    assert_eq!(finalize(&human()).unwrap().status, Stage::Finalized);
     assert!(act(&mut conn, &id, Action::Pause)
         .unwrap_err()
         .contains("已结束"));
@@ -999,6 +1073,7 @@ fn ops_tables_reference_only_ops_tables() {
         .chain(WORKFLOW_RELATIONS)
         .chain(PRODUCT_RELATIONS)
         .chain(CONVERSATION_RELATIONS)
+        .chain(REPORT_RELATIONS)
     {
         for table in [child, parent] {
             assert!(

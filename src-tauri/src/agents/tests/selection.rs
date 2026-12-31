@@ -295,6 +295,36 @@ pub(crate) fn assert_draft(db: &Connection, id: &str, dir: &std::path::Path) {
     assert_eq!(runs[0].quota_used, 0);
 }
 
+/// 定款只能由人在应用里提交：没有这样的工具，推进任务也到不了，被拒绝的调用照常进审计。
+#[tokio::test]
+async fn an_agent_cannot_finalize_a_task_and_the_attempt_is_audited() {
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, port) = running(dir.path()).await;
+    let mut db = crate::storage::open(dir.path().to_owned()).unwrap();
+    let id = seed(&mut db);
+    let agent = create_submitter(dir.path(), &runtime);
+    let mut rpc = Rpc::new(port, Some(&agent.token));
+    rpc.initialize().await;
+    for tool in rpc.tools().await {
+        let name = tool["name"].as_str().unwrap();
+        assert!(!name.contains("finaliz"), "{name}");
+    }
+    let claim = success(&rpc, "task_claim", json!({})).await;
+    let before = tasks::get(&db, &id).unwrap();
+
+    let to = json!({"taskId":id,"leaseId":claim["leaseId"],"to":"finalized"});
+    let refused = rpc.tool("task_progress", to).await;
+    assert_eq!(refused["error"]["code"], "invalid_arguments");
+    assert_eq!(tasks::get(&db, &id).unwrap(), before);
+    let last = &latest_audit(dir.path(), 1)[0];
+    assert_eq!(last.tool, "task_progress");
+    assert_eq!(last.result, AuditResult::Error);
+    assert_eq!(last.reason.as_deref(), Some("invalid_arguments"));
+    assert_eq!(last.agent_name.as_deref(), Some("选品验收"));
+    runtime.stop().await;
+}
+
 #[tokio::test]
 async fn over_budget_mcp_query_holds_task_without_requesting_credentials_or_writing_evidence() {
     let _serial = crate::storage::TEST_DATA_GATE.lock().await;

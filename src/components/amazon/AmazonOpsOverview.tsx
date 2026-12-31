@@ -91,8 +91,8 @@ export function AmazonOpsOverview() {
         role="note"
         className="rounded-lg border bg-muted/40 p-4 text-sm leading-6"
       >
-        以下是规划中的选品流程与分工说明。可在本机使用任务看板、选品简化表、商品档案、物流费率库和「Agent
-        与数据源」。团队同步及其余规划页面尚未实现。
+        以下是规划中的选品流程与分工说明。可在本机使用任务看板、选品简化表、选品报告、商品档案、物流费率库、补货计划（仅首批方案）和「Agent
+        与数据源」。团队同步、动态补货及其余规划页面尚未实现。
       </p>
       <div
         role="region"
