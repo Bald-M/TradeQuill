@@ -13,7 +13,11 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as ops from "@/lib/amazon-ops";
 import * as api from "@/lib/amazon-reports";
-import type { Figure, ReportView } from "@/lib/amazon-reports";
+import type {
+  Figure,
+  ReportFirstBatch,
+  ReportView,
+} from "@/lib/amazon-reports";
 import { UnsavedChangesProvider } from "@/components/ui/unsaved-changes";
 import * as sample from "@/test/report-fixtures";
 import { chooseSelectOption } from "@/test/select";
@@ -2326,6 +2330,45 @@ it("says where to make the first batch when none was saved", async () => {
   expect(openFirstBatch).toHaveBeenCalledWith(target);
 });
 
+/** 任务已砍，这个产品没有定款。 */
+const dropped = (plan: ReportFirstBatch | null) =>
+  sample.kept({
+    task: { ...sample.task, stage: "dropped", version: 10 },
+    lockedReason: "任务已砍，结论不能再改。",
+    handoff: { ...sample.kept().handoff, plan, closed: true },
+    blockers: [{ code: "locked", message: "任务已砍，结论不能再改。" }],
+  });
+
+it("presents the first batch of an ended task as the last one", async () => {
+  const reasons = ["资金占用最高 61,200 元，超过上限 50,000 元"];
+  const user = await show(
+    dropped(sample.plan({ finalizable: false, reasons })),
+  );
+  const panel = region("定款交接");
+  expect(panel).toHaveTextContent("任务已结束，这是最后保存的方案。");
+  // 保存时就有的问题照常列出，但不再说要重新测算。
+  expect(
+    within(panel).getByRole("list", { name: "方案不可定款：" }),
+  ).toHaveTextContent(reasons[0]);
+  expect(panel).not.toHaveTextContent(/过期|测算/);
+  expect(planFigures(panel)).toHaveLength(5);
+  const cost = region("2. 成本结构");
+  expect(cost).toHaveTextContent("任务已结束，这是最后保存的方案");
+  expect(cost).not.toHaveTextContent("方案已过期");
+  await user.click(press("打开补货计划", "定款交接"));
+  expect(openFirstBatch).toHaveBeenCalledWith({ ...target, stage: "dropped" });
+});
+
+it("does not send anyone to make a first batch once the task has ended", async () => {
+  await show(dropped(null));
+  const text = "任务已结束，没有保存首批方案。";
+  const panel = region("定款交接");
+  expect(panel).toHaveTextContent(text);
+  expect(panel).not.toHaveTextContent(/补货计划|测算/);
+  expect(within(panel).queryByRole("button", { name: /补货计划/ })).toBeNull();
+  expect(within(region("2. 成本结构")).getByText(text)).toBeVisible();
+});
+
 it("shows the unit cost of the saved first batch in the cost section", async () => {
   const user = await show(sample.kept());
   await user.click(
@@ -2383,6 +2426,7 @@ it("finalizes with three to seven reasoned competitors after a confirmation", as
   expect(api.finalizeCandidate).toHaveBeenCalledWith({
     reportId: "report-1",
     taskVersion: 9,
+    planCalculationId: "calc-plan",
     competitors: [
       { asin: "B0SAMPLE01", reason: "参照 01" },
       { asin: "B0SAMPLE20", reason: "参照 20" },
@@ -2477,6 +2521,88 @@ it("keeps the input and says why when the platform refuses to finalize", async (
   expect(panel).not.toHaveTextContent("已定款");
   expect(press("打开补货计划", "定款交接")).toBeEnabled();
   expect(api.getReport).toHaveBeenCalledTimes(1);
+});
+
+/** 打开报告之后，另一个窗口又保存了一份方案。 */
+const replanned = () =>
+  sample.kept({
+    task: { ...sample.task, stage: "vetting", version: 10 },
+    handoff: {
+      ...sample.kept().handoff,
+      plan: sample.plan({
+        calculationId: "calc-plan-2",
+        units: 4000,
+        peak: { value: "48760", unit: "CNY" },
+      }),
+    },
+  });
+const savedAgain = {
+  code: "OPS_REPORT_CHANGED",
+  message: "首批方案已另存一份，请核对最新的方案后再定款。",
+};
+
+it("shows the plan saved meanwhile and keeps the input for another confirmation", async () => {
+  const user = await show(sample.kept());
+  await fillFinalize(user);
+  vi.mocked(api.finalizeCandidate).mockRejectedValueOnce(savedAgain);
+  vi.mocked(api.getReport).mockResolvedValue(replanned());
+  await user.click(press("提交定款", "定款交接"));
+  await user.click(press("确认定款"));
+  const panel = region("定款交接");
+  const alert = await within(panel).findByRole("alert");
+  expect(alert).toHaveTextContent(
+    `${savedAgain.message}已重新读取，填写的内容还在。`,
+  );
+  expect(alert).toHaveFocus();
+  // 上面已经是新方案，填过的还在。
+  expect(planFigures(panel)).toContain("总件数 4,000 件：查看出处");
+  expect(within(panel).getByLabelText("定款理由（必填）")).toHaveValue(
+    "清单已完成",
+  );
+  expect(within(panel).getByLabelText("B0SAMPLE20 入选理由")).toHaveValue(
+    "参照 20",
+  );
+  // 重新确认的是新数字，提交的也是这一份。
+  await user.click(press("提交定款", "定款交接"));
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "首批方案的资金占用最高点是 48,760.00 CNY",
+  );
+  await user.click(press("确认定款"));
+  expect(api.finalizeCandidate).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      taskVersion: 10,
+      planCalculationId: "calc-plan-2",
+      reason: "清单已完成",
+    }),
+  );
+  expect(api.finalizeCandidate).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the input and reads again on the next try when the new plan could not be read", async () => {
+  const user = await show(sample.kept());
+  await fillFinalize(user);
+  vi.mocked(api.finalizeCandidate).mockRejectedValue(savedAgain);
+  vi.mocked(api.getReport)
+    .mockRejectedValueOnce("读取失败。")
+    .mockResolvedValue(replanned());
+  const panel = region("定款交接");
+  const submit = async () => {
+    await user.click(press("提交定款", "定款交接"));
+    await user.click(press("确认定款"));
+  };
+  await submit();
+  const alert = await within(panel).findByRole("alert");
+  expect(alert).toHaveTextContent(savedAgain.message);
+  expect(alert).not.toHaveTextContent("已重新读取");
+  expect(screen.getByText(/^刷新失败：读取失败。/)).toBeVisible();
+  expect(planFigures(panel)).toContain("总件数 1,540 件：查看出处");
+  await submit();
+  expect(await within(panel).findByText(/已重新读取/)).toBeVisible();
+  expect(screen.queryByText(/^刷新失败/)).toBeNull();
+  expect(planFigures(panel)).toContain("总件数 4,000 件：查看出处");
+  expect(within(panel).getByLabelText("定款理由（必填）")).toHaveValue(
+    "清单已完成",
+  );
 });
 
 it("does not finalize twice when only the refresh after it failed", async () => {

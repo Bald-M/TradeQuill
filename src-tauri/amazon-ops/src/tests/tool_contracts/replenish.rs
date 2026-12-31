@@ -1236,12 +1236,25 @@ fn a_closed_task_keeps_its_last_plan_without_calling_it_stale() {
             tool["stale"] == true,
         ]
     };
+    // 不再提示过期，就要写明已经结束，否则「可定款」会被当成还能定款。
+    let closed = |case: &mut Case| {
+        let id = json!({"candidateId": case.candidate});
+        let reason = json!(case.detail())["closedReason"].clone();
+        let tool = invoke(&mut case.db, "replenish_plan_get", id);
+        assert_eq!(tool.get("closedReason"), Some(&reason));
+        reason
+    };
     assert_eq!(read(&mut case), [true; 3]);
+    assert_eq!(closed(&mut case), Value::Null);
     for stage in ["finalized", "dropped"] {
         let close = "UPDATE ops_tasks SET status=?1 WHERE uid=?2";
-        let closed = case.db.execute(close, [stage, case.task.as_str()]);
-        assert_eq!(closed.unwrap(), 1);
+        let done = case.db.execute(close, [stage, case.task.as_str()]);
+        assert_eq!(done.unwrap(), 1);
         assert_eq!(read(&mut case), [false; 3], "{stage}");
+        assert_eq!(
+            closed(&mut case),
+            "任务已定款或已淘汰，不能再保存首批方案。"
+        );
         assert_eq!(case.stale_reason(), None);
         // 只是不再提示，过期的方案照样不能拿去定款。
         assert!(case.finalizable().unwrap_err().contains("首批发出日"));
@@ -1575,7 +1588,10 @@ fn plans_serialize_with_the_field_names_the_screen_reads() {
     };
     fields(&page, "entries page pageSize total");
     assert_eq!(page["entries"][0], detail["entry"]);
-    fields(&detail, "canLoadRules defaults entry latest missing");
+    fields(
+        &detail,
+        "canLoadRules closedReason defaults entry latest missing",
+    );
     fields(
         &detail["defaults"],
         "adCostUsd depositShare minimumOrder orderUnits productionDays sales salesSource",
@@ -1758,18 +1774,22 @@ fn a_refused_simulation_names_what_to_fix_and_leaves_no_record() {
         id.clone(),
         "rate_unavailable",
     );
-    let restore = "UPDATE ops_params SET status='active' WHERE table_name='freight_quote'";
-    case.db.execute(restore, []).unwrap();
-    // 定款或淘汰后不再留下新的测算。
+    // 定款或淘汰后不再留下新的测算。资料不全时也先说已经结束，免得去补用不上的资料。
     case.db
         .execute("UPDATE ops_tasks SET status='dropped'", [])
         .unwrap();
-    reject(
-        &mut case.db,
-        "replenish_simulate",
-        id.clone(),
-        "task_closed",
-    );
+    let restore = "UPDATE ops_params SET status='active' WHERE table_name='freight_quote'";
+    for restored in [false, true] {
+        if restored {
+            case.db.execute(restore, []).unwrap();
+        }
+        reject(
+            &mut case.db,
+            "replenish_simulate",
+            id.clone(),
+            "task_closed",
+        );
+    }
     assert_eq!(case.calculations(), 0);
     case.db
         .execute("UPDATE ops_tasks SET status='screening'", [])

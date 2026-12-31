@@ -97,6 +97,8 @@ export function PlanDetail({
 
   const { options, errors } = readDraft(draft);
   const { title, asin, taskTitle, stage } = detail?.entry ?? entry;
+  // 产品已定款或任务已结束：只看最后保存的方案，不再出现表单。
+  const closedReason = detail?.closedReason ?? null;
   // 平台不返回上次保存的表单，留空的项会悄悄变回默认值，所以列出还没有填回的人工值，直到重新保存。
   const manual = sameDraft(savedDraft, emptyDraft)
     ? (detail?.latest?.inputs.filter(({ origin }) => origin === "manual") ?? [])
@@ -159,7 +161,7 @@ export function PlanDetail({
   }
 
   useUnsavedChanges({
-    dirty: !sameDraft(draft, savedDraft),
+    dirty: !closedReason && !sameDraft(draft, savedDraft),
     busy: busy === "save",
     save: () => run("save"),
     discard: () => {
@@ -248,7 +250,7 @@ export function PlanDetail({
               {rulesNotice}
             </p>
           )}
-          {detail.missing.length > 0 ? (
+          {closedReason ? null : detail.missing.length > 0 ? (
             <Missing
               detail={detail}
               canLoad={detail.canLoadRules && !rulesNotice}
@@ -304,7 +306,10 @@ export function PlanDetail({
           {shown ? (
             <PlanResult
               result={shown.result}
-              outdated={!sameDraft(shown.draft ?? savedDraft, draft)}
+              closedReason={closedReason}
+              outdated={
+                !closedReason && !sameDraft(shown.draft ?? savedDraft, draft)
+              }
               onFill={
                 // 资料不全时没有表单可填。
                 detail.missing.length > 0
@@ -328,9 +333,11 @@ export function PlanDetail({
               }
             />
           ) : (
-            detail.missing.length === 0 && (
+            (closedReason || detail.missing.length === 0) && (
               <p className="rounded-md border border-dashed p-6 leading-6 text-muted-foreground">
-                还没有保存过方案。点「试算」查看分几批发、走哪个渠道、最多占用多少资金，满意后再保存。
+                {closedReason
+                  ? `${closedReason}没有保存过首批方案。`
+                  : "还没有保存过方案。点「试算」查看分几批发、走哪个渠道、最多占用多少资金，满意后再保存。"}
               </p>
             )
           )}

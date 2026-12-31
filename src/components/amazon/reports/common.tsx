@@ -284,6 +284,8 @@ export interface Editor {
   close: () => void;
   /** 写入成功后调用：收起表单并重读。刷新失败返回 false，不再重复提交。 */
   saved: (reportId?: string) => Promise<boolean>;
+  /** 重读当前这一版，表单和已填的内容不动。刷新失败返回 false。 */
+  reload: () => Promise<boolean>;
 }
 
 export function EditButton({

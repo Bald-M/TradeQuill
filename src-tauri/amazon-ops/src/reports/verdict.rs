@@ -674,6 +674,8 @@ pub struct FinalizeInput {
     pub report_id: String,
     /// 读取时的任务版本。
     pub task_version: i64,
+    /// 负责人在页面上看到的那份首批方案。
+    pub plan_calculation_id: String,
     pub competitors: Vec<CompetitorInput>,
     pub reason: String,
     pub owner_confirmed: bool,
@@ -739,7 +741,12 @@ fn ready(
     let score = scored(tx, &target.task.id, &target.report.id)?;
     let state = State::read(tx, &target, score.as_ref(), today)?;
     let Target { report, task, .. } = target;
-    let (plan, blocker) = handoff::first_batch(tx, &task.id, &report.candidate_id, today)?;
+    let (plan, blocker) = handoff::first_batch(tx, &task, &report.candidate_id, today)?;
+    // 负责人按页面上的数字确认，之后另存的方案要先看过。
+    let current = plan.as_ref().map(|plan| &plan["calculationId"]);
+    if current.is_some_and(|id| *id != input.plan_calculation_id) {
+        return Err(changed("首批方案已另存一份，请核对最新的方案后再定款。"));
+    }
     let blockers = state.blockers(blocker);
     let (true, Some(plan), Ok(template)) = (blockers.is_empty(), plan, &state.template) else {
         return Err(blocked(format!("还不能定款：{}", sentences(&blockers))));
@@ -757,20 +764,22 @@ fn ready(
 
 /// 核对全部条件后定款，保存对标竞品和首批方案。
 /// 方案按当天重算可能要几秒，所以放在事务外；写入前在同一事务里再核对一遍。
+/// `today` 取本地日期，写入前重新取一次，重算期间过了零点就按新的一天核对。
 pub fn finalize(
     conn: &mut Connection,
     store: &impl OwnerStore,
     actor: &Actor,
     input: &FinalizeInput,
-    today: NaiveDate,
+    today: impl Fn() -> NaiveDate,
 ) -> Result<()> {
+    let started = today();
     let Ready { report, task, .. } = {
         let tx = conn.transaction()?;
-        ready(&tx, actor, access(&tx, store)?, input, today)?
+        ready(&tx, actor, access(&tx, store)?, input, started)?
     };
-    let checked = Finalizable::check(conn, &task.id, &report.candidate_id, today)?;
+    let checked = Finalizable::check(conn, &task.id, &report.candidate_id, started)?;
     transact(conn, |tx| {
-        finalize_in(tx, actor, access(tx, store)?, input, &checked, today)
+        finalize_in(tx, actor, access(tx, store)?, input, &checked, today())
     })
 }
 

@@ -50,6 +50,7 @@ it("calls the named report commands with camelCase arguments", async () => {
   const handoff = {
     reportId: "report-1",
     taskVersion: 9,
+    planCalculationId: "calc-plan",
     competitors: [{ asin: "B0SAMPLE01", reason: "头部参照" }],
     reason: "可以定款",
     ownerConfirmed: true,

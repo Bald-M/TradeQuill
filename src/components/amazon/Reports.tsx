@@ -290,6 +290,12 @@ export function Reports({
         { saved: !nextReportId },
       );
     },
+    reload: () =>
+      load({
+        taskId: selection!.taskId,
+        candidateId: candidate!.candidateId,
+        reportId,
+      }),
   };
 
   if (tasks.kind === "loading")

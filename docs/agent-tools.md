@@ -18,7 +18,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | `quote_get`          | `channel`、`shipOn`、`season`（`offPeak` 或 `peak`）。按发货日查已确认的渠道报价及版本。新报价用详情中展示的渠道键。   |
 | `cost_estimate`      | `candidateId` 和 `shipOn`。平台从已有指标和确认的参数试算，保存结果，返回 `calculationId`。                            |
 | `replenish_simulate` | `candidateId`，可选 `options`。以当天为下单日测算[首批分批方案](first-batch-plan.md)，保存结果，返回 `calculationId`。 |
-| `replenish_plan_get` | `candidateId`。返回最近一次由人保存的首批方案，附能否定款、是否过期及原因。没有时返回 `plan_unavailable`。             |
+| `replenish_plan_get` | `candidateId`。返回最近一次由人保存的首批方案，附能否定款、是否过期、是否已结束及原因。没有时返回 `plan_unavailable`。 |
 | `data_query`         | `scope` 与 `kind`。按范围查询快照、指标、成本、证据、用量和草稿。                                                      |
 | `metrics_summary`    | `scope` 与 `metric`。平台计算计数、均值、分布和降序排名，列出出处。                                                    |
 
@@ -132,7 +132,8 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 - `cost_estimate` 使用商品克重、三边厘米数、美元售价和人民币采购价。`shipOn` 是 `YYYY-MM-DD` 格式的计划发货日。负责人以 `US/<ASIN>` 为键在 `selection.costPlan` 中确认渠道、类目、包装、装箱、卖家和销售假设。参见[合成参数示例](../src-tauri/amazon-ops/src/tests/fixtures/agent_cost.json)，其中费率和假设仅供测试。
 - 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。成本段未附试算编号，或引用的试算没有可用结果时，提交和交审都会返回 `calculation_missing`。试算不存在、归属不符或输入证据失效时返回 `evidence_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
 
-- `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。任务已定款或已淘汰后，`replenish_plan_get` 不再判断方案是否过期，`stale` 一律为 `false`。返回内容不含逐行明细，`breakdownCount` 指示行数。
+- `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。返回内容不含逐行明细，`breakdownCount` 指示行数。
+- `replenish_plan_get` 的 `closedReason` 不为空时，写明产品已定款或任务已结束。这时不能再保存方案，也不再判断过期，`finalizable` 只是保存时的结论，不要转述成还可以定款。
 - 测算失败时返回 `evidence_missing`、`cost_plan_unavailable`、`rules_unavailable`、`rate_unavailable`、`first_batch_changed`、`task_closed` 或 `invalid_arguments`。前四种需要补齐资料，请负责人处理，不要改用自填数字。
 - `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，`message` 为「尚未测算首批方案」，不写零。选品报告页的「成本结构」和「定款交接」显示同一份方案。定款只能由人在报告页提交，没有对应的工具。
 

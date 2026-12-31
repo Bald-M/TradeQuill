@@ -211,6 +211,8 @@ export interface Handoff {
   competitorMax: number;
   plan: ReportFirstBatch | null;
   planReason: string | null;
+  /** 任务已结束而这个产品没有定款：方案只供查看，不能再保存新的。 */
+  closed: boolean;
 }
 
 export interface Finalization {
@@ -460,6 +462,8 @@ export function updateVettingItem(input: {
 export function finalizeCandidate(input: {
   reportId: string;
   taskVersion: number;
+  /** 页面上显示的首批方案，之后另存过时平台会拒绝。 */
+  planCalculationId: string;
   competitors: { asin: string; reason: string }[];
   reason: string;
   ownerConfirmed: boolean;
