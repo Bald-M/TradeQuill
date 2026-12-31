@@ -234,7 +234,8 @@ export function RateEditor({ kind, entry, lib, saved, back }: Props) {
   }
   return (
     <Card className="min-w-0">
-      <CardContent className="grid min-w-0 gap-4 text-sm">
+      {/* 日期行按可用宽度分列：停靠的对话栏会让这里比窗口窄得多。 */}
+      <CardContent className="@container grid min-w-0 gap-4 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-base font-medium">
             {entry ? "修订草稿" : "录入" + kinds[kind]}

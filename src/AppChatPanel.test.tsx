@@ -1,0 +1,399 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { getAiStatus, listAiModels, type AiStatus } from "@/lib/ai";
+import { listBoard, type BoardCard } from "@/lib/amazon-ops";
+import { getBusinessSnapshot } from "@/lib/business";
+import {
+  chatReplyRunning,
+  listChatMessages,
+  listChatSessions,
+  listTaskConversations,
+  sendChatMessage,
+  setChatContext,
+  stopChatReply,
+  type ChatEvent,
+  type ChatSession,
+  type SendResult,
+} from "@/lib/chat";
+import { getCommerceSnapshot } from "@/lib/commerce";
+import { getWorkspaceStatus, importDatabase } from "@/lib/workspace";
+import App from "./App";
+
+vi.mock("@/hooks/use-daily-reminder", () => ({ useDailyReminder: () => "" }));
+vi.mock("@/hooks/use-theme", () => ({
+  useTheme: () => ({ dark: false, toggleTheme: vi.fn() }),
+}));
+vi.mock("@/lib/workspace", () => ({
+  getWorkspaceStatus: vi.fn(),
+  importDatabase: vi.fn(),
+}));
+vi.mock("@/lib/business", async (original) => ({
+  ...(await original<typeof import("@/lib/business")>()),
+  getBusinessSnapshot: vi.fn(),
+}));
+vi.mock("@/lib/commerce", async (original) => ({
+  ...(await original<typeof import("@/lib/commerce")>()),
+  getCommerceSnapshot: vi.fn(),
+}));
+vi.mock("@/lib/ai", async (original) => ({
+  ...(await original<typeof import("@/lib/ai")>()),
+  getAiStatus: vi.fn(),
+  listAiModels: vi.fn(),
+}));
+vi.mock("@/lib/amazon-ops", async (original) => ({
+  ...(await original<typeof import("@/lib/amazon-ops")>()),
+  listBoard: vi.fn(),
+}));
+vi.mock("@/lib/chat", async (original) => ({
+  ...(await original<typeof import("@/lib/chat")>()),
+  chatReplyRunning: vi.fn(),
+  listChatMessages: vi.fn(),
+  listChatSessions: vi.fn(),
+  listTaskConversations: vi.fn(),
+  sendChatMessage: vi.fn(),
+  setChatContext: vi.fn(),
+  stopChatReply: vi.fn(),
+}));
+
+const session: ChatSession = {
+  id: 1,
+  title: "邮件改写",
+  provider: "deepseek",
+  model: "deepseek-chat",
+  taskId: null,
+  taskTitle: null,
+  candidateId: null,
+  candidateAsin: null,
+  candidateTitle: null,
+  contextMissing: false,
+  createdAt: "2026-12-07T01:00:00Z",
+  updatedAt: "2026-12-07T01:00:00Z",
+};
+
+let push: (event: ChatEvent) => void;
+let finish: (result: SendResult) => void;
+
+beforeEach(() => {
+  // Skip the first-launch tour; ProductTour.test.tsx covers it.
+  localStorage.setItem("tradequill-tour", "done");
+  vi.mocked(getWorkspaceStatus).mockResolvedValue({
+    databasePath: "/tmp/tradequill.sqlite3",
+    attachmentsPath: "/tmp/attachments",
+    safetyBackupsPath: "/tmp/safety-backups",
+    hasRestorePrevious: false,
+    schemaVersion: 2,
+    interruptedRestore: false,
+  });
+  vi.mocked(getBusinessSnapshot).mockResolvedValue({
+    customers: [],
+    inquiries: [],
+    quotes: [],
+    samples: [],
+    tasks: [],
+  });
+  vi.mocked(getCommerceSnapshot).mockResolvedValue({
+    products: [],
+    suppliers: [],
+    offers: [],
+    quotes: [],
+    orders: [],
+    seller: "",
+  });
+  vi.mocked(getAiStatus).mockResolvedValue({
+    settings: { enabled: true, provider: "deepseek", model: "deepseek-chat" },
+    credentials: [{ provider: "deepseek", stored: true }],
+  } as AiStatus);
+  vi.mocked(listAiModels).mockResolvedValue([
+    { id: "deepseek-chat", label: "deepseek-chat" },
+  ]);
+  vi.mocked(listBoard).mockResolvedValue([
+    {
+      id: "t1",
+      title: "类目节点：Kitchen",
+      input: { source: "category", value: "Kitchen" },
+      status: "pending",
+      hold: null,
+      exception: null,
+      holdNote: null,
+      assignee: null,
+      agent: null,
+      version: 1,
+      updatedBy: "human:local",
+      updatedAt: "2026-12-10T08:00:00.000Z",
+      candidates: 0,
+      p2Pending: 0,
+    } as BoardCard,
+  ]);
+  vi.mocked(chatReplyRunning).mockResolvedValue(false);
+  vi.mocked(listChatSessions).mockResolvedValue([session]);
+  vi.mocked(listChatMessages).mockResolvedValue([]);
+  vi.mocked(stopChatReply).mockResolvedValue(true);
+  vi.mocked(sendChatMessage).mockImplementation(
+    (_id, _content, _m, onEvent) => {
+      push = onEvent;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+  );
+});
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+  vi.restoreAllMocks();
+});
+
+const nav = (name: string) =>
+  within(screen.getByRole("navigation", { name: "主要导航" })).getByRole(
+    "button",
+    { name },
+  );
+const toggle = () =>
+  within(screen.getByRole("banner")).getByRole("button", { name: "对话" });
+const input = () => screen.findByRole("textbox", { name: "消息" });
+
+/** jsdom has no layout: puts the page and the panel in a window of this width. */
+function layOut(width: number, covered: () => HTMLElement[]) {
+  const docked = width >= 1280;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      if (this.id === "chat-panel")
+        return new DOMRect(width - 384, 0, 384, 600);
+      if (this.id === "main-content")
+        return new DOMRect(224, 64, width - 224 - (docked ? 384 : 0), 900);
+      return covered().includes(this as HTMLElement)
+        ? new DOMRect(width - 300, 100, 80, 28)
+        : new DOMRect(256, 100, 80, 28);
+    },
+  );
+}
+
+async function openBoard() {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(nav("任务看板"));
+  await screen.findByRole("region", { name: "任务看板" });
+  return user;
+}
+
+it("carries a streaming reply from the page to the panel and back", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(nav("AI 对话"));
+  const box = await input();
+  expect(screen.queryByRole("region", { name: "对话" })).toBeNull();
+  await user.type(box, "你好{Enter}");
+  act(() => push({ kind: "text", text: "第一段" }));
+
+  await user.click(nav("任务看板"));
+  expect(box).not.toBeVisible();
+  act(() => push({ kind: "text", text: "，第二段" }));
+  await user.click(toggle());
+  const panel = screen.getByRole("region", { name: "对话" });
+  expect(within(panel).getByText("第一段，第二段")).toBeVisible();
+  // The same element, not a second copy or a remount.
+  expect(await input()).toBe(box);
+
+  await user.click(nav("AI 对话"));
+  expect(await input()).toBe(box);
+  expect(screen.getByText("第一段，第二段")).toBeVisible();
+  expect(sendChatMessage).toHaveBeenCalledOnce();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("keeps the reply and an unsent draft while a personal page hides the panel", async () => {
+  const user = await openBoard();
+  await user.click(toggle());
+  const box = await input();
+  await user.type(box, "你好{Enter}");
+  act(() => push({ kind: "text", text: "第一段" }));
+  await user.type(box, "下一条");
+
+  await user.click(nav("客户管理"));
+  expect(box).not.toBeVisible();
+  await user.click(nav("任务看板"));
+  expect(screen.getByRole("region", { name: "对话" })).toBeVisible();
+
+  await user.click(nav("AI 对话"));
+  expect(await input()).toBe(box);
+  expect(box).toHaveValue("下一条");
+  expect(screen.getByText("第一段")).toBeVisible();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("stops the reply with the first Escape and closes the panel with the next", async () => {
+  const user = await openBoard();
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  await user.click(toggle());
+  const box = await input();
+  expect(toggle()).toHaveAttribute("aria-expanded", "true");
+  await user.type(box, "你好{Enter}");
+  await user.keyboard("{Escape}");
+  expect(stopChatReply).toHaveBeenCalledOnce();
+  expect(screen.getByRole("region", { name: "对话" })).toBeVisible();
+
+  await act(async () => finish({ message: null, error: null }));
+  // This Escape only cancels an input method candidate.
+  fireEvent.keyDown(box, { key: "Escape", keyCode: 229 });
+  expect(box).toBeVisible();
+  await user.keyboard("{Escape}");
+  expect(box).not.toBeVisible();
+  expect(stopChatReply).toHaveBeenCalledOnce();
+  expect(toggle()).toHaveFocus();
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+
+  // Once loaded, opening puts the focus straight into the input.
+  await user.click(toggle());
+  expect(box).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: "关闭对话" }));
+  expect(box).not.toBeVisible();
+  expect(toggle()).toHaveFocus();
+});
+
+it("gives way to a control it covers once that has the focus, without stopping the reply", async () => {
+  const user = await openBoard();
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  const ask = screen.getByRole("button", { name: "在对话里问" });
+  layOut(900, () => [ask]);
+  await user.click(toggle());
+  await user.type(await input(), "你好{Enter}");
+  const panel = screen.getByRole("region", { name: "对话" });
+
+  // A control beside the panel can be used while it stays open.
+  act(() => refresh.focus());
+  await new Promise(requestAnimationFrame);
+  expect(panel).toBeVisible();
+
+  act(() => ask.focus());
+  await waitFor(() => expect(panel).not.toBeVisible());
+  expect(ask).toHaveFocus();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("closes with Escape from the page it covers, and leaves the focus there", async () => {
+  const user = await openBoard();
+  const refresh = screen.getByRole("button", { name: "刷新" });
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
+  // A dialog of the page opens above the panel, wherever its controls are.
+  layOut(900, () => [
+    ...document.querySelectorAll<HTMLElement>("[role=dialog], [role=dialog] *"),
+  ]);
+  await user.click(toggle());
+  await user.type(await input(), "你好{Enter}");
+  const panel = screen.getByRole("region", { name: "对话" });
+  await user.click(screen.getByRole("button", { name: "已附对话" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  await new Promise(requestAnimationFrame);
+  // It also uses the first Escape.
+  await user.keyboard("{Escape}");
+  expect(dialog).not.toBeInTheDocument();
+  expect(panel).toBeVisible();
+
+  act(() => refresh.focus());
+  await user.keyboard("{Escape}");
+  expect(panel).not.toBeVisible();
+  expect(refresh).toHaveFocus();
+
+  // Without a focus of its own the page has nowhere to keep it.
+  await user.click(toggle());
+  act(() => (document.activeElement as HTMLElement).blur());
+  await user.keyboard("{Escape}");
+  expect(panel).not.toBeVisible();
+  expect(toggle()).toHaveFocus();
+  expect(stopChatReply).not.toHaveBeenCalled();
+});
+
+it("stays open beside the page, whatever has the focus there", async () => {
+  const user = await openBoard();
+  const ask = screen.getByRole("button", { name: "在对话里问" });
+  layOut(1280, () => []);
+  await user.click(toggle());
+  await input();
+  const panel = screen.getByRole("region", { name: "对话" });
+  act(() => ask.focus());
+  await new Promise(requestAnimationFrame);
+  await user.keyboard("{Escape}");
+  expect(panel).toBeVisible();
+  expect(ask).toHaveFocus();
+});
+
+it("offers the task asked about without attaching it, and returns to its card", async () => {
+  const user = await openBoard();
+  const ask = screen.getByRole("button", { name: "在对话里问" });
+  await user.click(ask);
+  const offer = await screen.findByRole("button", {
+    name: "附带当前任务「类目节点：Kitchen」",
+  });
+  expect(screen.getByRole("region", { name: "对话" })).toContainElement(
+    document.activeElement as HTMLElement,
+  );
+  expect(setChatContext).not.toHaveBeenCalled();
+  expect(offer).toBeVisible();
+  await user.keyboard("{Escape}");
+  expect(offer).not.toBeVisible();
+  expect(ask).toHaveFocus();
+
+  // Its card is gone after a page change, so the header button takes the focus.
+  await user.click(ask);
+  await user.click(nav("运营总览"));
+  await user.click(screen.getByRole("button", { name: "关闭对话" }));
+  expect(toggle()).toHaveFocus();
+});
+
+it("docks beside wide pages, covers narrow ones and stays off personal pages", async () => {
+  const user = await openBoard();
+  const content = screen.getByRole("banner").parentElement!;
+  expect(content).not.toHaveClass("xl:pr-96");
+  await user.click(toggle());
+  const panel = screen.getByRole("region", { name: "对话" });
+  // Fixed to the window edge; only from `xl` does the page make room for it.
+  expect(panel).toHaveClass("fixed", "inset-y-0", "right-0", "w-96");
+  expect(content).toHaveClass("xl:pr-96");
+  // Tab reaches the page before the panel beside it.
+  expect(
+    screen
+      .getByRole("region", { name: "任务看板" })
+      .compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+
+  await user.click(nav("客户管理"));
+  expect(panel).not.toBeVisible();
+  expect(content).not.toHaveClass("xl:pr-96");
+  expect(
+    within(screen.getByRole("banner")).queryByRole("button", { name: "对话" }),
+  ).toBeNull();
+});
+
+it("forgets the offered task once another database is loaded", async () => {
+  const user = await openBoard();
+  await user.click(screen.getByRole("button", { name: "在对话里问" }));
+  await screen.findByRole("button", { name: /附带当前任务/ });
+  vi.mocked(importDatabase).mockResolvedValue(
+    "恢复前-20261130-101010.tqbackup",
+  );
+  await user.click(nav("设置"));
+  await user.click(screen.getByRole("button", { name: "选择文件…" }));
+  await waitFor(() => expect(getWorkspaceStatus).toHaveBeenCalledTimes(2));
+  await user.click(nav("AI 对话"));
+  await input();
+  expect(
+    screen.queryByRole("button", { name: /附带当前任务/ }),
+  ).not.toBeInTheDocument();
+});

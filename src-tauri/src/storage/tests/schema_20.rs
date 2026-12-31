@@ -80,7 +80,7 @@ fn ops_keys_are_local_and_all_uuid_relations_have_indexes() {
         assert!(valid, "{table}");
         checked += 1;
     }
-    assert_eq!(checked, 16);
+    assert_eq!(checked, 17);
     for (table, column, _, key) in relations::for_version(SCHEMA_VERSION) {
         if table.starts_with("ops_") {
             assert_eq!(key, "uid");
@@ -120,7 +120,7 @@ fn failed_ops_rebuild_is_atomic_and_retryable() {
     );
 }
 
-fn populate(root: &TempData, version: i64) {
+pub(super) fn populate(root: &TempData, version: i64) {
     let db = Connection::open(root.0.join(DATABASE)).unwrap();
     db.execute_batch(include_str!("../fixtures/ops_v15.sql"))
         .unwrap();
