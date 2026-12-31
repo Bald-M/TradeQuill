@@ -407,7 +407,7 @@ it("shows the current price and keeps earlier versions in the history", async ()
   ).toBeVisible();
 });
 
-it("checks the price form before sending and keeps it after a failed save", async () => {
+it("marks each wrong price field, moves focus there and keeps the form after a failed save", async () => {
   const user = userEvent.setup();
   vi.mocked(saveModelPrice).mockRejectedValueOnce({
     code: "MODEL_PRICE_INVALID",
@@ -415,18 +415,36 @@ it("checks the price form before sending and keeps it after a failed save", asyn
   });
   render(<ModelUsageCard />);
   const save = await screen.findByRole("button", { name: "保存单价" });
-  await chooseSelectOption("模型服务", "ChatGPT（OpenAI）");
-  await user.type(screen.getByLabelText("输入单价"), "2");
-  await user.type(screen.getByLabelText("输出单价"), "0");
-  await user.click(save);
-  expect(screen.getByRole("alert")).toHaveTextContent("请填写模型 ID");
-  await user.type(screen.getByLabelText("模型 ID"), " sample-c ");
-  await user.click(save);
-  expect(screen.getByRole("alert")).toHaveTextContent(/单价须为大于 0/);
-  expect(saveModelPrice).not.toHaveBeenCalled();
+  const model = screen.getByLabelText("模型 ID");
+  const input = screen.getByLabelText("输入单价");
   const output = screen.getByLabelText("输出单价");
+  const from = screen.getByRole("textbox", { name: "生效日期" });
+  await chooseSelectOption("模型服务", "ChatGPT（OpenAI）");
+  await user.type(output, "0");
+  await user.clear(from);
+  // 还没保存时不提前报错。
+  for (const field of [model, input, output, from]) expect(field).toBeValid();
+  await user.click(save);
+  // 一次标出全部问题，焦点到第一处。
+  expect(model).toHaveFocus();
+  expect(model).toHaveAccessibleDescription("请填写模型 ID。");
+  expect(input).toHaveAccessibleDescription(/^输入单价须为大于 0 的数字/);
+  expect(output).toHaveAccessibleDescription(/^输出单价须为大于 0 的数字/);
+  expect(from).toHaveAccessibleDescription(/请填写有效的生效日期/);
+  for (const field of [model, input, output, from]) expect(field).toBeInvalid();
+
+  await user.keyboard(" sample-c ");
+  await user.type(input, "2");
+  await user.type(from, "2026-12-10");
+  for (const field of [model, input, from]) expect(field).toBeValid();
+  await user.click(save);
+  expect(output).toHaveFocus();
+  expect(output).toBeInvalid();
+  expect(screen.queryByText(/输入单价须/)).toBeNull();
+  expect(saveModelPrice).not.toHaveBeenCalled();
   await user.clear(output);
   await user.type(output, "8");
+  expect(output).toBeValid();
   await user.click(save);
   expect(await screen.findByText(/已有单价/)).toBeVisible();
   expect(saveModelPrice).toHaveBeenCalledExactlyOnceWith(
@@ -435,6 +453,7 @@ it("checks the price form before sending and keeps it after a failed save", asyn
       model: "sample-c",
       input: "2",
       output: "8",
+      effectiveFrom: "2026-12-10",
     }),
   );
   expect(output).toHaveValue("8");

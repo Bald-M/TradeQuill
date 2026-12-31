@@ -92,6 +92,18 @@ const blankPrice = (): ModelPriceInput => ({
   effectiveFrom: localDateValue(),
 });
 
+/** 填错的项和原因，按表单顺序。两个单价填的是同一种数字，要写明是哪一个。 */
+function priceErrors({ model, input, output, effectiveFrom }: ModelPriceInput) {
+  const errors: Partial<Record<keyof ModelPriceInput, string>> = {};
+  const amount = "须为大于 0 的数字，最多 6 位小数。";
+  if (!model.trim()) errors.model = "请填写模型 ID。";
+  if (!isAmount(input.trim())) errors.input = `输入单价${amount}`;
+  if (!isAmount(output.trim())) errors.output = `输出单价${amount}`;
+  if (!isDateValue(effectiveFrom))
+    errors.effectiveFrom = "请填写有效的生效日期（YYYY-MM-DD）。";
+  return errors;
+}
+
 type FormProps = {
   usage: ModelUsage;
   /** 上次读取失败，显示的是旧数据：不保存。 */
@@ -389,11 +401,25 @@ function CapForm({ usage: { policy }, stale, writing, write }: FormProps) {
 function Prices({ usage, stale, writing, write }: FormProps) {
   const [base, setBase] = useState(blankPrice);
   const [draft, setDraft] = useState(base);
+  /** 保存没有通过检查后才标出填错的项，改对时随即消失。 */
+  const [checked, setChecked] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
   const [saving, setSaving] = useState(false);
   const inputPrice = useRef<HTMLInputElement>(null);
   const dirty = JSON.stringify(draft) !== JSON.stringify(base);
+  const errors = checked ? priceErrors(draft) : {};
+  const fieldProps = (name: keyof ModelPriceInput) => ({
+    id: `model-price-${name}`,
+    "aria-invalid": !!errors[name],
+    "aria-describedby": errors[name] && `model-price-${name}-error`,
+  });
+  const fieldError = (name: keyof ModelPriceInput) =>
+    errors[name] && (
+      <p id={`model-price-${name}-error`} className="text-destructive">
+        {errors[name]}
+      </p>
+    );
 
   const current = usage.prices.filter(({ status }) => status === "active");
   const others = usage.prices.filter(({ status }) => status !== "active");
@@ -418,21 +444,19 @@ function Prices({ usage, stale, writing, write }: FormProps) {
   };
   const save = async () => {
     if (!dirty || stale || saving) return false;
+    const [wrong] = Object.keys(priceErrors(draft));
+    setChecked(!!wrong);
+    setError("");
+    if (wrong) {
+      document.getElementById(`model-price-${wrong}`)?.focus();
+      return false;
+    }
     const next = {
       ...draft,
       model: draft.model.trim(),
       input: draft.input.trim(),
       output: draft.output.trim(),
     };
-    const problem = !next.model
-      ? "请填写模型 ID。"
-      : !isAmount(next.input) || !isAmount(next.output)
-        ? "单价须为大于 0 的数字，最多 6 位小数。"
-        : !isDateValue(next.effectiveFrom)
-          ? "请填写有效的生效日期（YYYY-MM-DD）。"
-          : "";
-    setError(problem);
-    if (problem) return false;
     setSaving(true);
     const failed = await write(() => saveModelPrice(next));
     setSaving(false);
@@ -512,41 +536,45 @@ function Prices({ usage, stale, writing, write }: FormProps) {
           <div className={field}>
             <label htmlFor="model-price-model">模型 ID</label>
             <Input
-              id="model-price-model"
+              {...fieldProps("model")}
               placeholder="与上方所选模型的 ID 一致"
               spellCheck={false}
               value={draft.model}
               onChange={(event) => edit({ model: event.target.value })}
             />
+            {fieldError("model")}
           </div>
           <div className={field}>
             <label htmlFor="model-price-input">输入单价</label>
             <Input
               ref={inputPrice}
-              id="model-price-input"
+              {...fieldProps("input")}
               inputMode="decimal"
               value={draft.input}
               onChange={(event) => edit({ input: event.target.value })}
             />
+            {fieldError("input")}
           </div>
           <div className={field}>
             <label htmlFor="model-price-output">输出单价</label>
             <Input
-              id="model-price-output"
+              {...fieldProps("output")}
               inputMode="decimal"
               value={draft.output}
               onChange={(event) => edit({ output: event.target.value })}
             />
+            {fieldError("output")}
           </div>
           <div className={field}>
-            <label htmlFor="model-price-from">生效日期</label>
+            <label htmlFor="model-price-effectiveFrom">生效日期</label>
             <DateTimeField
-              id="model-price-from"
+              {...fieldProps("effectiveFrom")}
               label="生效日期"
               required
               value={draft.effectiveFrom}
               onChange={(effectiveFrom) => edit({ effectiveFrom })}
             />
+            {fieldError("effectiveFrom")}
           </div>
         </div>
         {error && (
