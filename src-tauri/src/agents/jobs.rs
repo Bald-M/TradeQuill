@@ -175,7 +175,7 @@ pub fn interrupt_stale(conn: &Connection, _lock: &File) -> Result<(), String> {
     Ok(())
 }
 
-/// 应用启动时调用。
+/// 没有进程在运行时，把留下的记录改为中断。应用启动和停止任务时调用。
 pub fn recover(dir: &Path) -> Result<(), String> {
     match try_lock(dir)? {
         Some(lock) => interrupt_stale(&store::open(dir)?, &lock),

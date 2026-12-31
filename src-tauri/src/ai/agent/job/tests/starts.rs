@@ -215,6 +215,18 @@ fn a_job_cut_off_by_quitting_is_marked_interrupted_on_the_next_launch() {
 }
 
 #[test]
+fn stopping_a_job_that_no_process_is_running_clears_it() {
+    let desk = Desk::new();
+    let vendor = vendor(Deepseek, |_, _| Say::Done);
+    let (job, run) = desk.start(Deepseek, &vendor.url, desk.input()).unwrap();
+    // 结果没能写下来，例如磁盘已满：名额让出了，记录还写着运行中。
+    drop(run);
+    assert_eq!(desk.jobs()["running"]["status"], "running");
+    stop(&desk.runtime, desk.path(), &job.record.id).unwrap();
+    assert_eq!(desk.latest()["status"], "interrupted");
+}
+
+#[test]
 fn reading_progress_does_not_hold_up_a_start() {
     let desk = Desk::new();
     let vendor = vendor(Deepseek, |_, _| Say::Done);

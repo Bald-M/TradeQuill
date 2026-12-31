@@ -203,6 +203,8 @@ pub(crate) fn stop(runtime: &JobRuntime, dir: &Path, id: &str) -> Result<()> {
     if runtime.halt(Some(id), "STOPPED") {
         return Ok(());
     }
+    // 没有进程在运行，只是结果没能写下来的，改为中断。
+    jobs::recover(dir).map_err(unavailable)?;
     let db = store::open(dir).map_err(unavailable)?;
     match jobs::get(&db, id).map_err(unavailable)? {
         Some(job) if job.status == JobStatus::Running => Err(Error::new(
