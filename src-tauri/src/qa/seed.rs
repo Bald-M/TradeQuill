@@ -7,6 +7,7 @@ mod s168;
 mod s168up;
 mod s170;
 mod s170up;
+mod s61;
 mod s70a;
 mod s70b;
 mod s70bup;
@@ -39,6 +40,7 @@ pub(super) fn run(name: &str, dir: &Path) -> Result<Option<String>, StepError> {
             Some(("s168", step)) => s168::run(step, dir),
             Some(("s168up", step)) => s168up::run(step, dir),
             Some(("s170up", step)) => s170up::run(step, dir),
+            Some(("s61", step)) => s61::run(step, dir),
             _ => Err(fault("QA_SEED", "没有这个种子。")),
         },
     }
