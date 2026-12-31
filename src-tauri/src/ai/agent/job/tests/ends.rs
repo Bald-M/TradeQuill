@@ -350,18 +350,38 @@ fn a_missing_purchase_price_has_its_own_reason_however_the_model_reacts() {
     assert_eq!(done.end(), "failed NO_SUBMISSION");
 }
 
+/// 候选带一条液体风险，级别由 [`rank_liquid`] 设定。
+fn risky(seen: &Seen) -> Call {
+    let (name, mut arguments) = submit(seen);
+    let risk = json!({ "code": "liquid_paste_powder", "note": "需核实包装内液体" });
+    arguments["items"][0]["risks"] = json!([risk]);
+    (name, arguments)
+}
+
+#[test]
+fn a_candidate_excluded_for_its_risk_needs_no_price() {
+    // 待人判定的 P2 还没有排除，仍然缺采购价。
+    for (level, reason) in [("P0", "NO_SUBMISSION"), ("P2", "PRICE_MISSING")] {
+        let mut desk = Desk::new();
+        rank_liquid(&mut desk.db, level, None);
+        let done = desk.run(Deepseek, desk.input(), |round, seen| match round {
+            1 => Say::Calls(vec![cached()]),
+            2 => Say::Calls(vec![risky(seen), advance("pricing")]),
+            _ => Say::Done,
+        });
+        assert_eq!(done.end(), format!("failed {reason}"), "{level}");
+        assert_eq!(desk.task().status, Stage::Pricing);
+        desk.assert_put_back(reason);
+    }
+}
+
 #[test]
 fn a_risk_that_needs_a_person_ends_the_job_and_the_next_one_continues_from_there() {
     let mut desk = Desk::new();
     rank_liquid(&mut desk.db, "P2", None);
     let done = desk.run(Deepseek, desk.input(), |round, seen| match round {
         1 => Say::Calls(vec![cached()]),
-        2 => {
-            let (name, mut arguments) = submit(seen);
-            let risk = json!({ "code": "liquid_paste_powder", "note": "需核实包装内液体" });
-            arguments["items"][0]["risks"] = json!([risk]);
-            Say::Calls(vec![(name, arguments), advance("pricing")])
-        }
+        2 => Say::Calls(vec![risky(seen), advance("pricing")]),
         3 => Say::Calls(vec![price(seen), advance("shortlisted")]),
         _ => {
             assert_eq!(seen.error(), "human_review_required");

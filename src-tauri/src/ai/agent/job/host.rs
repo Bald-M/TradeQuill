@@ -8,7 +8,7 @@ use std::{
 };
 
 use amazon_ops::{
-    candidates,
+    candidates, shortlist,
     tasks::{self, Stage},
     tools::{self, Caller, ToolError, TOOLS},
 };
@@ -334,8 +334,14 @@ impl Background for JobHost {
             let state = self.state();
             (state.stage, state.blocked)
         };
+        // 已被风险排除的候选不需要采购价。
         let unpriced = || {
-            let candidates = self.business(|db| Ok(candidates::list(db, &self.task)?));
+            let candidates = self.business(|db| {
+                let excluded = shortlist::excluded(db, &self.task)?;
+                let mut candidates = candidates::list(db, &self.task)?;
+                candidates.retain(|candidate| !excluded.contains(&candidate.id));
+                Ok(candidates)
+            });
             candidates.is_ok_and(|candidates| {
                 candidates.iter().any(|candidate| {
                     let mut metrics = candidate.metrics.iter();
