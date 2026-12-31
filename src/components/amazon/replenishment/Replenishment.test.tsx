@@ -842,6 +842,35 @@ it("compares each split with shipping everything at once", async () => {
   expect(screen.getByText(/没有有效报价/)).toBeVisible();
 });
 
+it("counts reminders by kind, the way the platform ranks the plans", async () => {
+  const result = firstBatch();
+  const low = (batch: number) => ({
+    code: "cover_low",
+    blocking: false,
+    batch,
+    message: `第 ${batch} 批上架当天按乐观销量只够卖 17 天，低于 28 天，容易断货`,
+  });
+  result.plan.issues = [
+    low(1),
+    low(2),
+    {
+      code: "cover_high",
+      blocking: false,
+      batch: 2,
+      message: "第 2 批上架当天按保守销量够卖 77 天，高于 60 天，容易压货",
+    },
+  ];
+  const user = await openPlan({ preview_ops_first_batch: [result] });
+  await user.click(button("试算"));
+  const table = within(await screen.findByRole("table", { name: "方案对比" }));
+  const chosen = table.getByRole("row", { name: /推荐/ });
+  expect(chosen).toHaveTextContent("2 种提醒");
+  expect(chosen).not.toHaveTextContent("项提醒");
+  expect(
+    screen.getByText(/依次比较阻止项个数、提醒种类数和单件完整成本/),
+  ).toBeVisible();
+});
+
 it("keeps input after a failed save, saves once and records who saved it", async () => {
   const user = await openPlan({
     save_ops_first_batch: [

@@ -840,7 +840,7 @@ it("adds the saved plan's complete cost to the cost details and reads its source
   const { user, box } = await openCost(firstBatch);
   expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
   expect(box.getByText(/2,620 件，分 4 批/)).toBeVisible();
-  expect(box.queryByText(/已过期/)).toBeNull();
+  expect(box.queryByText(/已过期|不可定款/)).toBeNull();
   expect(invoke).not.toHaveBeenCalled();
   await user.click(box.getByRole("button", { name: "查看方案出处" }));
   expect(await box.findByRole("alert")).toHaveTextContent("找不到该计算记录");
@@ -857,6 +857,12 @@ it("says when the saved plan is out of date instead of presenting its cost as cu
   const { box } = await openCost({ ...firstBatch, stale: true });
   expect(box.getByText(/已过期/)).toHaveTextContent(/「补货计划」重新测算/);
   expect(box.getByText("7.453067796301681196159612187 USD")).toBeVisible();
+});
+
+it("says when the saved plan cannot be finalized so its cost is not read as approved", async () => {
+  const { box } = await openCost({ ...firstBatch, finalizable: false });
+  expect(box.getByText(/不可定款/)).toHaveTextContent(/原因见「补货计划」/);
+  expect(box.queryByText(/已过期/)).toBeNull();
 });
 
 it("says no plan has been calculated yet and never shows zero for it", async () => {

@@ -366,7 +366,12 @@ function Comparison({ result }: { result: FirstBatch }) {
           <tbody>
             {rows.map((row, index) => {
               const blocking = row.issues.filter((issue) => issue.blocking);
-              const others = row.issues.length - blocking.length;
+              // 同一种提醒会逐批重复，平台排序只算一次，这里跟着算。
+              const kinds = new Set(
+                row.issues
+                  .filter((issue) => !issue.blocking)
+                  .map((issue) => issue.code),
+              ).size;
               return (
                 <tr key={index} className="border-t">
                   <th
@@ -415,7 +420,7 @@ function Comparison({ result }: { result: FirstBatch }) {
                       "没有阻止项"
                     )}
                     <p className={small}>
-                      {others ? `${others} 项提醒` : "没有提醒"}
+                      {kinds ? `${kinds} 种提醒` : "没有提醒"}
                     </p>
                   </td>
                 </tr>
@@ -424,6 +429,9 @@ function Comparison({ result }: { result: FirstBatch }) {
           </tbody>
         </table>
       </div>
+      <p className={small}>
+        选方案时依次比较阻止项个数、提醒种类数和单件完整成本，取最低的。都超资金上限时先比最高占用。
+      </p>
       {skipped.length > 0 && (
         <div className={small}>
           <p>没有参与比较的渠道或拆法：</p>

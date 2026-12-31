@@ -195,18 +195,20 @@ function FirstBatchCost({ plan }: { plan: ShortlistRow["firstBatch"] }) {
             {count(String(plan.units))} 件，分 {plan.batches} 批 ·{" "}
             {shortTime(plan.calculatedAt)} 保存
           </p>
-          {plan.stale && (
+          {plan.stale ? (
             <p className="rounded bg-warning p-2 text-warning-foreground">
               方案已过期，所用参数或证据有更新，请到「补货计划」重新测算。
             </p>
+          ) : (
+            !plan.finalizable && <p>这个方案不可定款，原因见「补货计划」。</p>
           )}
-          <Collapsible className="space-y-2">
+          <Collapsible>
             <CollapsibleTrigger asChild>
               <Button variant="outline" size="sm">
                 查看方案出处
               </Button>
             </CollapsibleTrigger>
-            <CollapsibleContent>
+            <CollapsibleContent className="mt-2">
               <SourceDetail calculationId={plan.calculationId} />
             </CollapsibleContent>
           </Collapsible>
