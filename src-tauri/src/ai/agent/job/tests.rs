@@ -33,6 +33,7 @@ use tauri::async_runtime::block_on;
 use Provider::{Anthropic, Deepseek};
 
 mod ends;
+mod quotes;
 mod replaceable;
 mod scope;
 mod starts;

@@ -1,7 +1,7 @@
 //! 物流费率的桌面边界。前端只持有原件预览编号；身份取自系统凭据库。
 mod ocr;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod xlsx;
 
 use crate::{
@@ -247,7 +247,10 @@ impl Previews {
             Original::File { token, .. } => {
                 let guard = self.0.lock().map_err(|_| unavailable())?;
                 let preview = guard.as_ref().filter(|preview| preview.token == *token);
-                preview.ok_or_else(expired)?.text.clone()
+                let preview = preview.ok_or_else(expired)?;
+                // 写入时会被拒绝的原件，不必发送。
+                preview.source.validate()?;
+                preview.text.clone()
             }
         };
         let text = text.filter(|text| !text.trim().is_empty()).ok_or_else(|| {

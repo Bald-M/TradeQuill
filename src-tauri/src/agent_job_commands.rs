@@ -9,6 +9,7 @@ use crate::{
         chat::ModelChoice,
         job::{self, AgentJob, AgentJobs, JobRuntime, TaskInput},
     },
+    rate_commands::{Original, Previews},
 };
 
 type Result<T> = std::result::Result<T, ai::ledger::Error>;
@@ -35,6 +36,22 @@ pub(crate) async fn start_agent_task(
     };
     let plan = |dir: &Path, id: &str| job::plan(dir, &ai::KeyringStore, choice, JobKind::Task, id);
     let (job, run) = job::start(&jobs, data_dir(&app)?, input, plan).await?;
+    tauri::async_runtime::spawn(run.execute());
+    Ok(job)
+}
+
+/// 核对条件后识别一份报价，返回时已经在后台运行。写入草稿后才用掉原件预览。
+#[tauri::command]
+pub(crate) async fn start_agent_quote(
+    app: tauri::AppHandle,
+    jobs: tauri::State<'_, JobRuntime>,
+    previews: tauri::State<'_, Previews>,
+    original: Original,
+    choice: ModelChoice,
+) -> Result<AgentJob> {
+    let plan = |dir: &Path, id: &str| job::plan(dir, &ai::KeyringStore, choice, JobKind::Quote, id);
+    let started = job::quote::start(&jobs, data_dir(&app)?, &previews, original, plan);
+    let (job, run) = started.await?;
     tauri::async_runtime::spawn(run.execute());
     Ok(job)
 }

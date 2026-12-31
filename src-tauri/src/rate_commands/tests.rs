@@ -5,8 +5,13 @@ use std::{
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-fn workbook(data: &str) -> Vec<u8> {
+pub(crate) fn workbook(data: &str) -> Vec<u8> {
     make_book(data, false)
+}
+
+/// 选择一份原件，返回预览编号。
+pub(crate) fn preview(previews: &Previews, name: &str, bytes: Vec<u8>) -> String {
+    previews.prepare(name.into(), bytes).unwrap().token
 }
 
 fn make_book(data: &str, old_epoch: bool) -> Vec<u8> {
@@ -159,6 +164,20 @@ fn pasted_text_is_checked_before_it_is_sent_by_the_same_rules_as_when_it_is_save
         });
         assert!(saved.is_err());
     }
+}
+
+#[test]
+fn a_file_that_could_not_be_saved_later_is_refused_before_its_text_is_sent() {
+    let previews = Previews::default();
+    // 文件名里疑似有密钥，写入时会被拒绝。
+    let token = preview(&previews, "sk-synthetic.txt", b"21 kg".into());
+    let file = Original::File {
+        token,
+        mapping: None,
+    };
+    let error = previews.text(&file).unwrap_err();
+    let saved = previews.with_original(file, |source| source.validate());
+    assert_eq!(error.message, saved.unwrap_err().message);
 }
 
 #[derive(Default)]

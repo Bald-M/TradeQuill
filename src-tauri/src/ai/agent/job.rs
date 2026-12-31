@@ -5,6 +5,7 @@
 mod figures;
 mod host;
 mod notes;
+pub(crate) mod quote;
 
 use std::{
     fs::File,

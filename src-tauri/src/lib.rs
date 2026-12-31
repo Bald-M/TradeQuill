@@ -1713,6 +1713,7 @@ pub fn run() {
             test_agent_connection,
             source_status,
             agent_job_commands::start_agent_task,
+            agent_job_commands::start_agent_quote,
             agent_job_commands::stop_agent_job,
             agent_job_commands::list_agent_jobs,
             model_usage,
