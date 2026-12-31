@@ -357,7 +357,7 @@ async function duplicates() {
       field("内容", rows).value === "红",
     "duplicate-spec-blamed",
   );
-  await snap("duplicate-spec");
+  await snap("duplicate-spec", false);
   await errorFocus("spec", form, "保存子款", "子款编号");
   await click("返回款式", "variant-back", form);
   await leave("放弃并离开", "variant-discard");
@@ -1623,7 +1623,8 @@ async function afterRestart() {
       "history-kept-" + code,
     );
   }
-  await snap("restart-history");
+  variant(RED).querySelector("ol").scrollIntoView({ block: "start" });
+  await snap("restart-history", false);
 }
 
 /** 只按 Tab，直到焦点落在目标上；焦点每次都应当在窗口里看得见。 */
@@ -1825,7 +1826,8 @@ async function backupAndRestore() {
           .join(),
     "mapping-ids-same-after-restore",
   );
-  await snap("restored-history");
+  variant(RED).querySelector("ol").scrollIntoView({ block: "start" });
+  await snap("restored-history", false);
 }
 
 /** 连续翻页：读取后焦点仍在“下一页”，再按回车就能继续。 */
