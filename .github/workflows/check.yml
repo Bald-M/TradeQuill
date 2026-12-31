@@ -44,6 +44,18 @@ jobs:
           for script in src-tauri/src/qa/lib.js src-tauri/src/qa/scenarios/*.js; do
             node --check "$script"
           done
+      # 机器默认是 UTC，看不出界面显示的是本地时间还是 UTC。
+      - name: Use a time zone other than UTC (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sudo systemsetup -settimezone Asia/Shanghai || true
+          if [ "$(date +%z)" != +0800 ]; then
+            sudo ln -sf /var/db/timezone/zoneinfo/Asia/Shanghai /etc/localtime
+          fi
+          test "$(date +%z)" = +0800
+      - name: Use a time zone other than UTC (Windows)
+        if: runner.os == 'Windows'
+        run: tzutil /s "China Standard Time"
       - name: Run the scenarios
         shell: bash
         env:

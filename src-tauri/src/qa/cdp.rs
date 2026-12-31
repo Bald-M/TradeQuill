@@ -13,7 +13,10 @@ pub fn dispatch(
 ) {
     if !matches!(
         method.as_str(),
-        "Runtime.evaluate" | "Page.captureScreenshot" | "Input.dispatchKeyEvent"
+        "Runtime.evaluate"
+            | "Page.captureScreenshot"
+            | "Input.dispatchKeyEvent"
+            | "Input.dispatchMouseEvent"
     ) {
         let _ = tx.send(Err("Unknown QA operation".to_string()));
         return;
