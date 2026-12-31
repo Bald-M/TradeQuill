@@ -485,6 +485,7 @@ fn sentences(blockers: &[Blocker]) -> String {
 /// 选「留」和定款要用的报告状态。读出来之后规则不再访问数据库。
 pub(super) struct State {
     report_id: String,
+    latest: bool,
     lock: Option<&'static str>,
     stage: Stage,
     /// 当天的风险规则排除了该产品。
@@ -517,6 +518,7 @@ impl State {
         let risks = risks(tx, &task.id, today)?;
         Ok(Self {
             report_id: report.id.clone(),
+            latest: target.latest,
             lock: target.lock(),
             stage: task.status,
             excluded: target.changing() && risks.excludes(&report.candidate_id),
@@ -579,6 +581,10 @@ impl State {
                 code: "locked",
                 message: reason.into(),
             });
+        }
+        // 旧版上什么都做不了，其余原因要到最新版上看。
+        if !self.latest {
+            return blockers;
         }
         blockers.extend(self.limits("定款"));
         let mut add = |code, message: String| blockers.push(Blocker { code, message });

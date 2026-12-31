@@ -46,6 +46,54 @@ fn peak_from(day: &str) -> ReportOptions {
 
 const LATEST: &str = "lifecycle.sea.latestShipOn";
 
+/// 改某个报价全部各段的时效。
+fn transit(case: &Case, key: &str, days: i64) {
+    let text = format!(
+        "UPDATE ops_params SET value=json_set(value,'$.transit_days',{days}) WHERE param_key='{key}'"
+    );
+    sql(case, &text);
+}
+
+/// 某个报价到 `from` 为止，之后换成时效 `days` 天的下一段。
+fn next_quote(case: &mut Case, key: &str, from: &str, days: i64) {
+    let rules = params::list(&case.db).unwrap();
+    let rule = rules.into_iter().find(|rule| rule.key == key).unwrap();
+    let end = format!("UPDATE ops_params SET effective_to='{from}' WHERE param_key='{key}'");
+    sql(case, &end);
+    let Content::Json(mut quote) = rule.content else {
+        panic!("{key}")
+    };
+    quote["transit_days"] = json!(days);
+    let mut next = param(None, 1, "0", Status::Active);
+    (next.table, next.key, next.content) = (rule.table, rule.key, Content::Json(quote));
+    (next.effective_from, next.effective_to) = (from.into(), rule.effective_to);
+    params::save(&mut case.db, &human(), next).unwrap();
+}
+
+/// 海运最晚发货日，以及明细里每一行的文字和数值。
+fn latest_ship(shown: &Value) -> (&str, Vec<(&str, &str)>) {
+    let latest = figure(shown, LATEST);
+    assert_eq!(latest["state"], "ready", "{latest}");
+    let lines = array(&latest["source"]["lines"])
+        .iter()
+        .map(|line| {
+            (
+                line["item"].as_str().unwrap(),
+                line["value"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    (latest["value"].as_str().unwrap(), lines)
+}
+
+/// 「生命周期」数字下面直接显示的提醒。
+fn reminders(shown: &Value) -> Vec<&str> {
+    let sections = array(&shown["sections"]);
+    let section = sections.iter().find(|s| s["code"] == "lifecycle").unwrap();
+    let notices = array(&section["notices"]).iter();
+    notices.map(|notice| notice.as_str().unwrap()).collect()
+}
+
 #[test]
 fn the_latest_ship_date_uses_the_transit_time_of_its_own_season() {
     let mut case = crossing();
@@ -90,27 +138,179 @@ fn the_latest_ship_date_uses_the_transit_time_of_its_own_season() {
 }
 
 #[test]
-fn a_season_without_a_quote_or_a_rule_leaves_the_latest_ship_date_missing() {
-    let mut case = crossing();
-    let reason = |case: &mut Case, start: &str| {
-        let (_, shown) = generate(case, &peak_from(start));
-        let latest = figure(&shown, LATEST).clone();
-        assert_eq!(latest["state"], "missing", "{latest}");
-        assert!(latest["value"].is_null());
-        latest["reason"].as_str().unwrap().to_string()
+fn each_day_is_checked_against_the_quote_in_force_on_that_day() {
+    // 05-10 起换成更慢的下一段。旺季报价仍是 23 天，但 05-18 属于淡季，不能借用。
+    let mut case = reviewing();
+    next_quote(&mut case, "sea/off_peak", "2026-05-10", 40);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    let slower = (
+        "2026-05-09",
+        vec![
+            (
+                "最晚发货日 2026-05-09 属于淡季，按淡季报价时效 2026-06-01 到仓",
+                "23",
+            ),
+            ("2026-05-09 是否为旺季", "0"),
+            (
+                "再晚一天（2026-05-10）属于淡季，按淡季报价时效赶不上旺季开始日 2026-06-10",
+                "40",
+            ),
+        ],
+    );
+    assert_eq!(latest_ship(&shown), slower);
+    let lines = array(&figure(&shown, LATEST)["source"]["lines"]);
+    let quoted_from = |line: usize| &lines[line]["params"][0]["effectiveFrom"];
+    assert_eq!(quoted_from(0), "2026-01-01");
+    assert_eq!(quoted_from(2), "2026-05-10", "写明换成了哪一段报价");
+    // 旺季报价也变慢时，那天不论属于哪个时段都赶不上，依据仍写那天的报价。
+    next_quote(&mut case, "sea/peak", "2026-05-10", 45);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown), slower);
+    assert!(reminders(&shown).is_empty());
+
+    // 05-10 起换成更快的下一段，05-18 发货赶得上。
+    let mut case = reviewing();
+    transit(&case, "sea/off_peak", 40);
+    next_quote(&mut case, "sea/off_peak", "2026-05-10", 23);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-05-18");
+    assert!(reminders(&shown).is_empty());
+
+    // 最快的一段在计划发货日之前就换掉了，同样要算到。
+    let mut case = reviewing();
+    transit(&case, "sea/off_peak", 10);
+    next_quote(&mut case, "sea/off_peak", "2026-05-15", 40);
+    let late = ReportOptions {
+        ship_on: date("2026-05-20"),
+        ..peak_from("2026-06-10")
     };
-    // 07-09 起淡旺季参数没有覆盖，不能猜它属于哪个时段。
-    let uncovered = reason(&mut case, "2026-08-01");
-    assert!(uncovered.contains("2026-07-09"), "{uncovered}");
-    assert!(uncovered.contains("cost_rule/season"), "{uncovered}");
-    // 旺季报价已过期，05-18 属于旺季，算不出它能不能赶上。
+    let (_, shown) = generate(&mut case, &late);
+    assert_eq!(latest_ship(&shown).0, "2026-05-14");
+    assert!(reminders(&shown).is_empty());
+
+    // 旺季和旺季报价同一天才生效，计划发货日还没有这份报价，按 05-18 当天有效的报价算。
+    let mut case = crossing();
+    let same_day = "UPDATE ops_params SET effective_from='2026-05-12' WHERE param_key='sea/peak'";
+    sql(&case, same_day);
+    transit(&case, "sea/peak", 23);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    let expected = vec![
+        (
+            "最晚发货日 2026-05-18 属于旺季，按旺季报价时效 2026-06-10 到仓",
+            "23",
+        ),
+        ("2026-05-18 是否为旺季", "1"),
+    ];
+    assert_eq!(latest_ship(&shown), ("2026-05-18", expected));
+    assert!(reminders(&shown).is_empty());
+    // 这份报价要 30 天时，旺季里每天都赶不上，退到换季前一天。
+    transit(&case, "sea/peak", 30);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    let (day, lines) = latest_ship(&shown);
+    assert_eq!(day, "2026-05-11");
+    let later = "再晚一天（2026-05-12）属于旺季，按旺季报价时效赶不上旺季开始日 2026-06-10";
+    assert_eq!(lines[2], (later, "30"));
+    assert!(reminders(&shown).is_empty());
+}
+
+#[test]
+fn a_quote_that_lapses_on_the_way_is_an_estimate_and_the_report_says_when_it_ends() {
+    let mut case = reviewing();
+    let ends = |case: &Case, day: &str| {
+        let text =
+            format!("UPDATE ops_params SET effective_to='{day}' WHERE param_key='sea/off_peak'");
+        sql(case, &text);
+    };
+    // 结束日当天已经失效，前一天还有效。
+    ends(&case, "2026-05-19");
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-05-18");
+    assert!(reminders(&shown).is_empty());
+    for day in ["2026-05-18", "2026-05-10"] {
+        ends(&case, day);
+        let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+        let arrival = format!(
+            "最晚发货日 2026-05-18 属于淡季，按淡季报价时效 2026-06-10 到仓；\
+             该报价 {day} 失效，发货前要重新询价"
+        );
+        let expected = vec![(arrival.as_str(), "23"), ("2026-05-18 是否为旺季", "0")];
+        assert_eq!(latest_ship(&shown), ("2026-05-18", expected));
+        // 空运报价还有效，不用提醒。
+        let reminder = format!(
+            "sea 最晚发货日：2026-05-18 按淡季报价估算；该报价 {day} 失效，发货前要重新询价。"
+        );
+        assert_eq!(reminders(&shown), [reminder]);
+    }
+    // 结果用的报价有效，但再晚一天赶不上是按失效的旺季报价算的，明细同样写明。
+    let mut crossed = crossing();
+    let ended = "UPDATE ops_params SET effective_to='2026-05-10' WHERE param_key='sea/peak'";
+    sql(&crossed, ended);
+    let (_, shown) = generate(&mut crossed, &peak_from("2026-06-10"));
+    let (day, lines) = latest_ship(&shown);
+    assert_eq!(day, "2026-05-11");
+    let later = "再晚一天（2026-05-12）属于旺季，按旺季报价时效赶不上旺季开始日 2026-06-10；\
+                 该报价 2026-05-10 失效，发货前要重新询价";
+    assert_eq!(lines[2], (later, "30"));
+    assert!(reminders(&shown).is_empty());
+    // 倒推到计划发货日之前，那时计划用的报价还没有生效。
+    let starts = "UPDATE ops_params SET effective_from='2026-05-01' WHERE param_key='sea/off_peak'";
+    sql(&case, starts);
+    let (_, shown) = generate(&mut case, &peak_from("2026-05-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-04-17");
+    assert_eq!(
+        reminders(&shown),
+        ["sea 最晚发货日：2026-04-17 按淡季报价估算；该报价 2026-05-01 才生效，发货前要重新询价。"]
+    );
+}
+
+#[test]
+fn days_without_a_quote_are_skipped_and_the_report_names_them() {
+    let mut case = crossing();
+    // 旺季报价已过期：旺季那几天不考虑，也不借用淡季的时效，退到淡季最后一天。
     sql(
         &case,
         "UPDATE ops_params SET effective_to='2026-04-01' WHERE param_key='sea/peak'",
     );
-    let unquoted = reason(&mut case, "2026-06-10");
-    assert!(unquoted.contains("2026-05-18 属于旺季"), "{unquoted}");
-    assert!(unquoted.contains("freight_quote/sea/peak"), "{unquoted}");
+    // 淡季报价中途换了一段，和旺季无关，没有报价的几天仍合成一段写。
+    next_quote(&mut case, "sea/off_peak", "2026-05-15", 23);
+    let skipped = |days: &str, season: &str| {
+        format!("{days} 属于{season}，没有可用报价，没有考虑在这段时间发货，实际可能可以更晚")
+    };
+    let reminder = |text: &str| format!("sea 最晚发货日：{text}。");
+    let peak = skipped("2026-05-12 至 2026-05-18", "旺季");
+    let expected = vec![
+        (
+            "最晚发货日 2026-05-11 属于淡季，按淡季报价时效 2026-06-03 到仓",
+            "23",
+        ),
+        ("2026-05-11 是否为旺季", "0"),
+        (peak.as_str(), "7"),
+    ];
+    // 计划在没有报价的旺季里发货时，更早的淡季仍有报价，结果不变。
+    for ship in [SHIP, "2026-05-20"] {
+        let options = ReportOptions {
+            ship_on: date(ship),
+            ..peak_from("2026-06-10")
+        };
+        let (_, shown) = generate(&mut case, &options);
+        assert_eq!(latest_ship(&shown), ("2026-05-11", expected.clone()));
+        assert_eq!(reminders(&shown), [reminder(&peak)]);
+    }
+    // 中间几天有报价但赶不上，没有报价的两段分开写。
+    sql(
+        &case,
+        "UPDATE ops_params SET effective_from='2026-05-13', effective_to='2026-05-17'
+         WHERE param_key='sea/peak'",
+    );
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-05-11");
+    assert_eq!(
+        reminders(&shown),
+        [
+            reminder(&skipped("2026-05-17 至 2026-05-18", "旺季")),
+            reminder(&skipped("2026-05-12", "旺季")),
+        ]
+    );
     // 旺季从 06-01 才开始：剩下的天数比已知的最短时效还少，缺旺季报价不影响结果。
     for (value, day) in [("off_peak", "effective_to"), ("peak", "effective_from")] {
         let text = format!(
@@ -120,7 +320,66 @@ fn a_season_without_a_quote_or_a_rule_leaves_the_latest_ship_date_missing() {
         sql(&case, &text);
     }
     let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
-    assert_eq!(figure(&shown, LATEST)["value"], "2026-05-18");
+    assert_eq!(latest_ship(&shown).0, "2026-05-18");
+    assert!(reminders(&shown).is_empty());
+    // 05-15 起的淡季报价只要 5 天，比计划发货日那份快：06-01 至 06-05 又可能赶上，要提醒。
+    let faster = "UPDATE ops_params SET value=json_set(value,'$.transit_days',5)
+        WHERE param_key='sea/off_peak' AND effective_from='2026-05-15'";
+    sql(&case, faster);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-05-31");
+    let possible = skipped("2026-06-01 至 2026-06-05", "旺季");
+    assert_eq!(reminders(&shown), [reminder(&possible)]);
+
+    // 同一天有两份报价时分不清用哪份，不能悄悄改用计划发货日的那份。
+    let mut case = reviewing();
+    next_quote(&mut case, "sea/off_peak", "2026-05-10", 40);
+    let overlap = "UPDATE ops_params SET effective_to='2026-07-01' WHERE param_key='sea/off_peak'";
+    sql(&case, overlap);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-05-09");
+    let conflicting = skipped("2026-05-10 至 2026-05-18", "淡季");
+    assert_eq!(reminders(&shown), [reminder(&conflicting)]);
+}
+
+#[test]
+fn an_unknown_season_or_no_quote_at_all_leaves_the_latest_ship_date_missing() {
+    let mut case = crossing();
+    let reason = |case: &mut Case, start: &str| {
+        let (_, shown) = generate(case, &peak_from(start));
+        let latest = figure(&shown, LATEST).clone();
+        assert_eq!(latest["state"], "missing", "{latest}");
+        assert!(latest["value"].is_null());
+        assert!(reminders(&shown).is_empty());
+        latest["reason"].as_str().unwrap().to_string()
+    };
+    // 07-09 起淡旺季参数没有覆盖，不能猜它属于哪个时段。
+    let uncovered = reason(&mut case, "2026-08-01");
+    assert!(uncovered.contains("2026-07-09"), "{uncovered}");
+    assert!(uncovered.contains("cost_rule/season"), "{uncovered}");
+    // 计划发货日和之前两个时段都没有报价。
+    sql(
+        &case,
+        "UPDATE ops_params SET effective_from='2026-06-20' WHERE param_key LIKE 'sea/%'",
+    );
+    let unquoted = reason(&mut case, "2026-06-10");
+    assert!(unquoted.contains("2026-06-10 属于旺季"), "{unquoted}");
+    assert!(unquoted.contains("freight_quote/sea/peak"), "{unquoted}");
+
+    // 时段未知的几天离旺季开始日太近，反正赶不上，不影响结果。早已过期的更快报价不能当依据。
+    let mut case = reviewing();
+    transit(&case, "sea/off_peak", 10);
+    next_quote(&mut case, "sea/off_peak", "2026-03-01", 23);
+    let ends = "UPDATE ops_params SET effective_to='2026-05-25' WHERE param_key='season'";
+    sql(&case, ends);
+    let (_, shown) = generate(&mut case, &peak_from("2026-06-10"));
+    assert_eq!(latest_ship(&shown).0, "2026-05-18");
+    assert!(reminders(&shown).is_empty());
+    // 旺季报价只要 10 天：那几天如果是旺季就赶得上，05-18 不一定是最晚的一天。
+    transit(&case, "sea/peak", 10);
+    let uncertain = reason(&mut case, "2026-06-10");
+    assert!(uncertain.contains("2026-05-31"), "{uncertain}");
+    assert!(uncertain.contains("cost_rule/season"), "{uncertain}");
 }
 
 #[test]

@@ -112,6 +112,31 @@ fn a_verdict_counts_only_while_its_version_is_the_latest() {
 }
 
 #[test]
+fn an_old_version_only_says_that_it_is_not_the_latest() {
+    let (mut case, report, plan) = vetted();
+    let candidate = case.candidates[0].clone();
+    let next = reports::generate(&mut case.db, &human(), &candidate, &options("2026-05-02"));
+    let next = next.unwrap().id;
+    conclude(&mut case, 0, Verdict::Keep).unwrap();
+    // 最新版照常逐条列出还差什么。
+    let shown = view(&mut case.db, &next);
+    assert_eq!(blockers(&shown), ["checklist", "score", "planMissing"]);
+    // 「留」是在第 2 版给的。第 1 版上什么都做不了，不能再要求在本版重新给出结论。
+    let old = view(&mut case.db, &report);
+    assert_eq!(
+        old["blockers"],
+        json!([{"code":"locked","message":"这不是最新版，请在最新版上操作。"}])
+    );
+    let input = finalizing(&case, &report, &COMPETITORS);
+    let error = finalize(&mut case, &input, Some(&plan)).unwrap_err();
+    assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
+    assert_eq!(
+        error.message,
+        "还不能定款：这不是最新版，请在最新版上操作。"
+    );
+}
+
+#[test]
 fn products_ruled_out_by_people_do_not_end_the_task_without_a_verdict() {
     let mut case = reviewing();
     exclude(&mut case, 0);

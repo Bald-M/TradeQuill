@@ -218,7 +218,7 @@ export interface ReportSection {
     calculationIds: string[];
   } | null;
   figures: Figure[];
-  /** 平台的固定说明，例如哪些数据源还没有接入。 */
+  /** 平台写的说明：哪些数据源还没有接入，以及数字的前提，如报价在发货前失效。 */
   notices: string[];
 }
 
@@ -302,7 +302,7 @@ export interface ReportView {
   latest: boolean;
   /** 数据或参数在生成后有变化。 */
   stale: boolean;
-  /** 计划发货日早于今天。 */
+  /** 计划发货日早于今天。只对还会继续评审的最新版判断，旧版恒为 false。 */
   shipPassed: boolean;
   /** 现在不能评分、评审和给结论的原因。 */
   lockedReason: string | null;
