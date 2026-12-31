@@ -715,7 +715,7 @@ fn schema_eleven_upgrade_adds_ops_tables_atomically_and_keeps_data() {
     for _ in 0..2 {
         initialize(root.0.clone()).unwrap();
         assert_eq!(count("PRAGMA user_version"), SCHEMA_VERSION);
-        assert_eq!(count(ops), 22);
+        assert_eq!(count(ops), 24);
         assert_eq!(customer_names(&root), ["Keep me"]);
         // Written on the first pass, still there after the second start.
         connection
@@ -1358,7 +1358,8 @@ fn rejects_the_working_database_and_its_symlink_without_writing() {
 mod commerce;
 pub(super) mod schema_19;
 mod schema_20;
-mod schema_22;
+mod schema_23;
+mod workflow;
 
 #[test]
 fn unpadded_dates_are_normalized_and_reminder_does_not_panic() {

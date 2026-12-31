@@ -1126,7 +1126,7 @@ fn product_archive_does_not_touch_private_products_or_suppliers() {
     let original = root.0.join("original.sqlite3");
     fs::copy(&path, &original).unwrap();
 
-    schema_22::save_archive(&root);
+    schema_23::save_archive(&root);
     schema_19::assert_preserved(&original, &path);
     let db = open(root.0.clone()).unwrap();
     let query = serde_json::from_value(serde_json::json!({ "page": 1 })).unwrap();

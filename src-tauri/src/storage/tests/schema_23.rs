@@ -173,7 +173,7 @@ fn product_mappings_survive_restart_backup_and_restore() {
 }
 
 #[test]
-fn product_orphans_are_rejected_from_schema_22() {
+fn product_orphans_are_rejected_from_schema_23() {
     let root = TempData::new();
     save_archive(&root);
     let mut db = open(root.0.clone()).unwrap();
@@ -184,12 +184,12 @@ fn product_orphans_are_rejected_from_schema_22() {
             .execute(&format!("UPDATE {table} SET {column} = 'missing'"), [])
             .unwrap();
         assert!(changed > 0, "{table}");
-        let error = relations::check(&tx, 22).unwrap_err();
+        let error = relations::check(&tx, 23).unwrap_err();
         assert_eq!(
             error.to_string(),
             "数据库存在无效的关联记录。",
             "{table}.{column}"
         );
-        relations::check(&tx, 21).unwrap();
+        relations::check(&tx, 22).unwrap();
     }
 }

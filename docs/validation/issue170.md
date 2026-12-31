@@ -1,6 +1,6 @@
 # Issue #170 商品档案验收
 
-验证范围为商品档案页面、编码映射和编码查询。全部使用合成数据，未连接亚马逊店铺、团队服务器或外部模型。操作与限制见[商品档案](../product-archive.md)，表结构见[运营本机存储](../amazon-ops-storage.md#商品档案schema-22170)。
+验证范围为商品档案页面、编码映射和编码查询。全部使用合成数据，未连接亚马逊店铺、团队服务器或外部模型。操作与限制见[商品档案](../product-archive.md)，表结构见[运营本机存储](../amazon-ops-storage.md#商品档案schema-23170)。
 
 原生桌面验收尚未完成，清单见[待协调者实测](#待协调者实测)。
 
@@ -15,7 +15,7 @@
 | 跨店同名保持隔离                         | `keeps the same SKU in another store as a separate mapping`                                                                                                                                                              | 同上                                                                                                                                                                                                                                                                                                                                                |
 | 更正后可还原旧订单所用映射               | `corrects from today, requires a reason and keeps the old mapping in the history`<br>`lists the earlier history of the same code that a correction changes`<br>`looks up the mapping of a past date and opens its style` | products.rs：`correction_keeps_old_dates_and_old_row`、`corrections_can_start_on_or_before_the_old_start`、`correction_reaches_back_over_earlier_corrections`、`factory_correction_reaches_back_over_earlier_corrections`、`failed_correction_rolls_back_the_closed_row`<br>按映射编号在列表里找到款式：`styles_are_paged_and_searched_by_any_code` |
 | 个人产品和供应商表不变                   | 无，页面只调用商品档案的九个接口                                                                                                                                                                                         | [commerce.rs](../../src-tauri/src/storage/tests/commerce.rs)：`product_archive_does_not_touch_private_products_or_suppliers`                                                                                                                                                                                                                        |
-| 迁移回滚、重启保留数据、拒绝高版本库     | 无                                                                                                                                                                                                                       | [schema_22.rs](../../src-tauri/src/storage/tests/schema_22.rs)：`product_tables_are_added_atomically_and_existing_data_is_kept`、`product_mappings_survive_restart_backup_and_restore`<br>[tests.rs](../../src-tauri/src/storage/tests.rs)：`refuses_to_open_newer_schema`                                                                          |
+| 迁移回滚、重启保留数据、拒绝高版本库     | 无                                                                                                                                                                                                                       | [schema_23.rs](../../src-tauri/src/storage/tests/schema_23.rs)：`product_tables_are_added_atomically_and_existing_data_is_kept`、`product_mappings_survive_restart_backup_and_restore`<br>[tests.rs](../../src-tauri/src/storage/tests.rs)：`refuses_to_open_newer_schema`                                                                          |
 
 ## 已执行的检查
 

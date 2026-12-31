@@ -80,8 +80,19 @@ fn ops_keys_are_local_and_all_uuid_relations_have_indexes() {
         assert!(valid, "{table}");
         checked += 1;
     }
-    assert_eq!(checked, 22);
-    // 按名称找出全部关联列，漏登记时失败。审计可指向任一张表，不登记。
+    assert_eq!(checked, 24);
+    // 按名称找出全部关联列，漏登记时失败。以下各列不指向固定的一张表，不登记：
+    // 审计可指向任一张表。事件和任务来源的团队、归属和对象是不透明编号，团队在 #71 之前
+    // 固定为 local，归属和对象按 scope_kind、object_type 解释，不检查编号是否存在。
+    let opaque = [
+        "ops_audit_log.entity_id",
+        "ops_events.team_id",
+        "ops_events.scope_id",
+        "ops_events.object_id",
+        "ops_task_origins.team_id",
+        "ops_task_origins.scope_id",
+        "ops_task_origins.object_id",
+    ];
     let registered: Vec<_> = relations::for_version(SCHEMA_VERSION)
         .map(|(table, column, _, _)| format!("{table}.{column}"))
         .collect();
@@ -95,7 +106,7 @@ fn ops_keys_are_local_and_all_uuid_relations_have_indexes() {
     for column in columns.query_map([], |r| r.get::<_, String>(0)).unwrap() {
         let column = column.unwrap();
         assert!(
-            column == "ops_audit_log.entity_id" || registered.contains(&column),
+            opaque.contains(&column.as_str()) || registered.contains(&column),
             "{column}"
         );
     }

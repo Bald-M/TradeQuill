@@ -1,10 +1,13 @@
-//! 亚马逊运营的业务 IPC（#62、#66、#67）。界面只能读取，以及以本机操作人身份新建任务、在看板上
+//! 亚马逊运营的业务 IPC（#62、#66、#67、#168）。界面只能读取，以及以本机操作人身份新建任务、在看板上
 //! 指派/暂停/继续/取消/重跑/处理异常、保存参数和处理建议，以及在选品简化表上放行门槛、
-//! 判定 P2 风险、载入默认规则；状态推进、证据、指标、六项打勾、风险标记、计算记录、
-//! 用量和审计只由 Rust 端写入。
+//! 判定 P2 风险、载入默认规则，以及完成流程任务或报告失败、继续未处理完的事件、回放合成样例；
+//! 事件与流程任务的生成、状态推进、证据、指标、六项打勾、风险标记、计算记录、用量和审计
+//! 只由 Rust 端写入。
 
 use crate::{app_data_dir, storage, storage_task};
-use amazon_ops::{audit, candidates, evidence, params, shortlist, suggestions, tasks, Actor};
+use amazon_ops::{
+    audit, candidates, evidence, params, shortlist, suggestions, tasks, workflow, Actor,
+};
 
 async fn ops_task<T: Send + 'static>(
     app: tauri::AppHandle,
@@ -322,6 +325,84 @@ pub(crate) async fn decide_ops_p2(
     .map_err(failure("OPS_P2_REJECTED"))
 }
 
+impl From<workflow::Error> for OpsError {
+    fn from(error: workflow::Error) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+async fn flow_task<T: Send + 'static>(
+    app: tauri::AppHandle,
+    operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, workflow::Error> + Send + 'static,
+) -> Result<T, OpsError> {
+    ops_task(app, |conn| Ok(operation(conn)))
+        .await
+        .map_err(failure("OPS_WORKFLOW_FAILED"))?
+        .map_err(OpsError::from)
+}
+
+#[tauri::command]
+pub(crate) async fn list_ops_flows(
+    app: tauri::AppHandle,
+    page: u32,
+) -> Result<workflow::FlowPage, OpsError> {
+    flow_task(app, move |conn| {
+        // 同一页的事件、任务和阻塞原因来自同一份快照。
+        let tx = conn.transaction()?;
+        workflow::flows(&tx, page)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn complete_ops_flow_task(
+    app: tauri::AppHandle,
+    id: String,
+    version: i64,
+) -> Result<workflow::Receipt, OpsError> {
+    check_id(&id)?;
+    flow_task(app, move |conn| {
+        workflow::complete(conn, &Actor::local_human(), &id, version)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn fail_ops_flow_task(
+    app: tauri::AppHandle,
+    id: String,
+    version: i64,
+    reason: tasks::ExceptionKind,
+    note: String,
+) -> Result<tasks::Task, OpsError> {
+    check_id(&id)?;
+    flow_task(app, move |conn| {
+        workflow::fail(conn, &Actor::local_human(), &id, version, reason, &note)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn resume_ops_events(
+    app: tauri::AppHandle,
+) -> Result<workflow::Recovery, OpsError> {
+    flow_task(app, workflow::recover).await
+}
+
+#[tauri::command]
+pub(crate) async fn replay_ops_event_sample(
+    app: tauri::AppHandle,
+    input: workflow::SampleInput,
+) -> Result<workflow::Receipt, OpsError> {
+    flow_task(app, move |conn| {
+        workflow::replay_sample(conn, &Actor::local_human(), input)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +434,7 @@ mod tests {
         .unwrap();
         amazon_ops::migrate_uids(&tx).unwrap();
         amazon_ops::migrate_usage_runs(&tx).unwrap();
+        amazon_ops::migrate_workflow(&tx).unwrap();
         amazon_ops::migrate_products(&tx).unwrap();
         let detail = serde_json::json!(calculation_details(&tx, &id).unwrap());
         assert_eq!(detail["input"]["candidateId"], "sample");
