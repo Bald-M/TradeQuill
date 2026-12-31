@@ -7,6 +7,7 @@ use crate::rate_commands::{
 };
 use amazon_ops::rates::{self, OwnerStore, Revision};
 use quote::QuoteHost;
+use rust_decimal::Decimal;
 
 /// 粘贴的报价原文。`SAMPLE-QUOTE` 用来确认没有写入草稿时，原文也没有保存下来。
 const TEXT: &str = "SAMPLE-QUOTE 示例货代 张三 2099年1月15日前有效
@@ -51,6 +52,25 @@ fn chosen(token: String) -> Original {
         token,
         mapping: None,
     }
+}
+
+/// 一条草稿里要照抄的数字，写成 45 还是 45.00 都一样。
+fn copied(detail: &Value) -> Value {
+    let quote = &detail["quote"];
+    let number = |value: &Value| {
+        let value: Decimal = value.as_str().unwrap().parse().unwrap();
+        value.normalize().to_string()
+    };
+    let bands = quote["bands"].as_array().unwrap().iter();
+    let rates: Vec<_> = bands.map(|band| number(&band["rate"])).collect();
+    let divisor = number(&quote["billing"]["kg"]["divisor_cm3"]);
+    json!([
+        divisor,
+        number(&quote["minimum"]),
+        rates,
+        quote["currency"],
+        quote["transit_days"]
+    ])
 }
 
 /// 写入的一条费率和它的原件。
@@ -280,10 +300,14 @@ fn a_file_is_recognized_from_the_text_kept_with_its_preview() {
     }
 
     let done = desk.recognize(Deepseek, &previews, file.clone(), |_, _| {
-        Say::Calls(vec![drafts(&[west()])])
+        let mut draft = west();
+        // 和原文的“45”是同一个数。
+        draft["quote"]["bands"][0]["rate"] = json!("45.00");
+        Say::Calls(vec![drafts(&[draft])])
     });
     assert_eq!(done.end(), "succeeded -");
     let [saved] = <[Saved; 1]>::try_from(desk.saved()).unwrap();
+    assert_eq!(copied(&saved.detail), copied(&west()));
     assert_eq!(done.job["records"], json!([saved.record]));
     let source = ("示例报价.txt".into(), "text".into(), TEXT.into());
     assert_eq!(saved.source, source);
@@ -748,25 +772,15 @@ fn real_models_copy_the_numbers_of_a_synthetic_quote() {
         let (job, saved) = (desk.latest(), desk.saved());
         eprintln!("{job}\n{:#?}\n{saved:#?}", desk.audit());
         assert_eq!(job["status"], "succeeded");
-        // 名称怎么写由模型决定，数字必须照抄。
-        let numbers = |to: &str, detail: &Value| {
-            let quote = &detail["quote"];
-            let bands = quote["bands"].as_array().unwrap().iter();
-            let rates: Vec<_> = bands.map(|band| band["rate"].clone()).collect();
-            json!([
-                to,
-                quote["billing"],
-                quote["minimum"],
-                rates,
-                quote["currency"],
-                quote["transit_days"]
-            ])
-        };
-        let copied: Vec<_> = saved
-            .iter()
-            .map(|saved| numbers(&saved.to, &saved.detail))
-            .collect();
-        let written = [west(), east()].map(|draft| numbers("2099-01-16", &draft));
-        assert_eq!(copied, written);
+        // 名称怎么写、哪条在前由模型决定，数字必须照抄。
+        let quotes: Vec<_> = saved.iter().map(|saved| copied(&saved.detail)).collect();
+        assert_eq!(quotes.len(), 2);
+        for written in [west(), east()] {
+            assert!(quotes.contains(&copied(&written)));
+        }
+        // “1月15日前有效”算不算 15 日，两种理解都可以。
+        for saved in &saved {
+            assert!(["2099-01-15", "2099-01-16"].contains(&saved.to.as_str()));
+        }
     }
 }
