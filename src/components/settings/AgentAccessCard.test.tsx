@@ -392,14 +392,22 @@ it("shows the built-in agent without token, setup or test actions", async () => 
   ).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByText(/claude mcp add/)).toBeVisible();
   const row = screen.getByRole("button", { name: /内置 Agent/ });
-  expect(row).toHaveTextContent(/调用平台工具的功能尚未实现/);
-  expect(row).not.toHaveTextContent("已启用");
+  expect(row).toHaveTextContent(
+    "应用自带 · 对话中只读，后台任务可提交 · 从未调用",
+  );
+  expect(row).toHaveTextContent("已启用");
 
   await userEvent.click(row);
   expect(row).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByRole("heading", { name: "内置 Agent" })).toBeVisible();
   expect(screen.queryByRole("heading", { name: /接入配置/ })).toBeNull();
-  expect(screen.getByText(/没有令牌.*不能用它接入/)).toBeVisible();
+  const about = screen.getByText(/没有令牌.*不能用它接入/);
+  expect(about).toHaveTextContent(
+    /后台任务用它提交候选、报告草稿和费率草稿，都由人确认。/,
+  );
+  expect(about).toHaveTextContent(
+    /停用后，普通对话照常，附带资料的对话不能发送，后台任务不能开始，运行中的会停止。$/,
+  );
   expect(screen.queryByRole("tab")).toBeNull();
   expect(screen.queryByText(/claude mcp add/)).toBeNull();
   expect(screen.queryByRole("button", { name: "测试连接" })).toBeNull();
