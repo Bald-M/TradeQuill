@@ -2005,6 +2005,36 @@ it("cannot keep a candidate while a hard gate failed", async () => {
   });
 });
 
+it.each([
+  ["reviewing", true],
+  ["vetting", false],
+] as const)(
+  "says before keeping with open gates whether the task can still be rerun (%s)",
+  async (stage, rerun) => {
+    const gates = sample.gates({
+      G4: { status: "pending" },
+      G8: { status: "pass" },
+    });
+    const user = await show(
+      sample.report({
+        task: { ...sample.task, stage },
+        gates,
+        keepBlockers: [],
+        decision: null,
+      }),
+    );
+    await user.click(press("给出结论", "负责人结论"));
+    await user.click(screen.getByRole("radio", { name: "留" }));
+    const panel = region("负责人结论");
+    expect(panel).toHaveTextContent(
+      "还没有通过：G4 竞品。可以先留，定款前要处理。",
+    );
+    // 离开待评审后补不了 Agent 的资料，不能让人先留下再去重跑。
+    if (rerun) expect(panel).toHaveTextContent("请先在任务看板重跑补齐");
+    else expect(panel).not.toHaveTextContent("请先在任务看板重跑补齐");
+  },
+);
+
 it("asks an unbound person to confirm being the owner", async () => {
   const user = await show(
     sample.kept({ access: "unbound", decision: null, vetting: [] }),

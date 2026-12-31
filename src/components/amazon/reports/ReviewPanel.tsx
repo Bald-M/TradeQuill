@@ -430,6 +430,8 @@ function VerdictForm({
               open.map(({ gate }) => gate),
             )}
             。可以先留，定款前要处理。
+            {report.task.stage === "reviewing" &&
+              "缺 Agent 提交的资料时，请先在任务看板重跑补齐，任务离开待评审后不能再重跑。"}
           </p>
         )}
       </fieldset>
