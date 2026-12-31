@@ -105,7 +105,8 @@ impl Desk {
     }
 
     fn attach(&mut self, ids: &[i64]) -> Result<TaskConversation> {
-        attach(&mut self.db, self.session, &self.task, ids)
+        let title = found(&self.db, self.session)?.title;
+        attach(&mut self.db, self.session, &self.task, ids, &title)
     }
 
     fn count(&self, sql: &str) -> i64 {
@@ -502,7 +503,12 @@ fn a_refused_attachment_writes_nothing() {
     let audits = "SELECT count(*) FROM ops_audit_log";
     let before = desk.count(audits);
 
+    refused(
+        attach(&mut desk.db, desk.session, &desk.task, &[plain], "旧标题"),
+        "ATTACH_TITLE_CHANGED",
+    );
     refused(desk.attach(&[]), "ATTACH_EMPTY");
+    refused(desk.attach(&vec![plain; 2049]), "ATTACH_TOO_MANY");
     for ids in [&[foreign][..], &[plain, foreign], &[plain, 999_999]] {
         refused(desk.attach(ids), "ATTACH_MESSAGE_NOT_FOUND");
     }

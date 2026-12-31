@@ -31,6 +31,8 @@ export function TaskConversations({
   const [data, setData] = useState<TaskConversationPage | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const locked = loading || withdrawing;
   const heading = useRef<HTMLHeadingElement>(null);
   const request = useRef(0);
 
@@ -66,7 +68,7 @@ export function TaskConversations({
   const pages = data ? Math.ceil(data.total / data.pageSize) : 0;
   // 用 aria-disabled 而不是 disabled：翻到头时焦点留在按钮上。
   const turn = (label: string, page: number) => {
-    const off = loading || page < 1 || page > pages;
+    const off = locked || page < 1 || page > pages;
     return (
       <Button
         size="sm"
@@ -116,9 +118,9 @@ export function TaskConversations({
                   size="sm"
                   variant="outline"
                   className="aria-disabled:opacity-50"
-                  aria-disabled={loading}
+                  aria-disabled={locked}
                   onClick={() =>
-                    !loading &&
+                    !locked &&
                     void load(
                       data.page,
                       (reason) => `刷新失败：${reason}。下面是上次读取的内容。`,
@@ -189,7 +191,8 @@ export function TaskConversations({
                     <li key={`${item.id}:${item.version}`}>
                       <Conversation
                         item={item}
-                        readOnly={loading || !!error}
+                        readOnly={locked || !!error}
+                        onBusy={setWithdrawing}
                         onWithdrawn={() => {
                           heading.current?.focus();
                           // 已经撤回，读不到新的列表也不能再显示。
@@ -222,10 +225,12 @@ export function TaskConversations({
 function Conversation({
   item,
   readOnly,
+  onBusy,
   onWithdrawn,
 }: {
   item: TaskConversation;
   readOnly: boolean;
+  onBusy: (value: boolean) => void;
   onWithdrawn: () => void;
 }) {
   const id = useId();
@@ -245,6 +250,7 @@ function Conversation({
   async function withdraw() {
     if (busy || readOnly) return;
     setBusy(true);
+    onBusy(true);
     setError("");
     try {
       await detachTaskConversation(item.id, item.version);
@@ -252,6 +258,8 @@ function Conversation({
     } catch (failure) {
       setError(errorText(failure));
       setBusy(false);
+    } finally {
+      onBusy(false);
     }
   }
 

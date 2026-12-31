@@ -25,8 +25,19 @@ pub(crate) async fn call(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<Value, ToolError> {
+    call_in(dir, id, name, args, crate::storage::Workspace::current()).await
+}
+
+/// 多轮对话在最初选定的业务库中执行，防止等待模型期间换库后读写新数据。
+pub(crate) async fn call_in(
+    dir: Arc<PathBuf>,
+    id: &Identity,
+    name: &str,
+    args: Map<String, Value>,
+    workspace: crate::storage::Workspace,
+) -> Result<Value, ToolError> {
     let started = Instant::now();
-    let outcome = execute(dir.clone(), id.clone(), name, args).await;
+    let outcome = execute(dir.clone(), id.clone(), name, args, workspace).await;
     audit(
         dir,
         id.ops.id.clone(),
@@ -43,6 +54,7 @@ async fn execute(
     id: Identity,
     name: &str,
     args: Map<String, Value>,
+    workspace: crate::storage::Workspace,
 ) -> Result<Value, ToolError> {
     let tool = tools::TOOLS
         .iter()
@@ -79,6 +91,12 @@ async fn execute(
             None
         };
         let _access = crate::storage::shared_access()?;
+        if !workspace.is_current() {
+            return Err(ToolError::new(
+                "workspace_changed",
+                "本地数据已被替换，请重新选择资料。",
+            ));
+        }
         let mut db = crate::storage::open((*dir).clone())?;
         let result = tool.call_with_source(&mut db, &caller, Value::Object(args), |conn, query| {
             crate::sources::query::Proxy {

@@ -18,10 +18,10 @@ export function rendered() {
 }
 
 // 用例会换成假的定时器，先留下真的。
-const nextTurn = globalThis.setImmediate;
+const nextTurn = globalThis.setTimeout;
 
 /** 等渲染和 effect 都执行完。它们只占几轮事件循环，按轮数等，机器再慢也不会超时。 */
 export async function settled() {
   for (let turn = 0; turn < 20; turn++)
-    await new Promise<void>((resolve) => nextTurn(resolve));
+    await new Promise<void>((resolve) => nextTurn(resolve, 0));
 }

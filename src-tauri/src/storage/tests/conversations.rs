@@ -83,7 +83,7 @@ fn write_chat(root: &TempData, db: &mut Connection) -> (i64, String) {
         ..chat::Outcome::default()
     };
     chat::save_outcome(db, target, outcome).unwrap();
-    context::attach(db, id, &task, &[question.id]).unwrap();
+    context::attach(db, id, &task, &[question.id], "公开的提问").unwrap();
     (id, task)
 }
 

@@ -3,12 +3,9 @@ import { NumberButton, type Focus } from "@/components/amazon/shortlist/common";
 import { Provenance } from "@/components/amazon/shortlist/Provenance";
 import { toolLabels, type Citation, type CitationSource } from "@/lib/chat";
 
-function sourceFocus({
-  text,
-  tool,
-  at,
-  source,
-}: Citation & { source: CitationSource }): Focus {
+type Sourced = Citation & { source: CitationSource };
+
+function sourceFocus({ text, tool, at, source }: Sourced): Focus {
   const toolLabel = tool && (toolLabels[tool] ?? tool);
   const label = toolLabel ? `${text}（${toolLabel}）` : text;
   switch (source.kind) {
@@ -23,6 +20,49 @@ function sourceFocus({
   }
 }
 
+/** The number as the platform has it, to check the rounding and what it was said to be. */
+function Original({ text, value, unit, place, others = [] }: Citation) {
+  if (!value) return null;
+  // A ratio is kept as a fraction, with the unit 比例 or none at all.
+  const amount = (value: string, unit?: string | null) =>
+    unit && unit !== "比例"
+      ? `${value} ${unit}`
+      : unit || text.endsWith("%")
+        ? `${value}（比率）`
+        : value;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+      <dt className="text-muted-foreground">平台原值</dt>
+      <dd className="font-medium tabular-nums">{amount(value, unit)}</dd>
+      {place && (
+        <>
+          <dt className="text-muted-foreground">位置</dt>
+          <dd>{place}</dd>
+        </>
+      )}
+      {others.length > 0 && (
+        <>
+          <dt className="text-muted-foreground">其他一致的位置</dt>
+          <dd>
+            <ul>
+              {others.slice(0, 8).map((other) => (
+                <li key={other.place}>
+                  {other.place}
+                  {(other.value !== value || other.unit !== unit) &&
+                    `：${amount(other.value, other.unit)}`}
+                </li>
+              ))}
+            </ul>
+            {others.length > 8 && (
+              <p className="text-muted-foreground">另有更多位置未列出</p>
+            )}
+          </dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
 /** Message text in which every number the platform checked says where it came from. */
 export function CitedText({
   content,
@@ -31,14 +71,14 @@ export function CitedText({
   content: string;
   citations: Citation[];
 }) {
-  const [focus, setFocus] = useState<Focus | null>(null);
+  const [opened, setOpened] = useState<Sourced | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   // The source dialog leaves focus to its opener.
   useEffect(() => {
-    if (focus) return;
+    if (opened) return;
     opener.current?.focus();
     opener.current = null;
-  }, [focus]);
+  }, [opened]);
 
   // Stopped before any text came, but after tools ran.
   if (!content)
@@ -59,7 +99,7 @@ export function CitedText({
           label={text}
           onClick={() => {
             opener.current = document.activeElement as HTMLElement | null;
-            setFocus(sourceFocus({ ...citation, source }));
+            setOpened({ ...citation, source });
           }}
         >
           {text}
@@ -98,7 +138,11 @@ export function CitedText({
           带下划线的数字与平台给出的一致（可能经四舍五入），可点开看出处；不代表整句话正确。
         </p>
       )}
-      {focus && <Provenance focus={focus} onClose={() => setFocus(null)} />}
+      {opened && (
+        <Provenance focus={sourceFocus(opened)} onClose={() => setOpened(null)}>
+          <Original {...opened} />
+        </Provenance>
+      )}
     </>
   );
 }
