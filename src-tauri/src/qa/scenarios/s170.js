@@ -84,7 +84,11 @@ async function views(name, target, known = false) {
         `${innerWidth} ${el.offsetHeight} ${clean(el.innerText)}`,
       );
   });
-  for (const [kind, found] of Object.entries({ wide, tall, reported }))
+  for (const [kind, found] of Object.entries({
+    overflow: wide,
+    tall,
+    reported,
+  }))
     if (found.size) await mark(`${kind}-${name}`, [...found].join("\n"));
   await check(
     !wide.size && !tall.size,
