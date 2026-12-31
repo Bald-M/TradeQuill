@@ -304,8 +304,10 @@ const showing = (item, no) =>
   head().includes(item.asin) &&
   head().includes(`第 ${no} 版 ·`);
 async function choose(task, item, tag) {
-  if (navButton("ops-reports")?.getAttribute("aria-current") !== "page")
-    await nav("ops-reports");
+  // 已经在这一页时重新读，才有种子刚建的任务。
+  if (navButton("ops-reports")?.getAttribute("aria-current") === "page")
+    await refresh(tag + "-list");
+  else await nav("ops-reports");
   await pick("选品任务", task + "（", tag + "-task");
   await pick("候选产品", item.asin, tag + "-item");
 }
@@ -608,10 +610,11 @@ const pane = () => region("首批备货方案");
 const planForm = () => region("首批方案输入");
 const current = (id) => navButton(id)?.getAttribute("aria-current") === "page";
 /** 已经打开这个产品的方案页，并且读完了。 */
+const planTitle = () => clean(find("h2", pane())[0]?.textContent);
 const planOpened = (item) =>
   current(PLAN_PAGE) &&
   Boolean(button("刷新", pane())) &&
-  clean(find("h2", pane())[0]?.textContent) === item.english &&
+  [item.name, item.english].includes(planTitle()) &&
   visible(item.asin + " · ", pane());
 /** 指标卡里的数值和说明。 */
 function planFigure(label) {
@@ -1638,6 +1641,7 @@ async function dropTheOther() {
 async function planPageStates() {
   await seed("busy");
   await open(BUSY, LID, 1, "lid");
+  let early;
   await held(async () => {
     await click("打开补货计划", "plan-loading", handoff());
     await wait(
@@ -1645,14 +1649,20 @@ async function planPageStates() {
       "plan-loading-shown",
       3000,
     );
+    early = planTitle();
     await check(
-      focused(pane()) &&
-        clean(find("h2", pane())[0].textContent) === LID.english,
+      focused(pane()) && [LID.name, LID.english].includes(early),
       "the-title-is-there-while-the-plan-loads",
     );
     await snap("plan-loading");
   });
   await wait(() => planOpened(LID), "plan-loaded");
+  // 报告页传来的是中文名，读完后换成候选的英文标题。
+  await defect(
+    planTitle() !== early,
+    "the-title-changes-once-the-plan-is-read",
+    `${early}\n${planTitle()}`,
+  );
   await open(BUSY, LID, 1, "lid-again");
   await mark("break-ops_candidates");
   await click("打开补货计划", "plan-failing", handoff());
@@ -2240,6 +2250,11 @@ async function each(...steps) {
       );
       await mark("release");
       for (let i = 0; i < 3 && dialog(); i++) await key("Escape");
+      // 收起没做完的表单，后面的步骤才能离开这一页。
+      const open = find("form button").find(
+        (el) => clean(el.textContent) === "取消" && !el.disabled,
+      );
+      if (open) await press(open);
       await size(false);
       await theme(false);
     }

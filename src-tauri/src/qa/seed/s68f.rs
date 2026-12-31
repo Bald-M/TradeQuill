@@ -86,18 +86,27 @@ fn item(number: u32, name: &str, english: &str) -> Item {
 }
 
 impl Item {
+    /// 不写类目的销量：报告从第 5 名月销量的出处找竞品样本，这里写了就会换掉那份出处。
     fn product(&self) -> Value {
         json!({
             "asin": self.asin, "title": self.english, "titleZh": self.name,
             "titleEn": self.english, "category": "家居厨房", "price": "12.39",
             "monthlyUnits": 800, "weightG": "120.5", "lengthCm": "18", "widthCm": "12",
             "heightCm": "2", "rating": "4.6", "bsr": 123, "coreKeywordCpcUsd": "0.61",
-            "top100MonthlyUnits": 40123, "rank5MonthlyUnits": 1000,
             "listingTop3Units": 3000, "listingTop100Units": 10000,
             "brandTop3Units": 3000, "brandTop100Units": 10000,
             "sellerTop3Units": 3000, "sellerTop100Units": 10000,
             "amazonRetailTop5": 0, "amazonBasicsInHead": 0, "vcInHead": 0,
         })
+    }
+}
+
+/// 市场样本里第几名的月销量：第 5 名 1000 件，100 名合计 40123 件，和产品测试里换走法的用例相同。
+fn monthly_sales(rank: i64) -> i64 {
+    match rank {
+        1..=5 => 1125 - 25 * rank,
+        6 => 704,
+        _ => 738 - 7 * rank,
     }
 }
 
@@ -534,7 +543,7 @@ impl Lab {
             .map(|n| {
                 json!({"asin": format!("B0TEST{n:04}"), "title": format!("样本 {n}"),
                     "price": format!("{}.5", 10 + n % 5), "nodeIdPath": category,
-                    "monthlySales": 1000 - 9 * (n - 1),
+                    "monthlySales": monthly_sales(n),
                     "monthlySalesScope": "representative_variant"})
             })
             .collect();
