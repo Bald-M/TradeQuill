@@ -82,7 +82,7 @@ async function enter(title, values) {
 /** 提示就在这个字段下面，字段标为出错并得到焦点。 */
 const blames = (control, message) =>
   control.getAttribute("aria-invalid") === "true" &&
-  (focused(control) || !exact) &&
+  focused(control) &&
   control
     .getAttribute("aria-describedby")
     .split(" ")
@@ -1567,57 +1567,10 @@ async function paging() {
   await check(Boolean(button(STYLE)), "pages-turn-without-refocusing");
 }
 
-// 临时探测，不是验收：在还没修复的产品代码上确认新断言会失败，同时检查脚本能走通。
-// 失败只记成 red-*，恢复后继续；最后一定判失败，不会被当成通过。
-let exact = false;
-const strict = check;
-check = async (ok, tag) =>
-  (await ok) ? strict(true, tag) : mark("red-" + tag);
-const patient = wait;
-const SOFT =
-  /^(rename-focus|rename-return|rename-saved|filter-by-mapping-id|.*-error-focused)$/;
-wait = async (read, tag, limit = 8000) => {
-  try {
-    return await patient(read, tag, limit);
-  } catch (error) {
-    if (!SOFT.test(tag)) throw error;
-    return mark("red-" + tag);
-  }
-};
-const four = views;
-views = async (name, target) => {
-  if (name.startsWith("long-")) await four(name, target);
-};
-async function attempt(name, step) {
-  try {
-    await step();
-    await mark("walked-" + name);
-  } catch (error) {
-    const at = `red-${name}-at-${stage}`.slice(0, 90);
-    await mark("shot-red-" + name);
-    await mark(
-      at,
-      [error?.message ?? error, document.body.innerText].join("\n"),
-    );
-    for (const table of ["ops_styles", "ops_factory_codes"])
-      await mark("heal-" + table).catch(() => {});
-    for (const table of ["ops_store_skus", "ops_audit_log"])
-      await mark("savesok-" + table).catch(() => {});
-    if (dialog()) await escapeKey();
-    await press(navButton("overview"));
-    if (dialog()) await click("放弃并离开", "recover", dialog());
-    await size(false);
-    await nav("ops-products");
-  }
-}
-const from = (page, step) => async () => {
-  await nav(page);
-  await step();
-};
-
 run(async () => {
   if (PHASE === 1) {
     await mark("seed-s170");
+    await mark("keep-personal");
     await emptyArchive();
     await owners();
     await styleAndVariants();
@@ -1629,39 +1582,31 @@ run(async () => {
     await mark("keep-archive");
   } else if (PHASE === 2) {
     await afterRestart();
-    for (const step of [
-      list,
-      duplicates,
-      ownerDrafts,
-      renameFocus,
-      lookupErrors,
-      refreshKeepsFocus,
-      conflict,
-    ])
-      await attempt(step.name, step);
-    exact = true;
-    await attempt("blamedField", blamedField);
-    exact = false;
-    await attempt("readFailures", from("overview", readFailures));
-    await attempt("saveFailures", async () => {
-      await openStyle();
-      await saveFailures();
-    });
-    await attempt("longContent", longContent);
+    await list();
+    await duplicates();
+    await ownerDrafts();
+    await renameFocus();
+    await lookupErrors();
+    await refreshKeepsFocus();
+    await conflict();
+    await blamedField();
+    await unsaved();
+    await readFailures();
+    await saveFailures();
+    await longContent();
+    await personalUntouched("after-edits");
   } else if (PHASE === 3) {
     await nav("ops-products");
-    for (const step of [
-      correctEarlier,
-      sharedAsin,
-      endedAsin,
-      specialSpaces,
-      lookupMismatch,
-      candidateOrder,
-    ])
-      await attempt(step.name, step);
+    await correctEarlier();
+    await sharedAsin();
+    await endedAsin();
+    await specialSpaces();
+    await lookupMismatch();
+    await candidateOrder();
   } else {
-    await attempt("paging", from("overview", paging));
-    stage = "probe";
-    throw Error("not-acceptance");
+    await keyboardOnly();
+    await backupAndRestore();
+    await personalUntouched("after-restore");
+    await paging();
   }
 });
