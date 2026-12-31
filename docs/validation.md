@@ -2,7 +2,7 @@
 
 [Issue #69 物流费率库](validation/issue69.md)记录报价导入、负责人核对、参数生效和变动影响的本次验收范围。
 
-[Issue #70 模型用量与每月上限](validation/issue70.md)记录第一次交付的自动检查和浏览器预览，桌面验收尚未执行。
+[Issue #70 模型用量与每月上限](validation/issue70.md)记录第一次交付的自动检查、浏览器预览和 macOS、Windows 桌面实测，真实模型请求未验证。
 
 环境：macOS Apple Silicon；Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
 
