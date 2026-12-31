@@ -29,9 +29,10 @@ impl ReplyChoice {
     }
 }
 
-fn check_workspace(workspace: Workspace) -> Result<(), Error> {
-    if workspace.is_current() {
-        return Ok(());
+fn check_workspace(dir: &Path, workspace: Workspace) -> Result<std::fs::File, Error> {
+    let (current, guard) = Workspace::read(dir).map_err(failed)?;
+    if workspace == current {
+        return Ok(guard);
     }
     Err(Error::new(
         "CHAT_WORKSPACE_CHANGED",
@@ -96,15 +97,15 @@ pub async fn respond(
     choice: ReplyChoice,
     on_event: impl FnMut(Event),
 ) -> Result<SendResult, Error> {
-    let workspace = Workspace::current();
     let data_dir = dir.clone();
     // 占用请求槽之后才执行，期间停止、改设置或替换数据都能拦下这次发送。
     let prepare = async move {
         // 资料已经不能用时，不必读取密钥。
         let shown = choice.clone();
-        access(data_dir.clone(), move |dir, db| {
-            check_workspace(workspace)?;
-            shown.check(dir, db, session_id).map(drop)
+        let workspace = access(data_dir.clone(), move |dir, db| {
+            let (workspace, _guard) = Workspace::read(dir).map_err(failed)?;
+            shown.check(dir, db, session_id)?;
+            Ok(workspace)
         })
         .await?;
         let (dir, planned) = (data_dir.clone(), choice.model.clone());
@@ -114,7 +115,7 @@ pub async fn respond(
             .map_err(failed)?;
         let (turns, material, target) = access(data_dir, move |dir, db| {
             // 等待密钥期间可能已换库，或在另一个窗口改动了附带的资料。
-            check_workspace(workspace)?;
+            let _guard = check_workspace(dir, workspace)?;
             let session = choice.check(dir, db, session_id)?;
             let choice = choice.model;
             let scope = json!({ "taskId": session.task_id, "candidateId": session.candidate_id });
@@ -138,11 +139,11 @@ pub async fn respond(
             Ok((turns, material, target))
         })
         .await?;
-        Ok((plan, turns, material, target))
+        Ok((plan, turns, material, (target, workspace)))
     };
-    let (outcome, target) = run(runtime, prepare, on_event).await?;
+    let (outcome, (target, workspace)) = run(runtime, prepare, on_event).await?;
     access(dir, move |dir, db| {
-        check_workspace(workspace)?;
+        let _guard = check_workspace(dir, workspace)?;
         save_reply(dir, db, target, outcome).map_err(failed)
     })
     .await

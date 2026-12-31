@@ -17,6 +17,8 @@ pub mod commerce;
 mod relations;
 pub(crate) use relations::AGENT_RELATIONS;
 pub(crate) mod restore;
+mod workspace;
+pub(crate) use workspace::Workspace;
 
 pub use restore::import_database;
 
@@ -238,24 +240,6 @@ static DATA_GATE: RwLock<()> = RwLock::new(());
 pub(crate) static TEST_DATA_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static EXCLUSIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-// 同源备份里的记录编号和创建时间也一样。跨多次数据库访问的请求要认准本次加载，
-// 恢复和手动加载在独占锁内换代，普通备份不影响请求。
-static WORKSPACE_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy)]
-pub(crate) struct Workspace(u64);
-
-impl Workspace {
-    pub(crate) fn current() -> Self {
-        Self(WORKSPACE_GENERATION.load(Ordering::Acquire))
-    }
-
-    /// 持有 shared_access 后再检查，直到本次读写结束前都不会换库。
-    pub(crate) fn is_current(self) -> bool {
-        self.0 == Self::current().0
-    }
-}
 
 static NEEDS_RESTART: AtomicBool = AtomicBool::new(false);
 

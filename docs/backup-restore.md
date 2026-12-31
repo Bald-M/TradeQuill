@@ -166,6 +166,7 @@ agent-access-backups/  Agent 接入库升级前的本机快照，不进入业务
 agent-settings.json    本机 MCP 端口设置，不进入业务备份
 agent-job.lock         本机后台任务运行期间持有的锁，不进入备份
 source-query.lock      本机卖家精灵查询和业务库替换共用的锁，不进入备份
+workspace.lock         记录本次加载的编号，避免其他窗口把旧请求写入替换后的库，不进入备份
 source-settings.lock   本机卖家精灵授权和联网设置共用的锁，不进入备份
 safety-backups/        业务库升级、恢复和手动加载前的安全备份，不进入新备份
 .backup-staging/       创建备份时的暂存，结束即删

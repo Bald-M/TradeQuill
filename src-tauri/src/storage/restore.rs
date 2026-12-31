@@ -482,6 +482,7 @@ fn replace_with(data_dir: &Path, staged: &Path, id: &str, fault: Fault<'_>) -> R
         .and_then(|()| sync_tree(&data_dir.join(ATTACHMENTS)))
         .map_err(|error| format!("无法同步恢复前数据：{error}"))?;
 
+    let _workspace = super::Workspace::replacing(data_dir)?;
     let rollback = |error: String| -> Result<(), String> {
         roll_back(data_dir, id).map_err(|rollback| {
             // Keep the swapping journal and remaining originals for the next startup attempt.
@@ -539,7 +540,6 @@ fn replace_with(data_dir: &Path, staged: &Path, id: &str, fault: Fault<'_>) -> R
     }
     match write_journal_with(data_dir, id, JournalState::Committed, fault) {
         Ok(()) => {
-            super::WORKSPACE_GENERATION.fetch_add(1, Ordering::Release);
             finish(data_dir, id).map_err(|cleanup| format!("新数据已替换，但{cleanup}"))?;
             Ok(())
         }
