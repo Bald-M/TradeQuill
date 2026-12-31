@@ -1,5 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { getModelUsage, saveModelPolicy, saveModelPrice } from "./model-usage";
+import {
+  getModelUsage,
+  listModelRequests,
+  saveModelPolicy,
+  saveModelPrice,
+} from "./model-usage";
 
 const { invoke, isTauri } = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -40,4 +45,13 @@ it("sends prices as decimal text with a local effective date", async () => {
   };
   await saveModelPrice(input);
   expect(invoke).toHaveBeenCalledExactlyOnceWith("save_model_price", { input });
+});
+
+it("reads recent requests one page at a time", async () => {
+  const page = { entries: [], total: 0, page: 2, pageSize: 20 };
+  invoke.mockResolvedValue(page);
+  await expect(listModelRequests(2)).resolves.toBe(page);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("list_model_requests", {
+    page: 2,
+  });
 });

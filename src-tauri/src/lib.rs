@@ -1469,12 +1469,10 @@ async fn test_agent_connection(
     agents::probe::run(port, token).await
 }
 
-async fn model_ledger(
+async fn model_ledger<T: Send + 'static>(
     app: tauri::AppHandle,
-    operation: impl FnOnce(&std::path::Path) -> Result<ai::ledger::ModelUsage, ai::ledger::Error>
-        + Send
-        + 'static,
-) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
+    operation: impl FnOnce(&std::path::Path) -> Result<T, ai::ledger::Error> + Send + 'static,
+) -> Result<T, ai::ledger::Error> {
     let dir = app_data_dir(&app).map_err(|_| ai::ledger::Error::unavailable())?;
     tauri::async_runtime::spawn_blocking(move || operation(&dir))
         .await
@@ -1500,6 +1498,14 @@ async fn save_model_price(
     input: ai::ledger::PriceInput,
 ) -> Result<ai::ledger::ModelUsage, ai::ledger::Error> {
     model_ledger(app, |dir| ai::ledger::save_price(dir, input)).await
+}
+
+#[tauri::command]
+async fn list_model_requests(
+    app: tauri::AppHandle,
+    page: i64,
+) -> Result<ai::ledger::RequestPage, ai::ledger::Error> {
+    model_ledger(app, move |dir| ai::ledger::requests(dir, page)).await
 }
 
 #[tauri::command]
@@ -1706,6 +1712,7 @@ pub fn run() {
             model_usage,
             save_model_policy,
             save_model_price,
+            list_model_requests,
             source_usage,
             save_source_policy,
             set_source_credential,

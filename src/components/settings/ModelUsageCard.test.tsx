@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   UnsavedChangesProvider,
   useGuardedNavigation,
+  useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
 import {
   getModelUsage,
@@ -115,7 +116,11 @@ function renderWithLeave() {
   const leave = vi.fn();
   function Leave() {
     const guard = useGuardedNavigation();
-    return <button onClick={() => guard(leave)}>离开</button>;
+    return (
+      <button aria-busy={useNavigationSaving()} onClick={() => guard(leave)}>
+        离开
+      </button>
+    );
   }
   render(
     <UnsavedChangesProvider>
@@ -559,7 +564,13 @@ it("does not save from the leave dialog after a failed refresh", async () => {
   const leaveAndSave = async () => {
     await user.click(screen.getByRole("button", { name: "离开" }));
     await user.click(await screen.findByRole("button", { name: "保存后离开" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // 对话框关闭后隔一帧才尝试保存，等这次尝试结束再继续操作。
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "离开" })).toHaveAttribute(
+        "aria-busy",
+        "false",
+      ),
+    );
   };
   const cap = await screen.findByLabelText("每月上限（美元）");
   await user.type(cap, "0");

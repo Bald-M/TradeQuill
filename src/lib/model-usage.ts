@@ -53,6 +53,31 @@ export interface ModelUsage {
   prices: ModelPrice[];
 }
 
+/** 一次模型请求。金额没有值时为 null，不能当作 0。 */
+export interface ModelRequest extends ModelChoice {
+  id: string;
+  /** UTC 时刻，ISO 8601。 */
+  startedAt: string;
+  purpose: "chat" | "task" | "quote" | "generation" | "test";
+  /** 服务返回的模型，可能与所选的不同。 */
+  reportedModel: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  /** 发送前预留的最高可能费用。发送时没有单价则为 null。 */
+  estimatedUsd: string | null;
+  /** 收到用量后结算的费用。 */
+  costUsd: string | null;
+  /** 依次为进行中、已收到用量、没有收到用量（含 15 分钟仍没有结果的）、未计费。 */
+  status: "pending" | "settled" | "unknown" | "released";
+}
+
+export interface ModelRequestPage {
+  entries: ModelRequest[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
 export interface ModelPriceInput extends ModelChoice {
   input: string;
   output: string;
@@ -63,6 +88,11 @@ export async function getModelUsage(): Promise<ModelUsage> {
   if (!isTauri())
     throw new Error("当前为界面预览，请启动桌面应用以查看模型用量。");
   return invoke<ModelUsage>("model_usage");
+}
+
+/** 全部模型请求，新的在前。页码从 1 开始，每页条数由平台决定。 */
+export function listModelRequests(page: number): Promise<ModelRequestPage> {
+  return invoke<ModelRequestPage>("list_model_requests", { page });
 }
 
 export function saveModelPolicy(input: ModelPolicy): Promise<ModelUsage> {

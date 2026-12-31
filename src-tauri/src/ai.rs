@@ -573,7 +573,7 @@ async fn send_body(
     )
     .header("content-type", "application/json")
     .timeout(timeout);
-    let reservation = plan
+    let mut reservation = plan
         .ledger
         .reserve(plan.provider, &plan.model, &body)
         .await
@@ -581,7 +581,10 @@ async fn send_body(
     let request = request.body(reservation.body(&body));
     let started = Instant::now();
     let result = match request.send().await {
-        Ok(response) => read(response, started, &plan.key, MAX_RESPONSE_BYTES).await,
+        Ok(response) => {
+            reservation.answered(response.status());
+            read(response, started, &plan.key, MAX_RESPONSE_BYTES).await
+        }
         Err(error) => Err(classify_transport(&error)),
     };
     let reported = match &result {

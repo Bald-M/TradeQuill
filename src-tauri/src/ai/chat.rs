@@ -803,7 +803,7 @@ async fn stream(
         }
         return state.end(Some(STOPPED.into()));
     }
-    let reservation = match reserved {
+    let mut reservation = match reserved {
         Ok(reservation) => reservation,
         Err(error) => return state.end(Some(error.message)),
     };
@@ -817,7 +817,10 @@ async fn stream(
         None => Some(STOPPED.into()),
         Some(Err(_)) => Some("等待服务响应超时，请稍后重试。".into()),
         Some(Ok(Err(error))) => Some(classify_transport(&error)),
-        Some(Ok(Ok(response))) => receive(&mut state, response, cancelled, on_text).await,
+        Some(Ok(Ok(response))) => {
+            reservation.answered(response.status());
+            receive(&mut state, response, cancelled, on_text).await
+        }
     };
     let request = reservation.id();
     reservation

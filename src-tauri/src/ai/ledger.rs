@@ -224,6 +224,7 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
         uid: uuid::Uuid::now_v7().to_string(),
         price,
         sent: Arc::default(),
+        refused: false,
     };
     let price = entry.price.as_ref();
     tx.execute(
@@ -255,6 +256,8 @@ struct Entry {
     price: Option<Price>,
     /// 请求体开始发送时置位。
     sent: Arc<AtomicBool>,
+    /// 厂商拒绝了请求。
+    refused: bool,
 }
 
 impl Entry {
@@ -308,13 +311,21 @@ impl Reservation {
         reqwest::Body::wrap(body.inspect_frame(move |_| sent.store(true, Ordering::Relaxed)))
     }
 
-    /// 请求体已经丢弃而且从未读取，说明内容没有发出，也不会再发，退回预留。
-    /// 其余情况厂商可能已经收到，按用量结算，没有用量的留作待核实。
+    /// 收到响应状态后调用。4xx 表示厂商拒绝了请求，没有生成内容，结算时退回预留。
+    /// 按未计费处理是推断，仍以厂商账单为准。
+    pub(super) fn answered(&mut self, status: reqwest::StatusCode) {
+        if let Some(entry) = &mut self.0 {
+            entry.refused = status.is_client_error();
+        }
+    }
+
+    /// 请求体已经丢弃而且从未读取，说明内容没有发出，也不会再发，和被拒绝的一样退回预留。
+    /// 其余情况厂商可能已经处理，按用量结算，没有用量的留作待核实。
     fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Result<()>>> {
         let mut entry = self.0.take()?;
         let unsent = Arc::get_mut(&mut entry.sent).is_some_and(|sent| !*sent.get_mut());
         Some(spawn_blocking(move || {
-            if unsent {
+            if unsent || entry.refused {
                 entry.close("released", None, &reported)
             } else {
                 entry.settle(&reported)
@@ -591,6 +602,83 @@ pub fn save_price(dir: &Path, input: PriceInput) -> Result<ModelUsage> {
             })?;
             Ok((prices, minimum(dir, db, today)))
         })
+    })
+}
+
+// ---- 逐次列出 ----
+
+/// 每页条数。页码从 1 开始。
+const PAGE_SIZE: i64 = 20;
+const MAX_PAGE: i64 = 1_000_000;
+
+/// 一次请求。金额是美元文本，没有值时为空，不能当作 0。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRow {
+    pub id: String,
+    pub started_at: String,
+    pub purpose: String,
+    pub provider: String,
+    pub model: String,
+    pub reported_model: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// 发送前预留的最高可能费用。
+    pub estimated_usd: Option<String>,
+    /// 收到用量后结算的费用。
+    pub cost_usd: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPage {
+    pub entries: Vec<RequestRow>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+/// 全部请求，不限本月，新的在前。
+pub fn requests(dir: &Path, page: i64) -> Result<RequestPage> {
+    if !(1..=MAX_PAGE).contains(&page) {
+        return Err(Error::new(
+            "MODEL_PAGE_INVALID",
+            format!("页码须为 1 至 {MAX_PAGE} 的整数。"),
+        ));
+    }
+    let overdue = overdue(Utc::now());
+    let mut db = open(dir)?;
+    // 总数和这一页在同一个读事务里取，不会互相矛盾。
+    let tx = db.transaction()?;
+    let total = tx.query_row("SELECT count(*) FROM model_requests", [], |r| r.get(0))?;
+    let entries = tx
+        .prepare(&format!(
+            "SELECT uid,started_at,purpose,provider,model,reported_model,input_tokens,
+                    output_tokens,estimated_micros,charged_micros,{SHOWN_STATUS}
+             FROM model_requests ORDER BY started_at DESC,id DESC LIMIT ?1 OFFSET ?2"
+        ))?
+        .query_map(params![PAGE_SIZE, (page - 1) * PAGE_SIZE, overdue], |r| {
+            Ok(RequestRow {
+                id: r.get(0)?,
+                started_at: r.get(1)?,
+                purpose: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                reported_model: r.get(5)?,
+                input_tokens: r.get(6)?,
+                output_tokens: r.get(7)?,
+                estimated_usd: r.get::<_, Option<i64>>(8)?.map(usd),
+                cost_usd: r.get::<_, Option<i64>>(9)?.map(usd),
+                status: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(RequestPage {
+        entries,
+        total,
+        page,
+        page_size: PAGE_SIZE,
     })
 }
 
