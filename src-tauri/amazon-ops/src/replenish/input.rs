@@ -1,10 +1,11 @@
 //! 方案的输入。证据、参数和人工填写的值各自记下出处；缺口一次列全，方便人补齐。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use amazon_core::cost::{CostInput, Season};
 use amazon_core::replenish::{
-    ramp_sales, FirstBatchInput, SalesPhase, SeasonFrom, SeasonSpan, REPLENISH_RULE_TABLE,
+    earliest_dispatch, ramp_sales, FirstBatchInput, SalesPhase, SeasonFrom, SeasonSpan,
+    REPLENISH_RULE_TABLE,
 };
 use amazon_core::selection::{market_tier, MarketInput, SCREEN_RULE_TABLE};
 use amazon_core::{
@@ -166,6 +167,12 @@ pub(super) struct Record {
     /// 各候选渠道当时有效和之后才生效的报价，淡旺季都算。没有被选中的也记下，之后有增减或
     /// 改动才看得出来。
     pub quotes: Vec<ParamRefView>,
+    /// 旧数据的报价有重叠时，按第一次能单独采用的日期核对，保留报价本身的生效日期。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quote_check_dates: BTreeMap<String, String>,
+    /// 完全被另一份报价覆盖的版本没有可用日，但增删它仍会改变可发货日期。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quote_conflicts: Vec<ParamRefView>,
     /// 当时没有可用版本、让某些渠道或拆法算不出来的参数，表名和键。算完才知道，保存时补上。
     #[serde(default)]
     pub missing: Vec<(String, String)>,
@@ -207,8 +214,6 @@ pub(super) struct Inputs {
     pub record: Record,
     /// 日销推算的明细，接在方案明细后面。
     pub lines: Vec<BreakdownLine>,
-    /// 淡旺季参数没有覆盖到的第一天，之后沿用最后一段。
-    pub season_until: Option<NaiveDate>,
 }
 
 /// 表单的默认值。推算不出来的留空。
@@ -340,6 +345,93 @@ pub(super) fn seasons(records: &[ParamRecord], from: NaiveDate) -> CoreResult<Se
     Ok((segments, None))
 }
 
+/// 某渠道和淡旺季可以取价或估算的时段，结束日不含当天。
+struct QuoteWindow {
+    season: Season,
+    from: NaiveDate,
+    until: Option<NaiveDate>,
+    source: ParamRef,
+}
+
+#[derive(Default)]
+struct Quotes {
+    windows: Vec<QuoteWindow>,
+    conflicts: Vec<ParamRefView>,
+}
+
+impl Quotes {
+    /// 各渠道当前和未来的报价。预检查和保存计算依据使用同一份记录。
+    fn read(records: &[ParamRecord], channels: &[String], planned: &ParamSnapshot) -> Self {
+        let today = planned.as_of();
+        let mut windows = Vec::new();
+        let mut conflicts = BTreeMap::new();
+        for channel in channels {
+            for season in [Season::OffPeak, Season::Peak] {
+                let key = format!("{channel}/{}", season_text(season).0);
+                let key = ParamKey::new(FREIGHT_QUOTE, key);
+                let records: Vec<_> = records.iter().filter(|r| r.key == key).cloned().collect();
+                // 一份报价结束也可能让另一份报价从冲突中恢复。按起止日期分段，和发货日历一致。
+                let days: BTreeSet<_> = records
+                    .iter()
+                    .flat_map(|r| [Some(r.effective_from), r.effective_to])
+                    .flatten()
+                    .map(|day| day.max(today))
+                    .collect();
+                let mut days = days.into_iter().peekable();
+                while let Some(from) = days.next() {
+                    let on = ParamSnapshot::resolve(&records, from);
+                    let source = match on.json(&key) {
+                        Ok((_, source)) => source,
+                        // 和发货日历一样，只有缺报价才能按下单日估算，冲突不能用估算绕过。
+                        Err(
+                            CoreError::MissingParam { .. }
+                            | CoreError::ExpiredParam { .. }
+                            | CoreError::NotYetEffective { .. },
+                        ) => {
+                            let Ok((_, source)) = planned.json(&key) else {
+                                continue;
+                            };
+                            source
+                        }
+                        Err(CoreError::ConflictingParams { conflicting, .. }) => {
+                            for source in conflicting {
+                                conflicts.insert(source.id.clone(), (&source).into());
+                            }
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+                    windows.push(QuoteWindow {
+                        season,
+                        from,
+                        until: days.peek().copied(),
+                        source,
+                    });
+                }
+            }
+        }
+        Self {
+            windows,
+            conflicts: conflicts.into_values().collect(),
+        }
+    }
+}
+
+impl Inputs {
+    /// 跨日查看时，已过去的冲突段不再出现在当天的报价里。用原下单日复核，避免误报参数改动。
+    pub fn quote_conflicts_changed(&self, saved: &Record, ordered: NaiveDate) -> bool {
+        if self.record.quote_conflicts == saved.quote_conflicts {
+            return false;
+        }
+        if ordered == self.snapshot.as_of() {
+            return true;
+        }
+        let planned = ParamSnapshot::resolve(&self.core.quotes, ordered);
+        Quotes::read(&self.core.quotes, &self.core.cost.channels, &planned).conflicts
+            != saved.quote_conflicts
+    }
+}
+
 /// 逐项取数，边取边记出处和缺口。
 struct Gatherer<'a> {
     conn: &'a Connection,
@@ -431,8 +523,13 @@ impl Gatherer<'_> {
         Some((cost, source))
     }
 
-    /// 淡旺季分段，以及当前时段至少一个渠道有报价。没有成本方案时不知道有哪些渠道，不查报价。
-    fn seasons(&mut self, records: &[ParamRecord], channels: Option<&[String]>) -> Seasons {
+    /// 淡旺季分段，以及可能发货的时段里至少有一份报价。没有成本方案时不知道有哪些渠道，不查报价。
+    fn seasons(
+        &mut self,
+        records: &[ParamRecord],
+        cost: Option<&CostInput>,
+        quotes: &[QuoteWindow],
+    ) -> Seasons {
         let found = match seasons(records, self.snapshot.as_of()) {
             Ok(found) => found,
             Err(error) => {
@@ -445,40 +542,37 @@ impl Gatherer<'_> {
             let label = format!("{} 起", segment.from);
             self.inputs.push(PlanInput::label(label, name, source));
         }
-        if let Some(channels) = channels {
-            let season = found.0[0].0.season;
-            if self.quotes(records, channels, &[season]).is_empty() {
-                let message = format!("缺少有效的头程报价（{}）", channels.join("、"));
+        if let Some(cost) = cost {
+            // 规则未齐时不排除任何时段，参数缺口另列。每批实际使用的报价由排期核对。
+            let earliest = earliest_dispatch(cost, self.snapshot, self.options.production_days)
+                .unwrap_or(cost.ship_on);
+            let start = found
+                .0
+                .partition_point(|(s, _)| s.from <= earliest)
+                .saturating_sub(1);
+            let remaining = &found.0[start..];
+            let available = remaining.iter().enumerate().any(|(i, (span, _))| {
+                let from = earliest.max(span.from);
+                let until = remaining.get(i + 1).map(|(next, _)| next.from);
+                // 报价或估算必须与可发货时段重叠，结束日不含当天。
+                quotes.iter().any(|quote| {
+                    quote.season == span.season
+                        && quote.until.is_none_or(|end| from < end)
+                        && until.is_none_or(|end| quote.from < end)
+                })
+            });
+            if !available {
+                // 下单那天的时段可能有报价，只是用不上，所以写明缺的是另一个时段。
+                let today = found.0[0].0.season;
+                let name = if remaining.iter().any(|(span, _)| span.season == today) {
+                    ""
+                } else {
+                    season_text(remaining[0].0.season).1
+                };
+                let message = format!("缺少有效的{name}头程报价（{}）", cost.channels.join("、"));
                 self.gap("rate_unavailable", message);
             }
         }
-        found
-    }
-
-    /// 各渠道在这些时段里的报价，包括今天之后才生效的：后面的批次按发货那天的报价算。
-    fn quotes(
-        &self,
-        records: &[ParamRecord],
-        channels: &[String],
-        seasons: &[Season],
-    ) -> Vec<ParamRefView> {
-        let today = self.snapshot.as_of();
-        let mut found: Vec<ParamRefView> = Vec::new();
-        for channel in channels {
-            for season in seasons {
-                let key = format!("{channel}/{}", season_text(*season).0);
-                let key = ParamKey::new(FREIGHT_QUOTE, key);
-                let records: Vec<_> = records.iter().filter(|r| r.key == key).cloned().collect();
-                let days = records.iter().map(|r| r.effective_from.max(today));
-                for day in days.collect::<BTreeSet<_>>() {
-                    if let Ok((_, source)) = ParamSnapshot::resolve(&records, day).json(&key) {
-                        found.push((&source).into());
-                    }
-                }
-            }
-        }
-        // 作废的那段不改变当天有效的报价，会读到同一份。
-        found.dedup();
         found
     }
 
@@ -506,7 +600,8 @@ impl Gatherer<'_> {
             }
             let rank5 = rank5.value;
             let target = market.result.target_monthly_units;
-            let daily = (target / Decimal::from(MONTH_DAYS)).round_dp(6);
+            // 保留完整商，按累计销量取整。提前舍入循环小数会多订一箱或晚一天卖完。
+            let daily = target / Decimal::from(MONTH_DAYS);
             let (factor, source) = self.snapshot.number(&screen(TARGET_FACTOR))?;
             self.inputs
                 .push(PlanInput::new("目标月销量", target, "件/月", Origin::Rule).cite(&source));
@@ -734,8 +829,11 @@ pub(super) fn gather(
         g.gap("rules_unavailable", message);
     }
     let plan = g.cost_plan(raw);
-    let channels = plan.as_ref().map(|(cost, _)| cost.channels.as_slice());
-    let (segments, season_until) = g.seasons(records, channels);
+    let cost = plan.as_ref().map(|(cost, _)| cost);
+    let quotes = cost
+        .map(|cost| Quotes::read(records, &cost.channels, &snapshot))
+        .unwrap_or_default();
+    let (segments, season_until) = g.seasons(records, cost, &quotes.windows);
     // 上面已经列出的规则，后面读到时不再重复报。
     let listed = unloaded || !factors.is_empty();
     let (Some((cost, plan_ref)), false) = (plan, listed) else {
@@ -770,7 +868,6 @@ pub(super) fn gather(
         Err(gap) => (Vec::new(), Some(gap)),
     };
     let [optimistic, conservative] = multiples.unwrap_or([Decimal::ONE; 2]);
-    let quotes = g.quotes(records, &cost.channels, &[Season::OffPeak, Season::Peak]);
     // 来不及时最晚发出日会早于今天，之前的淡旺季也要给。
     let earlier = SeasonSpan::read(records).into_iter();
     let earlier = earlier
@@ -782,6 +879,20 @@ pub(super) fn gather(
                 season,
             })
         });
+    // 同一份报价可能分成几段，只记第一段可用日。
+    let mut seen = BTreeSet::new();
+    let mut quote_check_dates = BTreeMap::new();
+    let mut sources = Vec::new();
+    for quote in quotes.windows {
+        let source = quote.source;
+        if !seen.insert(source.id.clone()) {
+            continue;
+        }
+        if quote.from > source.effective_from.max(today) {
+            quote_check_dates.insert(source.id.clone(), quote.from.to_string());
+        }
+        sources.push((&source).into());
+    }
     let inputs = Inputs {
         task_id: candidate.task_id.clone(),
         core: FirstBatchInput {
@@ -797,6 +908,7 @@ pub(super) fn gather(
                 .filter(|r| r.key.table == FREIGHT_QUOTE)
                 .cloned()
                 .collect(),
+            season_until,
             order_units: options.order_units,
             minimum_order,
             production_days: options.production_days,
@@ -813,12 +925,13 @@ pub(super) fn gather(
             metrics: g.used,
             inputs: g.inputs,
             seasons: segments.iter().map(SeasonView::from).collect(),
-            quotes,
+            quotes: sources,
+            quote_check_dates,
+            quote_conflicts: quotes.conflicts,
             missing: Vec::new(),
             rejected: Vec::new(),
         },
         lines: g.lines,
-        season_until,
         snapshot: snapshot.clone(),
     };
     Ok(Gathered {

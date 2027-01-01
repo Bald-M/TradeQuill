@@ -247,6 +247,16 @@ it("shows loading, then a failure with retry, then the empty state", async () =>
   expect(invoke).toHaveBeenLastCalledWith("list_ops_flows", { page: 1 });
 });
 
+it("moves to the panel when a retry works and its button is gone", async () => {
+  const user = userEvent.setup();
+  invoke.mockRejectedValueOnce(unavailable).mockResolvedValueOnce(page([]));
+  const { container } = render(<WorkflowPanel />);
+  (await screen.findByRole("button", { name: "重试" })).focus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText(/还没有流程任务/)).toBeVisible();
+  expect(container.firstElementChild).toHaveFocus();
+});
+
 it("leaves what is being typed beside the panel alone when a retry is slow", async () => {
   const user = userEvent.setup();
   const reading = deferred<FlowPage>();

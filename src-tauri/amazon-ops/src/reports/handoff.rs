@@ -1,5 +1,5 @@
 //! 把补货模块（#61）保存的首批方案整理成报告和交接记录的内容。
-//! 方案能不能用、为什么不能用，只由 [`replenish::require_finalizable`] 判断，这里不另立规则。
+//! 方案能不能用、为什么不能用，只由 [`replenish::standing`] 判断，这里不另立规则。
 
 use chrono::NaiveDate;
 use rusqlite::Connection;
@@ -9,6 +9,7 @@ use super::verdict::Blocker;
 use super::{Error, Result};
 use crate::params as param_store;
 use crate::replenish::{self, Amount, Standing};
+use crate::tasks::Task;
 
 impl From<replenish::Error> for Error {
     fn from(error: replenish::Error) -> Self {
@@ -32,16 +33,17 @@ fn figure(money: &Amount) -> Value {
 /// 界面类型是 `src/lib/amazon-reports.ts` 的 `ReportFirstBatch`。
 pub(super) fn first_batch(
     conn: &Connection,
-    task_id: &str,
+    task: &Task,
     candidate_id: &str,
     today: NaiveDate,
 ) -> Result<(Option<Value>, Option<Blocker>)> {
-    let Some(standing) = replenish::require_finalizable(conn, task_id, candidate_id, today)? else {
-        let missing = Blocker {
+    let Some(standing) = replenish::standing(conn, &task.id, candidate_id, today)? else {
+        // 任务结束后不能再保存方案，不要求补上。
+        let missing = (!task.status.closed()).then(|| Blocker {
             code: "planMissing",
             message: format!("{}。", replenish::MISSING),
-        };
-        return Ok((None, Some(missing)));
+        });
+        return Ok((None, missing));
     };
     let blocker = standing.refusal().map(|reason| Blocker {
         code: if standing.stale {
@@ -63,6 +65,12 @@ pub(super) fn first_batch(
         "savedBy": saved.by,
         "units": plan.units,
         "batches": plan.batches.len(),
+        "shipments": plan.batches.iter().map(|batch| json!({
+            "number": batch.number,
+            "units": batch.units,
+            "channel": batch.channel,
+            "shipOn": batch.ship_on,
+        })).collect::<Vec<_>>(),
         "peak": figure(&plan.peak),
         "cap": figure(&saved.outcome.cap),
         "completePerUnit": figure(&plan.complete_per_unit),

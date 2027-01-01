@@ -3,6 +3,8 @@
 //! 只读。先算出全部内容和摘要，与上一版不同才由调用方落库。缺数据时写明原因，不补零；
 //! 每个算得出的数字都带出处。
 
+mod market;
+
 use std::collections::BTreeMap;
 
 use amazon_core::{
@@ -36,7 +38,7 @@ use crate::tools::{
 use crate::{params, Actor};
 
 /// 报告模板的版本。段落、字段或摘要口径变化时加大。
-pub(super) const TEMPLATE_VERSION: i64 = 1;
+pub(super) const TEMPLATE_VERSION: i64 = 3;
 
 pub(super) const SECTIONS: [(&str, &str); 6] = [
     ("product", "产品基本情况"),
@@ -65,9 +67,7 @@ const SHOCKS: [(&str, &str, &str); 7] = [
 ];
 
 const NO_SOURCE: &str = "没有可核对的来源数据。";
-const NO_KEYWORDS: &str = "当前数据源未提供，关键词数据还没有接入。";
-const NO_SELLERS: &str =
-    "数据源的商品列表没有卖家类型，算不出销量占比。自营在 Top5 里的个数另列，不能当作份额。";
+const NO_KEYWORDS: &str = "当前数据源未提供可核对的关键词数据。";
 
 /// 生成一版报告的条件。渠道和日销为空时按产品方案。
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +172,13 @@ impl Figure {
         }
     }
 
+    fn invalid(key: impl Into<String>, label: impl Into<String>, reason: &str) -> Self {
+        Self {
+            state: "error",
+            ..Self::missing(key, label, reason)
+        }
+    }
+
     fn failed(key: impl Into<String>, label: impl Into<String>, error: &CoreError) -> Self {
         Self {
             state: shortlist::error_status(error),
@@ -270,6 +277,8 @@ struct Scenarios {
     /// 单件经济算不出的原因。七项冲击和三档销量不受影响。
     reason: Option<String>,
     shocks: Vec<Shock>,
+    /// 单件成本在成本试算里的明细，见 [`unit_cost_lines`]。
+    unit_cost: Vec<BreakdownLine>,
     assumptions: Vec<BreakdownLine>,
     basis: Option<SensitivityInput>,
     rows: Vec<ScenarioRow>,
@@ -298,12 +307,19 @@ impl Scenarios {
         let shocks = SHOCKS
             .into_iter()
             .map(|(code, label, key)| {
-                let value = snapshot.number(&ParamKey::new(SCREEN_RULE_TABLE, key)).map(
-                    |(value, reference)| match code {
-                        "returnRate" => (value * Decimal::ONE_HUNDRED, "个百分点", reference),
-                        _ => (value, "比例", reference),
-                    },
-                );
+                let key = ParamKey::new(SCREEN_RULE_TABLE, key);
+                let value = snapshot.number(&key).and_then(|(value, reference)| {
+                    if code != "returnRate" {
+                        return Ok((value, "比例", reference));
+                    }
+                    let points = value.checked_mul(Decimal::ONE_HUNDRED).ok_or_else(|| {
+                        CoreError::InvalidParamValue {
+                            key,
+                            reason: "退货率冲击换算为百分点后超出范围。".into(),
+                        }
+                    })?;
+                    Ok((points, "个百分点", reference))
+                });
                 Shock { code, label, value }
             })
             .collect();
@@ -317,6 +333,7 @@ impl Scenarios {
         let mut scenarios = Self {
             reason: None,
             shocks,
+            unit_cost: Vec::new(),
             assumptions: Vec::new(),
             basis: None,
             rows: Vec::new(),
@@ -341,10 +358,12 @@ impl Scenarios {
             let (_, reference) = snapshot
                 .json(&shortlist::plan_key(&row.asin))
                 .map_err(assumption_error)?;
-            Ok((input, reference))
+            let channel = row.cost.channel.as_deref().unwrap_or_default();
+            Ok((input, reference, unit_cost_lines(trial, channel)))
         });
         match basis {
-            Ok((input, reference)) => {
+            Ok((input, reference, unit_cost)) => {
+                scenarios.unit_cost = unit_cost;
                 scenarios.assumptions = [
                     ("单件广告费", input.ad_cost_per_unit.amount, "USD"),
                     ("退货率", input.return_rate, "比例"),
@@ -369,7 +388,16 @@ impl Scenarios {
                     ..basis.clone()
                 };
                 match sensitivity(&input, snapshot) {
-                    Ok(calculation) => Some(calculation),
+                    Ok(mut calculation) => {
+                        // 敏感性测试只收到销量的数值，销量用的系数取自市场门槛的明细。
+                        let factor = units_params(&row.rules.market, label);
+                        for line in &mut calculation.breakdown.lines {
+                            if line.item.ends_with("月销量") {
+                                line.params.extend(factor.iter().cloned());
+                            }
+                        }
+                        Some(calculation)
+                    }
                     Err(error) => {
                         scenarios.reason = Some(error.to_string());
                         None
@@ -406,6 +434,7 @@ impl Scenarios {
             })
         });
         shocks
+            .chain(self.unit_cost.iter().cloned())
             .chain(self.assumptions.iter().cloned())
             .chain(rows)
             .collect()
@@ -435,7 +464,8 @@ impl Scenarios {
         })
     }
 
-    fn view(&self, id: Option<&str>, snapshot: &ParamSnapshot) -> Value {
+    /// `cost_id` 是单件成本取自的成本试算。
+    fn view(&self, id: Option<&str>, cost_id: Option<&str>, snapshot: &ParamSnapshot) -> Value {
         let all = lines(&Breakdown {
             as_of: snapshot.as_of(),
             lines: self.breakdown(),
@@ -460,6 +490,8 @@ impl Scenarios {
                 }
             })
             .collect();
+        let mut shared = pick(UNIT_COST);
+        shared.extend(pick("财务假设："));
         let rows: Vec<Value> = self
             .rows
             .iter()
@@ -467,11 +499,23 @@ impl Scenarios {
                 let key = format!("scenario.{}", row.code);
                 // `own` 是敏感性测试明细里这一侧各行的开头。
                 let side = |name: &str, own: &str, economics: &UnitEconomics| -> Vec<Figure> {
-                    let mut detail = pick(&format!("{}/{own}", row.label));
-                    detail.extend(pick("财务假设："));
+                    let own = pick(&format!("{}/{own}", row.label));
                     economics_values(economics)
                         .map(|(field, label, value, unit)| {
-                            let source = from_calculation(id, detail.clone());
+                            // 只列这个数字用到的算式：销量和销量冲击不进单件利润和净利率。
+                            let unused: &[&str] = match field {
+                                "unitProfit" => &["净利率", "月销量", "月利润"],
+                                "netMargin" => &["月销量", "月利润"],
+                                _ => &["净利率"],
+                            };
+                            let detail = own
+                                .iter()
+                                .filter(|line| !unused.iter().any(|end| line.item.ends_with(end)))
+                                .chain(&shared)
+                                .cloned()
+                                .collect();
+                            let mut source = from_calculation(id, detail);
+                            source["costCalculationId"] = json!(cost_id);
                             let key = format!("{key}.{name}.{field}");
                             let figure = Figure::ready(key, label, value, unit, source);
                             if field == "monthlyProfit" {
@@ -520,6 +564,43 @@ fn economics_values(
     .into_iter()
 }
 
+/// 情景明细里取自成本试算的几行的开头。
+const UNIT_COST: &str = "成本试算：";
+
+/// 计划渠道和时段的单件成本在成本试算里的三行：按哪个时段、单件完整成本、装箱和日销方案。
+/// 单件完整成本那一行带着各项费率的版本，三行合起来就是单件成本用到的全部参数。
+fn unit_cost_lines(trial: &Trial, channel: &str) -> Vec<BreakdownLine> {
+    let season = match trial.matrix.planned_season {
+        Season::OffPeak => "off_peak",
+        Season::Peak => "peak",
+    };
+    let complete = format!("{channel}/{season}/单件完整成本 =");
+    let planned = |param: &ParamRef| {
+        param.key.table == "selection.costPlan" || param.key == ParamKey::new("cost_rule", "season")
+    };
+    let lines = trial.calculation.breakdown.lines.iter();
+    lines
+        .filter(|line| {
+            (line.item.starts_with(&complete) && line.unit == "USD")
+                || line.params.iter().any(planned)
+        })
+        .map(|line| BreakdownLine {
+            item: format!("{UNIT_COST}{}", line.item),
+            ..line.clone()
+        })
+        .collect()
+}
+
+/// 某一档月销量用到的参数，取自市场门槛的明细。
+fn units_params(market: &RuleCell, label: &str) -> Vec<ParamRef> {
+    let item = format!("{label}情景月销量");
+    let lines = market.lines.iter().filter(|line| line.item == item);
+    lines
+        .flat_map(|line| &line.params)
+        .filter_map(|param| param.try_into().ok())
+        .collect()
+}
+
 fn assumption_error(error: CoreError) -> String {
     match &error {
         CoreError::MissingParam { key, .. }
@@ -561,8 +642,18 @@ impl Sample {
         }
     }
 
+    fn invalid_price(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| matches!(row.price, Some(Err(_))))
+    }
+
     fn prices(&self) -> Vec<Figure> {
-        let mut prices: Vec<Decimal> = self.rows.iter().filter_map(|row| row.price).collect();
+        let mut prices: Vec<Decimal> = self
+            .rows
+            .iter()
+            .filter_map(|row| row.price.as_ref()?.as_ref().ok().copied())
+            .collect();
         prices.sort_unstable();
         let labels = [
             ("min", "最低售价"),
@@ -573,22 +664,30 @@ impl Sample {
         let (Some(id), Some(&min), Some(&max)) = (&self.evidence_id, prices.first(), prices.last())
         else {
             let reason = self.reason.as_deref().unwrap_or("样本没有美元售价。");
+            let invalid = self.invalid_price();
             return labels
                 .into_iter()
-                .map(|(code, label)| Figure::missing(key(code), format!("Top100 {label}"), reason))
+                .map(|(code, label)| {
+                    let label = format!("月销量 Top100 {label}");
+                    if invalid {
+                        Figure::invalid(key(code), label, "样本中的美元售价有误，没有可用的报价。")
+                    } else {
+                        Figure::missing(key(code), label, reason)
+                    }
+                })
                 .collect();
         };
         let middle = prices.len() / 2;
         let median = if prices.len().is_multiple_of(2) {
-            (prices[middle - 1] + prices[middle]) / Decimal::TWO
+            prices[middle - 1] + (prices[middle] - prices[middle - 1]) / Decimal::TWO
         } else {
             prices[middle]
         };
         // 样本里有商品没标价时写明实际参与的数量。
         let scope = if prices.len() == self.rows.len() {
-            "Top100".to_string()
+            "月销量 Top100".to_string()
         } else {
-            format!("Top100 中 {} 个有售价商品的", prices.len())
+            format!("月销量 Top100 中 {} 个有售价商品的", prices.len())
         };
         labels
             .into_iter()
@@ -613,9 +712,12 @@ impl Sample {
                 .filter_map(|(tier, rank)| {
                     let row = self.rows.get(rank.checked_sub(1)?)?;
                     let key = |field: &str| format!("sample.{rank}.{field}");
-                    let price = match row.price {
-                        Some(price) => {
-                            Figure::ready(key("price"), "售价", d(price), "USD", from_evidence(id))
+                    let price = match &row.price {
+                        Some(Ok(price)) => {
+                            Figure::ready(key("price"), "售价", d(*price), "USD", from_evidence(id))
+                        }
+                        Some(Err(_)) => {
+                            Figure::invalid(key("price"), "售价", "美元售价应是有效的正数。")
                         }
                         None => Figure::missing(key("price"), "售价", "样本没有美元售价。"),
                     };
@@ -709,6 +811,7 @@ pub(super) struct Draft<'a> {
     trial: Result<Trial, &'static str>,
     scenarios: Scenarios,
     sample: Sample,
+    attached: market::Attached,
 }
 
 impl<'a> Draft<'a> {
@@ -743,6 +846,7 @@ impl<'a> Draft<'a> {
             options,
             row,
             checks: checks(row, &drafts),
+            attached: market::Attached::read(tx, &board.task.id, &row.asin, &drafts),
             drafts,
             sample: Sample::read(tx, &board.task, row),
             scenarios,
@@ -867,8 +971,9 @@ impl<'a> Draft<'a> {
             "checks": self.checks,
             "risks": row.risks,
             "cost": cost,
-            "scenarios": self.scenarios.view(scenario_id, &self.board.snapshot),
+            "scenarios": self.scenarios.view(scenario_id, cost_id, &self.board.snapshot),
             "sample": self.sample.view(&self.board.template),
+            "vettingTemplate": self.board.template.as_ref().ok().map(Template::snapshot),
             "rules": row.rules,
             "metrics": row.metrics,
             "gates": self.gates(),
@@ -964,11 +1069,15 @@ impl<'a> Draft<'a> {
                 figures.push(self.metric(section, "bsr", "BSR 排名", false));
                 figures
             }
-            "cost" => vec![Figure::missing(
-                "cost.searchPriceRange",
-                "搜索结果前几页的售价区间",
-                NO_KEYWORDS,
-            )],
+            "cost" => vec![
+                self.sample.bsr_prices(),
+                self.attached.figure(
+                    "cost.searchPriceRange",
+                    "搜索结果前几页的售价区间",
+                    "",
+                    "当前数据源未提供可核对的前两页或前三页美元售价。",
+                ),
+            ],
             "competition" => self.competition(),
             "lifecycle" => self.lifecycle(cost_id),
             "reviews" => vec![self.metric(section, "rating", "评分", false)],
@@ -1029,9 +1138,6 @@ impl<'a> Draft<'a> {
             })
             .estimated()
         };
-        let missing = |key: &str, label: &str| {
-            Figure::missing(format!("competition.{key}"), label, NO_KEYWORDS)
-        };
         vec![
             self.rule("top100Units", "Top100 月销量", "market", "件", |v| {
                 text(&v["top100Units"])
@@ -1077,20 +1183,34 @@ impl<'a> Draft<'a> {
                 "个",
                 |v| text(&v["vcInHead"]),
             ),
-            Figure::missing("competition.retailShare", "自营份额", NO_SELLERS),
-            missing("searchVolume", "核心词月搜索量"),
-            missing("keywordConcentration", "关键词集中度"),
-            missing("searchResults", "搜索结果数"),
+            self.sample.bsr_units(),
+            self.sample.retail_share(),
+            self.attached.figure(
+                "competition.searchVolume",
+                "核心词月搜索量",
+                "次",
+                NO_KEYWORDS,
+            ),
+            self.attached.figure(
+                "competition.keywordConcentration",
+                "关键词集中度",
+                "比例",
+                NO_KEYWORDS,
+            ),
+            self.attached
+                .figure("competition.searchResults", "搜索结果数", "个", NO_KEYWORDS),
         ]
     }
 
     /// 各渠道按计划发货时段的时效；填了旺季开始日期时倒推最晚发货日。
     fn lifecycle(&self, cost_id: Option<&str>) -> Vec<Figure> {
-        let mut figures = vec![Figure::missing(
+        let mut figures = vec![self.attached.figure(
             "lifecycle.type",
             "生命周期类型",
-            "搜索趋势数据还没有接入，类型见分析文字。",
+            "",
+            "本段证据缺少有效的搜索趋势或对应的生命周期类型。",
         )];
+        figures.extend(self.attached.trend.iter().cloned());
         let trial = match &self.trial {
             Ok(trial) => trial,
             Err(reason) => {
@@ -1204,6 +1324,11 @@ impl<'a> Draft<'a> {
         let mut competitors = GateView::new("G4", "竞品", &["concentration", "amazonRetail"]);
         competitors.add_rule("concentration", &rules.concentration);
         competitors.add_rule("amazonRetail", &rules.amazon_retail);
+        // 市场指标不一定来自完整样本，指标齐全时也可能没有抽样。
+        if let Some(reason) = &self.sample.reason {
+            let message = format!("竞品抽样：{reason}定款时要从抽样里挑对标竞品。");
+            competitors.add("pending", message);
+        }
 
         let mut product = GateView::new("G5", "产品定义", &[]);
         for code in CHECK_CODES {
@@ -1393,8 +1518,9 @@ fn comparable(value: &Value, in_params: bool) -> Value {
         Value::Object(fields) => fields
             .iter()
             .filter(|(key, _)| match key.as_str() {
-                "calculationId" | "calculationIds" | "evidenceId" | "evidenceIds"
-                | "suggestionId" | "updatedAt" | "updatedBy" | "reviewKey" | "released" => false,
+                "calculationId" | "calculationIds" | "costCalculationId" | "evidenceId"
+                | "evidenceIds" | "suggestionId" | "updatedAt" | "updatedBy" | "reviewKey"
+                | "released" => false,
                 "id" | "version" => in_params,
                 _ => true,
             })

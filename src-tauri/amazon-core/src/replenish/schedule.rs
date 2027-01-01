@@ -1,6 +1,6 @@
 //! 排期和逐日模拟。批次按编号先进先出，后一批只接前面各批没满足的需求，
 //! 所以逐批往后排即可，不用重算前面的批次。
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -13,13 +13,18 @@ use super::rules::{Rules, Whole, HORIZON, MAX_DAYS};
 use super::{FirstBatchInput, Issue, SalesPhase, Search, Split};
 use crate::cost::detail::{ascending, invalid, Detail, Figure, Result};
 use crate::cost::freight::{check_cartons, terms, Terms};
-use crate::cost::{price_batch, validate, Carton, Cost, Inventory, Season};
+use crate::cost::{price_batch, validate, Carton, Cost, CostInput, Inventory, Season};
 use crate::{Currency, ParamKey, ParamSnapshot};
 
 /// 三条销量线：正常、乐观、保守。
 pub(super) const EXPECTED: usize = 0;
 pub(super) const OPTIMISTIC: usize = 1;
 pub(super) const CONSERVATIVE: usize = 2;
+
+// 每一步都持有三条库存线和费用。限制单次搜索实际排出的批次，防止同速渠道组合耗尽桌面内存。
+const MAX_SCHEDULED_BATCHES: usize = 8192;
+// 单箱货值很低时，仅凭采购价上界仍可能逐箱试数百万次。所有件数的粗算、复核共用总限额。
+const MAX_CHANNEL_ATTEMPTS: usize = 65_536;
 
 pub(super) struct Planner<'a> {
     pub input: &'a FirstBatchInput,
@@ -42,6 +47,7 @@ pub(super) struct Planner<'a> {
     pub lacking: RefCell<BTreeSet<ParamKey>>,
     /// 各渠道的发货日历，与渠道同序。
     pub calendars: Vec<ShipCalendar>,
+    attempts_left: Cell<usize>,
     demand: [Vec<Decimal>; 3],
 }
 
@@ -88,6 +94,7 @@ pub(super) struct Leg {
     pub earliest: NaiveDate,
     /// 最晚哪天上架，以及由它倒推的最晚发出日。第 1 批都没有。
     pub shelf_by: Option<NaiveDate>,
+    /// 第 1 批和缺少倒推时段报价的后续批次没有最晚发出日。
     pub latest: Option<NaiveDate>,
     pub dates: Dates,
     pub sold: [Sold; 3],
@@ -112,6 +119,39 @@ pub(super) fn add(date: NaiveDate, days: u32) -> Result<NaiveDate> {
 pub(super) fn sub(date: NaiveDate, days: u32) -> Result<NaiveDate> {
     date.checked_sub_days(Days::new(days.into()))
         .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))
+}
+
+impl Rules {
+    fn ready_on(&self, produced: NaiveDate) -> Result<NaiveDate> {
+        add(produced, self.own_warehouse_days.n + self.qc_days.n)
+    }
+
+    /// 前几批合计 `units` 件贴完标并送到货代的日子。工厂代贴标时不用等贴标。
+    fn dispatch(&self, ready: NaiveDate, cost: &CostInput, units: u32) -> Result<NaiveDate> {
+        let labeling = if cost.product.factory_labeled {
+            0
+        } else {
+            units
+                .div_ceil(self.labeling_units_per_day.n)
+                .saturating_add(self.labeling_margin_days.n)
+        };
+        add(ready, labeling.saturating_add(self.handover_days.n))
+    }
+}
+
+/// 检查报价缺口时只排一箱。生产天数还可填写时允许当天完工，避免按默认值排除可用的报价。
+pub fn earliest_dispatch(
+    cost: &CostInput,
+    params: &ParamSnapshot,
+    production_days: Option<u32>,
+) -> Result<NaiveDate> {
+    let rules = Rules::read(params)?;
+    let carton = cost
+        .cartons
+        .first()
+        .ok_or_else(|| invalid("cartons", "至少提供一组标准箱规"))?;
+    let produced = add(cost.ship_on, production_days.unwrap_or(0))?;
+    rules.dispatch(rules.ready_on(produced)?, cost, carton.units)
 }
 
 /// 每天的需求由累计件数保留 6 位小数后相减得到。
@@ -218,7 +258,7 @@ impl<'a> Planner<'a> {
         let rounded = (filled && input.order_units.is_none() && raised.is_none()).then_some(needed);
         notices.extend(raised);
         let produced_on = add(cost.ship_on, production.n)?;
-        let ready_on = add(produced_on, rules.own_warehouse_days.n + rules.qc_days.n)?;
+        let ready_on = rules.ready_on(produced_on)?;
         Ok(Self {
             input,
             params,
@@ -234,6 +274,7 @@ impl<'a> Planner<'a> {
             notices,
             lacking: RefCell::default(),
             calendars: calendars.collect::<Result<_>>()?,
+            attempts_left: Cell::new(MAX_CHANNEL_ATTEMPTS),
             demand,
             rules,
         })
@@ -257,39 +298,25 @@ impl<'a> Planner<'a> {
         current.unwrap_or(&seasons[0]).season
     }
 
-    /// 前几批合计 `units` 件贴完标并送到货代的日子。工厂代贴标时不用等贴标。
-    fn earliest(&self, units: u32) -> Result<NaiveDate> {
-        let rules = &self.rules;
-        let labeling = if self.input.cost.product.factory_labeled {
-            0
-        } else {
-            units
-                .div_ceil(rules.labeling_units_per_day.n)
-                .saturating_add(rules.labeling_margin_days.n)
-        };
-        add(
-            self.ready_on,
-            labeling.saturating_add(rules.handover_days.n),
-        )
-    }
-
-    /// 上架日不晚于 `shelf_by` 的最后一个发出日。
+    /// 上架日不晚于 `shelf_by` 的最后一个发出日，缺少倒推时段报价时留空。
     fn latest_ship(
         &self,
         channel: usize,
         shelf_by: NaiveDate,
         search: &mut Search,
-    ) -> Result<NaiveDate> {
+    ) -> Result<Option<NaiveDate>> {
         let (found, gaps) = self.calendars[channel].search(shelf_by)?;
-        let Some(dates) = found else {
-            let reason = gaps.first().map(|gap| gap.reason.planned.clone());
-            return Err(reason.unwrap_or_else(|| invalid("ship_on", "没有能按时上架的发出日")));
-        };
-        // 更晚的日子没有报价，说明这个日期是被报价限制的，要写明。
-        for gap in &gaps {
-            search.skip(self.channel(channel), &gap.reason.planned);
+        if found.is_none() && gaps.is_empty() {
+            return Err(invalid("ship_on", "没有能按时上架的发出日"));
         }
-        Ok(dates.ship_on)
+        for gap in &gaps {
+            let reason = &gap.reason.planned;
+            if found.is_none() && !super::only_quote_gaps(reason) {
+                return Err(reason.clone());
+            }
+            search.skip(self.channel(channel), reason);
+        }
+        Ok(found.map(|dates| dates.ship_on))
     }
 
     /// 从第 `steps.len()` 批开始逐批试各渠道，排满后交给 `search`。
@@ -300,32 +327,49 @@ impl<'a> Planner<'a> {
         steps: &[Rc<Step>],
         left: &[Vec<Decimal>; 3],
         search: &mut Search,
-    ) {
+    ) -> Result<()> {
         if steps.len() == split.cartons.len() {
-            return search.add(split, self, steps);
+            search.add(split, self, steps);
+            return Ok(());
         }
         for channel in 0..self.input.cost.channels.len() {
+            if search.rough.is_some() && !search.found.is_empty() {
+                break;
+            }
+            let Some(remaining) = self.attempts_left.get().checked_sub(1) else {
+                return Err(invalid(
+                    "order_units",
+                    "核对的组合过多，请减少下单件数、候选渠道或拆法后重试",
+                ));
+            };
+            self.attempts_left.set(remaining);
             let mut left = left.clone();
             match self.step(split, steps, channel, &mut left, search) {
                 Ok(Some(step)) => {
+                    search.scheduled += 1;
+                    if search.scheduled > MAX_SCHEDULED_BATCHES {
+                        return Err(invalid(
+                            "channels",
+                            "分批发货组合过多，请减少候选渠道或拆法后重试",
+                        ));
+                    }
                     let mut steps = steps.to_vec();
                     steps.push(Rc::new(step));
-                    // 粗算找到一个就够；首次结算前就超上限的不用再往下排。
-                    if search.rough.is_some()
-                        && (!search.found.is_empty() || self.over_before_payout(split, &steps))
-                    {
+                    // 粗算时首次结算前就超上限的不用再往下排。
+                    if search.rough.is_some() && self.over_before_payout(split, &steps) {
                         continue;
                     }
-                    self.extend(split, &steps, &left, search);
+                    self.extend(split, &steps, &left, search)?;
                 }
                 Ok(None) => {}
                 Err(error) => search.fail(self.channel(channel), error),
             }
         }
+        Ok(())
     }
 
-    pub fn explore(&self, split: &Split, search: &mut Search) {
-        self.extend(split, &[], &self.demand, search);
+    pub fn explore(&self, split: &Split, search: &mut Search) -> Result<()> {
+        self.extend(split, &[], &self.demand, search)
     }
 
     /// 排下一批。比上一批快的渠道不符合先快后慢，返回 `None`。
@@ -339,7 +383,9 @@ impl<'a> Planner<'a> {
     ) -> Result<Option<Step>> {
         let index = steps.len();
         let ready: u32 = split.cartons[..=index].iter().sum();
-        let earliest = self.earliest(ready * self.carton.units)?;
+        let earliest =
+            self.rules
+                .dispatch(self.ready_on, &self.input.cost, ready * self.carton.units)?;
         let sold_out = steps.iter().map(|s| s.leg.sold[OPTIMISTIC].end()).max();
         let shelf_by = match (steps.first(), sold_out) {
             (Some(first), Some(day)) => {
@@ -349,7 +395,7 @@ impl<'a> Planner<'a> {
             _ => None,
         };
         let latest = shelf_by.map(|day| self.latest_ship(channel, day, search));
-        let latest = latest.transpose()?;
+        let latest = latest.transpose()?.flatten();
         let ship_on = latest.map_or(earliest, |day| day.max(earliest));
         let dates = self.calendars[channel].dates(ship_on)?;
         if steps.last().is_some_and(|last| {
@@ -410,7 +456,7 @@ impl<'a> Planner<'a> {
     }
 
     /// 不含仓储费和低库存费的费用，用它算出的占用只会偏低。其余费用与具体日期无关，
-    /// 渠道、报价、上架时段和箱数相同的只算一次。
+    /// 逐箱查找时复用相同渠道、时段和箱数的费用，缓存满了仍按原公式计算。
     fn rough(&self, leg: &Leg, known: &mut Rough) -> Result<(Rc<Terms>, Rc<Cost>)> {
         let quoted = self.calendars[leg.channel].position(leg.dates.ship_on);
         let sale = self.season(leg.dates.shelf_on) as u8;
@@ -423,7 +469,9 @@ impl<'a> Planner<'a> {
         cost.fulfillment.amount -= cost.low_inventory.amount;
         cost.months.clear();
         let found = (Rc::new(self.quote(leg)?), Rc::new(cost));
-        known.insert(key, found.clone());
+        if known.len() < MAX_SCHEDULED_BATCHES {
+            known.insert(key, found.clone());
+        }
         Ok(found)
     }
 

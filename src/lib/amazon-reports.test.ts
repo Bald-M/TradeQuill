@@ -28,7 +28,7 @@ it("calls the named report commands with camelCase arguments", async () => {
   };
   await generateReport("c1", options);
   const scores = [{ code: "market_top5", score: "18", reason: "需求稳定" }];
-  await scoreReport("report-1", scores);
+  await scoreReport("report-1", scores, "calc-score");
   const review = {
     reportId: "report-1",
     reviewer: "评审人甲",
@@ -42,6 +42,7 @@ it("calls the named report commands with camelCase arguments", async () => {
     decision: "keep" as const,
     reason: "差异化明显",
     taskVersion: 7,
+    decisionId: "decision-1",
     ownerConfirmed: false,
   };
   await concludeReport(verdict);
@@ -50,6 +51,7 @@ it("calls the named report commands with camelCase arguments", async () => {
   const handoff = {
     reportId: "report-1",
     taskVersion: 9,
+    planCalculationId: "calc-plan",
     competitors: [{ asin: "B0SAMPLE01", reason: "头部参照" }],
     reason: "可以定款",
     ownerConfirmed: true,
@@ -61,7 +63,10 @@ it("calls the named report commands with camelCase arguments", async () => {
     ["get_ops_report", { reportId: "report-1" }],
     ["compare_ops_reports", { baseId: "report-1", targetId: "report-2" }],
     ["generate_ops_report", { candidateId: "c1", options }],
-    ["score_ops_report", { input: { reportId: "report-1", scores } }],
+    [
+      "score_ops_report",
+      { input: { reportId: "report-1", calculationId: "calc-score", scores } },
+    ],
     ["review_ops_report", { input: review }],
     ["conclude_ops_report", { input: verdict }],
     ["update_ops_vetting_item", { input: item }],

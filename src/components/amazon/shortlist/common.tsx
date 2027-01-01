@@ -111,7 +111,7 @@ export function shortTime(value: string) {
 }
 
 export type Focus =
-  | { kind: "evidence"; label: string; evidenceId: string }
+  | { kind: "evidence"; label: string; evidenceId: string; value?: string }
   | {
       kind: "parameter";
       label: string;
@@ -127,6 +127,8 @@ export type Focus =
       label: string;
       /** 只引用参数、没有计算记录时为 null。 */
       calculationId: string | null;
+      /** 只有报告三档情景的利润才给：单件成本取自哪次成本试算，早期版本没有记录时为 null。 */
+      costCalculationId?: string | null;
       /** 对话回复里的数字只有计算编号，没有下面两项。 */
       value?: string;
       lines?: LineView[];

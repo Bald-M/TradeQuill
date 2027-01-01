@@ -1,11 +1,12 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
 } from "react";
+import { ConfirmationDialog } from "@/components/backup/ConfirmationDialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useUnsavedChanges } from "@/components/ui/unsaved-changes";
@@ -102,13 +103,23 @@ export function figureFocus(
   if (source.kind === "metric")
     return { kind: "metric", label, metric: source.metric };
   if (source.kind === "rule") return ruleFocus(content, source.rule, label);
+  const original =
+    unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`.trim();
   if (source.kind === "evidence")
-    return { kind: "evidence", label, evidenceId: source.evidenceId };
+    return {
+      kind: "evidence",
+      label,
+      evidenceId: source.evidenceId,
+      value: original,
+    };
   return {
     kind: "calculation",
     label,
     calculationId: source.calculationId,
-    value: unit === "比例" ? `原始比率 ${value}` : `${value} ${unit}`,
+    costCalculationId: /^scenario\.\w+\.(base|stressed)\./.test(figure.key)
+      ? (source.costCalculationId ?? null)
+      : undefined,
+    value: original,
     lines: lines ?? source.lines,
   };
 }
@@ -159,7 +170,9 @@ export function FigureValue({
         {text}
       </NumberButton>
       {figure.estimated && (
-        <span className="text-xs text-muted-foreground">估算</span>
+        <span className="text-xs whitespace-nowrap text-muted-foreground">
+          估算
+        </span>
       )}
     </span>
   );
@@ -245,6 +258,30 @@ export function Block({
   );
 }
 
+/** 表格是否比可视区宽。系统可能不显示滚动条，放不下时要写明可以左右滚动。 */
+export function useOverflow() {
+  const [overflows, setOverflows] = useState(false);
+  const area = useCallback((box: HTMLDivElement) => {
+    const observer = new ResizeObserver(() =>
+      setOverflows(box.scrollWidth > box.clientWidth),
+    );
+    // 内容变宽时可视区不变，所以里面的表格也要看。
+    observer.observe(box);
+    observer.observe(box.firstElementChild!);
+    return () => {
+      observer.disconnect();
+      setOverflows(false);
+    };
+  }, []);
+  return [area, overflows] as const;
+}
+
+export const scrollHint = (
+  <span className="font-normal text-muted-foreground">
+    （窗口较窄时可左右滚动）
+  </span>
+);
+
 /** 整页同一时间只开一个表单。 */
 export interface Editor {
   form: string;
@@ -254,6 +291,8 @@ export interface Editor {
   close: () => void;
   /** 写入成功后调用：收起表单并重读。刷新失败返回 false，不再重复提交。 */
   saved: (reportId?: string) => Promise<boolean>;
+  /** 重读当前这一版，表单和已填的内容不动。刷新失败返回 false。 */
+  reload: () => Promise<boolean>;
 }
 
 export function EditButton({
@@ -297,14 +336,21 @@ interface Problem {
   late?: boolean;
 }
 
+/** 页面上没有对应的输入框时不指明，原因写在表单底部。 */
+const located = (field?: string) =>
+  field && document.getElementById(field) ? field : undefined;
+
 /** 报告页各表单共用的提交：校验、写入、收起并重读。 */
 export function useReportForm<T>({
+  id,
   dirty,
   check,
   submit,
   editor,
   onSaved = () => editor.saved(),
 }: {
+  /** 输入框 id 的前缀，后面是「-」和提交的参数名，平台拒绝时按这个名字找到输入框。 */
+  id: string;
   dirty: boolean;
   /** 返回要提示的问题，没有问题返回空字符串。 */
   check: () => string | Problem;
@@ -321,7 +367,7 @@ export function useReportForm<T>({
   const valid = () => {
     const found = check();
     const next = typeof found === "string" ? { message: found } : found;
-    setProblem(next.message ? next : null);
+    setProblem(next.message ? { ...next, field: located(next.field) } : null);
     return !next.message;
   };
   /**
@@ -335,7 +381,12 @@ export function useReportForm<T>({
     try {
       result = await submit();
     } catch (failure) {
-      setProblem({ message: errorText(failure), late: !leaving });
+      const field = (failure as { field?: string } | null)?.field;
+      setProblem({
+        message: errorText(failure),
+        field: field && located(`${id}-${field}`),
+        late: !leaving,
+      });
       setBusy(false);
       return false;
     }
@@ -381,21 +432,39 @@ export function ReportForm({
   form,
   title,
   submitLabel,
-  submitRef,
-  onSubmit = form.save,
+  confirmation,
   children,
 }: {
-  form: Omit<ReturnType<typeof useReportForm>, "valid" | "invalid">;
+  form: Omit<ReturnType<typeof useReportForm>, "invalid">;
   title: string;
   submitLabel: string;
-  /** 需要二次确认的表单改为先打开确认框，关闭后焦点回到 submitRef。 */
-  submitRef?: RefObject<HTMLButtonElement | null>;
-  onSubmit?: (leaving?: boolean) => Promise<boolean>;
+  confirmation?: { title: string; description: string; confirmLabel: string };
   children: ReactNode;
 }) {
   const id = useId();
   const area = useRef<HTMLFormElement>(null);
   const alert = useRef<HTMLParagraphElement>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+  const [question, setQuestion] = useState<{
+    leaving: boolean;
+    resolve: (saved: boolean | PromiseLike<boolean>) => void;
+  } | null>(null);
+  const answer = (confirmed: boolean) => {
+    setQuestion(null);
+    // 确认时立即进入保存状态，同时禁用离开页面的操作。
+    question?.resolve(confirmed && form.save(question.leaving));
+  };
+  // “保存后离开”要等二次确认和写入都成功。取消、写入失败或重读失败都留在原页。
+  const onSubmit = async (leaving = false) => {
+    if (form.busy || question) return false;
+    if (confirmation) {
+      if (!form.valid()) return false;
+      return new Promise<boolean>((resolve) =>
+        setQuestion({ leaving, resolve }),
+      );
+    }
+    return form.save(leaving);
+  };
   const { problem } = form;
   // 保存时输入框会禁用而失去焦点，出错后要把人带回问题所在。
   useEffect(() => {
@@ -423,7 +492,15 @@ export function ReportForm({
       <p id={id} className="text-sm font-medium">
         {title}
       </p>
-      <fieldset disabled={form.busy} className="min-w-0 space-y-3">
+      <fieldset
+        disabled={form.busy}
+        className="min-w-0 space-y-3 [&_textarea]:scroll-my-2"
+        onFocus={({ target }) => {
+          // 小窗口里 WebView 可能只滚到多行输入框的第一行，留出焦点框的空间。
+          if (target instanceof HTMLTextAreaElement)
+            target.scrollIntoView?.({ block: "nearest" });
+        }}
+      >
         {children}
       </fieldset>
       {problem && !problem.field && (
@@ -455,6 +532,16 @@ export function ReportForm({
           取消
         </Button>
       </div>
+      {confirmation && (
+        <ConfirmationDialog
+          {...confirmation}
+          open={!!question}
+          returnFocus={submitRef}
+          busy={false}
+          onCancel={() => answer(false)}
+          onConfirm={() => answer(true)}
+        />
+      )}
     </form>
   );
 }

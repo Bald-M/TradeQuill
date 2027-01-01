@@ -1,4 +1,5 @@
-//! 产品被排除、数据过期、发货日已过或评分规则换版之后，哪些结论还能给，任务阶段怎么走。
+//! 产品被排除、数据过期、发货日已过或评分规则换版之后，以及两个窗口同时评审时，
+//! 哪些结论还能给，任务阶段怎么走。
 use super::*;
 
 /// 标一条 P1 风险并放行，返回这次放行。
@@ -148,6 +149,42 @@ fn products_ruled_out_by_people_do_not_end_the_task_without_a_verdict() {
     assert_eq!(now_at(&case), Stage::Dropped);
 }
 
+/// 概览里第二个产品被排除的原因，以及人是否已经判为「排除」。
+fn exclusion(case: &mut Case) -> (Value, bool) {
+    let row = overview(case)["candidates"][1].clone();
+    assert_eq!(row["excluded"], row["exclusionReasons"] != json!([]));
+    (row["exclusionReasons"].clone(), row["ruledOut"] == true)
+}
+
+#[test]
+fn the_overview_says_which_risk_excluded_a_product_and_whether_it_can_be_released() {
+    let mut case = drafted();
+    assert_eq!(exclusion(&mut case), (json!([]), false));
+    let risk = shortlist::NewRisk {
+        candidate_id: case.candidates[1].clone(),
+        code: "electronics".into(),
+        evidence_id: case.evidence.clone(),
+        note: Some("带锂电池".into()),
+    };
+    shortlist::flag_risk(&mut case.db, &agent(), risk, date(SHIP)).unwrap();
+    let unreleased = "P1 电子产品：没有放行，备注：带锂电池";
+    assert_eq!(exclusion(&mut case), (json!([unreleased]), false));
+
+    let released = release_again(&mut case, 1);
+    assert_eq!(exclusion(&mut case), (json!([]), false));
+    // 规则换版后原放行失效，和没有放行过不是一回事。
+    renew(&mut case, "screen_rule/risk_levels", |_| {});
+    let stale = "P1 电子产品：原放行已失效，须重新核对，备注：带锂电池";
+    assert_eq!(exclusion(&mut case), (json!([stale]), false));
+    revoke(&mut case, released);
+    assert_eq!(exclusion(&mut case), (json!([unreleased]), false));
+
+    // P2 判为「排除」后不能再放行，其他原因仍一并列出。
+    exclude(&mut case, 1);
+    let ruled_out = "P2 液体、膏体或粉末：判为「排除」，理由：不做液体";
+    assert_eq!(exclusion(&mut case), (json!([unreleased, ruled_out]), true));
+}
+
 #[test]
 fn excluding_the_last_open_product_moves_the_board_in_the_same_transaction() {
     use Verdict::*;
@@ -188,6 +225,8 @@ fn excluding_the_last_open_product_moves_the_board_in_the_same_transaction() {
         assert_eq!(now_at(&case), Stage::Reviewing);
         shortlist::decide_legacy_p2(&mut case.db, &human(), judged, &candidate).unwrap();
         assert_eq!(now_at(&case), expected, "{decision:?}");
+        let reason = "历史 P2 液体、膏体或粉末：判为「排除」，理由：不做液体";
+        assert_eq!(exclusion(&mut case), (json!([reason]), true));
     }
 
     // 撤销放行，以及风险分级规则另存新版后原放行失效。
@@ -341,10 +380,8 @@ fn a_stage_that_cannot_be_saved_rolls_back_the_exclusion() {
     assert_eq!(overview(&mut case)["candidates"][1]["excluded"], false);
 }
 
-#[test]
-fn finalizing_checks_the_risk_rules_of_that_day() {
-    let mut case = drafted();
-    // 风险规则分两段生效，放行只在后一段有效。
+/// 让当日风险分级和发货日的分级可以不同。
+fn rules_before_april(case: &mut Case, edit: impl FnOnce(&mut Value)) {
     case.db
         .execute(
             "UPDATE ops_params SET effective_from='2026-04-01' WHERE param_key='risk_levels'",
@@ -356,7 +393,54 @@ fn finalizing_checks_the_risk_rules_of_that_day() {
     let mut earlier = param(None, 1, "0", Status::Active);
     (earlier.key, earlier.content) = ("risk_levels".into(), rule.unwrap().content);
     earlier.effective_to = Some("2026-04-01".into());
+    let Content::Json(rules) = &mut earlier.content else {
+        unreachable!()
+    };
+    edit(rules);
     params::save(&mut case.db, &human(), earlier).unwrap();
+}
+
+#[test]
+fn unresolved_risks_today_only_block_the_affected_product() {
+    let mut case = drafted();
+    let code = "head_concentration";
+    rules_before_april(&mut case, |rules| {
+        rules["P3"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item != code);
+        rules["P2"].as_array_mut().unwrap().push(json!(code));
+    });
+    let risk = shortlist::NewRisk {
+        candidate_id: case.candidates[0].clone(),
+        code: code.into(),
+        evidence_id: case.evidence.clone(),
+        note: None,
+    };
+    shortlist::flag_risk(&mut case.db, &agent(), risk, date(SHIP)).unwrap();
+    progress(&mut case.db, &case.lease, "reviewing");
+    let report = vet(&mut case, 0);
+    let other = vet(&mut case, 1);
+    let today = "2026-03-15";
+    let input = finalizing(&case, &report, &COMPETITORS);
+    let before = fingerprint(&case.db);
+    let shown = view_on(&mut case.db, &report, today);
+    assert_eq!(shown["stale"], false);
+    assert_eq!(keep_blockers(&shown), ["riskPending"]);
+    assert_eq!(blockers(&shown), ["riskPending"]);
+    assert!(conclude_on(&mut case, 0, Verdict::Keep, today).is_err());
+    let error = finalize_by(&mut case, &human(), &input, today).unwrap_err();
+    assert_eq!(error.code, "OPS_FINALIZE_BLOCKED");
+    assert_eq!(fingerprint(&case.db), before);
+    assert!(blockers(&view_on(&mut case.db, &other, today)).is_empty());
+    assert!(blockers(&view(&mut case.db, &report)).is_empty());
+}
+
+#[test]
+fn finalizing_checks_the_risk_rules_of_that_day() {
+    let mut case = drafted();
+    // 风险规则分两段生效，放行只在后一段有效。
+    rules_before_april(&mut case, |_| {});
     release(&mut case, 0);
     progress(&mut case.db, &case.lease, "reviewing");
     let report = vet(&mut case, 0);
@@ -497,7 +581,13 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
     let error = finalize(&mut case, &input).unwrap_err();
     assert!(error.message.contains("请重新评分"), "{}", error.message);
 
-    let again = scoring(&report, STRONG);
+    // 规则换过以后，旧窗口重发相同分数不能代替看过本次评分后重新确认。
+    let mut again = scoring(&report, STRONG);
+    let before = fingerprint(&case.db);
+    let error = reports::score(&mut case.db, &human(), &again).unwrap_err();
+    assert_eq!(error.code, "OPS_REPORT_CHANGED");
+    assert_eq!(fingerprint(&case.db), before);
+    again.calculation_id = shown_id(&shown["score"]["calculationId"]);
     reports::score(&mut case.db, &human(), &again).unwrap();
     assert_eq!(gate(&view(&mut case.db, &report), "G8")["status"], "pass");
     // 满分或最低分换版，同样要重新评分；旧版按当时的规则显示。
@@ -516,6 +606,76 @@ fn a_changed_scoring_rule_reopens_g8_until_the_report_is_scored_again() {
 fn done(view: &Value) -> Vec<bool> {
     let items = array(&view["vetting"]);
     items.iter().map(|i| i["done"].as_bool().unwrap()).collect()
+}
+
+#[test]
+fn changed_checklist_requirements_need_a_new_report_and_new_evidence() {
+    let (mut case, report) = vetted();
+    let input = finalizing(&case, &report, &COMPETITORS);
+    let old = view(&mut case.db, &report);
+    assert!(blockers(&old).is_empty());
+    // 只改拿样要求，抽样名次和对标数量没变。
+    let template = json!({
+        "items": [
+            {"code":"samples","label":"至少 5 家供应商拿样"},
+            {"code":"negotiate","label":"砍价"}
+        ],
+        "competitorMin":3,"competitorMax":7,
+        "sampleRanks":{"head":[1,2,5],"mid":[20,30],"tail":[70,90]}
+    });
+    configure(&mut case.db, "selection.vetting", "checklist", template);
+    let before = fingerprint(&case.db);
+    assert!(finalize(&mut case, &input)
+        .unwrap_err()
+        .message
+        .contains("生成新版本"));
+    assert_eq!(fingerprint(&case.db), before);
+    let stale = view(&mut case.db, &report);
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["vetting"], old["vetting"]);
+    let next =
+        reports::generate(&mut case.db, &human(), &case.candidates[0], &options(SHIP)).unwrap();
+    assert!(next.created);
+    let diff = json!(reports::compare(&mut case.db, &report, &next.id).unwrap());
+    assert!(array(&diff["params"]["after"])
+        .iter()
+        .any(|entry| entry["table"] == "selection.vetting"
+            && entry["key"] == "checklist"
+            && entry["version"] == 1));
+    conclude(&mut case, 0, Verdict::Keep).unwrap();
+    let now = view(&mut case.db, &next.id);
+    assert_eq!(done(&now), [false, true]);
+    assert_eq!(now["vetting"][0]["note"], "");
+    assert_eq!(now["vetting"][1]["note"], "已核对第 1 版");
+    // 同样内容另存一个参数版本，也能追溯换过版本。
+    renew(&mut case, "selection.vetting/checklist", |_| {});
+    assert_eq!(view(&mut case.db, &next.id)["stale"], true);
+}
+
+#[test]
+fn a_checklist_from_an_older_report_is_read_only() {
+    let (mut case, report) = vetted();
+    let old = view(&mut case.db, &report);
+    let item = &old["vetting"][0];
+    let edit = VettingInput {
+        id: item["id"].as_str().unwrap().into(),
+        version: item["version"].as_i64().unwrap(),
+        done: false,
+        note: "在旧窗口修改".into(),
+    };
+    let next = reports::generate(
+        &mut case.db,
+        &human(),
+        &case.candidates[0],
+        &options("2026-05-02"),
+    )
+    .unwrap();
+    assert!(next.created);
+    let before = fingerprint(&case.db);
+    let err = reports::update_vetting(&mut case.db, &human(), &edit).unwrap_err();
+    assert_eq!(err.code, "OPS_REPORT_CHANGED");
+    assert_eq!(fingerprint(&case.db), before);
+    assert_eq!(view(&mut case.db, &next.id)["vetting"], old["vetting"]);
 }
 
 #[test]
@@ -563,4 +723,75 @@ fn the_checklist_comes_from_the_last_kept_verdict() {
     assert_eq!(done(&carried), [true, false, false, false, false]);
     assert_eq!(carried["vetting"][0]["note"], "按第 1 版核对");
     assert_eq!(carried["vetting"][3]["note"], "");
+}
+
+/// 结论没有带动任务阶段时任务版本不变，只核对它发现不了另一个窗口刚给的结论。
+#[test]
+fn a_verdict_from_another_window_is_not_replaced_unseen() {
+    // 甲还没有结论；或者甲已定款，乙一选「砍」任务就结束，不能再改回来。
+    for finalized in [false, true] {
+        let mut case = reviewing();
+        if finalized {
+            let first = vet(&mut case, 0);
+            conclude(&mut case, 1, Verdict::Undecided).unwrap();
+            let input = finalizing(&case, &first, &COMPETITORS);
+            finalize(&mut case, &input).unwrap();
+        }
+        let (report, _) = latest(&case.db, &case.candidates[1]);
+        // 两个窗口读到的内容相同。
+        let keep = verdict(&case.db, &case.task, &report, Verdict::Keep);
+        let mut stale = verdict(&case.db, &case.task, &report, Verdict::Drop);
+        let save = |db: &mut Connection, input: &ConcludeInput| {
+            reports::conclude(db, &LocalKey, &human(), input, date(TODAY))
+        };
+        save(&mut case.db, &keep).unwrap();
+        let task = tasks::get(&case.db, &case.task).unwrap();
+        assert_eq!(task.version, stale.task_version, "任务版本发现不了");
+        let (before, shown) = (fingerprint(&case.db), view(&mut case.db, &report));
+
+        let error = save(&mut case.db, &stale).unwrap_err();
+        assert_eq!(error.code, "OPS_REPORT_CHANGED");
+        assert_eq!(error.message, "结论已被更新，请刷新后重试。");
+        assert_eq!(fingerprint(&case.db), before);
+        assert_eq!(view(&mut case.db, &report), shown, "结论和清单都没有变");
+        assert_eq!(now_at(&case), task.status);
+        // 同一窗口原样重复提交仍然接受，不另存。
+        save(&mut case.db, &keep).unwrap();
+        assert_eq!(fingerprint(&case.db), before);
+
+        // 看过那次结论之后可以改。
+        stale.decision_id = shown_id(&shown["decision"]["id"]);
+        save(&mut case.db, &stale).unwrap();
+        let expected = [Stage::Reviewing, Stage::Finalized][usize::from(finalized)];
+        assert_eq!(now_at(&case), expected);
+    }
+}
+
+#[test]
+fn a_score_from_another_window_is_not_replaced_unseen() {
+    let mut case = reviewing();
+    let (report, _) = latest(&case.db, &case.candidates[0]);
+    // 两个窗口都显示「未评分」，先保存的一份有一个维度低于最低分。
+    let low = scoring(&report, ["1", "13", "13", "17", "17", "9"]);
+    let mut stale = scoring(&report, STRONG);
+    reports::score(&mut case.db, &human(), &low).unwrap();
+    let (before, shown) = (fingerprint(&case.db), view(&mut case.db, &report));
+    assert_eq!(gate(&shown, "G8")["status"], "review");
+
+    let error = reports::score(&mut case.db, &human(), &stale).unwrap_err();
+    assert_eq!(error.code, "OPS_REPORT_CHANGED");
+    assert_eq!(error.message, "评分已被更新，请刷新后重试。");
+    assert_eq!(fingerprint(&case.db), before);
+    assert_eq!(view(&mut case.db, &report), shown);
+    // 原样重发不新增计算记录，也不让已经读到这份评分的窗口失效。
+    reports::score(&mut case.db, &human(), &low).unwrap();
+    assert_eq!(fingerprint(&case.db), before);
+    assert_eq!(view(&mut case.db, &report), shown);
+
+    // 看过那次评分之后可以重新评分。
+    let shown = view(&mut case.db, &report);
+    assert_eq!(shown["score"]["total"], "70");
+    stale.calculation_id = shown_id(&shown["score"]["calculationId"]);
+    reports::score(&mut case.db, &human(), &stale).unwrap();
+    assert_eq!(gate(&view(&mut case.db, &report), "G8")["status"], "pass");
 }

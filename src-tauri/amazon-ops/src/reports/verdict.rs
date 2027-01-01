@@ -40,14 +40,16 @@ fn blocked(message: impl Into<String>) -> Error {
 
 /// 结论和定款只有负责人能提交，沿用费率库的负责人绑定。还没有绑定时由提交人自己确认。
 fn require_owner(access: Access, confirmed: bool) -> Result<()> {
-    let message = match access {
+    let refused = |message: &str| Error::new("OPS_OWNER_REQUIRED", message);
+    Err(match access {
         Access::Owner => return Ok(()),
         Access::Unbound if confirmed => return Ok(()),
-        Access::Unbound => "本机还没有绑定负责人，请先确认你是负责人。",
-        Access::Member => "本机不是绑定的负责人，不能给结论和定款。",
-        Access::Unavailable => "读不到负责人身份，请检查系统钥匙串后重试。",
-    };
-    Err(Error::new("OPS_OWNER_REQUIRED", message))
+        Access::Unbound => {
+            refused("本机还没有绑定负责人，请先确认你是负责人。").at("ownerConfirmed")
+        }
+        Access::Member => refused("本机不是绑定的负责人，不能给结论和定款。"),
+        Access::Unavailable => refused("读不到负责人身份，请检查系统钥匙串后重试。"),
+    })
 }
 
 fn same_task(task: &Task, version: i64) -> Result<()> {
@@ -140,6 +142,8 @@ pub struct ConcludeInput {
     pub reason: String,
     /// 读取时的任务版本。
     pub task_version: i64,
+    /// 读取时的结论，还没有结论时为空。
+    pub decision_id: Option<String>,
     pub owner_confirmed: bool,
 }
 
@@ -165,7 +169,8 @@ pub(crate) fn conclude_in(
 ) -> Result<()> {
     actor.require_human("评审结论").map_err(rejected)?;
     require_owner(access, input.owner_confirmed)?;
-    let reason = review_reason(&input.reason, "结论理由").map_err(rejected)?;
+    let reason = review_reason(&input.reason, "结论理由")
+        .map_err(|message| rejected(message).at("reason"))?;
     let target = Target::open(tx, &input.report_id)?;
     let previous = active(tx, &target.report.candidate_id)?;
     let unchanged = previous.as_ref().is_some_and(|last| {
@@ -175,12 +180,16 @@ pub(crate) fn conclude_in(
     });
     if !unchanged {
         same_task(&target.task, input.task_version)?;
+        // 结论没有带动任务阶段时任务版本不变，另一个窗口刚给的结论要单独核对。
+        if previous.as_ref().map(|last| &last.id) != input.decision_id.as_ref() {
+            return Err(changed("结论已被更新，请刷新后重试。"));
+        }
     }
     if input.decision == Verdict::Keep {
         let score = scored(tx, &target.task.id, &target.report.id)?;
         let blockers = State::read(tx, &target, score.as_ref(), today)?.keep_blockers();
         if !blockers.is_empty() {
-            return Err(rejected(sentences(&blockers)));
+            return Err(rejected(sentences(&blockers)).at("decision"));
         }
     }
     let Target { report, task, .. } = target;
@@ -369,9 +378,12 @@ fn create_checklist(
     let carried = checklist(tx, last_keep)?;
     let same_report = last_keep.is_some_and(|last| last.report_id == report_id);
     for item in &template.items {
-        let kept = carried
-            .iter()
-            .find(|old| old.code == item.code && (same_report || item.code != RECALCULATE));
+        // 同一项的要求也可能提高，例如从三家拿样改为五家，旧备注和勾选不能作为新依据。
+        let kept = carried.iter().find(|old| {
+            old.code == item.code
+                && old.label == item.label
+                && (same_report || item.code != RECALCULATE)
+        });
         let (done, note) = kept.map_or((false, ""), |old| (old.done, old.note.as_str()));
         let id = new_id();
         tx.execute(
@@ -416,7 +428,7 @@ pub fn update_vetting(conn: &mut Connection, actor: &Actor, input: &VettingInput
         .map_err(vetting_rejected)?;
     let note = input.note.trim();
     if !note.is_empty() && !text_ok(note, 1000) {
-        return Err(vetting_rejected("备注不能超过 1000 字或包含凭据。"));
+        return Err(vetting_rejected("备注不能超过 1000 字或包含凭据。").at("note"));
     }
     transact(conn, |tx| {
         let read = || {
@@ -433,10 +445,9 @@ pub fn update_vetting(conn: &mut Connection, actor: &Actor, input: &VettingInput
         };
         let before = read()?.ok_or_else(|| changed("清单已更新，请刷新后重试。"))?;
         let report: String = tx.query_row(
-            "SELECT r.uid FROM ops_reports r
-             JOIN ops_report_decisions d ON d.candidate_id = r.candidate_id
+            "SELECT d.report_id FROM ops_report_decisions d
              JOIN ops_vetting_items i ON i.decision_id = d.uid
-             WHERE i.uid = ?1 ORDER BY r.report_no DESC LIMIT 1",
+             WHERE i.uid = ?1",
             [&input.id],
             |r| r.get(0),
         )?;
@@ -445,7 +456,8 @@ pub fn update_vetting(conn: &mut Connection, actor: &Actor, input: &VettingInput
             return Err(changed("清单已更新，请刷新后重试。"));
         }
         if input.done && before.code == RECALCULATE && note.is_empty() {
-            return Err(vetting_rejected("请填写备注，写明按哪一版报告核对了利润。"));
+            let message = "请填写备注，写明按哪一版报告核对了利润。";
+            return Err(vetting_rejected(message).at("note"));
         }
         if before.done == input.done && before.note == note {
             return Ok(());
@@ -492,6 +504,8 @@ pub(super) struct State {
     stage: Stage,
     /// 当天的风险规则排除了该产品。
     excluded: bool,
+    /// 发货日的门禁通过后，今天的规则仍可能要求人工判定。
+    risk_pending: bool,
     pub(super) ship_passed: bool,
     pub(super) stale: bool,
     /// 见 [`Target::rescore`]。
@@ -525,6 +539,7 @@ impl State {
             lock: target.lock(),
             stage: task.status,
             excluded: target.changing() && risks.excludes(&report.candidate_id),
+            risk_pending: target.changing() && risks.pending_for(&report.candidate_id),
             ship_passed: target.changing() && report.options.ship_on < today,
             stale: is_stale(tx, target)?,
             rescore,
@@ -544,6 +559,12 @@ impl State {
             let message = format!("该产品已被风险规则排除，不能{action}。");
             add("excluded", message);
             return limits;
+        }
+        if self.risk_pending {
+            add(
+                "riskPending",
+                format!("按今天的规则还有风险待处理，请先在选品简化表核对后再{action}。"),
+            );
         }
         if self.ship_passed {
             let message = "计划发货日已过，请按新的发货日生成新版本。";
@@ -670,6 +691,8 @@ pub struct FinalizeInput {
     pub report_id: String,
     /// 读取时的任务版本。
     pub task_version: i64,
+    /// 负责人在页面上看到的那份首批方案。
+    pub plan_calculation_id: String,
     pub competitors: Vec<CompetitorInput>,
     pub reason: String,
     pub owner_confirmed: bool,
@@ -680,13 +703,14 @@ fn pick_competitors(
     template: &Template,
     sample: &Value,
     chosen: &[CompetitorInput],
-) -> std::result::Result<Value, String> {
+) -> Result<Value> {
+    let refused = |message: &str| blocked(message).at("competitors");
     let (min, max) = (template.competitor_min, template.competitor_max);
     if !(min..=max).contains(&chosen.len()) {
-        return Err(format!(
+        return Err(refused(&format!(
             "请选 {min} 到 {max} 个对标竞品，现在是 {} 个。",
             chosen.len()
-        ));
+        )));
     }
     let known = sample["competitors"].as_array();
     let mut seen = BTreeSet::new();
@@ -697,15 +721,13 @@ fn pick_competitors(
                 .into_iter()
                 .flatten()
                 .find(|row| row["asin"] == item.asin.as_str())
-                .ok_or("有竞品不在本版的样本里，请重新选择。")?;
+                .ok_or_else(|| refused("有竞品不在本版的样本里，请重新选择。"))?;
             if !seen.insert(&item.asin) {
-                return Err("对标竞品不能重复。".into());
+                return Err(refused("对标竞品不能重复。"));
             }
-            Ok(json!({
-                "asin": item.asin,
-                "title": row["title"],
-                "reason": review_reason(&item.reason, "竞品的入选理由")?,
-            }))
+            let reason = review_reason(&item.reason, "竞品的入选理由")
+                .map_err(|message| blocked(message).at(format!("{}-reason", item.asin)))?;
+            Ok(json!({ "asin": item.asin, "title": row["title"], "reason": reason }))
         })
         .collect()
 }
@@ -729,19 +751,25 @@ fn ready(
 ) -> Result<Ready> {
     actor.require_human("定款").map_err(blocked)?;
     require_owner(access, input.owner_confirmed)?;
-    let reason = review_reason(&input.reason, "定款理由").map_err(blocked)?;
+    let reason = review_reason(&input.reason, "定款理由")
+        .map_err(|message| blocked(message).at("reason"))?;
     let target = Target::read(tx, &input.report_id)?;
     same_task(&target.task, input.task_version)?;
     let score = scored(tx, &target.task.id, &target.report.id)?;
     let state = State::read(tx, &target, score.as_ref(), today)?;
     let Target { report, task, .. } = target;
-    let (plan, blocker) = handoff::first_batch(tx, &task.id, &report.candidate_id, today)?;
+    let (plan, blocker) = handoff::first_batch(tx, &task, &report.candidate_id, today)?;
+    // 负责人按页面上的数字确认，之后另存的方案要先看过。
+    let current = plan.as_ref().map(|plan| &plan["calculationId"]);
+    if current.is_some_and(|id| *id != input.plan_calculation_id) {
+        return Err(changed("首批方案已另存一份，请核对最新的方案后再定款。"));
+    }
     let blockers = state.blockers(blocker);
     let (true, Some(plan), Ok(template)) = (blockers.is_empty(), plan, &state.template) else {
         return Err(blocked(format!("还不能定款：{}", sentences(&blockers))));
     };
     let sample = &content(tx, &report.id)?["sample"];
-    let competitors = pick_competitors(template, sample, &input.competitors).map_err(blocked)?;
+    let competitors = pick_competitors(template, sample, &input.competitors)?;
     Ok(Ready {
         report,
         task,
@@ -753,20 +781,22 @@ fn ready(
 
 /// 核对全部条件后定款，保存对标竞品和首批方案。
 /// 方案按当天重算可能要几秒，所以放在事务外；写入前在同一事务里再核对一遍。
+/// `today` 取本地日期，写入前重新取一次，重算期间过了零点就按新的一天核对。
 pub fn finalize(
     conn: &mut Connection,
     store: &impl OwnerStore,
     actor: &Actor,
     input: &FinalizeInput,
-    today: NaiveDate,
+    today: impl Fn() -> NaiveDate,
 ) -> Result<()> {
+    let started = today();
     let Ready { report, task, .. } = {
         let tx = conn.transaction()?;
-        ready(&tx, actor, access(&tx, store)?, input, today)?
+        ready(&tx, actor, access(&tx, store)?, input, started)?
     };
-    let checked = Finalizable::check(conn, &task.id, &report.candidate_id, today)?;
+    let checked = Finalizable::check(conn, &task.id, &report.candidate_id, started)?;
     transact(conn, |tx| {
-        finalize_in(tx, actor, access(tx, store)?, input, &checked, today)
+        finalize_in(tx, actor, access(tx, store)?, input, &checked, today())
     })
 }
 

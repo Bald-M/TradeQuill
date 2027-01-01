@@ -515,6 +515,7 @@ fn input() -> FirstBatchInput {
             season: Season::OffPeak,
         }],
         quotes: Vec::new(),
+        season_until: None,
         order_units: Some(900),
         production_days: None,
         minimum_order: None,
@@ -811,16 +812,23 @@ fn banded(daily: &str, purchase: &str, quotes: &[Banded]) -> (FirstBatchInput, V
     (i, p)
 }
 
-/// 从当前件数往下逐箱重算整份方案，返回第一个不超上限的件数。
-fn first_fit(i: &FirstBatchInput, p: &[ParamRecord], below: u32) -> Option<u32> {
-    let (mut i, per_carton) = (i.clone(), i.cost.cartons[0].units);
-    (1..below / per_carton)
+/// 从当前件数往下逐箱重算整份方案，返回第一个有方案不超上限的件数。卖完期限放到最长以后，
+/// 阻止项只剩超上限，推荐方案超上限就说明全部方案都超，不用照着平台的办法去排序里找。
+fn first_fit(i: &FirstBatchInput, p: &[ParamRecord], from: u32) -> Option<u32> {
+    let (mut i, mut p) = (i.clone(), p.to_vec());
+    let per_carton = i.cost.cartons[0].units;
+    set(&mut p, "batch_sell_out_max_days", json!("365"));
+    (1..=from / per_carton)
         .rev()
         .map(|cartons| cartons * per_carton)
         .find(|units| {
             i.order_units = Some(*units);
-            let out = first_batch(&i, &snapshot(p, i.cost.ship_on));
-            out.is_ok_and(|out| issue(&out.result.plan, "funding_cap").is_none())
+            let out = first_batch(&i, &snapshot(&p, i.cost.ship_on));
+            out.is_ok_and(|out| {
+                let plan = out.result.plan;
+                assert!(issue(&plan, "sell_out").is_none(), "期限放宽后仍有批次超期");
+                issue(&plan, "funding_cap").is_none()
+            })
         })
 }
 
@@ -859,6 +867,65 @@ fn affordable_units_match_trying_every_carton() {
         assert_eq!(out.affordable_units, first_fit(&i, &p, units));
         assert_eq!(out.affordable_units, Some(990));
     }
+}
+
+/// 先比阻止项个数，不超上限但几批都超期的方案会排在只超上限的方案后面。这个件数仍然付得起。
+#[test]
+fn affordable_units_count_a_plan_ranked_behind_one_over_the_cap() {
+    // 空派不到 1,000 kg 每公斤 40 元，1,000 kg 起 14 元。乐观日销 12 件。
+    let mut p = split_records(json!([["0.5", "0.5"], ["0.25", "0.25", "0.25", "0.25"]]));
+    let mut air = quote("14", 10);
+    air["bands"] = json!([{"from":"0","rate":"40"},{"from":"1000","rate":"14"}]);
+    change(&mut p, "freight_quote", "air/off_peak").value = ParamValue::Json(air);
+    set(&mut p, "funding_cap_cny", json!("42000"));
+    let mut i = input();
+    i.order_units = Some(2100);
+    let calc = first_batch(&i, &snapshot(&p, i.cost.ship_on)).unwrap();
+    let out = calc.result;
+    let blocking = out.plan.issues.iter().filter(|issue| issue.blocking);
+    let blocking: Vec<_> = blocking.map(|issue| issue.code).collect();
+    assert_eq!((out.plan.batches.len(), blocking), (4, vec!["funding_cap"]));
+    // 分两批 2,020 件：首次结算前付货款 20,200 + 首批 1,010 × (4 + 14 + 3.5) = 41,915 元；
+    // 2,030 件首批 1,020 件，要 42,230 元。首批卖 101 天；第 2 批在乐观第 85 天卖完前 7 天上架，
+    // 第 202 天才卖完。
+    assert_eq!(first_fit(&i, &p, 2100), Some(2020));
+    assert_eq!(out.affordable_units, Some(2020));
+    let fits = "2,020 件分 2 批（air→air），资金占用最高 41,915 元，但仍不能定款：\
+                第 1 批上架后 101 天才卖完，超过 90 天；第 2 批上架后 124 天才卖完，超过 90 天";
+    assert_eq!(out.suggestions, [format!("减少首批：{fits}")]);
+    let line = |item: &str| {
+        let line = calc.breakdown.lines.iter().find(|line| line.item == item);
+        line.unwrap().value
+    };
+    assert_eq!(line("不超资金上限的最大下单件数"), d("2020"));
+
+    // 填入以后推荐的仍是分四批。件数已经是最大的，不再往下减，写明换哪个方案才不超。
+    i.order_units = Some(2020);
+    let out = run(&i, &p);
+    assert_eq!(out.plan.batches.len(), 4);
+    assert!(issue(&out.plan, "funding_cap").is_some());
+    assert_eq!(out.affordable_units, Some(2020));
+    assert_eq!(out.suggestions, [format!("改用其他拆法或渠道：{fits}")]);
+}
+
+#[test]
+fn a_plan_that_fits_the_current_units_is_suggested_once() {
+    // 3,000 件每批都超期：一次发完再加超上限是两个阻止项，排在分三批的三个阻止项前面。
+    let mut p = split_records(json!([["1"], ["0.4", "0.3", "0.3"]]));
+    set(&mut p, "funding_cap_cny", json!("60000"));
+    let mut i = input();
+    i.order_units = Some(3000);
+    let out = run(&i, &p);
+    assert_eq!(route(&out.plan), ["air"]);
+    assert_eq!(out.affordable_units, first_fit(&i, &p, 3000));
+    assert_eq!(out.affordable_units, Some(3000));
+    // 货款 30,000 + 首批 1,200 × 21.5。已经列在「增加批次」里，不再重复。
+    let [only] = &out.suggestions[..] else {
+        panic!("应只有一条建议：{:?}", out.suggestions)
+    };
+    assert!(only.starts_with(
+        "增加批次：3,000 件分 3 批（air→air→air），资金占用最高 55,800 元，但仍不能定款：第 1 批"
+    ));
 }
 
 #[test]
@@ -1123,6 +1190,28 @@ fn latest_ship_date_follows_the_peak_quote_and_stops_where_none_exists() {
 }
 
 #[test]
+fn a_late_batch_needs_a_quote_for_dispatch_not_an_unattainable_deadline() {
+    // 9 月 11 日下单，生产等 17 天、贴标 2 天、交货 1 天，两批最早都在 10 月 1 日发。
+    // 首批仅 10 件，乐观销量一天卖完，安全期为 7 天。倒推到 9 月时无报价，但实际都走旺季。
+    let mut i = order_on("2026-09-11", 20);
+    i.seasons.push(SeasonFrom {
+        from: date("2026-10-01"),
+        season: Season::Peak,
+    });
+    let mut p = split_records(json!([["0.5", "0.5"]]));
+    p.retain(|r| r.key.key != "air/off_peak");
+    let out = run(&i, &p);
+    let second = &out.plan.batches[1];
+    assert_eq!(second.ship_on, date("2026-10-01"));
+    assert_eq!(second.freight, cny("210"));
+    assert_eq!(second.latest_ship_on, None);
+    assert_eq!(issue(&out.plan, "ship_late").unwrap().batch, Some(2));
+    assert!(out
+        .lacking
+        .contains(&ParamKey::new("freight_quote", "air/off_peak")));
+}
+
+#[test]
 fn slow_labeling_makes_the_second_batch_late_and_counts_stock_outs_on_three_lines() {
     // 每天只贴 20 件：首批 270 件贴 14 + 1 天，04-04 发出，04-21 上架；
     // 两批累计 900 件贴 45 + 1 天，第 2 批最早 05-05 发出，05-22 上架，即第 31 天。
@@ -1184,6 +1273,20 @@ fn slow_labeling_makes_the_second_batch_late_and_counts_stock_outs_on_three_line
     ] {
         assert_eq!(issue(&out.plan, code).unwrap().message, message);
     }
+}
+
+#[test]
+fn earliest_dispatch_only_counts_the_time_required_for_one_carton() {
+    let p = split_records(json!([["1"]]));
+    let mut i = input();
+    let params = snapshot(&p, i.cost.ship_on);
+    let first = |cost: &CostInput, days| earliest_dispatch(cost, &params, days).unwrap();
+    // 3 月 2 日下单，生产天数待填。到仓和质检共 10 天，贴一箱 2 天，交货 1 天。
+    assert_eq!(first(&i.cost, None), date("2026-03-15"));
+    assert_eq!(first(&i.cost, Some(7)), date("2026-03-22"));
+    i.cost.product.factory_labeled = true;
+    assert_eq!(first(&i.cost, Some(0)), date("2026-03-13"));
+    assert_eq!(first(&i.cost, Some(7)), date("2026-03-20"));
 }
 
 #[test]
@@ -1271,7 +1374,7 @@ fn complete_cost_weights_every_batch_and_includes_its_storage() {
 #[test]
 fn baseline_sends_everything_once_by_the_cheapest_channel() {
     let (i, p) = two_channels();
-    let baseline = run(&i, &p).baseline;
+    let baseline = run(&i, &p).baseline.unwrap();
     // 海运 03-26 发、04-25 签收、05-02 上架，卖 100 天；7 × 1000 + (1000 + … + 10) = 57,500 件·天。
     assert_eq!(route(&baseline), ["sea"]);
     assert_eq!(baseline.split, [d("1")]);
@@ -1625,14 +1728,20 @@ fn a_channel_without_a_quote_is_skipped_unless_none_is_left() {
     ));
     // 各渠道原因不同时一次列全，不只报第一个。
     channels(&mut i, &["truck", "rail"]);
+    let error = first_batch(&i, &snapshot(&p, i.cost.ship_on)).unwrap_err();
+    let missing = |channel: &str| {
+        let error = CoreError::MissingParam {
+            key: ParamKey::new("freight_quote", format!("{channel}/off_peak")),
+            as_of: i.cost.ship_on,
+        };
+        (channel.to_owned(), error)
+    };
+    let reasons = ["rail", "truck"].map(missing);
+    assert_eq!(error, CoreError::NoChannel(reasons.into()));
     assert_eq!(
-        first_batch(&i, &snapshot(&p, i.cost.ship_on)),
-        Err(CoreError::InvalidInput {
-            field: "channels".into(),
-            reason: "渠道 rail：2026-03-02 没有已生效的参数 freight_quote/rail/off_peak；\
-                     渠道 truck：2026-03-02 没有已生效的参数 freight_quote/truck/off_peak"
-                .into()
-        })
+        error.to_string(),
+        "渠道 rail：2026-03-02 没有已生效的参数 freight_quote/rail/off_peak；\
+         渠道 truck：2026-03-02 没有已生效的参数 freight_quote/truck/off_peak"
     );
 }
 
@@ -1653,15 +1762,77 @@ fn a_parameter_only_the_baseline_needs_is_listed_as_lacking() {
     // 海运贵到 28 元，比旺季走空派还贵。
     change(&mut p, "freight_quote", "sea/off_peak").value = ParamValue::Json(quote("28", 30));
     let complete = run(&i, &p);
-    assert_eq!(route(&complete.baseline), ["air"]);
+    assert_eq!(route(complete.baseline.as_ref().unwrap()), ["air"]);
     assert!(complete.lacking.is_empty());
 
     let peak = ParamKey::new("fba_fulfillment_fee", "general/box/peak_usd");
     p.retain(|r| r.key != peak);
     let out = run(&i, &p);
     assert_eq!((&out.plan, out.skipped.len()), (&complete.plan, 0));
-    assert_eq!(route(&out.baseline), ["sea"]);
-    assert_eq!(out.lacking, [peak]);
+    assert_eq!(route(out.baseline.as_ref().unwrap()), ["sea"]);
+    assert_eq!(out.lacking, std::slice::from_ref(&peak));
+
+    // 只有空派时，一次发完缺的是配送费。不能把其他费率错误当成跨季头程报价缺口。
+    channels(&mut i, &["air"]);
+    assert!(matches!(
+        first_batch(&i, &snapshot(&p, i.cost.ship_on)),
+        Err(CoreError::MissingParam { key, .. }) if key == peak
+    ));
+}
+
+#[test]
+fn affordable_units_stop_when_the_whole_carton_search_is_too_large() {
+    // 单件一箱且采购价很低，光看货款几乎排除不了任何箱数。
+    // 每个件数只排出一批，但要逐箱试 16 个渠道，累计超过 65,536 次。
+    let mut p = split_records(json!([["1"]]));
+    set(&mut p, "funding_cap_cny", json!("3500"));
+    let mut i = input();
+    i.cost.cartons[0].units = 1;
+    i.cost.product.factory_labeled = true;
+    i.cost.product.purchase = cny("0.1");
+    i.order_units = Some(4200);
+    i.sales[0].daily_units = d("100");
+    i.cost
+        .channels
+        .extend((1..16).map(|n| format!("missing-{n}")));
+    let calculation = first_batch(&i, &snapshot(&p, i.cost.ship_on));
+    assert!(matches!(calculation,
+        Err(CoreError::InvalidInput {field, reason})
+        if field == "order_units" && reason.contains("减少下单件数")
+    ));
+    // 缩小范围后仍能查到确切的可负担件数，不能把上一轮的计数带到下一轮。
+    i.order_units = Some(100);
+    assert_eq!(run(&i, &p).affordable_units, Some(24));
+}
+
+#[test]
+fn an_excessive_search_never_returns_a_partial_recommendation() {
+    // 4 个同速渠道，两种 6 批拆法。一批发完本来可以排出来，也不能只比较前一部分就推荐。
+    let mut p = split_records(json!([
+        ["1"],
+        ["0.1", "0.1", "0.2", "0.2", "0.2", "0.2"],
+        ["0.2", "0.2", "0.2", "0.2", "0.1", "0.1"]
+    ]));
+    let mut i = input();
+    i.order_units = Some(100);
+    i.cost.channels.clear();
+    for n in 0..4 {
+        let name = format!("same-{n}");
+        p.push(entry(
+            "freight_quote",
+            &format!("{name}/off_peak"),
+            quote("14", 10),
+        ));
+        i.cost.channels.push(name);
+    }
+    let calculation = first_batch(&i, &snapshot(&p, i.cost.ship_on));
+    assert!(matches!(calculation,
+        Err(CoreError::InvalidInput {field, reason})
+        if field == "channels" && reason.contains("减少候选渠道或拆法")
+    ));
+    // 只留一条可报价渠道时，不能根据渠道名和拆法的数量误拦。
+    p.retain(|r| !r.key.key.starts_with("same-") || r.key.key == "same-0/off_peak");
+    assert_eq!(run(&i, &p).alternatives.len(), 3);
 }
 
 #[test]
@@ -1863,11 +2034,11 @@ fn breakdown_puts_the_summary_first_and_only_details_the_recommended_plan() {
         ("第 2 批/上架后卖完天数", d("73")),
         (
             "对比/1,000 件一次发出（sea）/单件完整成本",
-            out.baseline.complete.amount,
+            out.baseline.as_ref().unwrap().complete.amount,
         ),
         (
             "对比/1,000 件一次发出（sea）/资金占用最高点",
-            out.baseline.peak.amount,
+            out.baseline.as_ref().unwrap().peak.amount,
         ),
     ] {
         assert_eq!(find(start).value, value, "{start}");

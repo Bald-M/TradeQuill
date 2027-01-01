@@ -5,7 +5,6 @@ use amazon_core::cost::{Billed, Season};
 use amazon_core::replenish as core;
 use amazon_core::replenish::{grouped, SeasonFrom};
 use amazon_core::{Money, ParamRef};
-use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +177,7 @@ pub struct Outcome {
     pub affordable_units: Option<u32>,
     pub plan: Plan,
     pub alternatives: Vec<Plan>,
-    pub baseline: Plan,
+    pub baseline: Option<Plan>,
     pub cash: Vec<Occupied>,
     pub events: Vec<Event>,
     pub suggestions: Vec<String>,
@@ -211,24 +210,8 @@ fn batch(batch: &core::Batch) -> Batch {
     }
 }
 
-/// 淡旺季参数没有覆盖到这个方案的发货或上架日时，写明后面是沿用的。
-fn season_note(plan: &core::Plan, until: Option<NaiveDate>, last: Season) -> Option<Issue> {
-    let until = until?;
-    let later = |b: &core::Batch| b.ship_on.max(b.shelf_on) >= until;
-    plan.batches.iter().any(later).then(|| Issue {
-        code: "season_assumed".into(),
-        blocking: false,
-        batch: None,
-        message: format!(
-            "淡旺季参数只确认到 {until} 之前，之后的批次暂按{}估算，补录后要重新测算",
-            season_text(last).1
-        ),
-    })
-}
-
 impl Outcome {
-    /// `season` 是淡旺季参数没有覆盖到的第一天和沿用的时段。
-    pub(super) fn new(result: &core::FirstBatch, season: (Option<NaiveDate>, Season)) -> Self {
+    pub(super) fn new(result: &core::FirstBatch) -> Self {
         let plan = |plan: &core::Plan| Plan {
             split: plan.split.iter().copied().map(text).collect(),
             units: plan.units,
@@ -252,8 +235,18 @@ impl Outcome {
                     batch: issue.batch,
                     message: issue.message.clone(),
                 })
-                .chain(season_note(plan, season.0, season.1))
                 .collect(),
+        };
+        let mut skipped = result.skipped.clone();
+        let baseline = match &result.baseline {
+            Ok(one) => Some(plan(one)),
+            Err(error) => {
+                skipped.push(format!(
+                    "一次全部发出无法比较：{}",
+                    super::core_error(error).message
+                ));
+                None
+            }
         };
         Self {
             order_on: result.order_on.to_string(),
@@ -263,7 +256,7 @@ impl Outcome {
             affordable_units: result.affordable_units,
             plan: plan(&result.plan),
             alternatives: result.alternatives.iter().map(plan).collect(),
-            baseline: plan(&result.baseline),
+            baseline,
             cash: result
                 .cash
                 .iter()
@@ -283,7 +276,7 @@ impl Outcome {
                 })
                 .collect(),
             suggestions: result.suggestions.clone(),
-            skipped: result.skipped.clone(),
+            skipped,
         }
     }
 }
@@ -385,6 +378,8 @@ pub struct Page {
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
     pub entry: Entry,
+    /// 产品已定款或任务已结束、不能再保存方案的原因，这时只供查看。
+    pub closed_reason: Option<&'static str>,
     pub can_load_rules: bool,
     /// 缺哪些证据或参数。不为空时不能测算。
     pub missing: Vec<String>,

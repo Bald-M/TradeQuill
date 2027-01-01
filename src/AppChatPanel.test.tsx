@@ -38,6 +38,7 @@ import {
 } from "@/lib/product-archive";
 import { listFlows } from "@/lib/workflow";
 import { getWorkspaceStatus, importDatabase } from "@/lib/workspace";
+import { chooseSelectOption } from "@/test/select";
 import App from "./App";
 
 vi.mock("@/hooks/use-daily-reminder", () => ({ useDailyReminder: () => "" }));
@@ -623,37 +624,48 @@ it("offers what the page shows, not the task asked about on another page", async
     status: "reviewing",
     candidates: 1,
   } as BoardCard;
+  const other = { ...shown, id: "t3", title: "关键词：刮刀" };
   const tray = {
     candidateId: "c2",
     asin: "B0TEST0002",
     title: "硅胶沥水垫",
   };
-  vi.mocked(listBoard).mockResolvedValue([asked, shown]);
-  vi.mocked(getReportOverview).mockResolvedValue({
-    task: { ...shown, stage: "reviewing" },
-    access: "owner",
-    candidates: [
-      {
-        ...tray,
-        marketplace: "US",
-        excluded: false,
-        versions: [],
-        decision: null,
-        finalized: false,
-      },
-    ],
-  } as ReportOverview);
+  const scraper = {
+    candidateId: "c3",
+    asin: "B0TEST0003",
+    title: "硅胶刮刀",
+  };
+  const overview = (task: BoardCard, candidate: typeof tray) =>
+    ({
+      task: { ...task, stage: "reviewing" },
+      access: "owner",
+      candidates: [
+        {
+          ...candidate,
+          marketplace: "US",
+          excluded: false,
+          exclusionReasons: [],
+          ruledOut: false,
+          versions: [],
+          decision: null,
+          finalized: false,
+        },
+      ],
+    }) as ReportOverview;
+  vi.mocked(listBoard).mockResolvedValue([asked, shown, other]);
+  vi.mocked(getReportOverview).mockResolvedValue(overview(shown, tray));
+  const entry = {
+    taskId: shown.id,
+    taskTitle: shown.title,
+    stage: "reviewing",
+    latest: null,
+  } as const;
   vi.mocked(listFirstBatches).mockResolvedValue({
     entries: [
-      {
-        ...tray,
-        taskId: shown.id,
-        taskTitle: shown.title,
-        stage: "reviewing",
-        latest: null,
-      },
+      { ...entry, ...tray },
+      { ...entry, ...scraper, title: null },
     ],
-    total: 1,
+    total: 2,
     page: 1,
     pageSize: 30,
   });
@@ -675,13 +687,32 @@ it("offers what the page shows, not the task asked about on another page", async
 
   await user.click(nav("选品报告"));
   await waitFor(() => expect(offers()).toEqual(inView));
+  // 换了任务，它的报告还没有读完时，不能沿用上一个任务的候选。
+  let read!: (overview: ReportOverview) => void;
+  vi.mocked(getReportOverview).mockReturnValueOnce(
+    new Promise((resolve) => {
+      read = resolve;
+    }),
+  );
+  await chooseSelectOption("选品任务", "关键词：刮刀（待评审）");
+  expect(offers()).toEqual(["附带当前任务「关键词：刮刀」"]);
+  await act(async () => read(overview(other, scraper)));
+  expect(offers()).toEqual([
+    "附带当前候选 B0TEST0003「硅胶刮刀」",
+    "附带当前任务「关键词：刮刀」",
+  ]);
   // 费率库不针对某个任务，清单也还没有选定候选。
   await user.click(nav("物流费率库"));
   expect(offers()).toEqual([]);
   await user.click(nav("补货计划"));
-  const open = await screen.findByRole("button", { name: /硅胶沥水垫/ });
+  const untitled = await screen.findByRole("button", { name: /B0TEST0003/ });
   expect(offers()).toEqual([]);
-  await user.click(open);
+  // 没有标题的候选只写 ASIN，回到清单就不再提供。
+  await user.click(untitled);
+  await waitFor(() => expect(offers()[0]).toBe("附带当前候选 B0TEST0003"));
+  await user.click(screen.getByRole("button", { name: "返回列表" }));
+  await waitFor(() => expect(offers()).toEqual([]));
+  await user.click(await screen.findByRole("button", { name: /硅胶沥水垫/ }));
   await waitFor(() => expect(offers()).toEqual(inView));
   // 「AI 对话」页没有自己的任务，仍提供刚才看的。
   await user.click(nav("AI 对话"));

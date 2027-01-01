@@ -6,8 +6,7 @@
 //! - 渠道多时计算要几秒，所以取数和保存各开一个短事务，计算时不占数据库锁。
 //! - 人工填写的数写进计算记录并标明来源，不写回参数表。
 //! - Agent 保存的试算只供报告引用，界面和定款只认人保存的方案。
-//! - 界面和报告用 [`require_finalizable`] 显示能否定款；真正定款按候选走 [`Finalizable`]，
-//!   以当天重算的结果为准。
+//! - 报告用 [`standing`] 显示能否定款；真正定款按候选走 [`Finalizable`]，以当天重算的结果为准。
 
 mod input;
 mod view;
@@ -82,8 +81,43 @@ impl From<String> for Error {
 fn core_error(error: &CoreError) -> Error {
     match error {
         CoreError::InvalidInput { reason, .. } => Error::new("first_batch_invalid", reason.clone()),
-        _ => Error::new("rate_unavailable", error.to_string()),
+        CoreError::NoChannel(reasons) => {
+            let text = |(channel, error): &(String, CoreError)| {
+                quote_reason(error)
+                    .unwrap_or_else(|| format!("渠道 {channel}：{}", core_error(error).message))
+            };
+            let reasons: Vec<_> = reasons.iter().map(text).collect();
+            Error::new("rate_unavailable", reasons.join("；"))
+        }
+        _ => {
+            let reason = quote_reason(error).unwrap_or_else(|| error.to_string());
+            Error::new("rate_unavailable", reason)
+        }
     }
+}
+
+/// 头程报价的键是「渠道/时段」，写成渠道和淡旺季，不用人去认键名。其他错误返回空。
+fn quote_reason(error: &CoreError) -> Option<String> {
+    let key = error.param().filter(|key| key.table == "freight_quote")?;
+    let (channel, season) = key.key.rsplit_once('/')?;
+    let mut seasons = [Season::OffPeak, Season::Peak].into_iter().map(season_text);
+    let (_, name) = seasons.find(|(key, _)| *key == season)?;
+    let name = format!("{name}头程报价");
+    let reason = match error {
+        CoreError::MissingParam { as_of, .. } => format!("{as_of} 没有已生效的{name}"),
+        CoreError::ExpiredParam { as_of, ended, .. } => {
+            format!("{name}已于 {ended} 结束，{as_of} 没有可用版本")
+        }
+        CoreError::NotYetEffective { as_of, starts, .. } => {
+            format!("{name}自 {starts} 起生效，{as_of} 尚未生效")
+        }
+        CoreError::ConflictingParams { as_of, .. } => {
+            format!("{as_of} 有多条同时生效的{name}，请核对生效期")
+        }
+        CoreError::InvalidParamValue { reason, .. } => format!("{name}的值无效：{reason}"),
+        _ => return None,
+    };
+    Some(format!("渠道 {channel}：{reason}"))
 }
 
 /// 美国站的选品候选和它所在的任务。
@@ -120,11 +154,18 @@ fn candidate(conn: &Connection, id: &str) -> Result<Candidate> {
 
 /// 不能再给这个候选保存方案的原因。任务可能还在等另一个产品，已定款的产品同样不能换方案。
 fn closed(conn: &Connection, candidate: &Candidate) -> Result<Option<&'static str>> {
-    if candidate.stage.closed() {
-        return Ok(Some("任务已定款或已淘汰，不能再保存首批方案。"));
+    if crate::reports::finalized(conn, &candidate.id).map_err(|_| storage())? {
+        return Ok(Some("该产品已定款，不能再保存首批方案。"));
     }
-    let finalized = crate::reports::finalized(conn, &candidate.id).map_err(|_| storage())?;
-    Ok(finalized.then_some("该产品已定款，不能再保存首批方案。"))
+    let closed = candidate.stage.closed();
+    Ok(closed.then_some("任务已定款或已淘汰，不能再保存首批方案。"))
+}
+
+fn require_open(conn: &Connection, candidate: &Candidate) -> Result<()> {
+    match closed(conn, candidate)? {
+        Some(reason) => Err(Error::new("task_closed", reason)),
+        None => Ok(()),
+    }
 }
 
 // ---------- 测算与保存 ----------
@@ -180,11 +221,9 @@ impl Draft {
             mut breakdown,
         } = first_batch(&inputs.core, &inputs.snapshot).map_err(|e| core_error(&e))?;
         breakdown.lines.extend(inputs.lines.iter().cloned());
-        let last = inputs.core.seasons.last();
-        let last = last.map_or(Season::OffPeak, |segment| segment.season);
         Ok(Self {
             calculation: Calculation {
-                result: Outcome::new(&result, (inputs.season_until, last)),
+                result: Outcome::new(&result),
                 breakdown,
             },
             lacking: result.lacking,
@@ -218,9 +257,7 @@ impl Draft {
     ) -> Result<String> {
         let record = &self.inputs.record;
         let candidate = candidate(tx, &record.candidate_id)?;
-        if let Some(reason) = closed(tx, &candidate)? {
-            return Err(Error::new("task_closed", reason));
-        }
+        require_open(tx, &candidate)?;
         if !self.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
                 "first_batch_changed",
@@ -273,6 +310,8 @@ pub fn record(
     options: &Options,
     today: NaiveDate,
 ) -> Result<FirstBatch> {
+    // 已经结束的先拒绝，不用等算完，也不会先报资料不全。
+    require_open(conn, &candidate(conn, candidate_id)?)?;
     let draft = compute(conn, candidate_id, options, today)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = draft.save(&tx, actor, today)?;
@@ -364,9 +403,16 @@ impl Saved {
         let metrics = std::mem::take(&mut now.metrics);
         let current = ParamSnapshot::resolve(records, today);
         let valid = |r: &ParamRefView| {
-            // 今天还没生效的报价，按它生效那天核对。
-            let later = r.effective_from.parse().ok().filter(|from| *from > today);
-            let later = later.map(|from| ParamSnapshot::resolve(records, from));
+            // 未来报价在首次能采用的那天核对。旧数据有重叠时，可能晚于报价的生效日。
+            let check = if r.table == FREIGHT_QUOTE {
+                self.record.quote_check_dates.get(&r.id)
+            } else {
+                None
+            };
+            let Ok(day) = check.unwrap_or(&r.effective_from).parse::<NaiveDate>() else {
+                return false;
+            };
+            let later = (day > today).then(|| ParamSnapshot::resolve(records, day));
             let on = later.as_ref().unwrap_or(&current);
             let found = on.get(&ParamKey::new(&r.table, &r.key));
             found.is_ok_and(|now| now.id == r.id && now.version == r.version)
@@ -413,6 +459,9 @@ impl Saved {
         }
         match now.ready() {
             Ok(now) => {
+                if now.quote_conflicts_changed(&self.record, ordered) {
+                    reasons.push("候选渠道的头程报价冲突有变化".into());
+                }
                 let ordered = &self.record.order_on;
                 let mut known = self.record.sources(ordered);
                 known.extend(self.refs.iter().map(name));
@@ -508,6 +557,11 @@ pub fn latest(
         .transpose()
 }
 
+/// 方案只供查看的原因，还能保存新方案时为空。
+pub(crate) fn closed_reason(conn: &Connection, candidate_id: &str) -> Result<Option<&'static str>> {
+    closed(conn, &candidate(conn, candidate_id)?)
+}
+
 /// 最近一次人保存的方案的摘要。简化表和报告的成本部分用它，没有时要写明尚未测算。
 pub(crate) fn brief(
     conn: &Connection,
@@ -593,6 +647,7 @@ pub fn detail(conn: &mut Connection, candidate_id: &str, today: NaiveDate) -> Re
         }
     }
     Ok(Detail {
+        closed_reason: closed(&tx, &candidate)?,
         can_load_rules: !missing_rules(&records, today).is_empty(),
         missing,
         defaults,
@@ -621,6 +676,19 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
+    fn new(saved: Saved, stale_reasons: Vec<String>) -> Self {
+        let stale = !stale_reasons.is_empty();
+        Self {
+            reasons: if stale {
+                stale_reasons
+            } else {
+                saved.outcome.plan.blocking()
+            },
+            saved,
+            stale,
+        }
+    }
+
     /// 不能定款的原因合成一句，能定款时为空。
     pub(crate) fn refusal(&self) -> Option<String> {
         let reasons = self.reasons.join("；");
@@ -632,8 +700,23 @@ impl Standing {
     }
 }
 
-/// 候选能否定款，供界面和报告显示：要有人保存过方案、没有过期，也没有阻止项。
-/// 没有人保存过方案时返回空。这里不重算，写入定款要用 [`Finalizable`]。
+/// 候选能否定款，供报告显示：要有人保存过方案、没有过期，也没有阻止项。没有人保存过方案时返回空。
+/// 过期与补货计划页说法一致，不能再保存新方案时不再判断；这时报告已锁定，不会因此放过定款。
+/// 这里不重算，写入定款要用 [`Finalizable`]。
+pub(crate) fn standing(
+    conn: &Connection,
+    task_id: &str,
+    candidate_id: &str,
+    today: NaiveDate,
+) -> Result<Option<Standing>> {
+    let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
+        return Ok(None);
+    };
+    let reasons = saved.shown_reasons(conn, &param_store::records(conn)?, today)?;
+    Ok(Some(Standing::new(saved, reasons)))
+}
+
+/// 定款关口用的 [`standing`]：任务结束后也照常判断过期。
 pub(crate) fn require_finalizable(
     conn: &Connection,
     task_id: &str,
@@ -643,16 +726,8 @@ pub(crate) fn require_finalizable(
     let Some(saved) = latest_saved(conn, task_id, candidate_id)? else {
         return Ok(None);
     };
-    let mut reasons = saved.stale_reasons(conn, &param_store::records(conn)?, today)?;
-    let stale = !reasons.is_empty();
-    if !stale {
-        reasons = saved.outcome.plan.blocking();
-    }
-    Ok(Some(Standing {
-        saved,
-        stale,
-        reasons,
-    }))
+    let reasons = saved.stale_reasons(conn, &param_store::records(conn)?, today)?;
+    Ok(Some(Standing::new(saved, reasons)))
 }
 
 /// 已按当天重算、可以定款的候选。推迟下单会改变批次日期，占用可能越过上限，推荐也可能换走法，
@@ -711,7 +786,7 @@ impl Finalizable {
         if !same || !self.draft.unchanged(tx, &candidate, today)? {
             return Err(Error::new(
                 "first_batch_changed",
-                "核对期间首批方案、证据或参数有更新，这次没有定款，请再试一次。",
+                "核对期间日期、首批方案、证据或参数有变化，这次没有定款，请再试一次。",
             ));
         }
         Ok(self.calculation_id.clone())

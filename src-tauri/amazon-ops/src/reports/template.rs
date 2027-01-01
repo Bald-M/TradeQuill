@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 
 use amazon_core::{ParamKey, ParamRecord, ParamSnapshot};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use crate::tools::text_ok;
+use crate::{shortlist::ParamRefView, tools::text_ok};
 
 pub(super) const RECALCULATE: &str = "recalculate";
 const CODES: [&str; 5] = [
@@ -17,9 +17,12 @@ const CODES: [&str; 5] = [
     "ipCheck",
 ];
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Template {
+    /// 由平台解析的参数引用，配置内容不能自行指定。
+    #[serde(skip)]
+    reference: Option<ParamRefView>,
     pub(super) items: Vec<Item>,
     /// 定款要挑的对标竞品数量。
     pub(super) competitor_min: usize,
@@ -27,7 +30,7 @@ pub(super) struct Template {
     pub(super) sample_ranks: Ranks,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Item {
     pub(super) code: String,
@@ -35,7 +38,7 @@ pub(super) struct Item {
 }
 
 /// 从 Top100 样本里取头、腰、尾竞品的名次。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Ranks {
     head: Vec<usize>,
@@ -64,6 +67,7 @@ pub(super) fn builtin() -> Template {
         _ => "人工查询 USPTO 商标与专利",
     };
     Template {
+        reference: None,
         items: CODES
             .into_iter()
             .map(|code| Item {
@@ -79,6 +83,21 @@ pub(super) fn builtin() -> Template {
             tail: vec![70, 90],
         },
     }
+}
+
+impl Template {
+    /// 让模板要求和生效版本一起参与报告摘要与版本对比。
+    pub(super) fn snapshot(&self) -> Value {
+        json!({
+            "builtinVersion": self.reference.is_none().then_some(1),
+            "params": self.reference.as_slice(),
+            "settings": self,
+        })
+    }
+}
+
+pub(super) fn saved(content: &Value) -> Option<Template> {
+    parse(&content["vettingTemplate"]["settings"])
 }
 
 fn parse(value: &Value) -> Option<Template> {
@@ -105,10 +124,12 @@ pub(super) fn load(records: &[ParamRecord], snapshot: &ParamSnapshot) -> Result<
     if !records.iter().any(|record| record.key == key) {
         return Ok(builtin());
     }
-    let (value, _) = snapshot
+    let (value, reference) = snapshot
         .json(&key)
         .map_err(|error| format!("排雷清单模板不可用：{error}"))?;
-    parse(value).ok_or_else(|| {
+    let mut template = parse(value).ok_or_else(|| {
         "排雷清单模板的内容不符合要求，请负责人核对清单项、竞品数量和抽样名次。".to_string()
-    })
+    })?;
+    template.reference = Some(ParamRefView::from(&reference));
+    Ok(template)
 }

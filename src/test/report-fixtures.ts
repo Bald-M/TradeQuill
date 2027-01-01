@@ -176,7 +176,16 @@ function scenario(
   const source = {
     kind: "calculation" as const,
     calculationId: "calc-scenarios",
-    lines: [line(`${label}/压力单件利润`, stressed, "USD")],
+    costCalculationId: "calc-cost",
+    lines: [
+      line(`${label}/压力单件利润`, stressed, "USD"),
+      line(
+        "成本试算：示例空运/peak/单件完整成本",
+        "5.88",
+        "USD",
+        param("cost_rule", 3),
+      ),
+    ],
   };
   return {
     code,
@@ -269,7 +278,7 @@ export function content(
     ],
   };
   return {
-    templateVersion: 1,
+    templateVersion: 3,
     candidate: {
       asin: "B0TEST0001",
       marketplace: "US",
@@ -561,6 +570,8 @@ export function overview(
         marketplace: "US",
         title: "硅胶烘焙垫",
         excluded: false,
+        exclusionReasons: [],
+        ruledOut: false,
         versions: [version()],
         decision: null,
         finalized: false,
@@ -600,6 +611,7 @@ export function report(overrides: Partial<ReportView> = {}): ReportView {
       competitorMax: 7,
       plan: null,
       planReason: "还没有人保存过首批方案。",
+      closed: false,
     },
     finalization: null,
     blockers: [{ code: "notKept", message: "还没有给出「留」的结论。" }],
@@ -632,6 +644,10 @@ export function plan(
     savedBy: "human:local",
     units: 1540,
     batches: 2,
+    shipments: [
+      { number: 1, channel: "空运", units: 540, shipOn: "2026-12-20" },
+      { number: 2, channel: "海运", units: 1000, shipOn: "2026-12-23" },
+    ],
     peak: { value: "42300", unit: "CNY" },
     cap: { value: "50000", unit: "CNY" },
     completePerUnit: { value: "5.31", unit: "USD" },
@@ -680,6 +696,7 @@ export function kept(overrides: Partial<ReportView> = {}): ReportView {
       competitorMax: 7,
       plan: plan(),
       planReason: null,
+      closed: false,
     },
     blockers: [],
     ...overrides,
@@ -702,6 +719,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           state: "ready",
           reason: null,
           params: [],
+          paramsRecorded: true,
         },
         after: {
           value: "2027-01-10",
@@ -709,6 +727,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           state: "ready",
           reason: null,
           params: [],
+          paramsRecorded: true,
         },
       },
       {
@@ -723,6 +742,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           params: [
             { ...param("freight_air"), id: "old", effectiveTo: "2027-01-10" },
           ],
+          paramsRecorded: true,
         },
         after: {
           value: "6.12",
@@ -737,6 +757,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
               effectiveFrom: "2027-01-10",
             },
           ],
+          paramsRecorded: true,
         },
       },
       // 新版算不出来的数字只在旧版有，它引用过的参数不算变化。
@@ -750,6 +771,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           state: "ready",
           reason: null,
           params: [param("sensitivity_price_change")],
+          paramsRecorded: true,
         },
         after: null,
       },
@@ -763,6 +785,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           state: "missing",
           reason: "当前数据源未提供，关键词数据还没有接入。",
           params: [],
+          paramsRecorded: true,
         },
         after: null,
       },
@@ -777,6 +800,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           state: "ready",
           reason: null,
           params: [param("microPlan")],
+          paramsRecorded: true,
         },
         after: {
           value: "55",
@@ -784,6 +808,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
           state: "ready",
           reason: null,
           params: [param("microPlan", 2)],
+          paramsRecorded: true,
         },
       },
     ],
@@ -827,6 +852,7 @@ export function diff(overrides: Partial<ReportDiff> = {}): ReportDiff {
     },
     unchanged: 41,
     identical: false,
+    assessments: null,
     ...overrides,
   };
 }

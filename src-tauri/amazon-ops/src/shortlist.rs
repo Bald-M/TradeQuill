@@ -762,6 +762,20 @@ impl From<&ParamRef> for ParamRefView {
     }
 }
 
+impl TryFrom<&ParamRefView> for ParamRef {
+    type Error = chrono::ParseError;
+
+    fn try_from(view: &ParamRefView) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: view.id.clone(),
+            version: view.version,
+            key: amazon_core::ParamKey::new(&view.table, &view.key),
+            effective_from: view.effective_from.parse()?,
+            effective_to: view.effective_to.as_deref().map(str::parse).transpose()?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineView {

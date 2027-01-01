@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { PlanBatch } from "@/lib/first-batch";
 import type {
   Check,
   Hold,
@@ -43,7 +44,13 @@ export interface ReportMoney {
 export type FigureSource =
   | { kind: "metric"; metric: Metric }
   | { kind: "rule"; rule: RuleKey }
-  | { kind: "calculation"; calculationId: string; lines: LineView[] }
+  | {
+      kind: "calculation";
+      calculationId: string;
+      /** 三档情景的利润另记单件成本取自哪次成本试算，早期版本没有。 */
+      costCalculationId?: string;
+      lines: LineView[];
+    }
   | { kind: "evidence"; evidenceId: string };
 
 /** 报告里的一个数字。`key` 稳定，也是版本对比的键；算得出的数字必有出处。 */
@@ -86,6 +93,7 @@ export interface ReportVersion {
   ratings: number;
   averageRating: string | null;
   total: string | null;
+  /** 没有评分或最新版的评分规则已变化。后者保留 total 供核对。 */
   band: Band | null;
 }
 
@@ -106,6 +114,10 @@ export interface CandidateReports {
   title: string;
   /** 被风险规则排除，不再生成报告，也不能选「留」和定款。 */
   excluded: boolean;
+  /** 排除的原因，写明是哪条风险。没有被排除时为空。 */
+  exclusionReasons: string[];
+  /** P2 已判为「排除」，不能改判也不能放行。 */
+  ruledOut: boolean;
   /** 新的在前。 */
   versions: ReportVersion[];
   decision: ReportDecision | null;
@@ -185,6 +197,8 @@ export interface ReportFirstBatch {
   /** 首单总件数。 */
   units: number;
   batches: number;
+  /** 早期交接只保存批次数，不能用后来的方案补写。 */
+  shipments?: Pick<PlanBatch, "number" | "channel" | "units" | "shipOn">[];
   /** 资金占用最高点。 */
   peak: ReportMoney;
   cap: ReportMoney;
@@ -201,6 +215,8 @@ export interface Handoff {
   competitorMax: number;
   plan: ReportFirstBatch | null;
   planReason: string | null;
+  /** 任务已结束而这个产品没有定款：方案只供查看，不能再保存新的。 */
+  closed: boolean;
 }
 
 export interface Finalization {
@@ -345,11 +361,17 @@ export interface DiffValue {
   state: Figure["state"];
   reason: string | null;
   params: ParamRefView[];
+  /** 为 false 表示这一版没有记录单件成本用到的参数，不能说参数没有变化。 */
+  paramsRecorded: boolean;
 }
+
+export type Assessment = Pick<ReportView, "score" | "reviews">;
 
 export interface ReportDiff {
   base: ReportVersion;
   target: ReportVersion;
+  /** 只有综合评分或团队评审内容不同才附两版的评分与评审，顺序与 base、target 一致。 */
+  assessments: [Assessment, Assessment] | null;
   figures: {
     key: string;
     label: string;
@@ -408,11 +430,15 @@ export function generateReport(
   return invoke("generate_ops_report", { candidateId, options });
 }
 
+/** `calculationId` 是读到的本版评分，还没有评分时为 null。 */
 export function scoreReport(
   reportId: string,
   scores: DimensionInput[],
+  calculationId: string | null,
 ): Promise<unknown> {
-  return invoke("score_ops_report", { input: { reportId, scores } });
+  return invoke("score_ops_report", {
+    input: { reportId, calculationId, scores },
+  });
 }
 
 /** 新评审人的 `version` 为 null，修改已有评分时带回读到的版本。 */
@@ -426,11 +452,13 @@ export function reviewReport(input: {
   return invoke("review_ops_report", { input });
 }
 
+/** `decisionId` 是读到的结论，还没有结论时为 null。 */
 export function concludeReport(input: {
   reportId: string;
   decision: Verdict;
   reason: string;
   taskVersion: number;
+  decisionId: string | null;
   ownerConfirmed: boolean;
 }): Promise<unknown> {
   return invoke("conclude_ops_report", { input });
@@ -448,6 +476,8 @@ export function updateVettingItem(input: {
 export function finalizeCandidate(input: {
   reportId: string;
   taskVersion: number;
+  /** 页面上显示的首批方案，之后另存过时平台会拒绝。 */
+  planCalculationId: string;
   competitors: { asin: string; reason: string }[];
   reason: string;
   ownerConfirmed: boolean;

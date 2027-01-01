@@ -5,6 +5,7 @@ import { errorText, type ParamRefView } from "@/lib/amazon-ops";
 import {
   compareReports,
   getReport,
+  type Assessment,
   type DiffValue,
   type Figure,
   type ReportContent,
@@ -20,7 +21,15 @@ import {
   th,
   type OpenFocus,
 } from "../shortlist/common";
-import { Block, FigureValue, figureText, gateLabels } from "./common";
+import { ReviewAverage } from "./ReviewPanel";
+import {
+  bandLabels,
+  Block,
+  FigureValue,
+  figureText,
+  gateLabels,
+  useOverflow,
+} from "./common";
 
 type State =
   | { kind: "loading" }
@@ -165,13 +174,34 @@ function Changes({
   onFocus: OpenFocus;
 }) {
   const { base, target, figures, gates, texts, params, unchanged } = diff;
+  const [area, overflows] = useOverflow();
   const others = params.before.length + params.after.length > 0;
-  const nothing = !figures.length && !gates.length && !texts.length && !others;
+  const nothing =
+    !figures.length &&
+    !gates.length &&
+    !texts.length &&
+    !others &&
+    !diff.assessments;
   return (
     <>
       <p className="text-sm font-medium">
         第 {base.reportNo} 版 → 第 {target.reportNo} 版
       </p>
+      {diff.assessments && (
+        <section
+          aria-label="评分与评审变化"
+          className="grid gap-3 text-sm @lg:grid-cols-2"
+        >
+          {diff.assessments.map((assessment, index) => (
+            <AssessmentColumn
+              key={index}
+              version={index ? target : base}
+              assessment={assessment}
+              onFocus={onFocus}
+            />
+          ))}
+        </section>
+      )}
       {gates.length > 0 && (
         <ul className="space-y-2 text-sm">
           {gates.map(
@@ -201,14 +231,18 @@ function Changes({
           )}
         </ul>
       )}
+      {overflows && (
+        <p className="text-sm text-muted-foreground">下面的表格可左右滚动。</p>
+      )}
       {figures.length > 0 && (
         <div
+          ref={area}
           role="region"
           aria-label="有变化的数字"
           tabIndex={0}
           className={scroller}
         >
-          <table className="w-full border-collapse text-sm [&_button]:whitespace-nowrap [&_td]:px-2 [&_th]:px-2">
+          <table className="w-full border-collapse text-sm [&_button]:whitespace-nowrap [&_td]:px-1.5 [&_th]:px-1.5">
             <thead className="bg-muted/60">
               <tr className="border-b">
                 {[
@@ -228,7 +262,7 @@ function Changes({
                 <tr key={key} className="border-b last:border-b-0">
                   <th
                     scope="row"
-                    className={`${tdWrap} min-w-32 text-left font-medium`}
+                    className={`${tdWrap} min-w-30 text-left font-medium`}
                   >
                     {label}
                     <span className="block text-xs font-normal text-muted-foreground">
@@ -252,12 +286,16 @@ function Changes({
                       )}
                     </td>
                   ))}
-                  <td className={`${tdWrap} min-w-44 text-xs leading-5`}>
+                  <td className={`${tdWrap} min-w-42 text-xs leading-5`}>
                     {/* 只有一版有的数字没有可比的参数。 */}
                     {before && after && (
                       <ParamChanges
                         before={before.params}
                         after={after.params}
+                        unrecorded={[
+                          ...(before.paramsRecorded ? [] : [base.reportNo]),
+                          ...(after.paramsRecorded ? [] : [target.reportNo]),
+                        ]}
                       />
                     )}
                   </td>
@@ -300,6 +338,75 @@ function Changes({
             : "两版的依据有变化，但没有影响这里对比的数字、门禁、文字和参数版本。"}
       </p>
     </>
+  );
+}
+
+/** 评分与意见在生成报告之后写入，六部分相同的两个版本也要分别展示。 */
+function AssessmentColumn({
+  version,
+  assessment: { score, reviews },
+  onFocus,
+}: {
+  version: ReportVersion;
+  assessment: Assessment;
+  onFocus: OpenFocus;
+}) {
+  const source = (label: string, value: string) =>
+    score && (
+      <NumberButton
+        label={`第 ${version.reportNo} 版 ${label} ${value}`}
+        onClick={() =>
+          onFocus({
+            kind: "calculation",
+            label: `第 ${version.reportNo} 版 · ${label}`,
+            calculationId: score.calculationId,
+            value,
+            lines: score.lines,
+          })
+        }
+      >
+        {value}
+      </NumberButton>
+    );
+  return (
+    <div className="min-w-0 space-y-2 rounded-md border p-3 wrap-anywhere">
+      <h3 className="font-medium">第 {version.reportNo} 版 · 评分与评审</h3>
+      {score ? (
+        <>
+          {source(
+            "综合评分",
+            `${score.total} 分 · ${version.band ? bandLabels[version.band] : "待重新评分"}`,
+          )}
+          <ul className="space-y-1">
+            {score.dimensions.map(
+              ({ code, label, score: value, max, reason }) => (
+                <li key={code}>
+                  {label} {source(label, `${value} / ${max}`)}
+                  <span className="block text-xs text-muted-foreground">
+                    {reason}
+                  </span>
+                </li>
+              ),
+            )}
+          </ul>
+        </>
+      ) : (
+        "未评分"
+      )}
+      <div className="border-t pt-2">
+        <ReviewAverage
+          averageRating={version.averageRating}
+          reviews={reviews}
+          onFocus={onFocus}
+        />
+        {reviews.map((review) => (
+          <p key={review.id} className="whitespace-pre-wrap">
+            {review.reviewer} · {review.rating} 分
+            {review.comment && ` · ${review.comment}`}
+          </p>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -366,14 +473,17 @@ function findFigure(content: ReportContent, key: string) {
 function ParamChanges({
   before: old,
   after: next,
+  unrecorded = [],
 }: {
   before: ParamRefView[];
   after: ParamRefView[];
+  /** 没有记录单件成本用到哪些参数的版本，不能说参数没有变化。 */
+  unrecorded?: number[];
 }) {
   const names = [...new Set([...old, ...next].map(paramName))];
-  if (!names.length)
+  if (!names.length && !unrecorded.length)
     return <span className="text-muted-foreground">参数版本没有变化</span>;
-  return names.map((name) => {
+  const changes = names.map((name) => {
     const versions = (list: ParamRefView[]) => {
       const used = list.filter((param) => paramName(param) === name);
       return used.length
@@ -392,6 +502,16 @@ function ParamChanges({
       </span>
     );
   });
+  return (
+    <>
+      {changes}
+      {unrecorded.length > 0 && (
+        <span className="block text-muted-foreground">
+          第 {unrecorded.join("、")} 版没有记录单件成本用到的参数版本，不能对比
+        </span>
+      )}
+    </>
+  );
 }
 
 function paramName({ table, key }: ParamRefView) {

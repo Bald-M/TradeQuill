@@ -127,6 +127,9 @@ pub(crate) async fn score_ops_report(
     input: reports::ScoreInput,
 ) -> Response<()> {
     check_id(&input.report_id)?;
+    if let Some(id) = &input.calculation_id {
+        check_id(id)?;
+    }
     task(app, move |conn| {
         reports::score(conn, &Actor::local_human(), &input)
     })
@@ -151,6 +154,9 @@ pub(crate) async fn conclude_ops_report(
     input: reports::ConcludeInput,
 ) -> Response<()> {
     check_id(&input.report_id)?;
+    if let Some(id) = &input.decision_id {
+        check_id(id)?;
+    }
     task(app, move |conn| {
         reports::conclude(conn, &OWNER, &Actor::local_human(), &input, today())
     })
@@ -176,7 +182,7 @@ pub(crate) async fn finalize_ops_candidate(
 ) -> Response<()> {
     check_id(&input.report_id)?;
     task(app, move |conn| {
-        reports::finalize(conn, &OWNER, &Actor::local_human(), &input, today())
+        reports::finalize(conn, &OWNER, &Actor::local_human(), &input, today)
     })
     .await
 }
@@ -218,11 +224,14 @@ mod tests {
         let verdict = |decision: &str| {
             serde_json::from_value::<reports::ConcludeInput>(json!({
                 "reportId":"r","decision":decision,"reason":"理由","taskVersion":1,
-                "ownerConfirmed":true
+                "decisionId":"d","ownerConfirmed":true
             }))
         };
-        assert!(verdict("keep").is_ok());
+        assert_eq!(verdict("keep").unwrap().decision_id.as_deref(), Some("d"));
         assert!(verdict("approve").is_err());
+        let score = json!({"reportId":"r","calculationId":"c","scores":[]});
+        let score = serde_json::from_value::<reports::ScoreInput>(score).unwrap();
+        assert_eq!(score.calculation_id.as_deref(), Some("c"));
         let rating = json!({"reportId":"r","reviewer":"甲","rating":4.5,"comment":"",
             "version":null});
         assert!(serde_json::from_value::<reports::ReviewInput>(rating).is_err());

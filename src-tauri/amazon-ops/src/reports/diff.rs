@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::render::{check_label, COST_FIELDS, SECTIONS};
-use super::{all_gates, content, scored, version_view, GateView, ReportVersion, Result, Target};
+use super::{
+    all_gates, conclusion, content, reviews, score_view, scored, version_summary, ReportVersion,
+    Result, Review, Target,
+};
 use crate::shortlist::ParamRefView;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -19,6 +22,8 @@ pub struct DiffValue {
     pub reason: Option<String>,
     /// 该数字引用、且另一版没有用同一版本的参数。
     pub params: Vec<ParamRefView>,
+    /// 早期版本的三档情景没有记录单件成本用到的参数，这时为 false，不能说参数没有变化。
+    pub params_recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -61,18 +66,46 @@ pub struct TextDiff {
     pub after: Option<String>,
 }
 
+/// 评分和团队评审不在生成时的六部分里，比较时在同一事务读取。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Assessment {
+    pub score: Option<Value>,
+    pub reviews: Vec<Review>,
+}
+
+impl Assessment {
+    /// 不把新计算编号、评审时间或录入顺序当作内容变化。
+    fn same(&self, other: &Self) -> bool {
+        let scores_match = match (&self.score, &other.score) {
+            (None, None) => true,
+            (Some(a), Some(b)) => ["total", "band", "dimensions", "lines", "g8Pass"]
+                .iter()
+                .all(|key| a[*key] == b[*key]),
+            _ => false,
+        };
+        fn by_name(reviews: &[Review]) -> BTreeMap<&str, (i64, &str)> {
+            reviews
+                .iter()
+                .map(|r| (r.reviewer.as_str(), (r.rating, r.comment.as_str())))
+                .collect()
+        }
+        scores_match && by_name(&self.reviews) == by_name(&other.reviews)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportDiff {
     pub base: ReportVersion,
     pub target: ReportVersion,
+    pub assessments: Option<[Assessment; 2]>,
     pub figures: Vec<FigureDiff>,
     pub gates: Vec<GateDiff>,
     pub texts: Vec<TextDiff>,
     /// 换了版本，但没有随某个有变化的数字列出的参数。
     pub params: ParamsDiff,
     pub unchanged: usize,
-    /// 两版的内容摘要相同。为 false 而各项都没有列出时，变化在没有单独列出的依据里。
+    /// 报告摘要、门禁、评分和团队评审内容都相同。没有单列的依据变化也会返回 false。
     pub identical: bool,
 }
 
@@ -84,14 +117,29 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
         return Err("只能对比同一产品的两版报告。".to_string().into());
     }
     // 与报告页同一套门禁，评分规则变化后也一致。
-    let gates = |version: &Target| -> Result<Vec<GateView>> {
+    let read = |version: &Target| -> Result<_> {
         let score = scored(&tx, &version.task.id, &version.report.id)?;
         let rescore = version.rescore(score.as_ref(), &version.snapshot(&tx)?);
-        Ok(all_gates(&version.report, score.as_ref(), rescore))
+        let reviews = reviews(&tx, &version.report.id)?;
+        let gates = all_gates(&version.report, score.as_ref(), rescore);
+        let verdict = score
+            .as_ref()
+            .filter(|_| !rescore)
+            .and_then(|s| conclusion(&gates, s));
+        let summary = version_summary(&version.report, score.as_ref(), &reviews, verdict.as_ref());
+        let assessment = Assessment {
+            score: score.as_ref().map(score_view),
+            reviews,
+        };
+        Ok((summary, gates, assessment))
     };
-    let gates = gates(&base)?
+    let (left, left_gates, left_scores) = read(&base)?;
+    let (right, right_gates, right_scores) = read(&target)?;
+    let assessments = (left.band != right.band || !left_scores.same(&right_scores))
+        .then_some([left_scores, right_scores]);
+    let gates: Vec<_> = left_gates
         .into_iter()
-        .zip(gates(&target)?)
+        .zip(right_gates)
         .filter(|(before, after)| {
             (&before.status, &before.reasons) != (&after.status, &after.reasons)
         })
@@ -108,13 +156,16 @@ pub fn compare(conn: &mut Connection, base_id: &str, target_id: &str) -> Result<
     let (figures, unchanged) = figures(&before, &after);
     Ok(ReportDiff {
         params: params_diff(&before, &after, &figures),
+        identical: base.report.content_hash == target.report.content_hash
+            && gates.is_empty()
+            && assessments.is_none(),
+        assessments,
         figures,
         gates,
         texts: texts(&before, &after),
         unchanged,
-        identical: base.report.content_hash == target.report.content_hash,
-        base: version_view(&tx, &base.task.id, &base.report)?,
-        target: version_view(&tx, &target.task.id, &target.report)?,
+        base: left,
+        target: right,
     })
 }
 
@@ -202,24 +253,31 @@ fn same(before: &DiffValue, after: &DiffValue) -> bool {
 }
 
 fn change(key: String, before: Option<Entry>, after: Option<Entry>) -> FigureDiff {
-    let used = |entry: &Option<Entry>| -> Vec<(String, u32)> {
+    let used = |entry: &Option<Entry>| -> Vec<ParamRefView> {
         let params = entry.iter().flat_map(|entry| &entry.value.params);
-        params
-            .map(|param| (param.id.clone(), param.version))
-            .collect()
+        params.cloned().collect()
     };
     let (old, new) = (used(&before), used(&after));
+    // 有一版没有记全时，只对比两版都写明的参数，其余不能当成新引用或不再引用。
+    let partial = [&before, &after]
+        .into_iter()
+        .flatten()
+        .any(|entry| !entry.value.params_recorded);
     let (label, group) = after
         .as_ref()
         .or(before.as_ref())
         .map(|entry| (entry.label.clone(), entry.group.clone()))
         .unwrap_or_default();
-    let side = |entry: Option<Entry>, other: &[(String, u32)]| {
+    let side = |entry: Option<Entry>, other: &[ParamRefView]| {
         entry.map(|entry| {
             let mut value = entry.value;
-            value
-                .params
-                .retain(|param| !other.contains(&(param.id.clone(), param.version)));
+            value.params.retain(|param| {
+                let same =
+                    |other: &ParamRefView| (&other.id, other.version) == (&param.id, param.version);
+                let comparable =
+                    |other: &ParamRefView| (&other.table, &other.key) == (&param.table, &param.key);
+                !other.iter().any(same) && (!partial || other.iter().any(comparable))
+            });
             value
         })
     };
@@ -268,6 +326,7 @@ fn entry(figure: &Value, group: &str, params: Vec<ParamRefView>) -> (String, Ent
         state: text(&figure["state"]),
         reason: figure["reason"].as_str().map(String::from),
         params,
+        params_recorded: true,
     };
     let entry = Entry {
         label: text(&figure["label"]),
@@ -285,6 +344,7 @@ fn fact(key: String, label: &str, group: &str, value: &Value) -> Option<(String,
         state: "ready".into(),
         reason: None,
         params: Vec::new(),
+        params_recorded: true,
     };
     let entry = Entry {
         label: label.into(),
@@ -381,23 +441,27 @@ fn entries(content: &Value) -> Vec<(String, Entry)> {
             all.push(entry(&figure, "微小市场财务", params));
         }
     }
-    let mut add = |figure: &Value, group: &str| {
-        all.push(entry(figure, group, source_params(content, figure)));
+    let mut add = |figure: &Value, group: &str, recorded: bool| {
+        let (key, mut item) = entry(figure, group, source_params(content, figure));
+        item.value.params_recorded = recorded;
+        all.push((key, item));
     };
     for shock in array(&scenarios["shocks"]) {
-        add(shock, "敏感性冲击");
+        add(shock, "敏感性冲击", true);
     }
     for row in array(&scenarios["rows"]) {
         let group = format!("三档情景 · {}", text(&row["label"]));
-        add(&row["units"], &group);
+        add(&row["units"], &group, true);
         for (side, label) in [("base", "基准"), ("stressed", "压力")] {
             for figure in array(&row[side]) {
-                add(figure, &format!("{group} · {label}"));
+                // 单件成本的参数和成本试算的编号一起记录，早期版本两样都没有。
+                let recorded = figure["source"]["costCalculationId"].is_string();
+                add(figure, &format!("{group} · {label}"), recorded);
             }
         }
     }
     for price in array(&content["sample"]["prices"]) {
-        add(price, "Top100 价格");
+        add(price, "Top100 价格", true);
     }
     for row in array(&content["sample"]["competitors"]) {
         let group = format!("竞品样本 · 第 {} 名", row["rank"]);

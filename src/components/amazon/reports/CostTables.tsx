@@ -1,11 +1,11 @@
 import type { ReportContent, Scenario } from "@/lib/amazon-reports";
 import { scroller, td, tdWrap, th, type OpenFocus } from "../shortlist/common";
-import { FigureValue, seasonLabels } from "./common";
+import { FigureValue, scrollHint, seasonLabels, useOverflow } from "./common";
 
 const firstColumn =
   "sticky left-0 z-10 w-32 min-w-32 max-w-32 border-r bg-card text-left font-medium wrap-anywhere";
-/** 单元格收窄一点，两个渠道的四列在最小窗口里不用滚动。 */
-const table = "w-full border-collapse text-sm [&_td]:px-2 [&_th]:px-2";
+/** 单元格收窄一点，两个渠道的四列在最小窗口里一般不用滚动。 */
+const table = "w-full border-collapse text-sm [&_td]:px-1.5 [&_th]:px-1.5";
 const seasons = ["offPeak", "peak"] as const;
 
 /** 费用项 × 渠道淡旺季。费用项多，放在行上，窄窗口里也能并排比较各渠道。 */
@@ -17,6 +17,7 @@ export function CostMatrix({
   onFocus: OpenFocus;
 }) {
   const { cost, channel: plannedChannel, plannedSeason } = content;
+  const [area, overflows] = useOverflow();
   const columns = cost.rows.flatMap((row) =>
     seasons.map((season) => ({
       name: `${row.channel} ${seasonLabels[season]}`,
@@ -33,12 +34,7 @@ export function CostMatrix({
     <div className="space-y-2">
       <h3 className="text-sm font-medium">
         各渠道淡旺季成本与利润
-        {/* 系统可能不显示滚动条，渠道多时要说明右边还有列。 */}
-        {cost.rows.length > 2 && (
-          <span className="font-normal text-muted-foreground">
-            （窗口较窄时可左右滚动）
-          </span>
-        )}
+        {overflows && scrollHint}
       </h3>
       {cost.reason && (
         <p className="text-sm text-muted-foreground">未计算：{cost.reason}</p>
@@ -53,6 +49,7 @@ export function CostMatrix({
       ))}
       {columns.length > 0 && (
         <div
+          ref={area}
           role="region"
           aria-label="各渠道淡旺季成本与利润"
           tabIndex={0}
@@ -130,7 +127,7 @@ export function CostMatrix({
   );
 }
 
-/** 保守、目标、上行三档，各有基准和七项同时冲击两行。 */
+/** 保守、目标、上行三档，各有基准和压力两行。压力是七项冲击同时发生。 */
 export function Scenarios({
   content,
   onFocus,
@@ -139,15 +136,19 @@ export function Scenarios({
   onFocus: OpenFocus;
 }) {
   const { reason, shocks, rows } = content.scenarios;
+  const [area, overflows] = useOverflow();
   const columns = rows.find((row) => row.base.length)?.base ?? [];
   return (
     <div className="space-y-2">
-      <h3 id="report-scenarios" className="text-sm font-medium">
-        三档销售情景
+      <h3 className="text-sm font-medium">
+        <span id="report-scenarios">三档销售情景</span>
+        {overflows && scrollHint}
       </h3>
       {shocks.length > 0 && (
         <p className="flex flex-wrap gap-x-3 gap-y-1 text-sm">
-          <span className="text-muted-foreground">七项同时冲击：</span>
+          <span className="text-muted-foreground">
+            压力（七项冲击同时发生）：
+          </span>
           {shocks.map((shock) => (
             <span key={shock.key}>
               {shock.label}{" "}
@@ -167,12 +168,16 @@ export function Scenarios({
       )}
       {rows.length > 0 && (
         <div
+          ref={area}
           role="region"
           aria-labelledby="report-scenarios"
           tabIndex={0}
           className={scroller}
         >
-          <table className={table}>
+          {/* 放不下时先让「估算」换行，数字和单位不拆开。 */}
+          <table
+            className={`${table} [&_button]:whitespace-nowrap [&_td]:whitespace-normal`}
+          >
             <thead className="bg-muted/60">
               <tr className="border-b">
                 <th scope="col" className={`${th} ${firstColumn} text-xs`}>
@@ -225,7 +230,7 @@ function ScenarioRow({
   content: ReportContent;
   onFocus: OpenFocus;
 }) {
-  const variant = stressed ? "七项同时冲击" : "基准";
+  const variant = stressed ? "压力" : "基准";
   const name = `${row.label} ${variant}`;
   return (
     <tr className="border-b last:border-b-0">

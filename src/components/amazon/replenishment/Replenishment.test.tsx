@@ -301,6 +301,7 @@ function list(
 function detail(overrides: Partial<FirstBatchDetail> = {}): FirstBatchDetail {
   return {
     entry: entry(),
+    closedReason: null,
     canLoadRules: false,
     missing: [],
     defaults: {
@@ -904,6 +905,26 @@ it("blocks sizing when the peak exceeds the limit, says why and offers the affor
   expect(screen.queryByText(/表单已改动/)).toBeNull();
 });
 
+it("does not offer to fill in the units the plan already has", async () => {
+  // 件数已经是最大的，换别的拆法才不超上限，填入同样的件数没有用。
+  const user = await openPlan({
+    preview_ops_first_batch: [
+      overLimit({
+        affordableUnits: 1800,
+        suggestions: [
+          "增加批次：1,800 件分 3 批，资金占用最高 49,800 元，但仍不能定款：第 2 批超期",
+        ],
+      }),
+    ],
+  });
+  await user.click(button("试算"));
+  expect(await screen.findByText(/不超上限最多可下/)).toHaveTextContent(
+    "1,800 件，需调整拆法或渠道",
+  );
+  expect(screen.getByText(/仍不能定款/)).toHaveTextContent("第 2 批超期");
+  expect(screen.queryByRole("button", { name: /填入/ })).toBeNull();
+});
+
 it("does not offer to fill in units while missing data hides the form", async () => {
   await openPlan({
     get_ops_first_batch: [
@@ -1016,6 +1037,21 @@ it("compares each split with shipping everything at once", async () => {
   expect(all).toHaveTextContent("540 件 · 示例货代|海运慢船|美西");
   expect(all).toHaveTextContent("对比");
   expect(screen.getByText(/没有有效报价/)).toBeVisible();
+});
+
+it("keeps a priced split when the comparison has no quote", async () => {
+  const reason = "一次全部发出无法比较，缺少旺季头程报价";
+  const result = firstBatch({
+    baseline: null,
+    alternatives: [plan()],
+    skipped: [reason],
+  });
+  const user = await openPlan({ preview_ops_first_batch: [result] });
+  await user.click(button("试算"));
+  const table = within(await screen.findByRole("table", { name: "方案对比" }));
+  expect(table.getByRole("row", { name: /推荐/ })).toHaveTextContent("分 2 批");
+  expect(table.queryByRole("row", { name: /一次全部发出/ })).toBeNull();
+  expect(screen.getByText(reason)).toBeVisible();
 });
 
 it("writes every plan's blocking reasons in the comparison", async () => {
@@ -1529,16 +1565,21 @@ it("opens inputs with their evidence and parameter versions on demand", async ()
   expect(screen.getByText(/平台计算明细（1 项）/)).toBeVisible();
 });
 
-it("shortens repeating sales multiples in the inputs and the breakdown", async () => {
+it("shortens repeating daily sales and multiples in the inputs and the breakdown", async () => {
   const value = "1.2380952380952380952380952381";
+  const daily = "36.666666666666666666666666667";
   const label = "乐观销量倍数";
   const formula = `${label} = 乐观情景系数 ÷ 目标系数`;
   const user = await openPlan({
     get_ops_first_batch: [
       detail({
         latest: saved({
-          inputs: [{ ...manual(label, value, "倍"), origin: "rule" }],
+          inputs: [
+            { ...manual(label, value, "倍"), origin: "rule" },
+            { ...manual("日销", daily, "件/天"), origin: "rule" },
+          ],
           lines: [
+            { item: "目标日销", value: daily, unit: "件", params: [] },
             { item: formula, value, unit: "倍", params: [param] },
             { item: label, value, unit: "倍", params: [] },
             { item: "保守销量倍数", value: "0.5", unit: "倍", params: [] },
@@ -1553,6 +1594,8 @@ it("shortens repeating sales multiples in the inputs and the breakdown", async (
     `${formula}：≈1.2381 倍`,
     `${label}：≈1.2381 倍`,
     "保守销量倍数：0.5 倍",
+    "日销：≈36.6667 件/天 · 按规则推算",
+    "目标日销：≈36.6667 件",
   ])
     expect(screen.getByText(text)).toBeVisible();
 });
@@ -1812,7 +1855,18 @@ it("opens the candidate that a report asked for, then goes back to the list", as
   ).toBeVisible();
   expect(screen.getByRole("status")).toHaveTextContent("正在读取首批方案");
   expect(screen.getByRole("region", { name: "首批备货方案" })).toHaveFocus();
-  await act(async () => pending.resolve(detail({ latest: saved() })));
+  // 方案读到的候选原名可能是英文，报告里展示的是中文名。
+  await act(async () =>
+    pending.resolve(
+      detail({
+        entry: entry({ title: "Silicone baking mat" }),
+        latest: saved(),
+      }),
+    ),
+  );
+  expect(
+    screen.getByRole("heading", { level: 2, name: "硅胶烘焙垫" }),
+  ).toBeVisible();
   expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
   expect(calls("get_ops_first_batch")).toEqual([{ candidateId: "c1" }]);
   // 列表没有显示，不提前读取。
@@ -1838,27 +1892,132 @@ it("shows the usual notice when a candidate from a report cannot be read", async
   expect(await screen.findByText(/还没有可以测算的候选产品/)).toBeVisible();
 });
 
-it("keeps a finished task's plan readable and passes on why it cannot be saved", async () => {
+const productFinalized = "该产品已定款，不能再保存首批方案。";
+const taskEnded = "任务已定款或已淘汰，不能再保存首批方案。";
+
+/** 不能再保存之后，页面上不该还有的说法和操作。 */
+function expectReadOnly() {
+  expect(
+    screen.queryByText(/可定款|由人决定|重新测算|请重新试算|点「试算」/),
+  ).toBeNull();
+  for (const name of [/试算/, /保存/, /填入/])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+}
+
+it.each([
+  // 任务还在等另一个产品，阶段仍是排雷中，只能靠这句看出它已定款。
+  ["vetting", productFinalized],
+  ["dropped", taskEnded],
+] as const)(
+  "keeps the last plan readable once a product in %s can no longer change it",
+  async (stage, closedReason) => {
+    serve({
+      get_ops_first_batch: [
+        detail({ entry: entry({ stage }), closedReason, latest: saved() }),
+      ],
+    });
+    mount(undefined, { ...target, stage });
+    expect(
+      await screen.findByRole("heading", { name: "已保存的方案" }),
+    ).toBeVisible();
+    expect(screen.getByText(closedReason)).toBeVisible();
+    expect(
+      screen.getByText("这是最后保存的方案，保存时没有阻止定款的问题。"),
+    ).toBeVisible();
+    // 上次人工填写的值不用再填回。
+    expect(screen.queryByRole("group", { name: /人工填写/ })).toBeNull();
+    expectReadOnly();
+  },
+);
+
+it("lists what stopped the last plan without suggesting changes after the task ended", async () => {
+  const { calculationId, calculatedAt, calculatedBy } = saved();
+  const over = overLimit({ calculationId, calculatedAt, calculatedBy });
+  serve({
+    get_ops_first_batch: [detail({ closedReason: taskEnded, latest: over })],
+  });
+  mount(undefined, target);
+  expect(
+    await screen.findByRole("list", {
+      name: "这是最后保存的方案，保存时有阻止定款的问题：",
+    }),
+  ).toHaveTextContent("超出 11,230 元");
+  expect(screen.queryByText(/可以这样调整|不超上限最多可下/)).toBeNull();
+  expectReadOnly();
+});
+
+it("does not ask for data or a trial when an ended task never had a plan", async () => {
   serve({
     get_ops_first_batch: [
-      detail({ entry: entry({ stage: "finalized" }), latest: saved() }),
-    ],
-    save_ops_first_batch: [
-      fail("任务已定款或已淘汰，不能再保存首批方案。", "task_closed"),
+      detail({
+        closedReason: taskEnded,
+        missing: ["缺少单件重量的证据"],
+        canLoadRules: true,
+      }),
     ],
   });
-  const user = mount(undefined, { ...target, stage: "finalized" });
+  mount(undefined, target);
   expect(
-    await screen.findByRole("heading", { name: "已保存的方案" }),
+    await screen.findByText(`${taskEnded}没有保存过首批方案。`),
   ).toBeVisible();
-  expect(
-    screen.getByText("B0TEST0001 · 类目节点：Kitchen · 定款"),
-  ).toBeVisible();
+  expect(screen.queryByText(/资料不全|缺少单件重量/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /载入/ })).toBeNull();
+  expectReadOnly();
+});
+
+it("keeps a refused edit until the user explicitly discards it to see the finalized plan", async () => {
+  serve({
+    get_ops_first_batch: [
+      detail({ latest: saved() }),
+      detail({ closedReason: productFinalized, latest: saved() }),
+    ],
+    save_ops_first_batch: [fail(productFinalized, "task_closed")],
+  });
+  const user = mount(undefined, target);
+  const adCost = await screen.findByLabelText("单件广告费（USD）");
+  await user.type(adCost, "1.25");
   await user.click(button("保存方案"));
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "保存失败：任务已定款或已淘汰，不能再保存首批方案。输入已保留。",
+    `保存失败：${productFinalized}输入已保留。`,
   );
-  expect(screen.getByRole("heading", { name: "已保存的方案" })).toBeVisible();
+  await user.click(button("刷新"));
+  expect(button("继续编辑")).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(adCost).toHaveValue("1.25");
+  expect(calls("get_ops_first_batch")).toHaveLength(1);
+  await user.click(button("刷新"));
+  await user.click(button("放弃并离开"));
+  expect(await screen.findByText(productFinalized)).toBeVisible();
+  expectReadOnly();
+  expect(calls("get_ops_first_batch")).toHaveLength(2);
+  expect(calls("save_ops_first_batch")).toHaveLength(1);
+});
+
+it("says why saving is refused and turns read-only when the product was finalized meanwhile", async () => {
+  const refreshed = deferred<FirstBatchDetail>();
+  serve({
+    list_ops_first_batches: [list()],
+    get_ops_first_batch: [detail({ latest: saved() }), refreshed.promise],
+    save_ops_first_batch: [fail(productFinalized, "task_closed")],
+  });
+  const user = mount(undefined, target);
+  await user.click(await screen.findByRole("button", { name: "保存方案" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    `保存失败：${productFinalized}输入已保留。`,
+  );
+  await user.click(button("刷新"));
+  // 刷新期间填的内容用不上了，不提示重新试算，离开时也不再问。
+  await user.type(screen.getByLabelText("下单件数（件）"), "600");
+  await act(async () =>
+    refreshed.resolve(
+      detail({ closedReason: productFinalized, latest: saved() }),
+    ),
+  );
+  expect(screen.getByText(productFinalized)).toBeVisible();
+  expectReadOnly();
+  await user.click(button("返回列表"));
+  expect(await screen.findByRole("table")).toBeVisible();
 });
 
 it("keeps the last trial when the next one fails and ignores answers after leaving", async () => {

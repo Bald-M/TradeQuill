@@ -364,7 +364,7 @@ pub static TOOLS: &[Definition] = &[
     },
     define::<replenish::Latest>(
         "replenish_plan_get",
-        "读取候选最近一次由人保存的首批方案，附能否定款、是否过期及原因。没有时返回 plan_unavailable。",
+        "读取候选最近一次由人保存的首批方案，附能否定款、是否过期及原因。closedReason 不为空时产品已定款或任务已结束，方案只供查看。没有时返回 plan_unavailable。",
         Access::Read,
     ),
     define::<cost::Quote>(

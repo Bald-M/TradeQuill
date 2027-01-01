@@ -46,6 +46,9 @@ pub use crate::rates::Access;
 pub struct Error {
     pub code: &'static str,
     pub message: String,
+    /// 出错的输入项，名字与提交的参数一致，多条里的一条写成「编号-字段」。说不清是哪一项时没有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 impl Error {
@@ -53,7 +56,13 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            field: None,
         }
+    }
+
+    fn at(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
     }
 }
 
@@ -429,7 +438,7 @@ pub fn generate(
         let board = Board::read(tx, &task_id, options).map_err(not_generated)?;
         let draft = Draft::prepare(tx, &board, candidate_id, round, options)?;
         if !draft.channel_known() {
-            return Err(not_generated("该产品的已确认方案不含所选渠道。"));
+            return Err(not_generated("该产品的已确认方案不含所选渠道。").at("channel"));
         }
         save(tx, actor, &draft, candidate_id, round, Origin::Manual)
     })
@@ -493,18 +502,7 @@ impl Target {
 
     /// 评分之后规则换了版本，旧分数不能再算通过。
     fn rescore(&self, score: Option<&param_store::CalculationRecord>, now: &ParamSnapshot) -> bool {
-        self.changing()
-            && score
-                .and_then(|score| score.param_refs.as_array())
-                .into_iter()
-                .flatten()
-                .any(|used| {
-                    let text = |field: &str| used[field].as_str().unwrap_or_default();
-                    let current = now.get(&ParamKey::new(text("table"), text("key")));
-                    current.map_or(true, |rule| {
-                        used["id"] != rule.id || used["version"] != rule.version
-                    })
-                })
+        self.changing() && score.is_some_and(|score| scoring_rules_changed(score, now))
     }
 
     fn lock(&self) -> Option<&'static str> {
@@ -644,6 +642,8 @@ pub struct DimensionInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScoreInput {
     pub report_id: String,
+    /// 读取时的评分，本版还没有评分时为空。
+    pub calculation_id: Option<String>,
     pub scores: Vec<DimensionInput>,
 }
 
@@ -676,17 +676,29 @@ pub fn score(conn: &mut Connection, actor: &Actor, input: &ScoreInput) -> Result
                     invalid_score(format!(
                         "「{label}」的得分须在 0–{max} 之间，最多两位小数。"
                     ))
+                    .at(format!("{code}-score"))
                 })?;
             basis.push(DimensionInput {
                 code: code.clone(),
                 score: d(score),
                 reason: review_reason(&given.reason, &format!("「{label}」的打分依据"))
-                    .map_err(invalid_score)?,
+                    .map_err(|message| invalid_score(message).at(format!("{code}-reason")))?,
             });
             scores.push(DimensionScore {
                 code: code.clone(),
                 score,
             });
+        }
+        let basis = json!(basis);
+        let last = scored(tx, &target.task.id, &target.report.id)?;
+        // 原样重发不另存评分。换过规则后必须先读到当前评分，再由人重新确认。
+        if last.as_ref().is_some_and(|last| {
+            last.input["scores"] == basis && !target.rescore(Some(last), &snapshot)
+        }) {
+            return Ok(());
+        }
+        if last.as_ref().map(|last| &last.id) != input.calculation_id.as_ref() {
+            return Err(changed("评分已被更新，请刷新后重试。"));
         }
         let Calculation {
             result,
@@ -941,14 +953,14 @@ pub fn review(conn: &mut Connection, actor: &Actor, input: &ReviewInput) -> Resu
     actor.require_human("评审").map_err(invalid_review)?;
     let reviewer = input.reviewer.trim();
     if !tools::text_ok(reviewer, 80) || reviewer.contains(['\n', '\t']) {
-        return Err(invalid_review("评审人名字需要 1–80 个字，不能包含凭据。"));
+        return Err(invalid_review("评审人名字需要 1–80 个字，不能包含凭据。").at("reviewer"));
     }
     if !(1..=5).contains(&input.rating) {
-        return Err(invalid_review("评分须为 1–5 的整数。"));
+        return Err(invalid_review("评分须为 1–5 的整数。").at("rating"));
     }
     let comment = input.comment.trim();
     if !comment.is_empty() && !tools::text_ok(comment, 1000) {
-        return Err(invalid_review("意见不能超过 1000 字或包含凭据。"));
+        return Err(invalid_review("意见不能超过 1000 字或包含凭据。").at("comment"));
     }
     transact(conn, |tx| {
         let target = Target::open(tx, &input.report_id)?;
@@ -1007,7 +1019,9 @@ pub fn review(conn: &mut Connection, actor: &Actor, input: &ReviewInput) -> Resu
                 audit::updated(tx, actor, entity, before, &after)?;
                 Ok(())
             }
-            (Some(_), None) => Err(changed("这个名字在本版已有评分，请刷新后修改那一条。")),
+            (Some(_), None) => {
+                Err(changed("这个名字在本版已有评分，请刷新后修改那一条。").at("reviewer"))
+            }
             _ => Err(changed("评分已被更新，请刷新后重试。")),
         }
     })
@@ -1055,14 +1069,29 @@ pub struct ReportVersion {
     pub band: Option<&'static str>,
 }
 
-fn version_view(conn: &Connection, task_id: &str, report: &Stored) -> Result<ReportVersion> {
-    let reviews = reviews(conn, &report.id)?;
-    let score = scored(conn, task_id, &report.id)?;
-    let band = score
-        .as_ref()
-        .and_then(|score| conclusion(&all_gates(report, Some(score), false), score))
-        .map(|conclusion| conclusion.band);
-    Ok(ReportVersion {
+/// 按该版的计划发货日核对评分时引用的规则。总览、报告和对比都不把旧评分当作新结论。
+fn scoring_rules_changed(score: &param_store::CalculationRecord, now: &ParamSnapshot) -> bool {
+    score
+        .param_refs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|used| {
+            let text = |field: &str| used[field].as_str().unwrap_or_default();
+            let current = now.get(&ParamKey::new(text("table"), text("key")));
+            current.map_or(true, |rule| {
+                used["id"] != rule.id || used["version"] != rule.version
+            })
+        })
+}
+
+fn version_summary(
+    report: &Stored,
+    score: Option<&param_store::CalculationRecord>,
+    reviews: &[Review],
+    conclusion: Option<&ConclusionView>,
+) -> ReportVersion {
+    ReportVersion {
         id: report.id.clone(),
         report_no: report.report_no,
         origin: report.origin.clone(),
@@ -1072,10 +1101,10 @@ fn version_view(conn: &Connection, task_id: &str, report: &Stored) -> Result<Rep
         created_by: report.created_by.clone(),
         created_at: report.created_at.clone(),
         ratings: reviews.len(),
-        average_rating: average(&reviews),
+        average_rating: average(reviews),
         total: score.and_then(|s| s.output["total"].as_str().map(String::from)),
-        band,
-    })
+        band: conclusion.map(|c| c.band),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1087,6 +1116,10 @@ pub struct CandidateReports {
     pub title: String,
     /// 被风险规则排除，不生成报告。
     pub excluded: bool,
+    /// 排除的原因，写明是哪条风险。没有被排除时为空。
+    pub exclusion_reasons: Vec<String>,
+    /// P2 已判为「排除」，不能改判也不能放行。
+    pub ruled_out: bool,
     /// 新的在前。
     pub versions: Vec<ReportVersion>,
     pub decision: Option<verdict::DecisionView>,
@@ -1119,6 +1152,8 @@ pub fn overview(
     }
     let risks = risks(&tx, task_id, today)?;
     let mut rows = Vec::new();
+    // 同一任务的各候选共用参数记录，仅需为最新、仍在评审的评分解析快照。
+    let mut rules = None;
     for candidate in candidates::list(&tx, task_id)? {
         let mut stmt = tx.prepare(
             "SELECT uid FROM ops_reports WHERE candidate_id = ?1 AND deleted = 0
@@ -1129,9 +1164,34 @@ pub fn overview(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut versions = Vec::new();
         let mut title = None;
+        let is_final = finalized(&tx, &candidate.id)?;
         for id in ids {
             let report = find(&tx, &id)?;
-            versions.push(version_view(&tx, task_id, &report)?);
+            let ratings = reviews(&tx, &id)?;
+            let score = scored(&tx, task_id, &id)?;
+            let check_rules = versions.is_empty() && !is_final && in_review(task.status);
+            let rescore = if let Some(score) = score.as_ref().filter(|_| check_rules) {
+                let records = match &rules {
+                    Some(records) => records,
+                    None => rules.insert(param_store::records(&tx)?),
+                };
+                scoring_rules_changed(
+                    score,
+                    &ParamSnapshot::resolve(records, report.options.ship_on),
+                )
+            } else {
+                false
+            };
+            let verdict = score
+                .as_ref()
+                .filter(|_| !rescore)
+                .and_then(|s| conclusion(&all_gates(&report, Some(s), false), s));
+            versions.push(version_summary(
+                &report,
+                score.as_ref(),
+                &ratings,
+                verdict.as_ref(),
+            ));
             title = title.or(report.title);
         }
         rows.push(CandidateReports {
@@ -1139,9 +1199,11 @@ pub fn overview(
             marketplace: candidate.marketplace,
             title: title.unwrap_or(candidate.title),
             excluded: risks.excludes(&candidate.id),
+            exclusion_reasons: risks.reasons(&candidate.id),
+            ruled_out: risks.rules_out(&candidate.id),
             versions,
             decision: verdict::active(&tx, &candidate.id)?,
-            finalized: finalized(&tx, &candidate.id)?,
+            finalized: is_final,
             candidate_id: candidate.id,
         });
     }
@@ -1240,27 +1302,38 @@ pub fn get(
     // 定款后显示当时交接的方案，之后参数和证据再变也不影响它。
     let (plan, plan_blocker) = match &finalization {
         Some(done) => (Some(done["plan"].clone()), None),
-        None => handoff::first_batch(&tx, &target.task.id, candidate_id, today)?,
+        None => handoff::first_batch(&tx, &target.task, candidate_id, today)?,
     };
     let missing = plan_blocker.as_ref().filter(|_| plan.is_none());
     let plan_reason = missing.map(|blocker| blocker.message.clone());
+    // 没有定款的产品在任务结束后也不能再换方案，界面要写明，不引导去重新测算。
+    let closed = finalization.is_none() && target.task.status.closed();
     let blockers = state.blockers(plan_blocker);
     let (dimensions, dimensions_reason) = match dimensions(&target.snapshot(&tx)?) {
         Ok(dimensions) => (dimensions, None),
         Err(reason) => (Vec::new(), Some(reason)),
     };
     let reviews = reviews(&tx, report_id)?;
-    // 模板参数无效时仍要能打开报告，数量按内置模板显示，定款由阻止项拦住。
-    let template = state
-        .template
-        .clone()
-        .unwrap_or_else(|_| template::builtin());
     let mut content = content(&tx, report_id)?;
+    // 旧版沿用当时的对标数量。早期报告没有记录模板，无效参数另由阻止项拦住。
+    let template = template::saved(&content)
+        .or_else(|| state.template.as_ref().ok().cloned())
+        .unwrap_or_else(template::builtin);
     if let Some(fields) = content.as_object_mut() {
         fields.remove("gates");
+        fields.remove("vettingTemplate");
     }
+    let conclusion = score
+        .as_ref()
+        .filter(|_| !state.rescore)
+        .and_then(|score| conclusion(&state.gates, score));
     Ok(ReportView {
-        version: version_view(&tx, &target.task.id, &target.report)?,
+        version: version_summary(
+            &target.report,
+            score.as_ref(),
+            &reviews,
+            conclusion.as_ref(),
+        ),
         candidate_id: target.report.candidate_id.clone(),
         task: TaskRef::from(&target.task),
         access,
@@ -1269,11 +1342,7 @@ pub fn get(
         ship_passed: state.ship_passed,
         locked_reason: target.lock(),
         content,
-        // 规则变了就等重新评分，不用旧分数下结论。
-        conclusion: score
-            .as_ref()
-            .filter(|_| !state.rescore)
-            .and_then(|score| conclusion(&state.gates, score)),
+        conclusion,
         keep_blockers: state.keep_blockers(),
         dimensions,
         dimensions_reason,
@@ -1287,6 +1356,7 @@ pub fn get(
             "competitorMax": template.competitor_max,
             "plan": plan,
             "planReason": plan_reason,
+            "closed": closed,
         }),
         finalization,
         blockers,

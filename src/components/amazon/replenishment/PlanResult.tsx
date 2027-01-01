@@ -1,5 +1,11 @@
 import { useId, useState, type ReactNode } from "react";
-import { ChevronDown, CircleCheck, CircleX, TriangleAlert } from "lucide-react";
+import {
+  ChevronDown,
+  CircleCheck,
+  CircleX,
+  Lock,
+  TriangleAlert,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,10 +30,13 @@ import { decimal, money, planName, units } from "./format";
 
 export function PlanResult({
   result,
+  closedReason,
   outdated,
   onFill,
 }: {
   result: FirstBatch;
+  /** 不能再保存方案的原因，这时只写保存时的结论。 */
+  closedReason: string | null;
   /** 表单在这次计算之后又改过。 */
   outdated: boolean;
   onFill: ((units: number) => void) | null;
@@ -54,7 +63,11 @@ export function PlanResult({
             表单已改动，下面仍是改动前的结果，请重新试算。
           </p>
         )}
-        <Conclusion result={result} onFill={onFill} />
+        {closedReason ? (
+          <LastPlan plan={plan} reason={closedReason} />
+        ) : (
+          <Conclusion result={result} onFill={onFill} />
+        )}
         <dl className="grid grid-cols-2 gap-3 xl:grid-cols-4">
           <Figure label="总件数" value={units(plan.units)}>
             {result.orderOn} 下单，{result.readyOn} 备齐
@@ -131,6 +144,31 @@ function Figure({
   );
 }
 
+/** 产品已定款或任务已结束后，不再说能不能定款，也不给调整方向。 */
+function LastPlan({ plan, reason }: { plan: BatchPlan; reason: string }) {
+  const id = useId();
+  const blocking = plan.issues.filter((issue) => issue.blocking);
+  return (
+    <div className="flex gap-3 rounded-lg border p-4">
+      <Lock className="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+      <div className="min-w-0 space-y-1 leading-6">
+        <p className="font-medium">{reason}</p>
+        <p id={id} className="text-muted-foreground">
+          这是最后保存的方案，保存时
+          {blocking.length ? "有阻止定款的问题：" : "没有阻止定款的问题。"}
+        </p>
+        {blocking.length > 0 && (
+          <ul aria-labelledby={id} className="list-disc space-y-1 pl-5">
+            {blocking.map((issue, index) => (
+              <li key={index}>{issue.message}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Conclusion({
   result,
   onFill,
@@ -189,8 +227,11 @@ function Conclusion({
         )}
         {affordableUnits !== null && (
           <div className="flex flex-wrap items-center gap-3">
-            <span>不超上限最多可下 {units(affordableUnits)}。</span>
-            {onFill && (
+            <span>
+              不超上限最多可下 {units(affordableUnits)}
+              {affordableUnits === result.plan.units && "，需调整拆法或渠道"}。
+            </span>
+            {onFill && affordableUnits !== result.plan.units && (
               <Button
                 type="button"
                 variant="outline"
@@ -334,8 +375,10 @@ function Comparison({ result }: { result: FirstBatch }) {
     JSON.stringify(a) === JSON.stringify(b);
   const rows = [
     plan,
-    ...alternatives.filter((row) => !same(row, plan) && !same(row, baseline)),
-    ...(same(plan, baseline) ? [] : [baseline]),
+    ...alternatives.filter(
+      (row) => !same(row, plan) && (!baseline || !same(row, baseline)),
+    ),
+    ...(baseline && !same(plan, baseline) ? [baseline] : []),
   ];
   return (
     <>
@@ -461,9 +504,9 @@ const origins: Record<PlanInput["origin"], string> = {
   manual: "人工填写",
 };
 
-/** 倍数常常除不尽，存档留完整的商，显示沿用「≈」写法。 */
+/** 日销和倍数常常除不尽，存档留完整的商，显示沿用「≈」写法。 */
 function shorten<Row extends { value: string; unit: string }>(row: Row): Row {
-  if (row.unit !== "倍") return row;
+  if (!["倍", "件/天", "件"].includes(row.unit)) return row;
   const value = displayMoney({ amount: row.value, currency: "" }).trim();
   return { ...row, value };
 }

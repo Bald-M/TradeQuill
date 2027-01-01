@@ -298,6 +298,7 @@ fn write_report(conn: &mut Connection) {
         decision: reports::Verdict::Keep,
         reason: "先拿样".into(),
         task_version: tasks::get(conn, &task_id).unwrap().version,
+        decision_id: None,
         owner_confirmed: true,
     };
     let tx = conn.transaction().unwrap();

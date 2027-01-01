@@ -10,7 +10,7 @@ use crate::{
     tasks::Stage,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
-use rust_decimal::Decimal;
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -81,22 +81,27 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ("vcInHead", "vc_in_head", "个"),
 ];
 
-fn value_for(name: &str, unit: &str, raw: &RawValue) -> Result<Decimal> {
+fn measurement(raw: &RawValue) -> Result<Decimal> {
     // 数据源既可返回十进制文本，也可返回 JSON 数字。直接读取原始数字，避免经 f64 丢失末位。
     let text = raw.get();
-    let value = if text.starts_with('"') {
+    if text.starts_with('"') {
         decimal(&serde_json::from_str::<String>(text).map_err(|_| evidence_missing())?)
     } else {
         decimal(text)
     }
-    .map_err(|_| ToolError::new("invalid_evidence", "请核对证据中的十进制指标。"))?;
+    .map_err(|_| ToolError::new("invalid_evidence", "请核对证据中的十进制指标。"))
+}
+
+pub(crate) fn value_for(name: &str, unit: &str, raw: &RawValue) -> Result<Decimal> {
+    let value = measurement(raw)?;
     let valid = match name {
         "rating" => value <= Decimal::from(5),
         "amazon_basics_in_head" => value == Decimal::ZERO || value == Decimal::ONE,
         "amazon_retail_top5" => value.fract().is_zero() && value <= Decimal::from(5),
         "bsr" => value > Decimal::ZERO && value.fract().is_zero(),
         "core_keyword_cpc" => true,
-        _ if matches!(unit, "件" | "个") => value.fract().is_zero(),
+        "keyword_concentration" => value <= Decimal::ONE,
+        _ if matches!(unit, "件" | "个" | "次") => value.fract().is_zero(),
         _ => value > Decimal::ZERO,
     };
     if !valid || value > Decimal::from(1_000_000_000_000_i64) {
@@ -159,9 +164,11 @@ pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fie
 pub(crate) struct SampleRow {
     pub(crate) asin: String,
     pub(crate) title: Option<String>,
-    /// 只认美元售价，没有或币种不符时为空。
-    pub(crate) price: Option<Decimal>,
     pub(crate) monthly_sales: u32,
+    /// 缺失和格式错误须分别显示，都不影响已核验的月销量。非美元商品没有美元报价。
+    pub(crate) price: Option<Result<Decimal>>,
+    pub(crate) bsr: Option<Result<u64>>,
+    pub(crate) retail: Option<Result<bool>>,
 }
 
 // 只从同一精准类目的完整首页计算。缺项、乱序或混用销量口径时不生成市场指标。
@@ -197,6 +204,8 @@ pub(crate) fn market_rows(row: &evidence::Evidence, task_input: &Value) -> Optio
         title: Option<Value>,
         price: Option<Box<RawValue>>,
         currency: Option<Value>,
+        bsr: Option<Box<RawValue>>,
+        is_amazon_retail: Option<Value>,
     }
     let args = &row.arguments;
     let category = args["categoryId"].as_str()?;
@@ -248,8 +257,16 @@ pub(crate) fn market_rows(row: &evidence::Evidence, task_input: &Value) -> Optio
             price: item
                 .price
                 .filter(|_| usd)
-                .and_then(|raw| value_for("price", "USD", &raw).ok()),
+                .map(|raw| value_for("price", "USD", &raw)),
             monthly_sales: item.monthly_sales,
+            bsr: item.bsr.map(|raw| {
+                value_for("bsr", "名", &raw)?
+                    .to_u64()
+                    .ok_or_else(evidence_missing)
+            }),
+            retail: item
+                .is_amazon_retail
+                .map(|value| value.as_bool().ok_or_else(evidence_missing)),
         });
     }
     Some(rows)
