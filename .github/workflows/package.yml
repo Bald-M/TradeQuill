@@ -9,6 +9,7 @@ on:
         description: Unique identifier used by the download command
         required: false
         type: string
+  workflow_call:
 
 permissions:
   contents: read

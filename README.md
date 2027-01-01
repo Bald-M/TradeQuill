@@ -22,7 +22,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/LICENSE-APACHE%202.0-06b6d4?style=for-the-badge&amp;labelColor=525252" alt="许可证：Apache 2.0"></a>
-    <img src="https://img.shields.io/badge/VERSION-0.2.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="版本：0.2.0">
+    <img src="https://img.shields.io/badge/VERSION-0.3.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="版本：0.3.0">
     <img src="https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-16a34a?style=for-the-badge&amp;labelColor=525252" alt="状态：开发中">
   </p>
   <p>
@@ -38,7 +38,7 @@
 
 ## 当前范围
 
-[下载 v0.2.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.2.0) · [变更记录](CHANGELOG.md) · [验收记录](docs/validation.md)
+[下载 v0.3.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.3.0) · [变更记录](CHANGELOG.md) · [验收记录](docs/validation.md)
 
 ### 本地业务
 
@@ -137,6 +137,7 @@ pnpm exec shadcn add input dialog table
 - `src-tauri/amazon-ops/`：亚马逊运营的本机存储、审计和 Agent 业务工具。
 - `src-tauri/src/lib.rs`：异步桌面命令，磁盘操作在阻塞任务池执行。
 - `.github/workflows/package.yml`：Windows/macOS 安装包矩阵构建与产物上传。
+- `.github/workflows/release.yml`：推送版本标签后构建安装包、生成校验文件并创建 Release 草稿。
 - `scripts/build-desktop-all.mjs`：触发远端打包、等待结果并下载全部产物。
 - `docs/bootstrap.md`：本次框架范围与验收方式。
 
@@ -149,7 +150,7 @@ Tauri 按 `com.tradequill.desktop` 标识确定应用数据目录，设置页显
 
 目录内包含 `tradequill.sqlite3`、`attachments/`，以及 `safety-backups/`。升级已有数据库、加载数据库文件或从备份恢复前，应用会自动创建安全备份（`.tqbackup` 格式的未加密完整副本，保留最近 3 份）。
 
-**从 v0.1.0 升级**前，请先在「数据管理」创建并校验完整备份，预留足够的磁盘空间。首次打开时，业务库从 schema 16 升到 21，Agent 接入库从版本 1 升到 3。接入库的升级前副本单独保存在 `agent-access-backups/`，不包含在业务备份中。旧版无法直接打开升级后的库。回退前请退出应用并另存当前数据目录，再分别使用兼容的升级前副本。旧副本不含升级后的新增记录。请勿手动调低数据库版本号。详见[备份与恢复](docs/backup-restore.md)。
+**从 v0.2.0 或更早版本升级**前，请先在「数据管理」创建并校验完整备份，预留足够的磁盘空间。首次打开时，业务库升到 schema 25（v0.2.0 为 21，v0.1.0 为 16），Agent 接入库升到版本 5（v0.2.0 为 3，v0.1.0 为 1）。接入库的升级前副本单独保存在 `agent-access-backups/`，不包含在业务备份中。旧版无法直接打开升级后的库。回退前请退出应用并另存当前数据目录，再分别使用兼容的升级前副本。旧副本不含升级后的新增记录。请勿手动调低数据库版本号。详见[备份与恢复](docs/backup-restore.md)。
 
 业务库保留客户、询盘、报价、样品进度、跟进任务和每日提醒去重记录，包含产品档案、轻量知识库、供应商、报价版本、订单及成本历史，并追加独立保存的问答与引用快照、竞品对比报告，以及线索池、线索评估、人工复核、模型核实要点与客户关联；读取的网页正文快照也保存在本机；线索和竞品的公开搜索结果不保存（schema 14 删除了之前保存的搜索结果并覆写其占用的空间；升级前已有的备份文件仍含旧结果，需要时自行删除）。AI 对话的会话与消息（schema 15 新增）也保存在本机。schema 16 为选品任务增加挂起与指定 Agent 字段。schema 17 增加物流费率、原件与负责人凭据引用。schema 18 新增候选产品的手册六项、风险标记和门槛放行记录。[schema 19 和 20](docs/adr/0001-sqlite-keys-and-relations.md) 统一本机自增主键，保留原有业务编号，由应用在事务中检查关联。schema 21 将新联网查询的用量记到发起请求的那次运行。schema 22 新增运营事件和任务来源两张表。schema 23 新增商品档案的店铺、厂家、款式、子款和编码映射。schema 24 为 AI 对话增加附带的任务资料、数字核对结果和工具调用记录，并保存附到任务的消息副本。schema 25 新增选品报告版本、评审、结论、排雷清单与定款记录。任务看板、物流费率库、选品简化表、选品报告、商品档案和补货计划使用[运营本机存储](docs/amazon-ops-storage.md)。
 
