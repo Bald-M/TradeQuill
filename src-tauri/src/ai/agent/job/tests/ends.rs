@@ -487,6 +487,24 @@ fn loading_a_copy_during_key_lookup_cannot_claim_the_restored_task() {
 }
 
 #[test]
+fn a_later_active_lease_prevents_a_promise_of_immediate_reclaim() {
+    let mut desk = Desk::new();
+    let done = desk.run(Deepseek, desk.input(), |_, _| Say::Done);
+    assert_eq!(done.job["released"], true);
+    let other = desk.claim_elsewhere().unwrap();
+    assert_eq!(desk.latest()["released"], false);
+    assert_eq!(desk.claim_elsewhere().unwrap_err().code, "no_task");
+    desk.db
+        .execute(
+            "UPDATE ops_task_runs SET updated_at='2000-01-01T00:00:00.000Z' WHERE uid=?1",
+            [other["leaseId"].as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(desk.latest()["released"], true);
+    desk.claim_elsewhere().unwrap();
+}
+
+#[test]
 fn finishing_a_cancelled_job_does_not_release_the_restored_lease() {
     let mut desk = Desk::new();
     let vendor = vendor(Deepseek, |_, _| Say::Done);

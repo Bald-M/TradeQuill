@@ -12,6 +12,11 @@ use std::collections::BTreeSet;
 
 const LEASE: Duration = Duration::minutes(15);
 
+/// 晚于此时间的运行心跳仍会阻止同一任务再次领取。看板提示与领取使用同一时限。
+pub fn lease_cutoff() -> String {
+    (Utc::now() - LEASE).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Claim {
@@ -49,7 +54,7 @@ impl Input for Claim {
         {
             return Err(invalid("taskId 无效。"));
         }
-        let cutoff = (Utc::now() - LEASE).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let cutoff = lease_cutoff();
         let task_id: String = tx
             .query_row(
                 "SELECT t.uid FROM ops_tasks t

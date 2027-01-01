@@ -195,13 +195,15 @@ impl Figures {
                 .map(|m| m as u32 + 1)
         };
         let (first, end) = token(start)?;
-        let (month, day, end) = if let Some(month) = month(&first) {
+        let first_month = month(&first);
+        let hyphenated = chars.get(end) == Some(&'-');
+        let (month, day, mut end) = if let Some(month) = first_month {
             if first == "may" && chars[start] == 'm' {
                 return None;
             }
             let (second, end) = token(gap(end, ".-"))?;
             // 月份也会用在价目表标题里。“Dec 20.50 USD/kg”不能截出日期和单价 50。
-            if decimal_tail(chars, end) || quantity(chars, end) {
+            if amount_after_month(chars, end) {
                 return None;
             }
             (month, day_number(&second)?, end)
@@ -214,19 +216,36 @@ impl Figures {
             let end = end + usize::from(chars.get(end) == Some(&'.'));
             (month(&second)?, day, end)
         };
+        // “Dec 20-25, 2026”是同月的起止日。“Dec-20-25”和“20-Dec-25”才是短年份。
+        let mut last_day = None;
+        if first_month.is_some() && !hyphenated && RANGE.contains(next(chars, end)) {
+            let at = gap(end, RANGE);
+            if let Some((last, after)) = part(chars, at)
+                .filter(|(last, after)| *after - at <= 2 && (day..=31).contains(last))
+            {
+                last_day = Some(last);
+                end = after;
+            }
+        }
         let year_at = gap(end, ",，-");
         let year = part(chars, year_at).and_then(|(year, after)| {
-            if decimal_tail(chars, after) || quantity(chars, after) {
+            if amount_after_month(chars, after) {
                 return None;
             }
             match after - year_at {
                 4 if (2000..2100).contains(&year) => Some((year, after)),
-                2 if chars.get(end) == Some(&'-') => Some((2000 + year, after)),
+                2 if hyphenated && chars.get(end) == Some(&'-') => Some((2000 + year, after)),
                 _ => None,
             }
         });
         let (year, end) = year.map_or((None, end), |(year, after)| (Some(year as i32), after));
-        self.insert(year, month, day).then_some(end)
+        if !self.insert(year, month, day) {
+            return None;
+        }
+        if let Some(last) = last_day {
+            self.insert(year, month, last);
+        }
+        Some(end)
     }
 
     /// “2026年12月20日”“12月20号”“12月20-26日”，字之间可以有空格。
@@ -350,9 +369,21 @@ fn far_end(chars: &[char], end: usize) -> usize {
     at + chars[at..].iter().take_while(|c| digit_or(c, "./")).count()
 }
 
-/// 数字还没读完，小数部分不能单独当作金额。
-fn decimal_tail(chars: &[char], end: usize) -> bool {
-    chars.get(end) == Some(&'.') && chars.get(end + 1).is_some_and(char::is_ascii_digit)
+/// 月份旁的数字可能是金额或数量。保留小数和千分位，区分“20 USD/kg”和“Dec 20 USD 9/kg”。
+fn amount_after_month(chars: &[char], end: usize) -> bool {
+    if chars.get(end) == Some(&'.') && chars.get(end + 1).is_some_and(char::is_ascii_digit)
+        || chars.get(end) == Some(&',') && digits(chars, end + 1) == 3
+    {
+        return true;
+    }
+    let at = skip(chars, far_end(chars, end));
+    let code: String = chars[at..].iter().take(3).collect();
+    let price_at = match chars.get(at) {
+        Some('$' | '¥') => at + 1,
+        _ if matches!(code.to_ascii_uppercase().as_str(), "USD" | "RMB" | "CNY") => at + 3,
+        _ => return quantity(chars, end),
+    };
+    !next(chars, price_at).is_ascii_digit()
 }
 
 /// 后面跟着单位的是单价、重量或天数，区间看后一头的单位。
@@ -455,6 +486,45 @@ mod tests {
             assert!(!number(text, "20"), "{text}");
             assert!(!number(text, "25"), "{text}");
         }
+    }
+
+    #[test]
+    fn currency_before_the_next_amount_does_not_erase_a_date() {
+        for text in [
+            "valid until Dec 20, 2025 USD 9.50/kg",
+            "Dec 20, 2025\tUSD 9.50/kg",
+            "20-Dec-25 $9.50/kg",
+            "Dec-20-25 USD9.50/kg",
+            "20th of December 2025 CNY 9.50/kg",
+        ] {
+            assert!(day(text, "2025-12-20"), "{text}");
+            assert!(!day(text, "2026-12-20"), "{text}");
+            assert!(number(text, "9.50"), "{text}");
+            for extra in ["20", "25", "2025", "50"] {
+                assert!(!number(text, extra), "{text}: {extra}");
+            }
+        }
+        assert!(day("Dec 20 USD 9.50/kg", "2026-12-20"));
+    }
+
+    #[test]
+    fn an_english_date_range_keeps_both_ends_and_its_explicit_year() {
+        for text in ["valid Dec 20-25, 2026", "December 20 – 25, 2026"] {
+            assert!(day(text, "2026-12-20"), "{text}");
+            assert!(day(text, "2026-12-25"), "{text}");
+            assert!(!day(text, "2025-12-20"), "{text}");
+            for extra in ["20", "25", "2026"] {
+                assert!(!number(text, extra), "{text}: {extra}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_month_cannot_split_a_thousands_group_from_a_price() {
+        let text = "Dec 20,500.60 USD/kg";
+        assert!(number(text, "20500.60"));
+        assert!(!number(text, "500.60"));
+        assert!(!day(text, "2026-12-20"));
     }
 
     #[test]

@@ -280,11 +280,16 @@ fn check_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
                 AND r.task_id = json_extract(j.value, '$[0]')
              JOIN ops_tasks t ON t.uid = r.task_id
              WHERE r.deleted=0 AND t.deleted=0
-               AND ((r.outcome='succeeded' AND t.status='reviewing') OR r.outcome='failed')",
+               AND ((r.outcome='succeeded' AND t.status='reviewing')
+                    OR (r.outcome='failed' AND NOT EXISTS (
+                       SELECT 1 FROM ops_task_runs active
+                       WHERE active.task_id=t.uid AND active.deleted=0 AND active.outcome='running'
+                         AND julianday(active.updated_at) > julianday(?2))))",
         )?;
-        let rows = found.query_map([json!(claims).to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-        })?;
+        let rows = found.query_map(
+            [json!(claims).to_string(), amazon_ops::tools::lease_cutoff()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )?;
         for row in rows {
             let (id, succeeded) = row?;
             if succeeded {
@@ -306,7 +311,7 @@ fn check_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
     }
     latest.retain_mut(|job| {
         let record = &job.record;
-        // 旧备份可能保留同一条仍在运行的租约，此时不能向用户承诺可以立即重领。
+        // 旧备份可能保留原租约，其他 Agent 也可能已接手，不能承诺可以立即重领。
         job.released = record
             .lease_id
             .as_ref()

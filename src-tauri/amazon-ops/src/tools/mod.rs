@@ -16,7 +16,7 @@ pub(crate) mod report;
 mod rules;
 pub(crate) mod submit;
 mod work;
-pub use work::{check_lease, release};
+pub use work::{check_lease, lease_cutoff, release};
 
 use crate::Actor;
 use rusqlite::{Connection, Transaction, TransactionBehavior};

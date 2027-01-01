@@ -48,6 +48,7 @@ struct Fixture {
     db: Connection,
     local: Connection,
     caller: Caller,
+    job_revision: Option<i64>,
     task: String,
     lease: Value,
     endpoint: String,
@@ -112,6 +113,7 @@ impl Fixture {
             db,
             local,
             caller,
+            job_revision: None,
             task,
             lease: claim["leaseId"].clone(),
             endpoint,
@@ -135,7 +137,7 @@ impl Fixture {
             dir: self.dir.path(),
             caller: &self.caller,
             token_hash: "version",
-            job_revision: None,
+            job_revision: self.job_revision,
             store: keys,
             endpoint: &self.endpoint,
         };
@@ -379,6 +381,41 @@ async fn a_confirmed_call_in_both_ledgers_is_charged_only_once() {
         "quota_exhausted"
     );
     assert_eq!(f.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_enabled_job_cannot_spend_quota_after_waiting_for_a_credential() {
+    use crate::agents::AgentStatus;
+
+    struct Toggle(std::path::PathBuf, String);
+    impl SecretStore for Toggle {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            let local = store::open(&self.0)?;
+            store::set_status(&local, &self.1, AgentStatus::Disabled)?;
+            store::set_status(&local, &self.1, AgentStatus::Active)?;
+            Ok(Some(KEY.into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let _serial = crate::storage::TEST_DATA_GATE.lock().await;
+    let mut f = Fixture::create(10, 20).await;
+    let (_, _, revision) = store::agent_auth_version(&f.local, &f.caller.id)
+        .unwrap()
+        .unwrap();
+    f.job_revision = Some(revision);
+    let keys = Toggle(f.dir.path().to_path_buf(), f.caller.id.clone());
+    let error = f
+        .run_with("asin_list", json!({"keyword":"test"}), &keys)
+        .unwrap_err();
+    assert_eq!(error.code, "AGENT_DISABLED");
+    assert_eq!(f.counts.requests.load(Ordering::SeqCst), 0);
+    let usage = budget::usage(&f.local, Utc::now()).unwrap();
+    assert_eq!((usage.used, usage.pending), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
