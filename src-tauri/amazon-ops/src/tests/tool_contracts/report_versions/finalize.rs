@@ -336,6 +336,10 @@ fn a_plan_that_cannot_be_recomputed_on_the_day_is_refused() {
 fn a_plan_with_another_route_recommended_on_the_day_is_refused() {
     let mut case = reviewing();
     conclude(&mut case, 1, Verdict::Drop).unwrap();
+    // 让淡旺季确认期覆盖各批上架日，只比较已知的运价变化，避免海运多一项跨期提醒。
+    let season = "UPDATE ops_params SET effective_to='2026-10-01'
+                  WHERE table_name='cost_rule' AND param_key='season'";
+    assert_eq!(case.db.execute(season, []).unwrap(), 1);
     // 海运从 6 月 21 日起涨价。5 月 1 日下单，第 2 批 6 月 20 日发出，还是旧价；
     // 晚一天下单就要按新价，分 4 批反而便宜。
     let raise = "2026-06-21";

@@ -5,7 +5,7 @@
 use super::*;
 use crate::replenish::{self as plans, Finalizable, FirstBatch, Options, Origin, Phase};
 use crate::shortlist;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use rust_decimal::Decimal;
 
 const TODAY: &str = "2026-03-02";
@@ -408,7 +408,277 @@ fn an_invalid_rule_is_named_instead_of_being_replaced_by_the_default() {
     assert!(case.detail().missing[0].contains("replenish_rule/safety_days"));
 }
 
+/// 旺季到某天为止，之后又是淡季。
+fn peak_until(db: &mut Connection, day: &str) {
+    let end =
+        "UPDATE ops_params SET effective_to=?1 WHERE param_key='season' AND effective_to IS NULL";
+    assert_eq!(db.execute(end, [day]).unwrap(), 1);
+    let mut input = param(None, 1, "0", Status::Active);
+    (input.table, input.key) = ("cost_rule".into(), "season".into());
+    input.content = Content::Json(json!("off_peak"));
+    input.effective_from = day.into();
+    params::save(db, &human(), input).unwrap();
+}
+
+/// 只留一个时段的报价，另一个时段的全部作废。
+fn only_quotes(db: &Connection, season: &str) {
+    let sql = "UPDATE ops_params SET status=CASE WHEN param_key LIKE '%/' || ?1 THEN 'active'
+               ELSE 'voided' END WHERE table_name='freight_quote'";
+    assert_eq!(db.execute(sql, [season]).unwrap(), 4);
+}
+
+/// 9 月底下单，生产完已经是旺季。只有旺季报价也能算，不能因为下单那天还是淡季就说缺报价。
+#[test]
+fn a_quote_for_the_season_the_batches_ship_in_is_enough() {
+    let mut case = ready();
+    case.today = date("2026-09-28");
+    peak_from(&mut case.db, "2026-10-01");
+    only_quotes(&case.db, "peak");
+    assert_eq!(case.detail().missing, [""; 0]);
+    let trial = case.preview(&Options::default()).unwrap();
+    let saved = case.save(&human());
+    assert_eq!(saved.outcome, trial.outcome);
+    let shipped = saved.outcome.plan.batches.iter().map(|b| &b.ship_on);
+    assert!(shipped.min().unwrap().as_str() >= "2026-10-01");
+    // 过期判断、列表摘要和定款核对用的是同一套取数。
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    assert!(!case.detail().entry.latest.unwrap().stale);
+    let checked = case.check().unwrap();
+    assert_eq!(Some(case.confirm(&checked).unwrap()), saved.calculation_id);
+}
+
+/// 默认生产周期赶不上淡季，缩短后能赶上。不能因为默认值排不出方案就把表单藏起来。
+#[test]
+fn a_shorter_manual_lead_time_can_use_the_current_season() {
+    let mut case = ready();
+    case.today = date("2026-09-01");
+    peak_from(&mut case.db, "2026-10-01");
+    only_quotes(&case.db, "off_peak");
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "production_days",
+        number("40"),
+    );
+    let detail = case.detail();
+    assert!(detail.missing.is_empty(), "{:?}", detail.missing);
+    assert_eq!(detail.defaults.options.production_days, Some(40));
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert_eq!(error.code, "rate_unavailable");
+    assert!(error.message.contains("旺季头程报价"));
+    let earlier = Options {
+        production_days: Some(0),
+        order_units: Some(20),
+        ..Options::default()
+    };
+    let saved = case.save_with(&human(), &earlier);
+    assert!(saved
+        .outcome
+        .plan
+        .batches
+        .iter()
+        .all(|b| b.ship_on.as_str() < "2026-10-01"));
+    assert!(!case.detail().latest.unwrap().stale);
+}
+
+#[test]
+fn a_peak_order_can_ship_off_peak_and_goes_stale_when_that_quote_disappears() {
+    let mut case = ready();
+    peak_from(&mut case.db, "2026-10-01");
+    case.today = date("2026-12-19");
+    peak_until(&mut case.db, "2027-01-01");
+    only_quotes(&case.db, "off_peak");
+    assert!(case.detail().missing.is_empty());
+    // 生产 0 天、到仓 3 天、质检 7 天、贴标 2 天、交货 1 天，最早发出日正好是换季日。
+    let first_day = Options {
+        production_days: Some(0),
+        order_units: Some(20),
+        ..Options::default()
+    };
+    let saved = case.save_with(&human(), &first_day);
+    assert_eq!(saved.outcome.plan.batches[0].ship_on, "2027-01-01");
+    assert!(!case.detail().latest.unwrap().stale);
+    only_quotes(&case.db, "peak");
+    assert!(case.stale_reason().is_some());
+    assert_eq!(case.refused().code, "first_batch_blocked");
+}
+
+/// 最早发出日以后的时段一份报价都没有才算缺。能不能排上要算了才知道，排不上时写明渠道和时段。
+#[test]
+fn quotes_that_no_batch_can_use_do_not_count_and_the_reason_names_the_season() {
+    let missing = "缺少有效的旺季头程报价（air、sea）";
+    let refused = |case: &mut Case, options: &Options| {
+        let error = case.preview(options).unwrap_err();
+        assert_eq!(error.code, "rate_unavailable");
+        error.message
+    };
+    let mut case = ready();
+    peak_from(&mut case.db, "2026-10-01");
+    only_quotes(&case.db, "off_peak");
+    let gap = format!("还不能测算：{missing}。");
+    // 即使当天完工也要等 13 天，10 月才发得出，之后不再有淡季。
+    for ordered in ["2026-09-18", "2026-09-20", "2026-09-28"] {
+        case.today = date(ordered);
+        assert_eq!(case.detail().missing, [missing]);
+        assert_eq!(refused(&mut case, &Options::default()), gap);
+    }
+
+    // 提前一天下单，生产天数可改成 0，最早 9 月 30 日发。填 20 天就进了旺季。
+    case.today = date("2026-09-17");
+    assert_eq!(case.detail().missing, [""; 0]);
+    let slow = Options {
+        production_days: Some(20),
+        ..Options::default()
+    };
+    assert_eq!(refused(&mut case, &slow), gap);
+    // 按规则也要先到自己仓库、质检和贴标，第 1 批 10 月才发。
+    let unquoted = |day: &str| {
+        format!(
+            "渠道 air：{day} 没有已生效的旺季头程报价；渠道 sea：{day} 没有已生效的旺季头程报价"
+        )
+    };
+    let reason = refused(&mut case, &Options::default());
+    assert_eq!(reason, unquoted("2026-09-17"));
+
+    // 旺季之后还有淡季，后面的批次可能用得上，不算缺。
+    peak_until(&mut case.db, "2027-01-15");
+    case.today = date("2026-09-28");
+    assert_eq!(case.detail().missing, [""; 0]);
+    let reason = refused(&mut case, &Options::default());
+    assert_eq!(reason, unquoted("2026-09-28"));
+    // 只有一个渠道时也写明渠道，不给参数键名；报价过期同样写明。
+    let sea = "UPDATE ops_params SET status='voided' WHERE param_key LIKE 'sea/%'";
+    case.db.execute(sea, []).unwrap();
+    let mut plan = cost::sample_parameters()["selection.costPlan"]["US/B0TEST0001"].take();
+    plan["channels"] = json!(["air"]);
+    set(
+        &mut case.db,
+        "selection.costPlan",
+        "US/B0TEST0001",
+        Content::Json(plan),
+    );
+    let reason = refused(&mut case, &Options::default());
+    assert_eq!(reason, "渠道 air：2026-09-28 没有已生效的旺季头程报价");
+    let expired = "UPDATE ops_params SET status='active', effective_to='2026-09-01'
+                   WHERE param_key='air/peak'";
+    assert_eq!(case.db.execute(expired, []).unwrap(), 1);
+    let reason = refused(&mut case, &Options::default());
+    assert_eq!(
+        reason,
+        "渠道 air：旺季头程报价已于 2026-09-01 结束，2026-09-28 没有可用版本"
+    );
+    let future = "UPDATE ops_params SET effective_from='2027-10-01', effective_to=NULL
+                  WHERE param_key='air/peak'";
+    assert_eq!(case.db.execute(future, []).unwrap(), 1);
+    let reason = refused(&mut case, &Options::default());
+    assert_eq!(
+        reason,
+        "渠道 air：旺季头程报价自 2027-10-01 起生效，2026-09-28 尚未生效"
+    );
+}
+
 // ---------- 试算与保存 ----------
+
+#[test]
+fn a_missing_comparison_quote_does_not_block_a_priced_split() {
+    let mut case = ready();
+    // 分两批时首批 450 件在 3 月 24 日发，下一批 4 月才发。
+    // 一次贴完 900 件要多两天，3 月 26 日只缺这一天所处的旺季报价。
+    peak_from(&mut case.db, "2026-03-25");
+    peak_until(&mut case.db, "2026-04-01");
+    only_quotes(&case.db, "off_peak");
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "split_options",
+        Content::Json(json!([["0.5", "0.5"]])),
+    );
+    let options = Options {
+        order_units: Some(900),
+        sales: Some(vec![Phase {
+            from_day: 0,
+            daily_units: "10".into(),
+        }]),
+        ..Options::default()
+    };
+    let preview = case.preview(&options).unwrap();
+    let saved = case.save_with(&human(), &options);
+    assert_eq!(saved.outcome, preview.outcome);
+    let batches = &saved.outcome.plan.batches;
+    assert_eq!(batches[0].ship_on, "2026-03-24");
+    assert!(batches[1].ship_on.as_str() >= "2026-04-01");
+    assert!(saved.outcome.baseline.is_none());
+    assert!(saved
+        .outcome
+        .skipped
+        .iter()
+        .any(|reason| reason.contains("一次全部发出") && reason.contains("旺季头程报价")));
+    assert_eq!(case.stale_reason(), None);
+    case.db
+        .execute(
+            "UPDATE ops_params SET status='active' WHERE param_key='air/peak'",
+            [],
+        )
+        .unwrap();
+    assert!(case.stale_reason().is_some());
+    let restored = case.preview(&options).unwrap();
+    assert!(restored.outcome.baseline.is_some());
+}
+
+#[test]
+fn a_season_assumption_counts_before_ranking_channels() {
+    let mut case = ready();
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "split_options",
+        Content::Json(json!([["1"]])),
+    );
+    let options = Options {
+        order_units: Some(100),
+        ..Options::default()
+    };
+    let first = case.preview(&options).unwrap();
+    assert_eq!(first.outcome.plan.batches[0].channel, "sea");
+    // 3 月 22 日发货，空运 3 月 31 日上架，较便宜的海运 4 月 21 日上架。
+    let sql = "UPDATE ops_params SET effective_to='2026-04-01' WHERE param_key='season'";
+    assert_eq!(case.db.execute(sql, []).unwrap(), 1);
+    let trial = case.preview(&options).unwrap();
+    assert_eq!(trial.outcome.plan.batches[0].channel, "air");
+    let comparison = trial.outcome.baseline.unwrap();
+    assert_eq!(comparison.batches[0].channel, "sea");
+    assert!(comparison.issues.iter().any(|i| i.code == "season_assumed"));
+}
+
+#[test]
+fn repeating_daily_sales_do_not_add_a_carton_or_a_sell_out_day() {
+    let mut case = ready();
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "split_options",
+        Content::Json(json!([["1"]])),
+    );
+    set(
+        &mut case.db,
+        "replenish_rule",
+        "sales_ramp",
+        Content::Json(json!([{"fromDay":0,"share":"1"}])),
+    );
+    for (factor, units) in [("1.1", 3300), ("1", 3000)] {
+        set(
+            &mut case.db,
+            "screen_rule",
+            "top5_target_factor",
+            number(factor),
+        );
+        // 1,000 件 × 系数 ÷ 30 × 90 恰好是整箱，日销循环小数往上或往下舍入都会算错。
+        let trial = case.preview(&Options::default()).unwrap();
+        assert_eq!(trial.outcome.plan.units, units);
+        assert_eq!(trial.outcome.plan.batches[0].days_to_sell, 90);
+        assert!(trial.outcome.finalizable);
+    }
+}
 
 #[test]
 fn a_saved_plan_keeps_the_evidence_and_parameter_versions_behind_every_number() {
@@ -1016,7 +1286,11 @@ fn a_quote_only_has_to_be_in_force_when_the_batch_ships() {
     case.today = today();
     starts(&case, "2026-05-01");
     let error = case.preview(&Options::default()).unwrap_err();
-    assert!(error.message.contains("freight_quote/sea/off_peak"));
+    assert_eq!(error.code, "rate_unavailable");
+    assert!(error
+        .message
+        .contains("渠道 sea：淡季头程报价自 2026-05-01 起生效"));
+    assert!(error.message.contains("尚未生效"));
 }
 
 /// 来不及的批次最晚发出日早于今天，要按那天的淡旺季和报价倒推，那份报价失效了方案也能保存。
@@ -1263,17 +1537,51 @@ fn a_closed_task_keeps_its_last_plan_without_calling_it_stale() {
 }
 
 #[test]
+fn lowering_the_cap_by_one_cent_uses_a_funded_route_or_refuses_finalization() {
+    let mut case = ready();
+    let cap = |case: &mut Case, amount| {
+        set(
+            &mut case.db,
+            "replenish_rule",
+            "funding_cap_cny",
+            number(amount),
+        );
+    };
+    cap(&mut case, "23288.80");
+    let exact = case.save(&human());
+    assert_eq!(exact.outcome.plan.peak.amount, "23288.8");
+    assert!(exact.outcome.finalizable);
+    assert_eq!(case.finalizable(), Ok(()));
+    let checked = case.check().unwrap();
+    assert_eq!(Some(case.confirm(&checked).unwrap()), exact.calculation_id);
+
+    // 低一分时，改走空派仍能满足资金上限。
+    cap(&mut case, "23288.79");
+    let air = case.save(&human());
+    assert!(air.outcome.plan.batches.iter().all(|b| b.channel == "air"));
+    assert_eq!(air.outcome.plan.peak.amount, "22908.8");
+    let checked = case.check().unwrap();
+    assert_eq!(Some(case.confirm(&checked).unwrap()), air.calculation_id);
+
+    // 没有空派报价后只能走海运。定款检查须说明这一分的差额，不能写库。
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    let sea = case.save(&human());
+    assert_eq!(sea.outcome.plan.peak, exact.outcome.plan.peak);
+    assert!(!sea.outcome.finalizable);
+    let before = case.db.total_changes();
+    let refused = case.refused();
+    assert_eq!(refused.code, "first_batch_blocked");
+    assert!(
+        refused.message.contains("超出 0.01 元"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(case.db.total_changes(), before);
+}
+
+#[test]
 fn a_plan_over_the_funding_cap_cannot_be_finalized_until_it_fits() {
     let mut case = ready();
-    // 恰好等于最高占用时可以定款，少一分就不行。
-    set(
-        &mut case.db,
-        "replenish_rule",
-        "funding_cap_cny",
-        number("23288.80"),
-    );
-    assert!(case.save(&human()).outcome.finalizable);
-    assert_eq!(case.finalizable(), Ok(()));
     set(
         &mut case.db,
         "replenish_rule",
@@ -1796,6 +2104,30 @@ fn a_refused_simulation_names_what_to_fix_and_leaves_no_record() {
         .unwrap();
     invoke(&mut case.db, "replenish_simulate", id);
     assert_eq!(case.calculations(), 1);
+}
+
+/// 工具和简化表按真实日期判断，用的是同一套取数。再过 16 天换到旺季，之后没有别的时段。
+#[test]
+fn tools_and_the_shortlist_need_quotes_for_the_season_ahead_not_for_today() {
+    let mut case = ready();
+    case.today = real_today();
+    let turn = case.today.checked_add_days(Days::new(16)).unwrap();
+    peak_from(&mut case.db, &turn.to_string());
+    let id = json!({"candidateId": case.candidate});
+    // 只有淡季报价时缺的是资料。无论排期时还是填了生产天数就能发现，都不能说成是参数填错。
+    only_quotes(&case.db, "off_peak");
+    let slower = with(id.clone(), json!({"options": {"productionDays": 20}}));
+    for args in [id.clone(), slower] {
+        reject(&mut case.db, "replenish_simulate", args, "rate_unavailable");
+    }
+    assert_eq!(case.calculations(), 0);
+    only_quotes(&case.db, "peak");
+    invoke(&mut case.db, "replenish_simulate", id.clone());
+    case.save(&human());
+    let read = invoke(&mut case.db, "replenish_plan_get", id);
+    assert_eq!(read["stale"], false);
+    let view = shortlist::view(&case.db, &case.task, case.today).unwrap();
+    assert_eq!(json!(view)["rows"][0]["firstBatch"]["stale"], false);
 }
 
 #[test]

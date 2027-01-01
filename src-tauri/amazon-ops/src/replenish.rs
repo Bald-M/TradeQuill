@@ -81,8 +81,43 @@ impl From<String> for Error {
 fn core_error(error: &CoreError) -> Error {
     match error {
         CoreError::InvalidInput { reason, .. } => Error::new("first_batch_invalid", reason.clone()),
-        _ => Error::new("rate_unavailable", error.to_string()),
+        CoreError::NoChannel(reasons) => {
+            let text = |(channel, error): &(String, CoreError)| {
+                quote_reason(error)
+                    .unwrap_or_else(|| format!("渠道 {channel}：{}", core_error(error).message))
+            };
+            let reasons: Vec<_> = reasons.iter().map(text).collect();
+            Error::new("rate_unavailable", reasons.join("；"))
+        }
+        _ => {
+            let reason = quote_reason(error).unwrap_or_else(|| error.to_string());
+            Error::new("rate_unavailable", reason)
+        }
     }
+}
+
+/// 头程报价的键是「渠道/时段」，写成渠道和淡旺季，不用人去认键名。其他错误返回空。
+fn quote_reason(error: &CoreError) -> Option<String> {
+    let key = error.param().filter(|key| key.table == "freight_quote")?;
+    let (channel, season) = key.key.rsplit_once('/')?;
+    let mut seasons = [Season::OffPeak, Season::Peak].into_iter().map(season_text);
+    let (_, name) = seasons.find(|(key, _)| *key == season)?;
+    let name = format!("{name}头程报价");
+    let reason = match error {
+        CoreError::MissingParam { as_of, .. } => format!("{as_of} 没有已生效的{name}"),
+        CoreError::ExpiredParam { as_of, ended, .. } => {
+            format!("{name}已于 {ended} 结束，{as_of} 没有可用版本")
+        }
+        CoreError::NotYetEffective { as_of, starts, .. } => {
+            format!("{name}自 {starts} 起生效，{as_of} 尚未生效")
+        }
+        CoreError::ConflictingParams { as_of, .. } => {
+            format!("{as_of} 有多条同时生效的{name}，请核对生效期")
+        }
+        CoreError::InvalidParamValue { reason, .. } => format!("{name}的值无效：{reason}"),
+        _ => return None,
+    };
+    Some(format!("渠道 {channel}：{reason}"))
 }
 
 /// 美国站的选品候选和它所在的任务。
@@ -186,11 +221,9 @@ impl Draft {
             mut breakdown,
         } = first_batch(&inputs.core, &inputs.snapshot).map_err(|e| core_error(&e))?;
         breakdown.lines.extend(inputs.lines.iter().cloned());
-        let last = inputs.core.seasons.last();
-        let last = last.map_or(Season::OffPeak, |segment| segment.season);
         Ok(Self {
             calculation: Calculation {
-                result: Outcome::new(&result, (inputs.season_until, last)),
+                result: Outcome::new(&result),
                 breakdown,
             },
             lacking: result.lacking,

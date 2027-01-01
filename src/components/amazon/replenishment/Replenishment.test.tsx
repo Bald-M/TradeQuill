@@ -905,6 +905,26 @@ it("blocks sizing when the peak exceeds the limit, says why and offers the affor
   expect(screen.queryByText(/表单已改动/)).toBeNull();
 });
 
+it("does not offer to fill in the units the plan already has", async () => {
+  // 件数已经是最大的，换别的拆法才不超上限，填入同样的件数没有用。
+  const user = await openPlan({
+    preview_ops_first_batch: [
+      overLimit({
+        affordableUnits: 1800,
+        suggestions: [
+          "增加批次：1,800 件分 3 批，资金占用最高 49,800 元，但仍不能定款：第 2 批超期",
+        ],
+      }),
+    ],
+  });
+  await user.click(button("试算"));
+  expect(await screen.findByText(/不超上限最多可下/)).toHaveTextContent(
+    "1,800 件，需调整拆法或渠道",
+  );
+  expect(screen.getByText(/仍不能定款/)).toHaveTextContent("第 2 批超期");
+  expect(screen.queryByRole("button", { name: /填入/ })).toBeNull();
+});
+
 it("does not offer to fill in units while missing data hides the form", async () => {
   await openPlan({
     get_ops_first_batch: [
@@ -1017,6 +1037,21 @@ it("compares each split with shipping everything at once", async () => {
   expect(all).toHaveTextContent("540 件 · 示例货代|海运慢船|美西");
   expect(all).toHaveTextContent("对比");
   expect(screen.getByText(/没有有效报价/)).toBeVisible();
+});
+
+it("keeps a priced split when the comparison has no quote", async () => {
+  const reason = "一次全部发出无法比较，缺少旺季头程报价";
+  const result = firstBatch({
+    baseline: null,
+    alternatives: [plan()],
+    skipped: [reason],
+  });
+  const user = await openPlan({ preview_ops_first_batch: [result] });
+  await user.click(button("试算"));
+  const table = within(await screen.findByRole("table", { name: "方案对比" }));
+  expect(table.getByRole("row", { name: /推荐/ })).toHaveTextContent("分 2 批");
+  expect(table.queryByRole("row", { name: /一次全部发出/ })).toBeNull();
+  expect(screen.getByText(reason)).toBeVisible();
 });
 
 it("writes every plan's blocking reasons in the comparison", async () => {
@@ -1530,16 +1565,21 @@ it("opens inputs with their evidence and parameter versions on demand", async ()
   expect(screen.getByText(/平台计算明细（1 项）/)).toBeVisible();
 });
 
-it("shortens repeating sales multiples in the inputs and the breakdown", async () => {
+it("shortens repeating daily sales and multiples in the inputs and the breakdown", async () => {
   const value = "1.2380952380952380952380952381";
+  const daily = "36.666666666666666666666666667";
   const label = "乐观销量倍数";
   const formula = `${label} = 乐观情景系数 ÷ 目标系数`;
   const user = await openPlan({
     get_ops_first_batch: [
       detail({
         latest: saved({
-          inputs: [{ ...manual(label, value, "倍"), origin: "rule" }],
+          inputs: [
+            { ...manual(label, value, "倍"), origin: "rule" },
+            { ...manual("日销", daily, "件/天"), origin: "rule" },
+          ],
           lines: [
+            { item: "目标日销", value: daily, unit: "件", params: [] },
             { item: formula, value, unit: "倍", params: [param] },
             { item: label, value, unit: "倍", params: [] },
             { item: "保守销量倍数", value: "0.5", unit: "倍", params: [] },
@@ -1554,6 +1594,8 @@ it("shortens repeating sales multiples in the inputs and the breakdown", async (
     `${formula}：≈1.2381 倍`,
     `${label}：≈1.2381 倍`,
     "保守销量倍数：0.5 倍",
+    "日销：≈36.6667 件/天 · 按规则推算",
+    "目标日销：≈36.6667 件",
   ])
     expect(screen.getByText(text)).toBeVisible();
 });

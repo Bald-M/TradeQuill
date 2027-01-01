@@ -128,7 +128,8 @@ export interface FirstBatch {
   affordableUnits: number | null;
   plan: BatchPlan;
   alternatives: BatchPlan[];
-  baseline: BatchPlan;
+  /** 一次全部发出仅缺头程报价时为空，原因列在 skipped。 */
+  baseline: BatchPlan | null;
   /** 资金占用（CNY），只在变化日给点。 */
   cash: { on: string; occupied: string }[];
   /** 正数为流入，负数为流出（CNY）。 */

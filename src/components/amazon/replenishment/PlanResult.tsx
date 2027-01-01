@@ -227,8 +227,11 @@ function Conclusion({
         )}
         {affordableUnits !== null && (
           <div className="flex flex-wrap items-center gap-3">
-            <span>不超上限最多可下 {units(affordableUnits)}。</span>
-            {onFill && (
+            <span>
+              不超上限最多可下 {units(affordableUnits)}
+              {affordableUnits === result.plan.units && "，需调整拆法或渠道"}。
+            </span>
+            {onFill && affordableUnits !== result.plan.units && (
               <Button
                 type="button"
                 variant="outline"
@@ -372,8 +375,10 @@ function Comparison({ result }: { result: FirstBatch }) {
     JSON.stringify(a) === JSON.stringify(b);
   const rows = [
     plan,
-    ...alternatives.filter((row) => !same(row, plan) && !same(row, baseline)),
-    ...(same(plan, baseline) ? [] : [baseline]),
+    ...alternatives.filter(
+      (row) => !same(row, plan) && (!baseline || !same(row, baseline)),
+    ),
+    ...(baseline && !same(plan, baseline) ? [baseline] : []),
   ];
   return (
     <>
@@ -499,9 +504,9 @@ const origins: Record<PlanInput["origin"], string> = {
   manual: "人工填写",
 };
 
-/** 倍数常常除不尽，存档留完整的商，显示沿用「≈」写法。 */
+/** 日销和倍数常常除不尽，存档留完整的商，显示沿用「≈」写法。 */
 function shorten<Row extends { value: string; unit: string }>(row: Row): Row {
-  if (row.unit !== "倍") return row;
+  if (!["倍", "件/天", "件"].includes(row.unit)) return row;
   const value = displayMoney({ amount: row.value, currency: "" }).trim();
   return { ...row, value };
 }
