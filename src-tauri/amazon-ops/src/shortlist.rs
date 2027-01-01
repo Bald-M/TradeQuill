@@ -15,6 +15,7 @@ pub use cost::{Options, Preview as CostPreview};
 pub(crate) use finance::{plan_key, planned_ad_cost, sensitivity_input};
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
+pub use review::excluded;
 pub(crate) use review::{report_exclusions, risk_reviews, risk_reviews_on, RiskReview};
 
 use std::collections::BTreeMap;

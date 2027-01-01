@@ -5,6 +5,7 @@ import {
   blankFreight,
   toDraft,
   autoMap,
+  mentionsTax,
 } from "./import";
 
 it("extracts structured freight terms and tiered prices without converting decimal digits to floats", () => {
@@ -175,6 +176,29 @@ it("keeps an entire price token and pairs its units and currency locally", () =>
     "22元/kg，35元/kg",
   ])
     expect(extractFields(ambiguous), ambiguous).not.toHaveProperty("bands");
+});
+
+it("tells an original that never mentions tax from one that does", () => {
+  for (const text of [
+    "美西 不包税",
+    "关税实报实销",
+    "双清包稅",
+    "9.5元/kg，DDP",
+    "ＤＤＵ 美东",
+    "DAP Chicago",
+    "Tax included",
+    "Duties prepaid",
+    "ex. VAT",
+  ])
+    expect(mentionsTax(text), text).toBe(true);
+  for (const text of [
+    "美东空派：21KG起，48元/KG。体积重除6000，时效15天",
+    "双清到门",
+    "private syntax",
+    "联系人 Daphne",
+    "taxi service",
+  ])
+    expect(mentionsTax(text), text).toBe(false);
 });
 
 it("never infers positive tax coverage or mixes surcharge currencies", () => {

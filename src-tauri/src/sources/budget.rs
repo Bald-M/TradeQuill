@@ -156,6 +156,7 @@ pub fn usage(db: &Connection, now: DateTime<Utc>) -> Result<Usage> {
 pub(super) struct Attempt<'a> {
     pub agent: &'a str,
     pub token_hash: &'a str,
+    pub job_revision: Option<i64>,
     pub query: &'a SourceRequest,
 }
 
@@ -164,11 +165,24 @@ fn digest(value: &str) -> String {
 }
 
 /// 排队、读取钥匙串或等待网络时，负责人可能已停用 Agent 或重置令牌。
-pub(crate) fn authorize(db: &Connection, agent: &str, token_hash: &str) -> Result<()> {
-    if let Some((AgentStatus::Active, hash)) = store::agent_auth(db, agent)? {
-        if bool::from(hash.as_bytes().ct_eq(token_hash.as_bytes())) {
+pub(crate) fn authorize(
+    db: &Connection,
+    agent: &str,
+    token_hash: &str,
+    job_revision: Option<i64>,
+) -> Result<()> {
+    if let Some((AgentStatus::Active, hash, current)) = store::agent_auth_version(db, agent)? {
+        if job_revision.is_none_or(|revision| revision == current)
+            && bool::from(hash.as_bytes().ct_eq(token_hash.as_bytes()))
+        {
             return Ok(());
         }
+    }
+    if job_revision.is_some() {
+        return Err(ToolError::new(
+            "AGENT_DISABLED",
+            "内置 Agent 的授权已变更，请重新发起任务。",
+        ));
     }
     Err(ToolError::new(
         "permission_denied",
@@ -187,7 +201,7 @@ impl Attempt<'_> {
         now: DateTime<Utc>,
         budget: &SourceBudget,
     ) -> Result<Policy> {
-        authorize(db, self.agent, self.token_hash)?;
+        authorize(db, self.agent, self.token_hash, self.job_revision)?;
         let settings = policy(db)?;
         if !settings.enabled {
             return Err(ToolError::new(

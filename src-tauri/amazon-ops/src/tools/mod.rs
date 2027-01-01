@@ -16,6 +16,7 @@ pub(crate) mod report;
 mod rules;
 pub(crate) mod submit;
 mod work;
+pub use work::{check_lease, lease_cutoff, release};
 
 use crate::Actor;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
@@ -124,15 +125,7 @@ impl Definition {
         arguments: Value,
         send: impl FnOnce(&mut Connection, &SourceRequest) -> Result<SourceReply>,
     ) -> Result<Value> {
-        if caller.id.trim().is_empty() || !self.allowed(caller) {
-            return Err(ToolError::new(
-                "permission_denied",
-                "当前 Agent 无权调用此工具。",
-            ));
-        }
-        if !arguments.is_object() || arguments.to_string().len() > 64 * 1024 {
-            return Err(invalid("参数必须为不超过 64 KiB 的对象。"));
-        }
+        self.validate(caller, &arguments)?;
         let execute = match self.handler {
             Handler::Local(execute) => execute,
             Handler::Staged(execute) => return execute(conn, caller, arguments),
@@ -147,6 +140,33 @@ impl Definition {
         let result = execute(&tx, caller, arguments)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// 只允许单事务工具。平台在同一事务中复核租约或在领取提交前检查完整的首轮请求。
+    pub fn call_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        caller: &Caller,
+        arguments: Value,
+    ) -> Result<Value> {
+        self.validate(caller, &arguments)?;
+        let Handler::Local(execute) = self.handler else {
+            return Err(invalid("此工具不能在已有事务中执行。"));
+        };
+        execute(tx, caller, arguments)
+    }
+
+    fn validate(&self, caller: &Caller, arguments: &Value) -> Result<()> {
+        if caller.id.trim().is_empty() || !self.allowed(caller) {
+            return Err(ToolError::new(
+                "permission_denied",
+                "当前 Agent 无权调用此工具。",
+            ));
+        }
+        if !arguments.is_object() || arguments.to_string().len() > 64 * 1024 {
+            return Err(invalid("参数必须为不超过 64 KiB 的对象。"));
+        }
+        Ok(())
     }
 }
 

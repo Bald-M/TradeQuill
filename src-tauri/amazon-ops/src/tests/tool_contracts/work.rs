@@ -250,3 +250,101 @@ fn failed_instructions_roll_back_claim_and_prevent_implicit_downgrade() {
     assert_eq!(tasks::get(&db, &id).unwrap().status, Stage::Pending);
     assert!(tasks::list_runs(&db, &id).unwrap().is_empty());
 }
+
+#[test]
+fn a_platform_release_frees_the_task_without_an_exception_or_a_wait() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let eid = product_evidence(&mut db, &id);
+    submit(&mut db, &lease, &eid);
+    invoke(
+        &mut db,
+        "task_progress",
+        with(lease.clone(), json!({"to":"pricing"})),
+    );
+    let run = lease["leaseId"].as_str().unwrap();
+    let other = Caller {
+        id: "a2".into(),
+        unique_name: None,
+        ..writer()
+    };
+    // 编号不对或不是持有者，都不能结束这次领取。
+    for (caller, run) in [(&writer(), "missing"), (&other, run)] {
+        let error = tools::release(&mut db, caller, &id, run, "已停止").unwrap_err();
+        assert_eq!(error.code, "lease_invalid");
+    }
+    invoke(&mut db, "task_progress", lease.clone());
+
+    tools::release(&mut db, &writer(), &id, run, "负责人停止了内置 Agent").unwrap();
+    let after = tasks::get(&db, &id).unwrap();
+    assert_eq!(after.status, Stage::Pricing);
+    assert_eq!((after.hold, after.exception), (None, None));
+    let ended = tasks::list_runs(&db, &id).unwrap().remove(0);
+    assert_eq!(ended.outcome, "failed");
+    assert_eq!(ended.error.as_deref(), Some("负责人停止了内置 Agent"));
+    assert_eq!(ended.runner, "agent:a1");
+    reject(&mut db, "task_progress", lease.clone(), "lease_invalid");
+    let error = tools::release(&mut db, &writer(), &id, run, "再停一次").unwrap_err();
+    assert_eq!(error.code, "lease_invalid");
+
+    // 不必等十五分钟，也不用先处理异常；已提交的候选还在。
+    let next = call(&mut db, &other, "task_claim", json!({"taskId":id})).unwrap();
+    assert_eq!(next["stage"], "pricing");
+    assert_eq!(candidates::list(&db, &id).unwrap().len(), 1);
+}
+
+#[test]
+fn an_expired_or_held_task_has_nothing_to_release() {
+    let mut db = db();
+    let id = task(&mut db);
+    let lease = claim(&mut db, &id);
+    let run = lease["leaseId"].as_str().unwrap();
+    expire(&db, &lease);
+    let error = tools::release(&mut db, &writer(), &id, run, "已停止").unwrap_err();
+    assert_eq!(error.code, "lease_invalid");
+    let lease = claim(&mut db, &id);
+    let run = lease["leaseId"].as_str().unwrap();
+    invoke(
+        &mut db,
+        "task_fail",
+        with(
+            lease.clone(),
+            json!({"reason":"dataMissing","note":"没有样本"}),
+        ),
+    );
+    let error = tools::release(&mut db, &writer(), &id, run, "已停止").unwrap_err();
+    assert_eq!(error.code, "lease_invalid");
+    let task = tasks::get(&db, &id).unwrap();
+    assert_eq!(task.hold, Some(Hold::Exception));
+    assert_eq!(task.hold_note.as_deref(), Some("没有样本"));
+}
+
+/// Agent 只提交待确认的数据。留砍、定款、放行、确认报价、改参数和下单只能由人操作；
+/// 平台自己用的释放也不对 Agent 开放。新增工具时先确认不属于这几类，再改这份清单。
+#[test]
+fn agents_can_only_call_the_listed_tools() {
+    let names: Vec<_> = TOOLS.iter().map(|tool| tool.name).collect();
+    assert_eq!(
+        names,
+        [
+            "task_claim",
+            "rules_get",
+            "rules_evaluate",
+            "cache_lookup",
+            "source_query",
+            "cost_estimate",
+            "replenish_simulate",
+            "replenish_plan_get",
+            "quote_get",
+            "quote_draft_submit",
+            "data_query",
+            "metrics_summary",
+            "candidates_submit",
+            "price_1688_submit",
+            "report_section_submit",
+            "task_progress",
+            "task_fail",
+        ]
+    );
+}

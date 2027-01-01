@@ -11,6 +11,7 @@ use protocol::tests::{call_chunk, calls_tools, chunk, ending, finished, one_call
 use std::{cell::RefCell, net::TcpStream, path::Path, thread};
 use tauri::async_runtime::block_on;
 
+mod background;
 mod end_to_end;
 
 const KEY: &str = "sk-agent-secret";
@@ -464,10 +465,14 @@ fn a_complete_sixteen_channel_cost_estimate_reaches_the_model() {
     // 历史试算即使按页只读一条也超过 32 KiB，整轮上限仍要遵守。
     let page = json!({ "items": [cost], "hasMore": false });
     let mut calls = Calls::default();
-    assert!(calls.admit("data_query", page.clone()).is_ok());
-    assert!(calls.admit("cache_lookup", page.clone()).is_err());
-    calls.bytes = MAX_TOTAL_BYTES - MAX_RESULT_BYTES;
-    assert!(calls.admit("data_query", page).is_err());
+    assert!(calls
+        .admit("data_query", page.clone(), REPLY.total_bytes)
+        .is_ok());
+    assert!(calls
+        .admit("cache_lookup", page.clone(), REPLY.total_bytes)
+        .is_err());
+    calls.bytes = REPLY.total_bytes - MAX_RESULT_BYTES;
+    assert!(calls.admit("data_query", page, REPLY.total_bytes).is_err());
     assert!(calls.full);
 }
 

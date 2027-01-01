@@ -211,6 +211,7 @@ function Workspace() {
       setCommerceRoute(route);
       setBusinessSection("commerce");
       setPageNow("business");
+      setChatSuggestion(null);
     });
   };
 
@@ -943,6 +944,7 @@ function Workspace() {
               }
               onAsk={askInChat}
               onLeaveSelection={() => setChatSuggestion(null)}
+              onOpenSettings={setPage}
             />
           )}
 
@@ -971,7 +973,7 @@ function Workspace() {
             <ProductArchive key={attempt} />
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
-            <RateLibrary key={attempt} />
+            <RateLibrary key={attempt} onOpenSettings={setPage} />
           )}
           {page === "ops-replenishment" && storage.kind === "ready" && (
             <Replenishment

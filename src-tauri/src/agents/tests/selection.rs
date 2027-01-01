@@ -4,7 +4,8 @@ use super::*;
 use amazon_ops::{evidence, params, suggestions, tasks, Actor};
 use std::process::Command;
 
-fn seed(db: &mut Connection) -> String {
+/// 一个待领取的类目任务，附缓存的商品证据、阶段说明书、规则和成本参数。内置 Agent 的测试也用它。
+pub(crate) fn seed(db: &mut Connection) -> String {
     let owner = Actor::local_human();
     let task = tasks::create(
         db,
@@ -240,7 +241,7 @@ async fn claude_code_selection_draft() {
     assert_draft(&db, &id, dir.path());
 }
 
-fn assert_draft(db: &Connection, id: &str, dir: &std::path::Path) {
+pub(crate) fn assert_draft(db: &Connection, id: &str, dir: &std::path::Path) {
     let calls = latest_audit(dir, 100);
     for call in calls.iter().rev() {
         eprintln!("{} {:?} {:?}", call.tool, call.result, call.reason);

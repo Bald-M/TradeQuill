@@ -16,6 +16,8 @@ pub(super) const UNKNOWN_TOOL: &str = "unknown";
 pub(crate) struct Identity {
     pub ops: tools::Caller,
     pub token_hash: String,
+    /// 后台任务启动时的授权版本。等待查询锁或钥匙串期间停用再启用也要拒绝。
+    pub job_revision: Option<i64>,
 }
 
 /// 按身份权限执行一个平台工具，成功和失败都写审计。
@@ -34,7 +36,7 @@ pub(crate) async fn call(
             return Err(error);
         }
     };
-    call_in(dir, id, name, args, expected).await
+    call_in(dir, id, name, args, expected, None).await
 }
 
 /// 多轮对话在最初选定的业务库中执行，防止等待模型期间换库后读写新数据。
@@ -44,9 +46,10 @@ pub(crate) async fn call_in(
     name: &str,
     args: Map<String, Value>,
     workspace: crate::storage::Workspace,
+    read_lease: Option<(String, String)>,
 ) -> Result<Value, ToolError> {
     let started = Instant::now();
-    let outcome = execute(dir.clone(), id.clone(), name, args, workspace).await;
+    let outcome = execute(dir.clone(), id.clone(), name, args, workspace, read_lease).await;
     audit(
         dir,
         id.ops.id.clone(),
@@ -64,6 +67,7 @@ async fn execute(
     name: &str,
     args: Map<String, Value>,
     workspace: crate::storage::Workspace,
+    read_lease: Option<(String, String)>,
 ) -> Result<Value, ToolError> {
     let tool = tools::TOOLS
         .iter()
@@ -72,6 +76,7 @@ async fn execute(
     let Identity {
         ops: caller,
         token_hash,
+        job_revision,
     } = id;
     if !tool.allowed(&caller) {
         return Err(ToolError::new(
@@ -92,9 +97,9 @@ async fn execute(
             .uses_source()
             .then(|| crate::sources::access::query_lock(&dir))
             .transpose()?;
-        let auth = if tool.uses_source() {
+        let auth = if tool.uses_source() || job_revision.is_some() {
             let local = store::open(&dir)?;
-            crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+            crate::sources::budget::authorize(&local, &caller.id, &token_hash, job_revision)?;
             Some(local)
         } else {
             None
@@ -102,23 +107,56 @@ async fn execute(
         let _access = crate::storage::shared_access()?;
         let _guard = workspace_guard(&dir, workspace)?;
         let mut db = crate::storage::open((*dir).clone())?;
+        if let Some((task, lease)) = read_lease {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tools::check_lease(&tx, &caller, &task, &lease)?;
+            let value = tool.call_in_transaction(&tx, &caller, Value::Object(args))?;
+            tx.commit()?;
+            return Ok(value);
+        }
         let result = tool.call_with_source(&mut db, &caller, Value::Object(args), |conn, query| {
             crate::sources::query::Proxy {
                 dir: &dir,
                 caller: &caller,
                 token_hash: &token_hash,
+                job_revision,
                 store: &crate::source_keys(),
                 endpoint: crate::sources::ENDPOINT,
             }
             .send(conn, query)
         });
-        if let Some(local) = auth {
-            crate::sources::budget::authorize(&local, &caller.id, &token_hash)?;
+        if let Some(local) = auth.filter(|_| tool.uses_source()) {
+            crate::sources::budget::authorize(&local, &caller.id, &token_hash, job_revision)?;
         }
         result
     })
     .await
     .map_err(|_| ToolError::unavailable())?
+}
+
+/// 领取工具会开始租约，还可能推进阶段。调用方根据实际返回的说明书核对预算，
+/// 检查不通过时回滚全部变化。这里在阻塞线程执行，调用方随后记录本次审计。
+pub(crate) fn claim<T, E: From<ToolError>>(
+    dir: &std::path::Path,
+    caller: &tools::Caller,
+    task: &str,
+    workspace: crate::storage::Workspace,
+    approve: impl FnOnce(&rusqlite::Transaction<'_>, &Value) -> Result<T, E>,
+) -> Result<(Value, T), E> {
+    let tool = tools::TOOLS
+        .iter()
+        .find(|tool| tool.name == "task_claim")
+        .ok_or_else(ToolError::unavailable)?;
+    let _access = crate::storage::shared_access().map_err(ToolError::from)?;
+    let _guard = workspace_guard(dir, workspace)?;
+    let mut db = crate::storage::open(dir.to_owned()).map_err(ToolError::from)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(ToolError::from)?;
+    let claim = tool.call_in_transaction(&tx, caller, serde_json::json!({"taskId": task}))?;
+    let checked = approve(&tx, &claim)?;
+    tx.commit().map_err(ToolError::from)?;
+    Ok((claim, checked))
 }
 
 /// 打开业务库前取得共享锁，并保持到本次调用完成。

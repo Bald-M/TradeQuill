@@ -9,16 +9,23 @@ import {
   useNavigationSaving,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
+import { jobResult } from "@/lib/agent-jobs";
 import { fillingOutside } from "@/lib/focus";
 import {
   bindRateOwner,
+  inspectOriginal,
   listRates,
   rateError,
   type RateLibraryData,
   type RateEntry,
   type RateKind,
 } from "@/lib/logistics-rates";
+import type { SettingsPage } from "../AgentJobDialog";
+import { AgentReadError } from "../AgentProgress";
+import { useAgentJobs } from "../useAgentJobs";
 import { entryName, kinds, statusNames } from "./controls";
+import { mentionsTax } from "./import";
+import { QuoteRun } from "./QuoteAgent";
 import { RateEditor } from "./RateEditor";
 import { RateHistory, RateSummary } from "./RateHistory";
 import { RateImpact } from "./RateImpact";
@@ -62,6 +69,34 @@ const accessLabel = {
   unavailable: "钥匙串不可用，暂时无法确认",
 };
 
+/** 待确认的头程报价里，哪些原件没有提到税。扫描件要重新识别，所以逐份读取。 */
+function useTaxUnstated(rows: RateEntry[]) {
+  const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const next = rows.find(
+    ({ status, draft, source: s }) =>
+      status === "pending" &&
+      draft.detail.kind === "freight" &&
+      s.tool !== "xlsx" &&
+      s.tool !== "manual" &&
+      !(s.id in checked),
+  )?.source.id;
+  useEffect(() => {
+    if (!next) return;
+    async function read(id: string) {
+      let unstated = false;
+      try {
+        const { text } = await inspectOriginal(id);
+        unstated = !!text && !mentionsTax(text);
+      } catch {
+        // 读取失败的原因在核对页显示。
+      }
+      setChecked((all) => ({ ...all, [id]: unstated }));
+    }
+    void read(next);
+  }, [next]);
+  return checked;
+}
+
 function RateTable({
   rows,
   pending,
@@ -73,6 +108,7 @@ function RateTable({
   disabled: boolean;
   open: (row: RateEntry) => void;
 }) {
+  const taxUnstated = useTaxUnstated(rows);
   return (
     <div
       role="region"
@@ -113,7 +149,10 @@ function RateTable({
                 </span>
               </th>
               <td className="p-3">
-                <RateSummary detail={r.draft.detail} />
+                <RateSummary
+                  detail={r.draft.detail}
+                  taxUnstated={taxUnstated[r.source.id]}
+                />
               </td>
               <td className="p-3">
                 <time className="inline-block">{r.draft.effectiveFrom}</time> 至{" "}
@@ -151,7 +190,11 @@ function RateTable({
   );
 }
 
-export function RateLibrary() {
+export function RateLibrary({
+  onOpenSettings,
+}: {
+  onOpenSettings: (page: SettingsPage) => void;
+}) {
   const [lib, setLib] = useState<RateLibraryData>();
   const [tab, setTab] = useState<Tab>("freight");
   const [view, setView] = useState<View>({ page: "list" });
@@ -161,14 +204,23 @@ export function RateLibrary() {
   const [error, setError] = useState("");
   const [bindError, setBindError] = useState("");
   const [notice, setNotice] = useState("");
+  const [announcement, setAnnouncement] = useState("");
+  /** 最近一次写入草稿的识别，录入页据此换成空白，避免同一份原文再存一次。 */
+  const [drafted, setDrafted] = useState("");
+  /** 识别写入了草稿，但当时不能重新读取，等回到列表再读。 */
+  const unread = useRef(false);
   const seq = useRef(0);
   const container = useRef<HTMLElement>(null);
+  /** 识别报价的「停止」，结束后是结果文字。 */
+  const run = useRef<HTMLElement>(null);
+  const focusRun = useRef(false);
   const guard = useGuardedNavigation();
   const saving = useNavigationSaving();
   useUnsavedChanges({ dirty: false, busy: binding, save: async () => false });
 
   const load = useCallback(async (message = "") => {
     const request = ++seq.current;
+    unread.current = false;
     setLoading(true);
     setError("");
     setNotice(message);
@@ -201,14 +253,39 @@ export function RateLibrary() {
     setBindPrompt(false);
     setBindError("");
     setNotice("");
+    if (unread.current && next.page === "list" && section !== "impact")
+      void load();
     requestAnimationFrame(() => {
       if (!fillingOutside(container.current)) container.current?.focus();
     });
   }
   async function reload(section: Tab, message: string) {
+    unread.current = false; // 下面就会读取，不用读两次。
     show({ page: "list" }, section);
     return load(message);
   }
+  const jobs = useAgentJobs([], (job) => {
+    if (job.kind !== "quote") return;
+    setAnnouncement(`报价识别：${jobResult(job)}。`);
+    focusRun.current = !!container.current?.contains(document.activeElement);
+    // 重新读取会清空正在填的内容，只在列表和识别期间锁住的录入页自动读取。
+    const idle =
+      view.page === "list"
+        ? tab !== "impact"
+        : view.page === "edit" && !view.entry;
+    if (job.status !== "succeeded") return;
+    if (idle) {
+      setDrafted(job.id);
+      void load();
+    } else unread.current = true;
+  });
+  // 原来的焦点随对话框、停止按钮或录入页消失时，交给识别状态。
+  useEffect(() => {
+    if (!focusRun.current) return;
+    focusRun.current = false;
+    if (document.activeElement === document.body) run.current?.focus();
+  });
+
   async function bind() {
     if (binding) return;
     setBinding(true);
@@ -237,6 +314,20 @@ export function RateLibrary() {
       aria-label="物流费率库"
       className="grid min-w-0 gap-4 text-sm outline-none"
     >
+      <p aria-live="polite" className="sr-only">
+        {announcement}
+      </p>
+      {jobs.running?.kind !== "quote" && <AgentReadError jobs={jobs} />}
+      <QuoteRun
+        jobs={jobs}
+        showResult={!!lib && (tab === "freight" || tab === "pending")}
+        focusRef={run}
+        openDrafts={
+          view.page === "list" && tab === "pending"
+            ? undefined
+            : () => guard(() => void reload("pending", ""))
+        }
+      />
       {loading && <p role="status">正在读取费率库…</p>}
       {error && (
         <div
@@ -449,11 +540,19 @@ export function RateLibrary() {
             />
           ) : view.page === "edit" ? (
             <RateEditor
+              key={drafted}
               kind={view.kind}
               entry={view.entry}
               lib={lib}
               back={back}
               saved={() => reload("pending", "已保存到待确认。")}
+              jobs={jobs}
+              onQuoteStarted={(job) => {
+                jobs.started(job);
+                setAnnouncement("内置 Agent 已开始识别报价。");
+                focusRun.current = true;
+              }}
+              onOpenSettings={onOpenSettings}
             />
           ) : view.page === "detail" ? (
             <RateHistory

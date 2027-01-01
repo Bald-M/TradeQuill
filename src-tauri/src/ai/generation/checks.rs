@@ -40,7 +40,7 @@ pub(super) fn ascii_digits(text: &str) -> String {
 /// Digits attached to letters before them form a model name ("A100", "XR-500") and
 /// are kept whole, so "100" cannot be borrowed from "A100".
 /// A thousands separator is read as part of the number; any other comma ends it.
-pub(super) fn numbers(text: &str) -> Vec<String> {
+pub(in crate::ai) fn numbers(text: &str) -> Vec<String> {
     let text = ascii_digits(text);
     let chars: Vec<char> = text.chars().collect();
     let mut found = Vec::new();
@@ -95,7 +95,7 @@ pub(super) fn numbers(text: &str) -> Vec<String> {
 }
 
 /// English month names and abbreviations, January first.
-const MONTHS: [&[&str]; 12] = [
+pub(in crate::ai) const MONTHS: [&[&str]; 12] = [
     &["january", "jan"],
     &["february", "feb"],
     &["march", "mar"],
@@ -111,7 +111,7 @@ const MONTHS: [&[&str]; 12] = [
 ];
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonthPart {
+pub(in crate::ai) enum MonthPart {
     Day(u32),
     Early,
     Mid,
@@ -120,7 +120,7 @@ pub(super) enum MonthPart {
     Month,
 }
 
-fn day_number(word: &str) -> Option<u32> {
+pub(in crate::ai) fn day_number(word: &str) -> Option<u32> {
     let digits = ["st", "nd", "rd", "th"]
         .iter()
         .find_map(|suffix| word.strip_suffix(suffix))
@@ -167,7 +167,7 @@ fn month_part(before: &str, previous: &str, word: &str, next: &str) -> Option<Mo
 
 /// Keep each month paired with its day or period. Chinese characters and
 /// punctuation bound English phrases even when there are no spaces.
-pub(super) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
+pub(in crate::ai) fn english_dates(text: &str) -> Vec<(u32, MonthPart)> {
     let text = ascii_digits(text).replace('-', " - ");
     let mut dates = Vec::new();
     for phrase in text.split(|c: char| {

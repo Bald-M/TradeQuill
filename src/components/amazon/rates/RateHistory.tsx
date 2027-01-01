@@ -15,6 +15,7 @@ import {
 import { RatePages } from "./RatePages";
 import { SavedOriginal } from "./Original";
 import { entryName, periodNames, PickField, statusNames } from "./controls";
+import { mentionsTax } from "./import";
 
 const unit = (f: Freight) => (f.quote.billing === "m3" ? "m³" : "kg");
 const basis = (f: Freight) => {
@@ -26,27 +27,58 @@ const basis = (f: Freight) => {
       : "实重与体积重取大，除数 " + billing.kg.divisor_cm3;
 };
 
-export function RateSummary({ detail: d }: { detail: Draft["detail"] }) {
+// 草稿只有包税和不包税两种，原文没写时要另外标出，免得和写明不包税的分不清。
+function Tax({ included, unstated }: { included: boolean; unstated: boolean }) {
+  return (
+    <>
+      {included ? "包税" : "不包税"}
+      {unstated && (
+        <>
+          {" "}
+          <span className="rounded bg-warning px-1 text-warning-foreground">
+            原文没写是否包税，请核对
+          </span>
+        </>
+      )}
+    </>
+  );
+}
+
+export function RateSummary({
+  detail: d,
+  taxUnstated = false,
+}: {
+  detail: Draft["detail"];
+  taxUnstated?: boolean;
+}) {
   if (d.kind === "freight")
     return (
       <>
         {d.quote.bands[0].rate} {d.quote.currency}/{unit(d)} ·{" "}
         {d.quote.bands.length} 档<br />
-        {d.quote.transit_days} 天 · {d.quote.tax_included ? "包税" : "不包税"}
+        {d.quote.transit_days} 天 ·{" "}
+        <Tax included={d.quote.tax_included} unstated={taxUnstated} />
       </>
     );
   if (d.kind === "fulfillment") return <>{d.bands.length} 个重量档 · USD/件</>;
   return <>{Object.keys(d.schedule.per_ft3_usd).length} 个月 · USD/ft³</>;
 }
 
-function Terms({ detail: d }: { detail: Draft["detail"] }) {
+function Terms({
+  detail: d,
+  taxUnstated,
+}: {
+  detail: Draft["detail"];
+  taxUnstated: boolean;
+}) {
   if (d.kind === "freight") {
     const q = d.quote;
     return (
       <div className="grid gap-2">
         <p>
           {d.forwarder} · {d.contact || "未填联系人"} · {periodNames[d.period]}{" "}
-          · {q.transit_days} 天 · {q.tax_included ? "包税" : "不包税"}
+          · {q.transit_days} 天 ·{" "}
+          <Tax included={q.tax_included} unstated={taxUnstated} />
         </p>
         <p>
           {basis(d)} · 最低计费 {q.minimum} {unit(d)}
@@ -223,6 +255,7 @@ export function RateHistory({
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [text, setText] = useState("");
   const pending = entry.status === "pending";
   const { draft } = entry;
   useUnsavedChanges({ dirty: false, busy, save: async () => false });
@@ -260,10 +293,13 @@ export function RateHistory({
           <p>
             {draft.effectiveFrom} 至 {draft.effectiveTo}（不含结束日）
           </p>
-          <Terms detail={draft.detail} />
+          <Terms
+            detail={draft.detail}
+            taxUnstated={pending && !!text && !mentionsTax(text)}
+          />
           <p className="text-muted-foreground">参数键 · {entry.key}</p>
         </div>
-        <SavedOriginal entry={entry}>
+        <SavedOriginal entry={entry} onText={setText}>
           {pending && lib.access === "owner" && (
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-2">

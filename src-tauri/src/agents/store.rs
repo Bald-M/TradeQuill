@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 const DATABASE: &str = "agent-access.sqlite3";
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 const UPDATED_BY: &str = "local-user";
 
 fn now() -> String {
@@ -98,6 +98,10 @@ fn migrate(
             [now()],
         )
         .map_err(db_error)?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("schema_v5.sql"))
+            .map_err(db_error)?;
     }
     if version < SCHEMA_VERSION {
         for &(since, (child, column, parent, key)) in crate::storage::AGENT_RELATIONS {
@@ -247,20 +251,34 @@ fn hashes_with_status(
 /// `(status, token_hash)` of one non-deleted agent, read fresh from disk so
 /// changes made by another TradeQuill instance are seen.
 pub fn agent_auth(conn: &Connection, id: &str) -> Result<Option<(AgentStatus, String)>, String> {
+    Ok(agent_auth_version(conn, id)?.map(|(status, hash, _)| (status, hash)))
+}
+
+/// 一次读出授权及其版本。停用再启用也会使旧任务持有的版本失效。
+pub(crate) fn agent_auth_version(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(AgentStatus, String, i64)>, String> {
     let row = conn
         .query_row(
-            "SELECT status, token_hash FROM ops_agents WHERE uid = ?1 AND deleted = 0",
+            "SELECT status, token_hash, version FROM ops_agents WHERE uid = ?1 AND deleted = 0",
             [id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(db_error)?;
     match row {
         None => Ok(None),
-        Some((status, hash)) => {
+        Some((status, hash, version)) => {
             let status = AgentStatus::parse(&status)
                 .ok_or_else(|| "接入记录包含无法识别的值。".to_string())?;
-            Ok(Some((status, hash)))
+            Ok(Some((status, hash, version)))
         }
     }
 }

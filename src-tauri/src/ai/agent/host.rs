@@ -62,6 +62,7 @@ enum Limit {
 /// 以内置 Agent 的只读身份调用平台工具，范围固定为附带的任务或候选。
 pub(crate) struct ScopedHost {
     workspace: storage::Workspace,
+    lease: Option<(String, i64)>,
     dir: Arc<PathBuf>,
     agent: String,
     allowed: Vec<(&'static str, Limit)>,
@@ -74,30 +75,59 @@ pub(crate) struct ScopedHost {
     tools: Vec<ToolSpec>,
 }
 
-/// 取得内置 Agent 的只读身份，停用时返回错误。更换资料、发送前和每次调用工具前都用它判断。
-pub(in crate::ai) fn identity(dir: &Path) -> Result<Identity, ToolError> {
-    let read = || {
-        let local = store::open(dir)?;
-        let id = registry::builtin(&local)?.id;
-        let auth = store::agent_auth(&local, &id)?;
-        Ok::<_, String>((id, auth))
-    };
-    let (id, auth) = read()
-        .map_err(|_| ToolError::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
-    let Some((AgentStatus::Active, token_hash)) = auth else {
+/// 取得内置 Agent 的身份，停用时返回错误。对话只读，后台任务可以提交，两者都在开始前和
+/// 每次调用工具前用它判断。
+pub(in crate::ai) fn identity(dir: &Path, can_submit: bool) -> Result<Identity, ToolError> {
+    checked_identity(dir, can_submit).map(|(identity, _)| identity)
+}
+
+/// 后台任务只能使用启动时的授权，停用再启用后需由用户重新发起。
+pub(super) fn job_identity(dir: &Path, revision: i64) -> Result<Identity, ToolError> {
+    let (mut identity, current) = checked_identity(dir, true)?;
+    if current != revision {
         return Err(ToolError::new(
             AGENT_DISABLED,
-            "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。",
+            "内置 Agent 的授权已变更，请重新发起任务。",
+        ));
+    }
+    identity.job_revision = Some(revision);
+    Ok(identity)
+}
+
+pub(super) fn checked_identity(dir: &Path, can_submit: bool) -> Result<(Identity, i64), ToolError> {
+    let read = || {
+        let local = store::open(dir)?;
+        let agent = registry::builtin(&local)?;
+        let auth = store::agent_auth_version(&local, &agent.id)?;
+        // 看板可以按名称指派。有别的 Agent 同名时不认名称，只认编号。
+        let mut others = store::list_agents(&local)?.into_iter();
+        let shared = others.any(|other| other.id != agent.id && other.name == agent.name);
+        Ok::<_, String>((agent.id, (!shared).then_some(agent.name), auth))
+    };
+    let (id, unique_name, auth) = read()
+        .map_err(|_| ToolError::new("AGENT_UNAVAILABLE", "无法读取内置 Agent 的状态，请重试。"))?;
+    let Some((AgentStatus::Active, token_hash, revision)) = auth else {
+        return Err(ToolError::new(
+            AGENT_DISABLED,
+            if can_submit {
+                "内置 Agent 已停用，不能运行后台任务。请在「Agent 与数据源」中启用。"
+            } else {
+                "内置 Agent 已停用，不能使用任务资料。请在「Agent 与数据源」中启用，或移除附带的资料。"
+            },
         ));
     };
-    Ok(Identity {
-        ops: Caller {
-            id,
-            unique_name: None,
-            can_submit: false,
+    Ok((
+        Identity {
+            ops: Caller {
+                id,
+                unique_name,
+                can_submit,
+            },
+            token_hash,
+            job_revision: None,
         },
-        token_hash,
-    })
+        revision,
+    ))
 }
 
 impl ScopedHost {
@@ -107,7 +137,7 @@ impl ScopedHost {
         task_id: &str,
         candidate_id: Option<&str>,
     ) -> Result<Self, ToolError> {
-        let agent = identity(dir)?.ops.id;
+        let agent = identity(dir, false)?.ops.id;
         let missing = || {
             ToolError::new(
                 "CONTEXT_NOT_FOUND",
@@ -135,27 +165,32 @@ impl ScopedHost {
             .into_iter()
             .filter(|(_, limit)| candidate.is_none() || *limit != Limit::Task)
             .collect();
-        let tools = allowed.iter().filter_map(|(name, limit)| {
-            let tool = TOOLS.iter().find(|tool| tool.name == *name)?;
-            let mut schema = (tool.input_schema)();
-            hide(&mut schema, *limit, candidate.is_some());
-            Some(ToolSpec {
-                name: tool.name,
-                description: tool.description,
-                schema,
-            })
-        });
         Ok(Self {
             workspace,
+            lease: None,
             dir: Arc::new(dir.to_owned()),
             agent,
-            tools: tools.collect(),
+            tools: declare(&allowed, candidate.is_some()),
             allowed,
             task: task.id,
             candidate: candidate.cloned(),
             candidates,
             system: format!("{PROMPT}\n附带资料：{context}"),
         })
+    }
+
+    /// 后台任务每次重读候选，仍须绑定最初的工作区和当前租约。
+    pub(super) fn for_job(
+        dir: &Path,
+        task: &str,
+        lease: String,
+        revision: i64,
+        workspace: storage::Workspace,
+    ) -> Result<Self, ToolError> {
+        let _guard = dispatch::workspace_guard(dir, workspace)?;
+        let mut host = Self::open(dir, task, None)?;
+        host.lease = Some((lease, revision));
+        Ok(host)
     }
 
     /// 缺少的任务和候选补上，写成别的就拒绝。
@@ -207,9 +242,10 @@ impl ScopedHost {
         arguments: &mut Map<String, Value>,
     ) -> Result<Identity, ToolError> {
         let dir = self.dir.clone();
-        let identity = tokio::task::spawn_blocking(move || identity(&dir))
+        let mut identity = tokio::task::spawn_blocking(move || identity(&dir, false))
             .await
             .map_err(|_| ToolError::unavailable())??;
+        identity.job_revision = self.lease.as_ref().map(|(_, revision)| *revision);
         self.confine(name, arguments)?;
         Ok(identity)
     }
@@ -287,9 +323,17 @@ impl ToolHost for ScopedHost {
         let started = Instant::now();
         match self.admit(name, &mut arguments).await {
             Ok(identity) => {
-                let result =
-                    dispatch::call_in(self.dir.clone(), &identity, name, arguments, self.workspace)
-                        .await?;
+                let result = dispatch::call_in(
+                    self.dir.clone(),
+                    &identity,
+                    name,
+                    arguments,
+                    self.workspace,
+                    self.lease
+                        .as_ref()
+                        .map(|(id, _)| (self.task.clone(), id.clone())),
+                )
+                .await?;
                 self.narrow(result).await
             }
             Err(error) => {
@@ -317,6 +361,29 @@ fn pin(arguments: &mut Map<String, Value>, name: &str, value: &str) -> Result<()
         Some(given) if given == value => Ok(()),
         Some(_) => Err(out_of_scope()),
     }
+}
+
+fn declare(allowed: &[(&'static str, Limit)], one_candidate: bool) -> Vec<ToolSpec> {
+    let tools = allowed.iter().filter_map(|(name, limit)| {
+        let tool = TOOLS.iter().find(|tool| tool.name == *name)?;
+        let mut schema = (tool.input_schema)();
+        hide(&mut schema, *limit, one_candidate);
+        Some(ToolSpec {
+            name: tool.name,
+            description: tool.description,
+            schema,
+        })
+    });
+    tools.collect()
+}
+
+/// 附带整个任务时声明的只读工具，后台任务也用这一份。
+pub(super) fn task_tools() -> Vec<ToolSpec> {
+    declare(&ALLOWED, false)
+}
+
+pub(super) fn reads(name: &str) -> bool {
+    ALLOWED.iter().any(|(allowed, _)| *allowed == name)
 }
 
 /// 从声明里去掉由平台填写的参数，模型不会以为可以换任务或候选。
@@ -348,7 +415,7 @@ fn hide(schema: &mut Map<String, Value>, limit: Limit, one_candidate: bool) {
     }
 }
 
-fn optional(schema: &mut Map<String, Value>, name: &str) {
+pub(super) fn optional(schema: &mut Map<String, Value>, name: &str) {
     if let Some(Value::Array(required)) = schema.get_mut("required") {
         required.retain(|field| field != name);
     }
