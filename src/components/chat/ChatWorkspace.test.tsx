@@ -578,8 +578,10 @@ describe("ChatWorkspace", () => {
     const offer = screen.getByRole("button", {
       name: "附带当前任务「类目节点：Kitchen」",
     });
+    await waitFor(() =>
+      expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/),
+    );
     expect(setChatContext).not.toHaveBeenCalled();
-    expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/);
 
     await userEvent.click(offer);
     expect(setChatContext).toHaveBeenCalledWith(1, "t1", null);
