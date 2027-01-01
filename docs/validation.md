@@ -799,3 +799,49 @@ GitHub 发布于 2026-12-26 16:37 UTC，日期与变更记录一致。标签 [`v
 ### 验证边界
 
 未在实体 Intel Mac 或个人 Windows 10/11 电脑上验证，未混用 MSI 和 NSIS 升级，未验证浏览器下载后的 Gatekeeper 或 SmartScreen 提示。Windows 安装包和应用未签名，macOS 应用仅临时签名，未经 Developer ID 签名或 Apple 公证。本轮未调用付费服务或使用真实产品数据。[真实成本对账 #208](https://github.com/Bald-M/TradeQuill/issues/208) 和[选品复核 #209](https://github.com/Bald-M/TradeQuill/issues/209)仍单独跟进。
+
+## v0.3.0 发布与安装（#225）
+
+[发布页](https://github.com/Bald-M/TradeQuill/releases/tag/v0.3.0) · [校验文件](https://github.com/Bald-M/TradeQuill/releases/download/v0.3.0/SHA256SUMS.txt) · [发布单 #225](https://github.com/Bald-M/TradeQuill/issues/225)
+
+### 发布提交与安装包
+
+[PR #226](https://github.com/Bald-M/TradeQuill/pull/226) 合入 [`4c020f9`](https://github.com/Bald-M/TradeQuill/commit/4c020f98ab48dc76378f3ead6c9559d6ca62dddf)，[PR 检查](https://github.com/Bald-M/TradeQuill/actions/runs/53137204438)和[主分支检查](https://github.com/Bald-M/TradeQuill/actions/runs/53140798424)均在 Windows 和 macOS 通过。[第一次标签构建](https://github.com/Bald-M/TradeQuill/actions/runs/53140819222)生成了安装包，但脚本新建的目录与仓库已有的 `assets` 同名，没有创建草稿。[PR #227](https://github.com/Bald-M/TradeQuill/pull/227) 只修正发布工作流，[PR 检查](https://github.com/Bald-M/TradeQuill/actions/runs/53143398972)和[主分支检查](https://github.com/Bald-M/TradeQuill/actions/runs/53146945827)通过，标签改指到合入提交 [`cb076d5`](https://github.com/Bald-M/TradeQuill/commit/cb076d516f57376eb11601e7259836d5d8e293d2)。应用代码在两次构建之间没有变化。
+
+在 macOS 15.2 arm64 上，`pnpm set-version --check` 确认 12 处版本号一致。格式与类型检查、生产构建、Rust 格式与 Clippy、`pnpm tauri build --no-bundle` 均通过。前端 997 项、Rust 1163 项测试通过，5 项按默认设置忽略。
+
+[第二次标签构建](https://github.com/Bald-M/TradeQuill/actions/runs/53146958619)由 GitHub Actions 生成四份安装包和 `SHA256SUMS.txt`，并创建 Release 草稿。草稿中的安装包与构建产物逐字节相同。验收通过后，于 2027-01-01 14:38 UTC 公开。从公开链接重新下载五个文件，均返回 HTTP 200，与草稿逐字节相同，`shasum -a 256 -c SHA256SUMS.txt` 四项通过。
+
+| 目标                | 安装包                           | SHA-256                                                            |
+| ------------------- | -------------------------------- | ------------------------------------------------------------------ |
+| Windows x64 · MSI   | `TradeQuill_0.3.0_x64_en-US.msi` | `7fe08806bf4f6937a36303811b9afd6e0ddc4e719e452ab5392c336ff5470d83` |
+| Windows x64 · NSIS  | `TradeQuill_0.3.0_x64-setup.exe` | `f0d065b85b082e23df2e3d38d3450caefa97d010135dbc9fc0d7a6f03dbd2fa6` |
+| macOS Apple Silicon | `TradeQuill_0.3.0_aarch64.dmg`   | `d54944993fb9a17bdce8b06ba2feb5cb632ce5c8d31087d5e4f78a5c3acaa459` |
+| macOS Intel         | `TradeQuill_0.3.0_x64.dmg`       | `be838826f2e0ce68fa750269c320a32433df34adde299d467b577279c9a5e887` |
+
+### 安装、升级与重启
+
+在独立测试目录或临时虚拟机中操作，仅使用合成数据。升级测试先启动 [v0.2.0 正式包](https://github.com/Bald-M/TradeQuill/releases/tag/v0.2.0)，退出后写入一位测试客户、一个文本附件、一个带候选产品的选品任务，以及一个带审计记录的停用 Agent。
+
+- 全新安装创建业务库 schema 25 和 Agent 接入库版本 5，初始无客户。写入合成客户和附件再启动，两项均保留。
+- 升级后业务库从 21 迁移到 25，接入库从 3 迁移到 5。再次启动后，客户、附件、任务与候选、Agent 与审计的内容和关联不变。两库的 `integrity_check` 均为 `ok`，卖家精灵联网保持关闭。
+- 升级前生成一份业务归档和一份接入库副本，重启没有重复生成。归档内文件的大小和 SHA-256 与清单相符，备份中的数据库仍为 21 和 3，原有关联和附件可读。
+
+**macOS 15.2（24C2101）**：在 Apple Silicon 实机上原生运行 arm64 版，通过 Rosetta 运行 Intel 版。两份 DMG 挂载后复制应用到独立目录启动，应用标识、版本、构建号和临时签名均正确。两种架构都用升级前的备份退回 v0.2.0，原有记录可读。用 v0.2.0 打开升级后的数据，两库和附件的字节未变，arm64 界面提示「数据由更新版本的 TradeQuill 创建，请升级应用后再打开」。
+
+**Windows x64**：环境为 Windows Server 2025 Datacenter（10.0.26100）和 WebView2 158.0.4370.61。[构建产物测试](https://github.com/Bald-M/TradeQuill/actions/runs/53148891608)和[公开包复测](https://github.com/Bald-M/TradeQuill/actions/runs/53153094767)各用四台独立的 GitHub 托管虚拟机，分别进行 MSI、NSIS 全新安装及同格式升级。八个场景全部通过，安装和退出均返回 0，升级后只保留一项 0.3.0 安装记录。在 900 × 600 窗口检查了 [MSI 升级后的工作台](assets/validation/issue225/windows-msi-upgrade.png)、任务看板、选品简化表、[NSIS 全新安装的选品报告空状态](assets/validation/issue225/windows-nsis-reports.png)、商品档案、补货计划、物流费率库和 Agent 与数据源页面。
+
+### 安装包内的选品流程
+
+在 macOS arm64 正式包中，用一个带两款候选的合成任务走完评审到定款：
+
+- 填写六项综合评分后 G8 转为通过，再添加团队评分。一款给出「留」，另一款经二次确认「砍」，任务进入「排雷中」。未勾选负责人确认时不能保存结论。
+- 完成 5 项排雷清单，在补货计划试算并保存 300 件的首批方案，结果为可定款。定款前的阻止项随之消失。
+- 选三个对标竞品并写明理由，二次确认后[定款成功，评分、评审和结论锁定](assets/validation/issue225/macos-finalized.png)。再次启动后，定款记录和清单保留。
+- 新建任务后打开「交给内置 Agent」，[提示还没有设置每月上限，「开始」不可用](assets/validation/issue225/macos-agent-cap.png)。这个隔离环境同时没有启用模型服务，也读不到系统钥匙串，因此界面上没有单独测试只缺上限的情况，该情况由自动测试覆盖。
+
+### 验证边界
+
+未在实体 Intel Mac 或个人 Windows 10/11 电脑上验证，未混用 MSI 和 NSIS 升级，未验证浏览器下载后的 Gatekeeper 或 SmartScreen 提示。v0.2.0 拒绝打开升级后的库、用备份退回旧版和评审到定款的完整流程只在 macOS 上验证，本轮没有重做备份失败的故障测试。macOS 测试以结束进程的方式退出应用。用自动化工具操作时，输入文字后的第一次鼠标点击常常不生效，v0.2.0 在同一表单上也能复现，手动操作是否受影响未确认。
+
+Windows 安装包和应用未签名，macOS 应用仅临时签名，未经 Developer ID 签名或 Apple 公证。本轮未调用付费服务或使用真实产品数据。[真实成本对账 #208](https://github.com/Bald-M/TradeQuill/issues/208) 和[选品复核 #209](https://github.com/Bald-M/TradeQuill/issues/209)仍单独跟进。
