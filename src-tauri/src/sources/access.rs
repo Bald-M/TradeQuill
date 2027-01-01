@@ -9,7 +9,7 @@ use std::{
 
 const QUERY_LOCK: &str = "source-query.lock";
 
-fn open_lock(dir: &Path, name: &str) -> std::io::Result<File> {
+pub(crate) fn open_lock(dir: &Path, name: &str) -> std::io::Result<File> {
     std::fs::create_dir_all(dir)?;
     OpenOptions::new()
         .read(true)

@@ -36,12 +36,23 @@ fn plan(provider: Provider, endpoint: &str) -> TestPlan {
 
 /// Serves one canned HTTP response on loopback and returns the raw request it received.
 pub(super) fn serve_once(response: String) -> (String, thread::JoinHandle<String>) {
+    let (url, server) = serve(vec![response], false);
+    (url, thread::spawn(move || server.join().unwrap().remove(0)))
+}
+
+/// Serves canned responses in order, one connection each, and returns the raw requests.
+/// `hold` leaves the last connection open until the client hangs up.
+pub(super) fn serve(
+    responses: Vec<String>,
+    hold: bool,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
         "http://127.0.0.1:{}/v1",
         listener.local_addr().unwrap().port()
     );
-    let handle = thread::spawn(move || {
+    let mut left = responses.len();
+    let answer = move |response: String| {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = Vec::new();
         let mut buffer = [0; 4096];
@@ -64,9 +75,16 @@ pub(super) fn serve_once(response: String) -> (String, thread::JoinHandle<String
             }
         }
         let _ = stream.write_all(response.as_bytes());
+        left -= 1;
+        if hold && left == 0 {
+            let _ = stream.read(&mut buffer);
+        }
         String::from_utf8_lossy(&request).into_owned()
-    });
-    (url, handle)
+    };
+    (
+        url,
+        thread::spawn(move || responses.into_iter().map(answer).collect()),
+    )
 }
 
 fn ready(plan: TestPlan) -> std::future::Ready<Result<TestPlan, String>> {

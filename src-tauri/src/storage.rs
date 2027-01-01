@@ -17,13 +17,15 @@ pub mod commerce;
 mod relations;
 pub(crate) use relations::AGENT_RELATIONS;
 pub(crate) mod restore;
+mod workspace;
+pub(crate) use workspace::Workspace;
 
 pub use restore::import_database;
 
 const DATABASE: &str = "tradequill.sqlite3";
 const ATTACHMENTS: &str = "attachments";
 
-pub(crate) const SCHEMA_VERSION: i64 = 23;
+pub(crate) const SCHEMA_VERSION: i64 = 24;
 const FOLLOW_UP_STAGES: [&str; 6] = ["new", "contacted", "quoted", "sampling", "won", "paused"];
 const SAMPLE_STAGES: [&str; 6] = [
     "requested",
@@ -321,9 +323,16 @@ impl Drop for StagingDir {
 
 /// Initialize only the application-owned directory. Never accept a path from the UI.
 pub fn initialize(data_dir: PathBuf) -> Result<WorkspaceStatus, String> {
-    fs::create_dir_all(&data_dir).map_err(|error| format!("无法打开本地工作区：{error}"))?;
-    restore::recover(&data_dir)?;
-    initialize_database(&data_dir, DatabaseLocation::Workspace)
+    initialize_for_access(&data_dir).map(|(status, _)| status)
+}
+
+/// 先锁定工作区再检查恢复日志，不能把另一个进程尚在进行的替换当成上次崩溃。
+fn initialize_for_access(data_dir: &Path) -> Result<(WorkspaceStatus, fs::File), String> {
+    fs::create_dir_all(data_dir).map_err(|error| format!("无法打开本地工作区：{error}"))?;
+    let (_, guard) = Workspace::read(data_dir)?;
+    restore::recover(data_dir)?;
+    let status = initialize_database(data_dir, DatabaseLocation::Workspace)?;
+    Ok((status, guard))
 }
 
 enum DatabaseLocation {
@@ -570,6 +579,12 @@ fn initialize_database(
             relations::check(&transaction, 23)?;
             transaction.pragma_update(None, "user_version", 23)?;
         }
+        if version < 24 {
+            crate::ai::chat::context::migrate(&transaction).map_err(rebuild_error)?;
+            amazon_ops::migrate_conversations(&transaction).map_err(rebuild_error)?;
+            relations::check(&transaction, 24)?;
+            transaction.pragma_update(None, "user_version", 24)?;
+        }
         transaction.commit()?;
         connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Ok(WorkspaceStatus {
@@ -616,10 +631,21 @@ pub(crate) fn check_current_relations(
     relations::check(connection, SCHEMA_VERSION)
 }
 
-/// Pre-board fixtures need the original UUID columns, including the old composite key.
+/// Pre-board fixtures need the original UUID columns, including the old composite key, and
+/// chats without the schema 24 additions.
 #[cfg(test)]
 pub(crate) fn undo_schema_16(connection: &Connection) {
     clear_ops_tables(connection);
+    connection
+        .execute_batch(
+            "DROP TABLE chat_tool_calls;
+             DROP INDEX chat_sessions_task_idx;
+             DROP INDEX chat_sessions_candidate_idx;
+             ALTER TABLE chat_sessions DROP COLUMN candidate_id;
+             ALTER TABLE chat_sessions DROP COLUMN task_id;
+             ALTER TABLE chat_messages DROP COLUMN citations;",
+        )
+        .unwrap();
     let tx = connection.unchecked_transaction().unwrap();
     amazon_ops::migrate(&tx).unwrap();
     tx.commit().unwrap();
@@ -685,8 +711,8 @@ fn clear_ops_tables(connection: &Connection) {
 }
 
 pub(crate) fn open(data_dir: PathBuf) -> Result<Connection, String> {
-    initialize(data_dir.clone())?;
-    configured_connection(&data_dir.join("tradequill.sqlite3"))
+    let (_, _guard) = initialize_for_access(&data_dir)?;
+    configured_connection(&data_dir.join(DATABASE))
         .map_err(|error| format!("无法连接本地数据库：{error}"))
 }
 

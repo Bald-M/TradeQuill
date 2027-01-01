@@ -13,7 +13,7 @@ use amazon_ops::model_prices::{self, NewPrice, Price, PriceView};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeDelta, Utc};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ use tauri::async_runtime::{spawn_blocking, JoinHandle};
 
 /// 金额以微美元记账，即 6 位小数的美元。
 const USD_PLACES: u32 = 6;
+pub(super) const NOTHING_SENT: &str = "未发送任何请求。";
 
 /// 返回给界面的稳定错误码和说明。
 #[derive(Debug, Serialize)]
@@ -79,6 +80,7 @@ fn stamp(at: DateTime<Utc>) -> String {
 /// 恢复或导入业务库期间不读写单价。
 fn business<T>(dir: &Path, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
     let _access = storage::shared_access().map_err(Error::busy)?;
+    let (_, _guard) = storage::Workspace::read(dir).map_err(Error::busy)?;
     operation(&mut storage::open(dir.to_owned()).map_err(|_| Error::unavailable())?)
 }
 
@@ -109,6 +111,7 @@ impl Purpose {
 pub(super) struct Ledger {
     /// 数据目录。只有测试可以留空，表示不记账。
     dir: Option<PathBuf>,
+    workspace: Option<storage::Workspace>,
     purpose: Purpose,
 }
 
@@ -132,6 +135,7 @@ impl Ledger {
     pub(super) fn new(dir: &Path, purpose: Purpose) -> Self {
         Self {
             dir: Some(dir.to_owned()),
+            workspace: None,
             purpose,
         }
     }
@@ -140,11 +144,17 @@ impl Ledger {
     pub(super) fn untracked() -> Self {
         Self {
             dir: None,
+            workspace: None,
             purpose: Purpose::Test,
         }
     }
 
-    /// 发送前调用。返回错误时不得发送请求。
+    /// 多轮请求每次预留前都要核对资料和单价仍属于最初打开的库。
+    pub(super) fn bind(&mut self, workspace: storage::Workspace) {
+        self.workspace = Some(workspace);
+    }
+
+    /// 发送前调用。返回错误时不得发送请求，说明以 `NOTHING_SENT` 结尾。
     pub(super) async fn reserve(
         &self,
         provider: Provider,
@@ -154,7 +164,7 @@ impl Ledger {
         let Some(dir) = self.dir.clone() else {
             return Ok(Reservation(None));
         };
-        let limit = ["max_completion_tokens", "max_tokens"]
+        let limit = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
             .into_iter()
             .find_map(|name| body[name].as_u64());
         let request = Request {
@@ -165,13 +175,23 @@ impl Ledger {
             body_bytes: body.to_string().len() as u64,
             max_output: limit.ok_or_else(Error::unavailable)?,
         };
-        spawn_blocking(move || Ok(Reservation(Some(reserve(&dir, &request, Utc::now())?))))
-            .await
-            .unwrap_or_else(|_| Err(Error::unavailable()))
-            .map_err(|error| Error {
-                message: format!("{}未发送任何请求。", error.message),
-                ..error
-            })
+        let expected = self.workspace;
+        spawn_blocking(move || {
+            let (current, _guard) = storage::Workspace::read(&dir).map_err(Error::busy)?;
+            if expected.is_some_and(|workspace| workspace != current) {
+                return Err(Error::new(
+                    "SETTINGS_CHANGED",
+                    "本地数据已被替换，请重新选择资料。",
+                ));
+            }
+            Ok(Reservation(Some(reserve(&dir, &request, Utc::now())?)))
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::unavailable()))
+        .map_err(|error| Error {
+            message: format!("{}{NOTHING_SENT}", error.message),
+            ..error
+        })
     }
 }
 
@@ -200,19 +220,27 @@ fn reserve(dir: &Path, request: &Request, now: DateTime<Utc>) -> Result<Entry> {
         };
         let left = remaining(cap, spent(&tx, today)?);
         if estimate > left {
-            // 会话里的历史会一起发送，要新建会话才能缩短。只算输出也不够时，再短也发不出。
-            let output = price.and_then(|price| price.cost(0, request.max_output));
-            let shorter = matches!(request.purpose, Purpose::Chat)
-                && output.is_some_and(|output| output <= left);
-            let advice = if shorter {
-                "，也可以新建会话发送更短的内容"
-            } else {
-                ""
+            let fits = |body_bytes, max_output| {
+                let cost = price.as_ref().and_then(|p| p.cost(body_bytes, max_output));
+                cost.is_some_and(|cost| cost <= left)
+            };
+            let plain = chat::MAX_OUTPUT_TOKENS.into();
+            let attached = request.max_output > plain;
+            let advice = match request.purpose {
+                // 普通对话的请求体只会更小，按现在的大小算，照做就一定发得出。
+                Purpose::Chat if attached && fits(request.body_bytes, plain) => {
+                    "附带资料的对话要预留更多，可以调高上限，或移除附带的资料后发送。"
+                }
+                // 会话里的历史会一起发送，要新建会话才能缩短。只算输出也不够时，再短也发不出。
+                Purpose::Chat if !attached && fits(0, request.max_output) => {
+                    "请在设置页核对用量或调高上限，也可以新建会话发送更短的内容。"
+                }
+                _ => "请在设置页核对用量或调高上限。",
             };
             return Err(Error::new(
                 "MODEL_BUDGET_EXCEEDED",
                 format!(
-                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。请在设置页核对用量或调高上限{advice}。",
+                    "这次请求最多可能花费 ${}，每月上限只剩 ${}。{advice}",
                     usd(estimate),
                     usd(left)
                 ),
@@ -314,11 +342,6 @@ fn refused(status: u16, detail: Option<&str>) -> bool {
 pub(super) struct Reservation(Option<Entry>);
 
 impl Reservation {
-    /// 账本编号，用来把费用对应到保存后的回复。
-    pub(super) fn id(&self) -> Option<String> {
-        self.0.as_ref().map(|entry| entry.uid.clone())
-    }
-
     /// 这次请求的请求体。内容必须从这里发出，才知道有没有开始发送。
     pub(super) fn body(&self, body: &Value) -> reqwest::Body {
         let entry = self.0.as_ref();
@@ -336,22 +359,22 @@ impl Reservation {
 
     /// 请求体已经丢弃而且从未读取，说明内容没有发出，也不会再发，和被拒绝的一样退回预留。
     /// 其余情况厂商可能已经处理，按用量结算，没有用量的留作待核实。
-    fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Result<()>>> {
+    fn finish(&mut self, reported: Reported) -> Option<JoinHandle<Option<String>>> {
         let mut entry = self.0.take()?;
         let unsent = Arc::get_mut(&mut entry.sent).is_some_and(|sent| !*sent.get_mut());
         Some(spawn_blocking(move || {
             if unsent || entry.refused {
-                entry.close("released", None, &reported)
-            } else {
-                entry.settle(&reported)
+                let _ = entry.close("released", None, &reported);
+                return None;
             }
+            let _ = entry.settle(&reported);
+            Some(entry.uid)
         }))
     }
 
-    pub(super) async fn settle(mut self, reported: Reported) {
-        if let Some(task) = self.finish(reported) {
-            let _ = task.await;
-        }
+    /// 返回账本编号，用来把费用对应到保存后的回复。退回的没有用量和费用，返回空。
+    pub(super) async fn settle(mut self, reported: Reported) -> Option<String> {
+        self.finish(reported)?.await.ok()?
     }
 }
 
@@ -705,28 +728,36 @@ fn reference(message: &Message) -> String {
     format!("{:x}", Sha256::digest(text))
 }
 
-/// 记下这次请求保存成了哪条回复。
-pub(super) fn link(dir: &Path, request: &str, message: &Message) -> Result<()> {
-    open(dir)?.execute(
-        "UPDATE model_requests SET reference=?2 WHERE uid=?1",
-        params![request, reference(message)],
-    )?;
+/// 记下这些请求保存成了哪条回复。要么全部记上，要么都不记，费用不会只合计一部分。
+pub(super) fn link(dir: &Path, requests: &[String], message: &Message) -> Result<()> {
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for request in requests {
+        tx.execute(
+            "UPDATE model_requests SET reference=?2 WHERE uid=?1",
+            params![request, reference(message)],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
-/// 给回复补上本机记录的估算费用。没有记录或用量待核实的保持未知。
+/// 给回复补上本机记录的估算费用，多次请求取合计，没有发出的不算。
+/// 任一次没有单价就是未填单价；没有记录，或任一次用量待核实的保持未知。
 pub fn attach_costs(dir: &Path, messages: &mut [Message]) -> Result<()> {
     let db = open(dir)?;
     let mut stmt = db.prepare(
-        "SELECT charged_micros,estimated_micros IS NULL FROM model_requests WHERE reference=?1",
+        "SELECT count(*),count(estimated_micros),count(charged_micros),sum(charged_micros)
+         FROM model_requests WHERE reference=?1 AND status!='released'",
     )?;
     for message in messages.iter_mut().filter(|m| m.role == "assistant") {
-        let row: Option<(Option<i64>, bool)> = stmt
-            .query_row([reference(message)], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        message.cost_usd = match row {
-            Some((Some(charged), _)) => Some(Some(usd(charged))),
-            Some((None, true)) => Some(None),
+        let (requests, priced, charged, total): (u32, u32, u32, Option<i64>) = stmt
+            .query_row([reference(message)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        message.cost_usd = match total {
+            _ if priced < requests => Some(None),
+            Some(total) if charged == requests => Some(Some(usd(total))),
             _ => None,
         };
     }

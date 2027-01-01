@@ -163,7 +163,7 @@ fn fail_each(device: &Device, store: &MemoryStore, url: impl Fn() -> String) -> 
     let plan = to(&url(), chat::plan(device.path(), store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| {},
     ))
     .unwrap();
@@ -220,7 +220,7 @@ fn cancel_each(device: &Device, store: &MemoryStore, scheme: &str) -> [String; 3
     let plan = to(&url, chat::plan(device.path(), store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| {},
     ))
     .unwrap();
@@ -254,7 +254,7 @@ fn stop_midway(
     let plan = to(&url, chat::plan(device.path(), store, choice));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| assert!(runtime.cancel()),
     ))
     .unwrap();
@@ -599,12 +599,12 @@ fn every_kind_of_request_is_recorded_under_its_own_purpose() {
     let plan = to(&url, chat::plan(device.path(), &store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &runtime,
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| {},
     ))
     .unwrap();
     server.join().unwrap();
-    assert!(outcome.request.is_some());
+    assert_eq!(outcome.requests.len(), 1);
 
     assert_eq!(
         device.rows(),
@@ -641,11 +641,11 @@ fn requests_that_cannot_be_budgeted_never_reach_the_network() {
         let plan = to(&url, chat::plan(device.path(), &store, choice()));
         let (outcome, ()) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns(), ())) },
+            async { Ok((plan, turns(), None, ())) },
             |_| {},
         ))
         .unwrap();
-        assert!(outcome.reply.is_none() && outcome.request.is_none());
+        assert!(outcome.reply.is_none() && outcome.requests.is_empty());
         for error in [test, generated, outcome.error.unwrap()] {
             assert!(error.contains(reason), "{error}");
             assert!(error.ends_with("未发送任何请求。"), "{error}");
@@ -691,7 +691,7 @@ fn a_second_message_is_refused_once_the_first_used_the_cap() {
         let plan = to(url, chat::plan(device.path(), &store, choice()));
         let (outcome, target) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns, target)) },
+            async { Ok((plan, turns, None, target)) },
             |_| {},
         ))
         .unwrap();
@@ -739,7 +739,7 @@ fn a_refusal_suggests_shorter_content_only_where_it_helps() {
         let plan = to(url, chat::plan(device.path(), &store, choice()));
         let (outcome, target) = block_on(chat::run(
             &runtime,
-            async { Ok((plan, turns, target)) },
+            async { Ok((plan, turns, None, target)) },
             |_| {},
         ))
         .unwrap();
@@ -933,7 +933,7 @@ fn rejected_requests_do_not_use_up_the_cap() {
     let plan = to(&url, chat::plan(device.path(), &store, choice()));
     let (outcome, ()) = block_on(chat::run(
         &AiRuntime::default(),
-        async { Ok((plan, turns(), ())) },
+        async { Ok((plan, turns(), None, ())) },
         |_| {},
     ))
     .unwrap();
@@ -1055,7 +1055,7 @@ fn a_cancelled_request_stays_counted_unless_it_was_never_sent() {
         &runtime,
         async {
             assert!(runtime.cancel());
-            Ok((plan, turns(), ()))
+            Ok((plan, turns(), None, ()))
         },
         |_| {},
     ))
@@ -1231,8 +1231,8 @@ fn a_reply_shows_its_own_cost_and_never_that_of_another_message() {
                 input_tokens: None,
                 output_tokens: None,
             }),
-            error: None,
-            request,
+            requests: request.into_iter().collect(),
+            ..chat::Outcome::default()
         };
         let saved = chat::save_reply(device.path(), &mut db, target, outcome).unwrap();
         saved.message.unwrap().id
@@ -1272,6 +1272,84 @@ fn a_reply_shows_its_own_cost_and_never_that_of_another_message() {
     )
     .unwrap();
     assert_eq!(costs(&db)[1], json!("absent"));
+}
+
+#[test]
+fn a_reply_that_took_several_requests_shows_their_total() {
+    let device = Device::new();
+    device.price("1", "2", "2020-01-01");
+    let mut db = storage::open(device.path().into()).unwrap();
+    let session = chat::create_session(&db, choice()).unwrap();
+    let send = |model: &str, usage: Reported| {
+        let request = Request {
+            model: model.into(),
+            ..request(100, 10)
+        };
+        let entry = reserve(device.path(), &request, Utc::now()).unwrap();
+        entry.settle(&usage).unwrap();
+        entry.uid
+    };
+    let priced = || send(MODEL, reported(20, 5));
+    let unpriced = || send("no-price", reported(20, 5));
+    let no_usage = || send(MODEL, reported(20, None));
+    let released = || {
+        let entry = reserve(device.path(), &request(100, 10), Utc::now()).unwrap();
+        entry.close("released", None, &Reported::default()).unwrap();
+        entry.uid
+    };
+    let mut cost = |requests: Vec<String>| {
+        chat::add_user_message(&mut db, session.id, "hello", &choice()).unwrap();
+        let (_, target) = chat::history(&db, session.id, false).unwrap();
+        let outcome = chat::Outcome {
+            reply: Some(chat::Reply {
+                provider: Provider::Deepseek,
+                model: MODEL.into(),
+                text: "Hi".into(),
+                status: chat::Status::Complete,
+                reported_model: None,
+                input_tokens: None,
+                output_tokens: None,
+            }),
+            ..chat::Outcome::default()
+        };
+        let saved = chat::save_outcome(&mut db, target, outcome).unwrap();
+        let mut message = saved.message.unwrap();
+        link(device.path(), &requests, &message).unwrap();
+        attach_costs(device.path(), std::slice::from_mut(&mut message)).unwrap();
+        message.cost_usd
+    };
+    let known = |usd: &str| Some(Some(usd.to_string()));
+    assert_eq!(cost(vec![priced(), priced(), priced()]), known("0.00009"));
+    // 没有连上服务的请求不计费，也不影响合计。
+    assert_eq!(cost(vec![priced(), released()]), known("0.00003"));
+    assert_eq!(cost(vec![released()]), None);
+    // 缺一次的单价或用量，就不能把其余几次当作合计。
+    assert_eq!(cost(vec![priced(), unpriced()]), Some(None));
+    assert_eq!(cost(vec![priced(), no_usage()]), None);
+    assert_eq!(cost(vec![no_usage(), unpriced()]), Some(None));
+}
+
+#[test]
+fn every_output_limit_field_counts_towards_the_reservation() {
+    let device = Device::new();
+    device.price("1", "1", "2020-01-01");
+    let ledger = Ledger::new(device.path(), Purpose::Chat);
+    let reserve = |body: Value| block_on(ledger.reserve(Provider::Deepseek, MODEL, &body));
+    // 单价 1 美元 / 百万：每个请求体字节和输出 token 各预留 1 微美元。
+    for (field, micros) in [
+        ("max_tokens", 118),
+        ("max_completion_tokens", 129),
+        ("max_output_tokens", 125),
+    ] {
+        let reservation = reserve(json!({ (field): 100 })).unwrap();
+        block_on(reservation.settle(Reported::default()));
+        let row = device.rows().pop().unwrap();
+        assert_eq!(row, format!("chat released {micros} - -/-"), "{field}");
+    }
+    // 没写上限就算不出最高费用，不能发送。
+    let error = reserve(json!({ "stream": true })).err().unwrap();
+    assert_eq!(error.code, "MODEL_USAGE_UNAVAILABLE");
+    assert_eq!(device.rows().len(), 3);
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 “加载数据库文件”（#75）与完整恢复共用读写门、恢复前安全备份、日志化替换和启动恢复管线。单独加载数据库仍把附件替换为空目录；完整备份恢复则保留归档中的附件。
 
-规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 23，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。[schema 22](../src-tauri/amazon-ops/src/workflow/schema.sql) 新增事件与流程任务的两张表，原有任务的内容和编号不变。[schema 23](amazon-ops-storage.md#商品档案schema-23170) 新增商品档案的六张表，不改动已有的表。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
+规格最初以 schema 4 为基线。当前[业务库](../src-tauri/src/storage.rs)的 `SCHEMA_VERSION` 为 24，备份格式版本仍为 1。[schema 21](../src-tauri/amazon-ops/src/schema_21.sql) 为卖家精灵用量增加可空的运行编号，旧记录保留原值。[schema 22](../src-tauri/amazon-ops/src/workflow/schema.sql) 新增事件与流程任务的两张表，原有任务的内容和编号不变。[schema 23](amazon-ops-storage.md#商品档案schema-23170) 新增商品档案的六张表，不改动已有的表。schema 24 为 AI 对话增加附带的任务资料、数字核对结果和工具调用记录，并新增[附到任务的对话](amazon-ops-storage.md#附到任务的对话schema-2470)，旧会话和消息保留原值。schema 5 的知识内容复用结构见[内容存储方案](knowledge-content-storage.md)，schema 6 追加的人工问答及引用快照见[问答草稿规格](knowledge-answers.md)，schema 19、20 的主键和关联变更见 [ADR 0001](adr/0001-sqlite-keys-and-relations.md)。
 
 ## 1. 现状
 
@@ -165,6 +165,7 @@ agent-access.sqlite3   本机 Agent 身份、审计、查询预算和模型用�
 agent-access-backups/  Agent 接入库升级前的本机快照，不进入业务备份
 agent-settings.json    本机 MCP 端口设置，不进入业务备份
 source-query.lock      本机卖家精灵查询和业务库替换共用的锁，不进入备份
+workspace.lock         记录本次加载的编号，避免其他窗口把旧请求写入替换后的库，不进入备份
 source-settings.lock   本机卖家精灵授权和联网设置共用的锁，不进入备份
 safety-backups/        业务库升级、恢复和手动加载前的安全备份，不进入新备份
 .backup-staging/       创建备份时的暂存，结束即删

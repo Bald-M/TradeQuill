@@ -33,6 +33,12 @@ import {
   type Stage,
   type TaskAction,
 } from "@/lib/amazon-ops";
+import { taskContext, type ChatContext } from "@/lib/chat";
+import { fillingOutside } from "@/lib/focus";
+import { TaskConversations } from "./TaskConversations";
+
+/** 在对话栏里提供这个任务；`opener` 是关闭对话栏后取回焦点的按钮。 */
+export type OnAsk = (context: ChatContext, opener: HTMLElement) => void;
 
 const BEFORE_DECISION: readonly Stage[] = [
   "pending",
@@ -94,7 +100,7 @@ function distinct(values: (string | null)[]) {
   );
 }
 
-export function TaskBoard() {
+export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
   const [cards, setCards] = useState<BoardCard[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -109,7 +115,7 @@ export function TaskBoard() {
   useEffect(() => {
     if (!creating && focusCreate.current) {
       focusCreate.current = false;
-      createButton.current?.focus();
+      if (!fillingOutside()) createButton.current?.focus();
     }
   });
 
@@ -280,7 +286,12 @@ export function TaskBoard() {
               </Button>
             </div>
           ) : (
-            <Columns cards={visible} filtered={filtered} onChanged={load} />
+            <Columns
+              cards={visible}
+              filtered={filtered}
+              onChanged={load}
+              onAsk={onAsk}
+            />
           )}
         </>
       )}
@@ -319,10 +330,12 @@ function Columns({
   cards,
   filtered,
   onChanged,
+  onAsk,
 }: {
   cards: BoardCard[];
   filtered: boolean;
   onChanged: () => Promise<void>;
+  onAsk?: OnAsk;
 }) {
   const columns = COLUMNS.map((column) => ({
     ...column,
@@ -364,6 +377,7 @@ function Columns({
                         key={card.version}
                         card={card}
                         onChanged={onChanged}
+                        onAsk={onAsk}
                       />
                     </li>
                   ))}
@@ -382,14 +396,18 @@ type Confirming = "cancel" | "rerun" | null;
 function TaskCard({
   card,
   onChanged,
+  onAsk,
 }: {
   card: BoardCard;
   onChanged: () => Promise<void>;
+  onAsk?: OnAsk;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [assigning, setAssigning] = useState(false);
+  const [showingChats, setShowingChats] = useState(false);
+  const chatsButton = useRef<HTMLButtonElement>(null);
   const triggers = {
     assign: useRef<HTMLButtonElement>(null),
     cancel: useRef<HTMLButtonElement>(null),
@@ -588,7 +606,35 @@ function TaskCard({
                   取消任务
                 </Button>
               )}
+            <div className="flex basis-full gap-1.5">
+              {onAsk && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={(event) =>
+                    onAsk(taskContext(card.id, card.title), event.currentTarget)
+                  }
+                >
+                  在对话里问
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                ref={chatsButton}
+                onClick={() => setShowingChats(true)}
+              >
+                已附对话
+              </Button>
+            </div>
           </div>
+        )}
+        {showingChats && (
+          <TaskConversations
+            task={card}
+            returnFocus={chatsButton}
+            onClose={() => setShowingChats(false)}
+          />
         )}
       </CardContent>
     </Card>

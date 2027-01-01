@@ -4,7 +4,7 @@ import {
   useGuardedNavigation,
   useNavigationSaving,
 } from "@/components/ui/unsaved-changes";
-import { TaskBoard } from "./TaskBoard";
+import { TaskBoard, type OnAsk } from "./TaskBoard";
 import { WorkflowPanel } from "./WorkflowPanel";
 
 const sections = [
@@ -12,8 +12,14 @@ const sections = [
   ["workflow", "流程任务"],
 ] as const;
 
-/** 任务看板页：人建的选品任务和事件生成的流程任务分开看。 */
-export function OpsBoard() {
+/** 任务看板页：人建的选品任务和事件生成的流程任务分开看，只有选品任务能附带到对话。 */
+export function OpsBoard({
+  onAsk,
+  onLeaveSelection,
+}: {
+  onAsk?: OnAsk;
+  onLeaveSelection?: () => void;
+}) {
   const [section, setSection] =
     useState<(typeof sections)[number][0]>("selection");
   const guard = useGuardedNavigation();
@@ -28,14 +34,22 @@ export function OpsBoard() {
             aria-current={section === id ? "page" : undefined}
             disabled={saving}
             onClick={() => {
-              if (section !== id) guard(() => setSection(id));
+              if (section !== id)
+                guard(() => {
+                  if (section === "selection") onLeaveSelection?.();
+                  setSection(id);
+                });
             }}
           >
             {label}
           </Button>
         ))}
       </nav>
-      {section === "selection" ? <TaskBoard /> : <WorkflowPanel />}
+      {section === "selection" ? (
+        <TaskBoard onAsk={onAsk} />
+      ) : (
+        <WorkflowPanel />
+      )}
     </div>
   );
 }

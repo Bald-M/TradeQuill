@@ -187,6 +187,7 @@ impl SecretStore for KeyringStore {
     }
 }
 
+mod agent;
 pub mod chat;
 pub mod generation;
 pub mod ledger;

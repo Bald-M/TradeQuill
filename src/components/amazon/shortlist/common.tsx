@@ -4,6 +4,7 @@ import {
   type Check,
   type Metric,
   type P2Decision,
+  type ParamRefView,
   type RiskView,
   type RuleCell,
   type RuleKey,
@@ -100,6 +101,13 @@ export function shortTime(value: string) {
 
 export type Focus =
   | { kind: "evidence"; label: string; evidenceId: string }
+  | { kind: "calculation"; label: string; calculationId: string }
+  | {
+      kind: "parameter";
+      label: string;
+      parameter: Pick<ParamRefView, "id" | "version" | "table" | "key">;
+    }
+  | { kind: "tool"; label: string; tool: string; at: string }
   | { kind: "metric"; label: string; metric: Metric }
   | { kind: "rule"; label: string; cell: RuleCell; inputs: Metric[] }
   | { kind: "check"; label: string; check: Check }

@@ -3,6 +3,7 @@ mod ai;
 mod amazon_ops_commands;
 mod backup_commands;
 mod catalog;
+mod chat_commands;
 mod leads;
 mod pages;
 mod product_commands;
@@ -305,8 +306,6 @@ async fn order_report(
 #[tauri::command]
 async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let data_dir = app_data_dir(&app)?;
-    // A reply in flight belongs to the database being replaced.
-    app.state::<ChatRuntime>().0.cancel();
     tauri::async_runtime::spawn_blocking(move || {
         // Parent both dialogs to the main window so it stays blocked while they are open.
         let window = app.get_webview_window("main");
@@ -337,6 +336,8 @@ async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String
         if !confirm.blocking_show() {
             return Ok(None);
         }
+        // Only a confirmed replacement interrupts the current reply.
+        app.state::<ChatRuntime>().requests.cancel();
         storage::import_database(data_dir, &path).map(Some)
     })
     .await
@@ -665,7 +666,7 @@ async fn save_ai_settings(
 ) -> Result<ai::AiSettings, String> {
     let saved = settings_blocking(&app, move |dir| ai::save_settings(&dir, input)).await?;
     runtime.cancel();
-    chat.0.cancel();
+    chat.requests.cancel();
     Ok(saved)
 }
 
@@ -682,7 +683,7 @@ async fn set_ai_credential(
     })
     .await?;
     runtime.cancel();
-    chat.0.cancel();
+    chat.requests.cancel();
     Ok(())
 }
 
@@ -698,7 +699,7 @@ async fn clear_ai_credential(
     })
     .await?;
     runtime.cancel();
-    chat.0.cancel();
+    chat.requests.cancel();
     Ok(())
 }
 
@@ -731,14 +732,31 @@ async fn list_ai_models(
 /// Chat replies use their own request slot, so a long conversation does not block
 /// tests or other generation; changing AI settings or keys stops both.
 #[derive(Default)]
-pub(crate) struct ChatRuntime(pub(crate) ai::AiRuntime);
+pub(crate) struct ChatRuntime {
+    requests: ai::AiRuntime,
+    // 取消只发出停止信号。等提问和最后一段回复都已落库才能让其他请求接手。
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl ChatRuntime {
+    fn claim(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, chat_commands::Error> {
+        self.writing.try_lock().map_err(|_| {
+            chat_commands::Error::new(
+                "CHAT_REPLY_RUNNING",
+                "正在生成或保存回复，请等待完成后再试。",
+            )
+        })
+    }
+}
 
 async fn chat_task<T: Send + 'static>(
     app: &tauri::AppHandle,
     operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let data_dir = app_data_dir(app)?;
-    storage_task(move || operation(&mut storage::open(data_dir)?))
+    // The page shows these reasons as they are, and the raw ones quote paths and SQL.
+    let unavailable = |_| ai::chat::context::unavailable().message;
+    let data_dir = app_data_dir(app).map_err(unavailable)?;
+    storage_task(move || operation(&mut storage::open(data_dir).map_err(unavailable)?))
         .await
         .map_err(|_| "本地对话记录任务未完成，请重试。".to_string())?
 }
@@ -784,7 +802,7 @@ async fn list_chat_messages(
     app: tauri::AppHandle,
     session_id: i64,
 ) -> Result<Vec<ai::chat::Message>, String> {
-    let dir = app_data_dir(&app)?;
+    let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable().message)?;
     chat_task(&app, move |db| {
         let mut messages = ai::chat::messages(db, session_id)?;
         // 账本读不出来时，对话仍可查看，只是费用未知。
@@ -794,51 +812,31 @@ async fn list_chat_messages(
     .await
 }
 
-/// Sends `content` (or, without it, regenerates the last reply) with `choice`, streaming
-/// visible text to `on_text`. An error means nothing was stored or sent; once the user
+/// Sends `content` (or, without it, regenerates the last reply) with `choice`, reporting
+/// visible text and tool calls to `on_event` as they happen. An error means nothing was
+/// stored or sent, as when the task or candidate the session carries is gone; once the user
 /// message is stored, failures come back in the result with any partial reply saved.
 async fn chat_reply(
     app: tauri::AppHandle,
     runtime: &ChatRuntime,
     session_id: i64,
     content: Option<String>,
-    choice: ai::chat::ModelChoice,
-    on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
-    let handle = app.clone();
-    let (outcome, target) = ai::chat::run(
-        &runtime.0,
-        async move {
-            let planned = choice.clone();
-            let plan = settings_blocking(&handle, move |dir| {
-                ai::chat::plan(&dir, &ai::KeyringStore, planned)
-            })
-            .await?;
-            let (turns, target) = chat_task(&handle, move |db| {
-                let regenerate = match content {
-                    Some(content) => {
-                        ai::chat::add_user_message(db, session_id, &content, &choice)?;
-                        false
-                    }
-                    None => {
-                        ai::chat::set_session_model(db, session_id, choice)?;
-                        true
-                    }
-                };
-                ai::chat::history(db, session_id, regenerate)
-            })
-            .await?;
-            Ok((plan, turns, target))
-        },
-        |text| {
-            let _ = on_text.send(text.to_string());
+    choice: ai::chat::exchange::ReplyChoice,
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
+    let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable())?;
+    let _writing = runtime.claim()?;
+    ai::chat::exchange::respond(
+        &runtime.requests,
+        dir,
+        |dir, choice| ai::chat::plan(dir, &ai::KeyringStore, choice),
+        session_id,
+        content,
+        choice,
+        |event| {
+            let _ = on_event.send(event);
         },
     )
-    .await?;
-    let dir = app_data_dir(&app)?;
-    chat_task(&app, move |db| {
-        ai::chat::save_reply(&dir, db, target, outcome)
-    })
     .await
 }
 
@@ -847,7 +845,7 @@ async fn chat_reply(
 struct ChatSendInput {
     session_id: i64,
     content: String,
-    choice: ai::chat::ModelChoice,
+    choice: ai::chat::exchange::ReplyChoice,
 }
 
 #[tauri::command]
@@ -855,15 +853,15 @@ async fn send_chat_message(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatSendInput,
-    on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
     chat_reply(
         app,
         &runtime,
         input.session_id,
         Some(input.content),
         input.choice,
-        on_text,
+        on_event,
     )
     .await
 }
@@ -872,7 +870,7 @@ async fn send_chat_message(
 #[serde(rename_all = "camelCase")]
 struct ChatRegenerateInput {
     session_id: i64,
-    choice: ai::chat::ModelChoice,
+    choice: ai::chat::exchange::ReplyChoice,
 }
 
 #[tauri::command]
@@ -880,19 +878,27 @@ async fn regenerate_chat_reply(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, ChatRuntime>,
     input: ChatRegenerateInput,
-    on_text: tauri::ipc::Channel<String>,
-) -> Result<ai::chat::SendResult, String> {
-    chat_reply(app, &runtime, input.session_id, None, input.choice, on_text).await
+    on_event: tauri::ipc::Channel<ai::chat::Event>,
+) -> Result<ai::chat::SendResult, chat_commands::Error> {
+    chat_reply(
+        app,
+        &runtime,
+        input.session_id,
+        None,
+        input.choice,
+        on_event,
+    )
+    .await
 }
 
 #[tauri::command]
 fn stop_chat_reply(runtime: tauri::State<'_, ChatRuntime>) -> bool {
-    runtime.0.cancel()
+    runtime.requests.cancel()
 }
 
 #[tauri::command]
 fn chat_reply_running(runtime: tauri::State<'_, ChatRuntime>) -> bool {
-    runtime.0.is_running()
+    runtime.writing.try_lock().is_err()
 }
 
 #[tauri::command]
@@ -1690,6 +1696,10 @@ pub fn run() {
             regenerate_chat_reply,
             stop_chat_reply,
             chat_reply_running,
+            chat_commands::set_chat_context,
+            chat_commands::attach_chat,
+            chat_commands::list_task_conversations,
+            chat_commands::detach_task_conversation,
             search_status,
             save_search_settings,
             set_search_credential,

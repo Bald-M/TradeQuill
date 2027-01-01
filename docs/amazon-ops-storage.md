@@ -1,10 +1,10 @@
 # 亚马逊运营本机存储
 
-需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表和商品档案通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
+需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#70](https://github.com/Bald-M/TradeQuill/issues/70)、[#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表和商品档案通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
-当前业务库有 24 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，事件与流程任务增加 2 张，商品档案增加 6 张，见下文。
+当前业务库有 25 张 `ops_` 表。下表列出 schema 12 引入的 10 张表。物流费率库和选品简化表各增加 3 张，事件与流程任务增加 2 张，商品档案增加 6 张，附到任务的对话增加 1 张，见下文。
 
 | 表                              | 内容                                                                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------ |
@@ -27,8 +27,8 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - 每次写入都在同一事务里追加一条审计，记录操作人（`human:` / `agent:` / `platform`）；修改会保留前后内容。写入失败则审计一并回滚。
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
 - 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
-- 运营表不引用客户、询盘、报价、样品、订单等个人业务表。
-- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、完成流程任务或报告失败、继续未处理完的事件、回放合成样例和维护商品档案。事件、流程任务的生成、证据、指标、计算记录、用量和审计只由 Rust 端写入。
+- 运营表不引用客户、询盘、报价、样品、订单等个人业务表，也不引用私有对话的 `chat_sessions`、`chat_messages`、`chat_tool_calls`。这三张表只留在本机，团队同步（#71）的清单不得包含它们。
+- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、完成流程任务或报告失败、继续未处理完的事件、回放合成样例、维护商品档案、附上和撤回对话。事件、流程任务的生成、证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
 ## 选品任务看板（schema 16，#66）
 
@@ -161,6 +161,16 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 ### 读写边界
 
 列表、详情和编码查询各在一个读取事务内完成。写操作只能由人执行，目前不提供 Agent 工具。修改须带读取时的 `version`，内容没有变化时不写入。九个 IPC 的参数、录入限制和错误码见[商品档案](product-archive.md#业务接口)。
+
+## 附到任务的对话（schema 24，#70）
+
+`ops_task_conversations` 保存成员从自己的「AI 对话」里选定并确认附到任务的消息，`task_id` 指向 `ops_tasks.uid`。存的是副本：附上时的会话名称，以及每条消息的角色、正文、状态、厂商、模型、时间和数字核对结果。之后会话改名、重新生成或删除都不影响它。
+
+- 附上（`attach_chat`）接收会话、任务和消息的编号、预览中的会话标题及确认标记，不接收正文。一次最多提交 2048 个消息编号。Rust 在同一事务里核对标题并按原顺序重读选中的消息，标题有变化时要求重新确认。历史数字核对用的私有资料范围不写入副本。任务已删除、不是选品任务，消息不在该会话，或内容、会话名称里有疑似密钥、令牌的文字时整次拒绝。存入的 JSON 不超过 256 KiB。
+- 撤回（`detach_task_conversation`）是带版本检查的软删除。`list_task_conversations` 只返回未撤回的，新附的在前。`page` 从 1 开始，每页固定 10 段，返回 `entries`、`page`、`pageSize`、`total`；页码无效时返回 `CONVERSATION_PAGE_INVALID`。附上和撤回只能由人操作，各记一条审计，审计里没有正文。
+- 会话附带的任务和候选存在 `chat_sessions.task_id`、`candidate_id`，由 `set_chat_context` 更换或移除，生成回复期间拒绝。任务或候选之后被删除时，会话仍能打开，`contextMissing` 为 `true`。此时发送返回 `CONTEXT_NOT_FOUND`，消息不保存也不发出，重新选择或移除后才能继续。内置 Agent 停用时返回 `AGENT_DISABLED`，读不到接入库时返回 `AGENT_UNAVAILABLE`，没有附带资料的会话不受影响。
+- 回复中数字的核对结果（有出处的含平台原值和位置）存在 `chat_messages.citations`，工具调用的次序、名称、成败、错误码和时间存在 `chat_tool_calls`，与回复在同一事务里写入。重新生成会一起替换，删除会话会一起删除。升级前的消息读取时为空数组。
+- 以上 IPC 失败时返回 `{ code, message }`。
 
 ## 备份与回退
 
