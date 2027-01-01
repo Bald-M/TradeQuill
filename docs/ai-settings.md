@@ -119,7 +119,7 @@
 
 ## 验收记录与限制
 
-- 模型用量与每月上限、附带资料的对话和内置 Agent 的后台任务的检查见 [#70 验证记录](validation/issue70.md)。DeepSeek 已用合成选品和报价样本完成后台任务，未与厂商账单核对。附带资料的对话和 Claude 后台任务尚未用真实服务验证。
+- 模型用量与每月上限、附带资料的对话和内置 Agent 的后台任务的检查见 [#70 验证记录](validation/issue70.md)。DeepSeek 和 Claude 已用合成选品和报价样本完成后台任务，两家的选品平台数字一致，未与厂商账单核对。附带资料的对话尚未用真实服务验证。
 - 2026-12-06 在 macOS arm64 上使用 OpenAI 的 `gpt-6.1-sol`，覆盖模型列表、连接、知识问答、线索辅助和竞品总结固定案例。范围、用量、取消、否定句误判修复与关闭 AI 后的本地功能见[真实模型验收](validation/issue17-model.md)。
 - 后续记录包括 [Windows 上的 DeepSeek 沟通分析](validation/issue19.md)、[英文日期复测](validation/issue156.md)以及 [AI 对话](validation/issue138.md)。AI 对话在 macOS 使用 DeepSeek 和 OpenAI，在 Windows 使用 DeepSeek。Claude 对话由用户在自己的环境中确认。各记录只覆盖列出的模型和场景。
 - [线索智搜](lead-search.md)可由模型辅助整理条件，[线索评估](lead-evaluation.md#模型核实要点可选)可用模型列出待核实事项，匹配度由平台计算。[竞品对比](competitor-analysis.md#模型差异总结可选)可生成带引用的差异建议。[网页读取验收](validation/issue25-page-reading.md)覆盖 macOS 公开示例页面，真实竞品材料仍需进一步验证。
