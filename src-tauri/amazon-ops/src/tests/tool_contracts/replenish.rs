@@ -541,6 +541,44 @@ fn a_future_quote_must_overlap_a_possible_dispatch_day() {
     assert!(case.detail().missing.is_empty());
 }
 
+/// 旧数据可能有重叠的有效期。冲突段不可用，但不应遮住后面已经明确的那段。
+#[test]
+fn a_unique_quote_after_a_conflict_can_be_saved_and_checked_again() {
+    let mut case = ready();
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    next_quote(&mut case.db, "sea/off_peak", "2026-03-07", "5");
+    let overlap = "UPDATE ops_params SET effective_from='2026-03-03',effective_to=?1
+                   WHERE param_key='sea/off_peak' AND effective_to IS NOT NULL";
+    assert_eq!(case.db.execute(overlap, ["2026-03-10"]).unwrap(), 1);
+    assert!(case.detail().missing.is_empty());
+    let saved = case.save(&human());
+    assert_eq!(saved.outcome.plan.batches[0].ship_on, "2026-03-23");
+    let calc = params::get_calculation(&case.db, &saved.calculation_id.unwrap()).unwrap();
+    let used = calc.param_refs.as_array().unwrap();
+    // 报价自 7 日生效，直到 10 日才没有冲突。展示的生效期仍来自原始报价。
+    assert!(used
+        .iter()
+        .any(|q| q["key"] == "sea/off_peak" && q["effectiveFrom"] == "2026-03-07"));
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+
+    // 把冲突延长到可发货日后，旧方案必须重新核对，不能继续定款。
+    assert_eq!(case.db.execute(overlap, ["2026-04-01"]).unwrap(), 1);
+    assert!(case.stale_reason().is_some());
+    assert!(case.finalizable().is_err());
+}
+
+/// 两份未来报价都在能发货前生效，但只有冲突段能和发货期重叠。
+#[test]
+fn overlapping_days_do_not_qualify_as_a_dispatch_window() {
+    let mut case = ready();
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    next_quote(&mut case.db, "sea/off_peak", "2026-03-12", "5");
+    let sql = "UPDATE ops_params SET effective_from=MAX(effective_from, '2026-03-03'),
+               effective_to='2026-04-01' WHERE param_key='sea/off_peak'";
+    assert_eq!(case.db.execute(sql, []).unwrap(), 2);
+    assert_eq!(case.detail().missing, ["缺少有效的头程报价（air、sea）"]);
+}
+
 /// 最早发出日以后的时段一份报价都没有才算缺。能不能排上要算了才知道，排不上时写明渠道和时段。
 #[test]
 fn quotes_that_no_batch_can_use_do_not_count_and_the_reason_names_the_season() {

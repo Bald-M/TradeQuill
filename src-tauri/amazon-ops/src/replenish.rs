@@ -403,9 +403,16 @@ impl Saved {
         let metrics = std::mem::take(&mut now.metrics);
         let current = ParamSnapshot::resolve(records, today);
         let valid = |r: &ParamRefView| {
-            // 今天还没生效的报价，按它生效那天核对。
-            let later = r.effective_from.parse().ok().filter(|from| *from > today);
-            let later = later.map(|from| ParamSnapshot::resolve(records, from));
+            // 未来报价在首次能采用的那天核对。旧数据有重叠时，可能晚于报价的生效日。
+            let check = if r.table == FREIGHT_QUOTE {
+                self.record.quote_check_dates.get(&r.id)
+            } else {
+                None
+            };
+            let Ok(day) = check.unwrap_or(&r.effective_from).parse::<NaiveDate>() else {
+                return false;
+            };
+            let later = (day > today).then(|| ParamSnapshot::resolve(records, day));
             let on = later.as_ref().unwrap_or(&current);
             let found = on.get(&ParamKey::new(&r.table, &r.key));
             found.is_ok_and(|now| now.id == r.id && now.version == r.version)
