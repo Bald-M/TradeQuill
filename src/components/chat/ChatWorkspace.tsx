@@ -182,7 +182,7 @@ function disclosure(session: ChatSession, messages: Load<ChatMessage[]>) {
     const scope = session.candidateId
       ? `任务「${session.taskTitle}」中候选 ${session.candidateAsin} 的资料：指标、证据原文（还包含其他商品的只附编号、来源、工具和时间）`
       : `任务「${session.taskTitle}」的资料：候选、指标、证据原文`;
-    return `本次会附带${scope}、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 ${vendor}。不附带客户、询盘、客户报价、样品和订单。`;
+    return `本次会附带${scope}、成本试算、首批方案、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 ${vendor}。不附带客户、询盘、客户报价、样品和订单。`;
   }
   if (messages.kind !== "ready")
     return `本会话的历史会一起发送，其中可能包含之前回复里的平台数据；发往 ${vendor}。`;

@@ -12,22 +12,24 @@ mod legacy;
 mod product;
 mod review;
 pub use cost::{Options, Preview as CostPreview};
+pub(crate) use finance::planned_ad_cost;
 pub use legacy::{decide_legacy_p2, LegacyP2};
 pub use product::ProductInfo;
 pub(crate) use review::{report_exclusions, risk_reviews};
 
 use std::collections::BTreeMap;
 
+use amazon_core::replenish::default_replenish_rules;
 use amazon_core::selection::{
     amazon_retail, concentration, cpc, default_screen_rules, market_tier, risk_screen,
     AmazonRetailInput, ConcentrationBand, ConcentrationInput, CpcInput, MarketInput, MarketTier,
-    RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share,
+    RiskDecision, RiskFlag, RiskLevel, RuleStatus, Share, SCREEN_RULE_TABLE,
 };
 use amazon_core::{
-    Breakdown, Calculation, CoreError, Currency, Money, ParamRef, ParamSnapshot, ParamSource,
-    ParamStatus,
+    Breakdown, Calculation, CoreError, Currency, Money, ParamRecord, ParamRef, ParamSnapshot,
+    ParamSource, ParamStatus,
 };
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -38,7 +40,8 @@ use crate::candidates::{self, Metric};
 use crate::suggestions::{self, Basis, Decision, DecisionInput, NewSuggestion};
 use crate::tasks::P2_REVIEW_KIND;
 use crate::{
-    audit, db_error, expect_current, new_id, now, params as param_store, required, write, Actor,
+    audit, db_error, expect_current, new_id, now, params as param_store, replenish, required,
+    write, Actor,
 };
 
 /// 手册六项（需求-01 F2），由 Agent 判断并给一句理由。
@@ -673,7 +676,24 @@ fn p2_decision(text: Option<&str>) -> Option<P2Decision> {
     serde_json::from_value(value["decision"].clone()).ok()
 }
 
-/// 把选品约束 V1.1 的默认规则以「已生效」写入参数表，只补参数表里还没有的键。
+/// 参数表里还没有的默认规则：选品约束 V1.1 和首批补货参数。已作废的键视为没有。
+pub(crate) fn missing_defaults(records: &[ParamRecord], from: NaiveDate) -> Vec<ParamRecord> {
+    let source = |document: &str| ParamSource {
+        document: Some(document.into()),
+        entered_by: String::new(),
+        confirmed_by: None,
+        confirmed_at: None,
+    };
+    default_screen_rules(from, source(DEFAULT_RULES_DOCUMENT))
+        .into_iter()
+        .chain(default_replenish_rules(from, source))
+        .filter(|default| {
+            !latest_by_id(records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
+        })
+        .collect()
+}
+
+/// 把默认规则以「已生效」写入参数表，只补参数表里还没有的键。
 /// 返回写入的条数。
 pub fn load_default_rules(
     conn: &mut Connection,
@@ -681,33 +701,23 @@ pub fn load_default_rules(
     today: NaiveDate,
 ) -> Result<usize, String> {
     actor.require_human("载入默认规则")?;
-    let source = ParamSource {
-        document: Some(DEFAULT_RULES_DOCUMENT.into()),
-        entered_by: actor.to_string(),
-        confirmed_by: Some(actor.to_string()),
-        confirmed_at: Some(param_store::confirmed_now()),
-    };
+    let confirmed_at = param_store::confirmed_now();
     write(conn, |tx| {
-        let existing = param_store::records(tx)?;
-        let mut loaded = 0;
-        for mut record in default_screen_rules(today, source.clone()) {
-            let present = latest_by_id(&existing)
-                .any(|r| r.key == record.key && r.status != ParamStatus::Voided);
-            if present {
-                continue;
-            }
+        let missing = missing_defaults(&param_store::records(tx)?, today);
+        let loaded = missing.len();
+        for mut record in missing {
             record.id = new_id();
+            record.source.entered_by = actor.to_string();
+            record.source.confirmed_by = Some(actor.to_string());
+            record.source.confirmed_at = Some(confirmed_at);
             param_store::insert_version(tx, actor, record, false)?;
-            loaded += 1;
         }
         Ok(loaded)
     })
 }
 
-fn latest_by_id(
-    records: &[amazon_core::ParamRecord],
-) -> impl Iterator<Item = &amazon_core::ParamRecord> {
-    let mut latest: BTreeMap<&str, &amazon_core::ParamRecord> = BTreeMap::new();
+fn latest_by_id(records: &[ParamRecord]) -> impl Iterator<Item = &ParamRecord> {
+    let mut latest: BTreeMap<&str, &ParamRecord> = BTreeMap::new();
     for record in records {
         let slot = latest.entry(record.id.as_str()).or_insert(record);
         if record.version > slot.version {
@@ -743,7 +753,7 @@ impl From<&ParamRef> for ParamRefView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineView {
     pub item: String,
@@ -752,7 +762,7 @@ pub struct LineView {
     pub params: Vec<ParamRefView>,
 }
 
-fn lines(breakdown: &Breakdown) -> Vec<LineView> {
+pub(crate) fn lines(breakdown: &Breakdown) -> Vec<LineView> {
     breakdown
         .lines
         .iter()
@@ -933,6 +943,8 @@ pub struct ShortlistRow {
     pub risks: Vec<RiskView>,
     pub rules: Rules,
     pub conclusion: Conclusion,
+    /// 最近一次由人保存的首批方案（#61），没有时为空。
+    pub first_batch: Option<replenish::Brief>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -942,7 +954,7 @@ pub struct ShortlistView {
     pub as_of: String,
     /// 生效日未就绪的规则参数，仅影响实际使用它们的门槛。
     pub rules_unavailable: Vec<String>,
-    /// 参数表里还没有某些默认规则的键，可以一键载入。
+    /// 参数表里还没有某些选品规则的键，可以一键载入。补货参数不影响简化表，在补货计划页提示。
     pub can_load_defaults: bool,
     pub channels: Vec<String>,
     pub legacy_p2: Vec<LegacyP2>,
@@ -1363,20 +1375,12 @@ pub fn view_with_options(
     let records = param_store::records(conn)?;
     let params = ParamSnapshot::resolve(&records, as_of);
     let unavailable = rules_unavailable(&params, as_of);
-    let can_load_defaults = default_screen_rules(
-        as_of,
-        ParamSource {
-            document: None,
-            entered_by: String::new(),
-            confirmed_by: None,
-            confirmed_at: None,
-        },
-    )
-    .iter()
-    .any(|default| {
-        !latest_by_id(&records).any(|r| r.key == default.key && r.status != ParamStatus::Voided)
-    });
+    let can_load_defaults = missing_defaults(&records, as_of)
+        .iter()
+        .any(|rule| rule.key.table == SCREEN_RULE_TABLE);
 
+    // 方案是否过期看当天的参数，和计划发货日期无关。
+    let today = Local::now().date_naive();
     let candidates = candidates::list(conn, task_id)?;
     let mut checks = by_candidate(
         conn,
@@ -1557,7 +1561,9 @@ pub fn view_with_options(
             }
             legacy::apply(&legacy_p2, &candidate.id, &mut rules.risk);
             let conclusion = conclude(&rules);
-            ShortlistRow {
+            let first_batch = replenish::brief(conn, task_id, &candidate.id, &records, today)
+                .map_err(|error| error.message)?;
+            Ok(ShortlistRow {
                 id: candidate.id,
                 asin: candidate.asin,
                 marketplace: candidate.marketplace,
@@ -1569,9 +1575,10 @@ pub fn view_with_options(
                 risks: risks.into_iter().map(|(risk, _)| risk).collect(),
                 rules,
                 conclusion,
-            }
+                first_batch,
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok(ShortlistView {
         task_id: task_id.into(),
         as_of: as_of.to_string(),

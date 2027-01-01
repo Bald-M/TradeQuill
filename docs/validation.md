@@ -16,7 +16,7 @@
 
 [Issue #168 事件与流程任务](validation/issue168.md)记录四类合成事件、去重、汇总和中断恢复的自动测试与界面检查，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级、强制结束后恢复和备份。真实的 v0.2.0 旧库和安装包升级仍未验证。
 
-核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)和 [Issue #60 选品门禁与压力测试](validation/issue60.md)。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
+核心层计算见 [Issue #57 美国站 FBA 公开费率与两款合成成本样例](validation/issue57.md)、[Issue #59 渠道与淡旺季成本矩阵](validation/issue59.md)、[Issue #60 选品门禁与压力测试](validation/issue60.md)和 [Issue #61 首批备货分批方案](validation/issue61.md)（合成数据，macOS 与 Windows 桌面已实测，真实产品和货代报价待验收）。两款合成样例的 36 项结果已核对，真实产品与货代报价仍待[人工对账](validation/issue57.md#真实产品人工对账)。
 
 ## 已通过
 

@@ -69,6 +69,7 @@ import { AmazonOpsOverview } from "@/components/amazon/AmazonOpsOverview";
 import { ProductArchive } from "@/components/amazon/products/ProductArchive";
 import { Shortlist } from "@/components/amazon/Shortlist";
 import { RateLibrary } from "@/components/amazon/rates/RateLibrary";
+import { Replenishment } from "@/components/amazon/replenishment/Replenishment";
 import { OpsBoard } from "@/components/amazon/OpsBoard";
 import { amazonPages } from "@/components/amazon/pages";
 import { CommerceWorkspace } from "@/components/commerce/CommerceWorkspace";
@@ -104,6 +105,7 @@ const implementedAmazonPages = new Set<string>([
   "ops-shortlist",
   "ops-products",
   "ops-rates",
+  "ops-replenishment",
   "ops-agents",
 ]);
 type Page = (typeof pages)[number]["id"];
@@ -583,9 +585,11 @@ function Workspace() {
                                   ? "维护款式与子款，关联厂家款号和店铺 SKU，按日期查当时的映射。"
                                   : page === "ops-rates"
                                     ? "维护头程报价和 FBA 费率，按计划发货日期查看成本变化。"
-                                    : page === "ops-agents"
-                                      ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
-                                      : "亚马逊运营模块的规划页面。"
+                                    : page === "ops-replenishment"
+                                      ? "测算首批分批发货方案、资金占用曲线，以及是否满足定款条件。动态补货尚未实现。"
+                                      : page === "ops-agents"
+                                        ? "外部 Agent 经本机 MCP 服务接入，平台连接卖家精灵。"
+                                        : "亚马逊运营模块的规划页面。"
                           : "一个专注、轻量的本地外贸工作空间。"}
             </p>
           </div>
@@ -937,6 +941,9 @@ function Workspace() {
           )}
           {page === "ops-rates" && storage.kind === "ready" && (
             <RateLibrary key={attempt} />
+          )}
+          {page === "ops-replenishment" && storage.kind === "ready" && (
+            <Replenishment key={attempt} />
           )}
 
           {page === "ops-agents" && <AgentAccessCard />}

@@ -1800,6 +1800,10 @@ pub fn run() {
             amazon_ops_commands::fail_ops_flow_task,
             amazon_ops_commands::resume_ops_events,
             amazon_ops_commands::replay_ops_event_sample,
+            amazon_ops_commands::list_ops_first_batches,
+            amazon_ops_commands::get_ops_first_batch,
+            amazon_ops_commands::preview_ops_first_batch,
+            amazon_ops_commands::save_ops_first_batch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TradeQuill");

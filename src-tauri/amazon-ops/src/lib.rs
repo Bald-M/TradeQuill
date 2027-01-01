@@ -14,6 +14,7 @@ pub mod model_prices;
 pub mod params;
 pub mod products;
 pub mod rates;
+pub mod replenish;
 pub mod shortlist;
 pub mod suggestions;
 pub mod tasks;

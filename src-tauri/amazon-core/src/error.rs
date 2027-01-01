@@ -61,6 +61,22 @@ pub enum CoreError {
     InvalidFreightDivisor(Decimal),
     /// 计算输入不合法，如分母为零、负销量、未知风险代码。
     InvalidInput { field: String, reason: String },
+    /// 没有一个渠道排得出方案，原因又不相同，逐个列出渠道和原因。
+    NoChannel(Vec<(String, CoreError)>),
+}
+
+impl CoreError {
+    /// 参数缺失、不在生效期或取值无效时是哪一个，补齐或改正以后可能就算得出来。
+    pub fn param(&self) -> Option<&ParamKey> {
+        match self {
+            Self::MissingParam { key, .. }
+            | Self::ConflictingParams { key, .. }
+            | Self::ExpiredParam { key, .. }
+            | Self::NotYetEffective { key, .. }
+            | Self::InvalidParamValue { key, .. } => Some(key),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for CoreError {
@@ -125,6 +141,12 @@ impl fmt::Display for CoreError {
                 write!(f, "头程体积重除数必须为正，实际为 {divisor}")
             }
             Self::InvalidInput { field, reason } => write!(f, "输入 {field} 无效：{reason}"),
+            Self::NoChannel(reasons) => {
+                let reasons = reasons
+                    .iter()
+                    .map(|(channel, error)| format!("渠道 {channel}：{error}"));
+                f.write_str(&reasons.collect::<Vec<_>>().join("；"))
+            }
         }
     }
 }

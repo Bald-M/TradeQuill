@@ -318,7 +318,16 @@ export function Shortlist({
                   />
                 </>
               )}
-              {focus && <Provenance focus={focus} onClose={closeFocus} />}
+              {focus && (
+                <Provenance
+                  focus={focus}
+                  closed={
+                    selected?.status === "finalized" ||
+                    selected?.status === "dropped"
+                  }
+                  onClose={closeFocus}
+                />
+              )}
             </>
           )}
         </>
@@ -483,10 +492,15 @@ function RulesUnavailable({
   );
 }
 
-function DefaultRulesButton({
+export function DefaultRulesButton({
+  label = "载入 V1.1 默认规则",
   onLoaded,
+  onMessage,
 }: {
+  label?: string;
   onLoaded?: () => Promise<boolean>;
+  /** 刷新后会移除这个按钮的页面，用它自己保存成功提示。 */
+  onMessage?: (message: string) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -506,9 +520,11 @@ function DefaultRulesButton({
     try {
       const count = await loadDefaultRules();
       setConfirming(false);
-      setMessage(
-        count ? `已载入 ${count} 条默认规则。` : "已有规则，未重复写入。",
-      );
+      const text = count
+        ? `已载入 ${count} 条默认规则。`
+        : "已有规则，未重复写入。";
+      setMessage(text);
+      onMessage?.(text);
       await onLoaded?.();
     } catch (failure) {
       setError(errorText(failure));
@@ -521,16 +537,14 @@ function DefaultRulesButton({
     return message ? (
       <p role="status">{message}</p>
     ) : (
-      <Button onClick={() => guard(() => setConfirming(true))}>
-        载入 V1.1 默认规则
-      </Button>
+      <Button onClick={() => guard(() => setConfirming(true))}>{label}</Button>
     );
   }
   return (
     <div className="space-y-2">
       <p>
         将把选品约束 V1.1
-        的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
+        和首批补货参数的默认值以「已生效」写入参数表，自今天起长期有效，只补还没有的参数，记录为本机确认。之后可按生效期修改。
       </p>
       <div className="flex flex-wrap gap-2">
         <Button

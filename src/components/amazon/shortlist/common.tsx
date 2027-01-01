@@ -158,7 +158,7 @@ export const tdWrap = "px-3 py-2 align-top wrap-anywhere";
 export const pinned =
   "sticky left-0 z-10 w-40 min-w-40 max-w-40 border-r bg-card";
 export const scroller =
-  "relative scroll-pl-40 overflow-x-auto rounded-md border outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "relative scroll-pl-40 overflow-x-auto rounded-md border outline-none dark:scheme-dark focus-visible:ring-2 focus-visible:ring-ring";
 
 export type OpenFocus = (focus: Focus) => void;
 

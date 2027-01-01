@@ -7,7 +7,7 @@ use amazon_core::{
         micro_finance, micro_investment, sensitivity, FinanceInput, MarginInput, MarketTier,
         RuleStatus, SensitivityInput,
     },
-    CoreError, Currency, Money, ParamKey, ParamSnapshot,
+    CoreError, Currency, Money, ParamKey, ParamRef, ParamSnapshot,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -38,6 +38,24 @@ fn amount(s: &str) -> Result<Decimal, CoreError> {
         .ok_or_else(invalid)
 }
 
+fn key(asin: &str) -> ParamKey {
+    ParamKey::new("selection.microPlan", format!("US/{asin}"))
+}
+
+/// 负责人确认的单件广告费（美元）。没有这份假设时为空，写坏了要报错，不能当作没有。
+pub(crate) fn planned_ad_cost(
+    params: &ParamSnapshot,
+    asin: &str,
+) -> Result<Option<(Decimal, ParamRef)>, CoreError> {
+    let (raw, reference) = match params.json(&key(asin)) {
+        Ok(pair) => pair,
+        Err(CoreError::MissingParam { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let plan = Assumptions::deserialize(raw).map_err(|_| invalid())?;
+    Ok(Some((amount(&plan.ad_cost_usd)?, reference)))
+}
+
 pub(super) fn evaluate(
     params: &ParamSnapshot,
     asin: &str,
@@ -46,8 +64,7 @@ pub(super) fn evaluate(
     market: &RuleCell,
     cost_lines: &[LineView],
 ) -> RuleCell {
-    let key = ParamKey::new("selection.microPlan", format!("US/{asin}"));
-    let (raw, reference) = match params.json(&key) {
+    let (raw, reference) = match params.json(&key(asin)) {
         Ok(pair) => pair,
         Err(err) => {
             return RuleCell::bare("pending", vec![format!("待确认微小市场财务假设（{err}）")])

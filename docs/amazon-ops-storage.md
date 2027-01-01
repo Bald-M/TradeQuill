@@ -1,6 +1,6 @@
 # 亚马逊运营本机存储
 
-需求来源见 [#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#70](https://github.com/Bald-M/TradeQuill/issues/70)、[#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表和商品档案通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
+需求来源见 [#61](https://github.com/Bald-M/TradeQuill/issues/61)、[#62](https://github.com/Bald-M/TRADEQUILL/issues/62)、[#66](https://github.com/Bald-M/TRADEQUILL/issues/66)、[#67](https://github.com/Bald-M/TradeQuill/issues/67)、[#69](https://github.com/Bald-M/TradeQuill/issues/69)、[#70](https://github.com/Bald-M/TradeQuill/issues/70)、[#168](https://github.com/Bald-M/TradeQuill/issues/168)、[#170](https://github.com/Bald-M/TradeQuill/issues/170) 与[技术方案](amazon-ops/技术方案.md)第 5.1 节。任务看板、物流费率库、简化表、商品档案和补货计划通过业务 IPC 访问运营库，[选品工具](agent-tools.md)直接复用 Rust 存储层。Agent 身份与数据源设置见[接入说明](agent-access.md)。
 
 ## 范围
 
@@ -28,14 +28,14 @@ Agent 身份与 MCP 调用审计不在这里，由 #76 写在独立的本机文�
 - 任务修改和建议处理须带读取时的 `version`，不一致时拒绝，不静默覆盖。
 - 参数的生效、作废，以及在已生效参数上新增版本（会让它退出计算）只能由人操作；Agent 只能为未生效的参数存草稿或待确认。计算记录只能引用参数的最新版本，且须已生效并覆盖计算日期；之后被作废或替换的旧版本不能再进入新的计算。本机操作人记为 `human:local`，物流费率另校验绑定的本机凭据。团队角色待 #71 接入。
 - 运营表不引用客户、询盘、报价、样品、订单等个人业务表，也不引用私有对话的 `chat_sessions`、`chat_messages`、`chat_tool_calls`。这三张表只留在本机，团队同步（#71）的清单不得包含它们。
-- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、完成流程任务或报告失败、继续未处理完的事件、回放合成样例、维护商品档案、附上和撤回对话。事件、流程任务的生成、证据、指标、计算记录、用量和审计只由 Rust 端写入。
+- 界面只能经明确的 IPC 读取，以及新建和修改任务、保存参数、处理建议、判定风险、放行门槛、导入核对物流报价、预览影响与重算、完成流程任务或报告失败、继续未处理完的事件、回放合成样例、维护商品档案、保存首批备货方案、附上和撤回对话。事件、流程任务的生成、证据、指标、计算记录、用量和审计只由 Rust 端写入。
 
 ## 选品任务看板（schema 16，#66）
 
 schema 16 在一个迁移事务里给 `ops_tasks` 加 `agent`（指定领取的 Agent）、`hold`、`hold_reason`、`hold_note` 四列，并把 schema 12 里无法识别的状态改回 `pending`（之前没有界面写入任务）。
 
 - 状态（`status`）：`pending` 待领取 → `screening` 初筛中 → `pricing` 待补价 → `shortlisted` 简化表完成 → `reporting` 报告生成中 → `reviewing` 待评审 → `kept` 已留 / `dropped` 已砍 / `undecided` 待定 → `vetting` 排雷中 → `finalized` 定款。初筛找齐 1688 价时可从初筛中直接到简化表完成；待定之后只能留或砍；排雷不通过可砍。
-- 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`dropped` 和 `finalized` 是结束状态。
+- 留/砍/待定、排雷和定款只能由人推进；其余状态由 Agent 或平台推进（`tasks::advance`，界面不提供）。`dropped` 和 `finalized` 是结束状态。转为定款时，至少要有一个候选的首批方案由人保存、没有过期且没有阻止项，按当天重算后也不超限，否则拒绝并说明原因，见[首批方案](first-batch-plan.md#保存过期与定款)。
 - 挂起（`hold`）叠加在状态上，状态本身不变：`paused` 暂停、`cancelled` 取消、`exception` 异常。异常原因为 `sourceError` 数据源报错、`quotaExhausted` 次数不足、`dataMissing` 数据缺失、`rateExpired` 费率过期，任一未结束、未挂起的任务都可进入（`tasks::report_exception`），由人点「已处理」后回到原状态。挂起期间不能推进状态。
 - 人在看板上的操作（`update_ops_task`）：指派负责人和 Agent、暂停、继续、取消、重跑、处理异常。取消和重跑只适用于还没有评审结论的任务（已有结论的放弃走评审改为砍）；重跑把任务放回待领取并清除挂起，已有证据、计算记录和运行记录保留。内容没有变化的操作不写入、不升版本。
 - [本机选品工具](agent-tools.md)在同一事务中校验运行记录、权限与任务状态，推进到待评审或报告异常。领取返回运行记录编号，`ops_task_runs.updated_at` 记录续租时间。暂停、改派、重跑等操作会结束旧租约。留、砍、待定等评审结论由人决定。
@@ -72,11 +72,11 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 
 ### 试算与来源
 
-`get_ops_shortlist(taskId, asOf, options)` 在一个读取事务内返回所选任务的候选、可用渠道和门槛明细。`asOf` 是 `YYYY-MM-DD` 格式的计划发货日。`options.channel` 与 `options.dailySales` 可留空，默认用各产品已确认方案的首个渠道和目标日销。日销为正十进制字符串，整数最多 9 位，小数最多 3 位。指定渠道不可用时保留原因。切换参数仅重新试算，不修改原方案或写入报告计算记录。
+`get_ops_shortlist(taskId, asOf, options)` 在一个读取事务内返回所选任务的候选、可用渠道和门槛明细。每个候选附 `firstBatch`，即最近一次由人保存的[首批方案](first-batch-plan.md)摘要，没有时为空。`asOf` 是 `YYYY-MM-DD` 格式的计划发货日。`options.channel` 与 `options.dailySales` 可留空，默认用各产品已确认方案的首个渠道和目标日销。日销为正十进制字符串，整数最多 9 位，小数最多 3 位。指定渠道不可用时保留原因。切换参数仅重新试算，不修改原方案或写入报告计算记录。
 
 - 由 `amazon-core` 按发货日生效的 `screen_rule`、`selection.costPlan` 和费率参数计算。生效区间含起始日、不含结束日。两季分别显示头程、FBA 配送费、月仓储费、关税、到岸成本、毛利率、ROI、压款和采购价上限。缺输入或费率时保留「未计算」和原因，报价过期单独标黄。美元与人民币换算沿用计算时的汇率版本。
 - 微小市场按计划发货日所在季节计算。负责人还需按 `US/<ASIN>` 确认 `selection.microPlan`，字段为十进制字符串 `netSalesUsd`、`adCostUsd`、`returnRate`、`lossPerReturnUsd`、`paybackDays` 和 `investmentCny`。并列显示工作流与盈亏平衡口径，缺少假设时保持待处理。
-- 简化表使用 `get_ops_evidence(evidenceId)` 和 `get_ops_calculation_source(calculationId)` 读取出处摘要，不接收原始响应、请求参数或整份试算。物流费率库的 `get_ops_calculation(calculationId)` 只允许读取 `cost.estimate` 的完整试算，供核对输入、引用参数、计算明细和结果矩阵。照片只显示本地内嵌缩略图，采购链接只提供经校验的 1688 商品地址。
+- 简化表使用 `get_ops_evidence(evidenceId)` 和 `get_ops_calculation_source(calculationId)` 读取出处摘要，不接收原始响应、请求参数或整份试算。`get_ops_calculation(calculationId)` 只允许读取 `cost.estimate` 和 `replenish.firstBatch` 的完整记录，供核对输入、引用参数、计算明细和结果。照片只显示本地内嵌缩略图，采购链接只提供经校验的 1688 商品地址。
 - 简化表读取的 `ops_metrics` 指标名（Agent 按此写入；`price` 和 `core_keyword_cpc` 的单位须为 `USD` 或留空，其他单位视为数据有误；界面显示写入时记录的单位）：`purchase_price`、`monthly_units`、`price`、`weight`、`length` / `width` / `height`、`top100_monthly_units`、`rank5_monthly_units`、`listing_top3_units` / `listing_top100_units`、`brand_top3_units` / `brand_top100_units`、`seller_top3_units` / `seller_top100_units`、`core_keyword_cpc`、`amazon_retail_top5`、`amazon_basics_in_head`（0/1）、`vc_in_head`。
 
 ### 人工操作
@@ -84,7 +84,11 @@ schema 18 在同一迁移事务中新增三张表。schema 20 将原自增键 `l
 - `decide_ops_p2(input, asOf)` 只接受当前计划发货日仍属 P2 的风险，按风险版本校验。排除、有条件继续、补资料均须填写理由。补资料后可再判，前一张单保留历史。最终判定不可覆盖。通用 `decide_ops_suggestion` 拒绝处理这类建议。未放行的 P0/P1 和判为排除的 P2 候选留在表内，不能写入报告，全部排除时无法推进。
 - 升级前已有的独立 P2 单没有关联的风险行。简化表单独列出历史单与依据。`decide_ops_p2` 仅对这类旧单接受 `legacyCandidateId`，已有候选的不能改指其他商品。缺少编号、编号为空白或非文本时，须人工选择同任务的候选。导入库中已指定的候选不存在、终判归属冲突或缺少人审依据时，只提示核对原始数据，阻止进入报告。补资料保留历史并生成后续待判定单，排除和有条件继续为终判。关联风险行的单据不可借此入口绕过分级和版本检查。
 - `override_ops_rule(input, asOf, options)` 依据同一组试算参数核验后放行。`revoke_ops_override(input)` 按放行编号和版本撤销。以上写操作均以本机用户身份执行。简化表 IPC 失败时返回 `{ code, message }`，保留上次可读结果，恢复后再允许提交。
-- 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
+- 「载入 V1.1 默认规则」（`load_ops_default_rules`）只能由人操作：把 `default_screen_rules` 和 `default_replenish_rules` 的各键以「已生效」、自当天起长期有效写入参数表，确认人为本机用户，只补参数表里还没有（或都已作废）的键；之后按生效期修改。
+
+## 首批备货方案（#61）
+
+没有新增表，schema 版本不变。方案以 `replenish.firstBatch` 存入 `ops_calculations` 并写审计。`input` 保存候选、下单日、人工填写的项、所用指标的出处、淡旺季分段和候选渠道的报价版本，`output` 保存完整结果，`param_refs` 和 `breakdown` 保存参数版本与逐行明细。计算口径、检查项、过期判定和 IPC 见[首批备货分批方案](first-batch-plan.md)。
 
 ## 事件与流程任务（schema 22，#168）
 

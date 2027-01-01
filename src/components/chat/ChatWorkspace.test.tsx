@@ -591,7 +591,7 @@ describe("ChatWorkspace", () => {
     expect(offer).not.toBeInTheDocument();
     expect(input).toHaveFocus();
     expect(input).toHaveAccessibleDescription(
-      "本次会附带任务「类目节点：Kitchen」的资料：候选、指标、证据原文、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 DeepSeek。不附带客户、询盘、客户报价、样品和订单。",
+      "本次会附带任务「类目节点：Kitchen」的资料：候选、指标、证据原文、成本试算、首批方案、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 DeepSeek。不附带客户、询盘、客户报价、样品和订单。",
     );
 
     // Removing it returns to a plain chat.
@@ -620,7 +620,7 @@ describe("ChatWorkspace", () => {
     expect(
       screen.getByRole("textbox", { name: "消息" }),
     ).toHaveAccessibleDescription(
-      "本次会附带任务「类目节点：Kitchen」中候选 B0TEST0001 的资料：指标、证据原文（还包含其他商品的只附编号、来源、工具和时间）、成本试算、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 DeepSeek。不附带客户、询盘、客户报价、样品和订单。",
+      "本次会附带任务「类目节点：Kitchen」中候选 B0TEST0001 的资料：指标、证据原文（还包含其他商品的只附编号、来源、工具和时间）、成本试算、首批方案、报告草稿、用量记录、已确认的货代报价和筛选规则，连同你输入的内容和本会话历史发往 DeepSeek。不附带客户、询盘、客户报价、样品和订单。",
     );
     expect(
       screen.queryByRole("button", { name: /附带当前候选/ }),
