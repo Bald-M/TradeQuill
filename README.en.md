@@ -22,7 +22,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/LICENSE-APACHE%202.0-06b6d4?style=for-the-badge&amp;labelColor=525252" alt="License: Apache 2.0"></a>
-    <img src="https://img.shields.io/badge/VERSION-0.2.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="Version: 0.2.0">
+    <img src="https://img.shields.io/badge/VERSION-0.3.0-0284c7?style=for-the-badge&amp;labelColor=525252" alt="Version: 0.3.0">
     <img src="https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-16a34a?style=for-the-badge&amp;labelColor=525252" alt="Status: In development">
   </p>
   <p>
@@ -38,7 +38,7 @@
 
 ## Current scope
 
-[Download v0.2.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.2.0) · [Changelog](CHANGELOG.md) · [Validation records](docs/validation.md)
+[Download v0.3.0](https://github.com/Bald-M/TradeQuill/releases/tag/v0.3.0) · [Changelog](CHANGELOG.md) · [Validation records](docs/validation.md)
 
 ### Local business workflows
 
@@ -137,6 +137,7 @@ pnpm exec shadcn add input dialog table
 - `src-tauri/amazon-ops/`: local storage, audit logs and agent tools for Amazon operations.
 - `src-tauri/src/lib.rs`: asynchronous desktop commands, with disk operations handled by the blocking task pool.
 - `.github/workflows/package.yml`: matrix builds and artifact uploads for Windows/macOS installers.
+- `.github/workflows/release.yml`: builds installers, generates checksums and creates a draft release when a version tag is pushed.
 - `scripts/build-desktop-all.mjs`: triggers remote packaging, waits for completion, and downloads every artifact.
 - `docs/bootstrap.md`: foundation scope and acceptance criteria (in Chinese).
 
@@ -149,7 +150,7 @@ Tauri uses the `com.tradequill.desktop` identifier to determine the application 
 
 The directory contains `tradequill.sqlite3`, `attachments/`, and the `safety-backups/` folder. Before upgrading an existing database, loading a database file, or restoring a backup, the app saves a full, unencrypted `.tqbackup` copy of the previous data. It keeps the newest three copies.
 
-**Before upgrading from v0.1.0**, create and verify a full backup in Data management and allow enough free disk space. On first launch, the business database moves from schema 16 to 21 and the agent access database from version 1 to 3. The app stores the pre-upgrade agent database separately in `agent-access-backups/`. The business backup excludes it. Older versions cannot open the upgraded databases. To roll back, quit the app and save a separate copy of the current data directory before using compatible pre-upgrade copies of both databases. Older copies lack records added since the upgrade. Never lower the schema version manually. See [backup and recovery](docs/backup-restore.md).
+**Before upgrading from v0.2.0 or earlier**, create and verify a full backup in Data management and allow enough free disk space. On first launch, the business database moves to schema 25 (from 21 in v0.2.0 or 16 in v0.1.0) and the agent access database to version 5 (from 3 in v0.2.0 or 1 in v0.1.0). The app stores the pre-upgrade agent database separately in `agent-access-backups/`. The business backup excludes it. Older versions cannot open the upgraded databases. To roll back, quit the app and save a separate copy of the current data directory before using compatible pre-upgrade copies of both databases. Older copies lack records added since the upgrade. Never lower the schema version manually. See [backup and recovery](docs/backup-restore.md).
 
 The business database preserves customers, inquiries, quotes, sample progress, follow-up tasks, and daily reminder records, and includes product records, the lightweight knowledge library, suppliers, quotation versions, orders and cost history, independently saved answers and citations, competitor reports, leads, evaluations, human reviews, model verification briefs and customer links. Explicitly fetched page snapshots and AI chat history are also local. Schema 14 removed stored search results. Backups created before that migration can still contain those results. Schema 16 adds pause and assigned-agent fields to selection tasks. Schema 17 adds original rate documents, rate entries and a reference to the owner credential. Schema 18 adds the six candidate checks, risk flags and manual overrides. [Schemas 19 and 20](docs/adr/0001-sqlite-keys-and-relations.md) introduce local auto-incrementing primary keys and preserve business identifiers. The app checks relationships within each transaction. Schema 21 attributes usage for new online queries to the run that sent the request. Schema 22 adds tables for operations events and the origin of each workflow task. Schema 23 adds stores, factories, styles, variants and code links for the product archive. Schema 24 adds attached tasks, number checks and tool call records to AI chats, along with copies of chat messages attached to tasks. Schema 25 adds selection report versions, reviews, verdicts, checklists and finalization records. The [local operations storage](docs/amazon-ops-storage.md) powers the task board, the logistics rate library, the shortlist, selection reports, the product archive and the replenishment plan.
 
