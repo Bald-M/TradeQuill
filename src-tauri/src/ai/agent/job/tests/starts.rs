@@ -191,7 +191,7 @@ fn a_task_assigned_to_the_built_in_agent_by_name_can_be_claimed() {
         json!({ "id": job["id"], "kind": "task", "taskId": desk.task, "provider": "deepseek",
             "model": MODEL, "status": "running", "stage": "screening", "rounds": 0,
             "lastTool": "task_claim", "costUsd": "0", "errorCode": null,
-            "startedAt": job["startedAt"], "finishedAt": null, "records": [] })
+            "startedAt": job["startedAt"], "finishedAt": null, "records": [], "released": false })
     );
     assert!(vendor.requests.lock().unwrap().is_empty());
 }

@@ -266,7 +266,7 @@ fn pasted_text_becomes_pending_drafts_with_the_original_attached() {
                 "provider": provider.account(), "model": MODEL, "status": "succeeded",
                 "stage": null, "rounds": 1, "lastTool": "quote_draft_submit",
                 "costUsd": "0.000999", "errorCode": null, "startedAt": job["startedAt"],
-                "finishedAt": job["finishedAt"], "records": records })
+                "finishedAt": job["finishedAt"], "records": records, "released": false })
         );
         assert_eq!(saved.len(), 2);
         let agent = registry::builtin(&desk.local()).unwrap().id;

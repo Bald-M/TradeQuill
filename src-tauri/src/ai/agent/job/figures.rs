@@ -223,6 +223,9 @@ impl Figures {
             if let Some((last, after)) = part(chars, at)
                 .filter(|(last, after)| *after - at <= 2 && (day..=31).contains(last))
             {
+                if amount_after_month(chars, after) {
+                    return None;
+                }
                 last_day = Some(last);
                 end = after;
             }
@@ -525,6 +528,20 @@ mod tests {
         assert!(number(text, "20500.60"));
         assert!(!number(text, "500.60"));
         assert!(!day(text, "2026-12-20"));
+    }
+
+    #[test]
+    fn english_date_ranges_do_not_split_the_last_price() {
+        for (text, whole, tail) in [
+            ("USD/kg Dec 20–25.50", "25.50", "50"),
+            ("Dec 20-25,500.60 USD/kg", "25500.60", "500.60"),
+        ] {
+            assert!(number(text, "20"), "{text}");
+            assert!(number(text, whole), "{text}");
+            assert!(!number(text, tail), "{text}");
+            assert!(!day(text, "2026-12-20"), "{text}");
+            assert!(!day(text, "2026-12-25"), "{text}");
+        }
     }
 
     #[test]

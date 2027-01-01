@@ -189,7 +189,7 @@ fn a_job_goes_from_claim_to_review_and_leaves_only_pending_records() {
         json!({ "id": job["id"], "kind": "task", "taskId": desk.task, "provider": "deepseek",
             "model": MODEL, "status": "succeeded", "stage": null, "rounds": 23,
             "lastTool": "task_progress", "costUsd": "0.022977", "errorCode": null,
-            "startedAt": job["startedAt"], "finishedAt": job["finishedAt"], "records": [] })
+            "startedAt": job["startedAt"], "finishedAt": job["finishedAt"], "records": [], "released": false })
     );
     assert!(job["finishedAt"].as_str() > job["startedAt"].as_str());
     let shown = shown.lock().unwrap();
