@@ -145,8 +145,8 @@ function Workspace() {
     guard(() => {
       setOpsLink(link);
       setPageNow(next);
-      // 直接切到完整对话时沿用刚才看到的资料。其他页面只提供自己正在看的任务。
-      if (next !== "chat") setChatSuggestion(null);
+      // 运营页各自提供正在看的任务，留着上一页的会把别的任务当成当前任务。
+      setChatSuggestion(null);
     });
   const setPage = (next: Page) => {
     if (next !== page) openOps(next, {});

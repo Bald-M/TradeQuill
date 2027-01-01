@@ -4,7 +4,7 @@
 
 [Issue #170 商品档案](validation/issue170.md)记录编码映射、冲突处理、更正历史和按日期查询的自动测试，以及 macOS 与 Windows 桌面的实测结果，含从 schema 21 升级和备份恢复。真实的 v0.2.0 旧库、中文输入法和读屏软件仍未验证。
 
-[Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审，以及用首批方案定款的检查，桌面验收待完成。
+[Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审和用首批方案定款的检查。见 [macOS 和 Windows 原生窗口、升级与备份恢复的实测结果](validation/issue68.md#2027-01-01-双平台桌面验收)。
 
 [Issue #70 内置 Agent](validation/issue70.md)记录模型用量与每月上限、附带资料的对话、后台选品和报价识别的自动检查及 Windows、macOS 桌面复测。桌面测试使用回环服务。另用 DeepSeek 跑通了[合成选品和报价样本](validation/issue70.md#后台任务的真实模型验证)。Claude 实测、两个真实模型间的平台数字比对、厂商账单和读屏软件仍未验证。
 

@@ -714,13 +714,15 @@ it("offers what the page shows, not the task asked about on another page", async
   await waitFor(() => expect(offers()).toEqual([]));
   await user.click(await screen.findByRole("button", { name: /硅胶沥水垫/ }));
   await waitFor(() => expect(offers()).toEqual(inView));
-  // 「AI 对话」页没有自己的任务，仍提供刚才看的。
+  // 独立对话页没有当前任务。离开补货计划后不再建议附带刚才看的产品，输入仍在。
+  const box = await input();
+  await user.type(box, "核实成本");
   await user.click(nav("AI 对话"));
-  expect(
-    screen
-      .getAllByRole("button", { name: /^附带当前/ })
-      .map((b) => b.textContent),
-  ).toEqual(inView);
+  expect(await input()).toHaveValue("核实成本");
+  expect(screen.queryAllByRole("button", { name: /^附带当前/ })).toHaveLength(
+    0,
+  );
+  expect(setChatContext).not.toHaveBeenCalled();
 });
 
 it("docks beside wide pages, covers narrow ones and stays off personal pages", async () => {
