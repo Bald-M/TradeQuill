@@ -492,7 +492,15 @@ export function ReportForm({
       <p id={id} className="text-sm font-medium">
         {title}
       </p>
-      <fieldset disabled={form.busy} className="min-w-0 space-y-3">
+      <fieldset
+        disabled={form.busy}
+        className="min-w-0 space-y-3 [&_textarea]:scroll-my-2"
+        onFocus={({ target }) => {
+          // 小窗口里 WebView 可能只滚到多行输入框的第一行，留出焦点框的空间。
+          if (target instanceof HTMLTextAreaElement)
+            target.scrollIntoView({ block: "nearest" });
+        }}
+      >
         {children}
       </fieldset>
       {problem && !problem.field && (

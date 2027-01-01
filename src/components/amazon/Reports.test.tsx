@@ -2009,6 +2009,21 @@ it("names the field that stops a new version", async () => {
   );
 });
 
+it("reveals the entire reason field when tabbing from a verdict", async () => {
+  const user = await show(sample.kept());
+  await user.click(press("修改结论", "负责人结论"));
+  const form = within(region("负责人结论"));
+  await user.click(form.getByRole("radio", { name: "砍" }));
+  const reason = form.getByLabelText("理由（必填）");
+  const reveal = vi.spyOn(reason, "scrollIntoView");
+  await user.tab();
+  expect(reason).toHaveFocus();
+  expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
+  await user.keyboard("等复核");
+  expect(reason).toHaveValue("等复核");
+  expect(reveal).toHaveBeenCalledTimes(1);
+});
+
 it("moves focus to the problem after a confirmed verdict was refused", async () => {
   const user = await show();
   await user.click(press("给出结论", "负责人结论"));
