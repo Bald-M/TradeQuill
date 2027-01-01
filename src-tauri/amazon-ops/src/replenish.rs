@@ -459,6 +459,9 @@ impl Saved {
         }
         match now.ready() {
             Ok(now) => {
+                if now.quote_conflicts_changed(&self.record, ordered) {
+                    reasons.push("候选渠道的头程报价冲突有变化".into());
+                }
                 let ordered = &self.record.order_on;
                 let mut known = self.record.sources(ordered);
                 known.extend(self.refs.iter().map(name));

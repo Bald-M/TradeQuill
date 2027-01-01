@@ -579,6 +579,64 @@ fn overlapping_days_do_not_qualify_as_a_dispatch_window() {
     assert_eq!(case.detail().missing, ["缺少有效的头程报价（air、sea）"]);
 }
 
+/// 模拟旧数据里完全落在长期海运报价内的第二份报价。两份报价都有的日子不能走海运。
+fn nested_quote(db: &mut Connection, from: &str, until: Option<&str>) {
+    next_quote(db, "sea/off_peak", from, "5");
+    let sql = "UPDATE ops_params SET effective_to=CASE WHEN effective_from=?1 THEN ?2 END
+               WHERE table_name='freight_quote' AND param_key='sea/off_peak'";
+    assert_eq!(db.execute(sql, (from, until)).unwrap(), 2);
+}
+
+#[test]
+fn a_quote_nested_on_the_saved_dispatch_day_blocks_finalization() {
+    let mut case = ready();
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    let options = Options {
+        order_units: Some(100),
+        ..Options::default()
+    };
+    let saved = case.save_with(&human(), &options);
+    assert!(case.check().is_ok());
+    let day = &saved.outcome.plan.batches[0].ship_on;
+    let next = date(day).succ_opt().unwrap().to_string();
+    nested_quote(&mut case.db, day, Some(&next));
+    assert!(case.stale_reason().is_some());
+    assert!(case.finalizable().is_err());
+    // 隔天下单绕过了冲突日，但仍须重新确认原来保存的发货安排。
+    case.today = date("2026-03-03");
+    assert_eq!(case.refused().code, "first_batch_blocked");
+}
+
+#[test]
+fn removing_a_nested_quote_requires_a_fresh_plan() {
+    let mut case = ready();
+    nested_quote(&mut case.db, "2026-03-20", Some("2026-04-01"));
+    case.save(&human());
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+    let sql = "UPDATE ops_params SET status='voided'
+               WHERE param_key='sea/off_peak' AND effective_from='2026-03-20'";
+    assert_eq!(case.db.execute(sql, []).unwrap(), 1);
+    assert!(case.stale_reason().is_some());
+    assert!(case.finalizable().is_err());
+}
+
+#[test]
+fn an_elapsed_conflict_alone_does_not_invalidate_a_saved_plan() {
+    let mut case = ready();
+    nested_quote(&mut case.db, "2026-03-04", Some("2026-03-06"));
+    case.save(&human());
+    case.today = date("2026-03-06");
+    assert_eq!((case.stale_reason(), case.finalizable()), (None, Ok(())));
+}
+
+#[test]
+fn an_estimate_must_not_replace_conflicting_quotes_at_dispatch() {
+    let mut case = ready();
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    nested_quote(&mut case.db, "2026-03-12", None);
+    assert_eq!(case.detail().missing, ["缺少有效的头程报价（air、sea）"]);
+}
+
 /// 最早发出日以后的时段一份报价都没有才算缺。能不能排上要算了才知道，排不上时写明渠道和时段。
 #[test]
 fn quotes_that_no_batch_can_use_do_not_count_and_the_reason_names_the_season() {
