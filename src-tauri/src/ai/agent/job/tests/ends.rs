@@ -539,9 +539,15 @@ fn loading_another_database_stops_the_job_and_leaves_the_new_data_alone() {
         let result = storage::restore::import_database(dir.clone(), &source);
         loaded.send(result).unwrap();
     };
-    let done = desk.run(Deepseek, desk.input(), first(load, || Say::Silent));
-    assert_eq!(done.end(), "cancelled SETTINGS_CHANGED");
-    wait.recv().unwrap().unwrap();
+    let vendor = vendor(Deepseek, first(load, || Say::Silent));
+    let (_, run) = desk.start(Deepseek, &vendor.url, desk.input()).unwrap();
+    block_on(run.execute());
+    // 取消能先于导入完成。读取运行状态会核对当前库的租约，须等换库释放独占锁。
+    wait.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+    let job = desk.latest();
+    assert_eq!(job["status"], "cancelled");
+    assert_eq!(job["errorCode"], "SETTINGS_CHANGED");
+    assert_eq!(job["released"], false);
     let db = storage::open(desk.path().into()).unwrap();
     assert!(tasks::list(&db).unwrap().is_empty());
 }
