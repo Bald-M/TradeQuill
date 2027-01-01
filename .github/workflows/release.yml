@@ -37,18 +37,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: packages
+          path: ${{ runner.temp }}/packages
           merge-multiple: true
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir assets
-          find packages -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \) -exec mv {} assets/ \;
-          test "$(find assets -type f | wc -l)" -eq 4
-          cd assets
+          # 仓库里已有 assets 目录，安装包放在检出目录之外。
+          assets="$RUNNER_TEMP/release-assets"
+          notes="$PWD/docs/releases/$GITHUB_REF_NAME.md"
+          mkdir "$assets"
+          find "$RUNNER_TEMP/packages" -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \) -exec mv {} "$assets/" \;
+          test "$(find "$assets" -type f | wc -l)" -eq 4
+          cd "$assets"
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" ./* --draft --verify-tag \
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "$GITHUB_REF_NAME" \
-            --notes-file "../docs/releases/$GITHUB_REF_NAME.md"
+            --notes-file "$notes"
