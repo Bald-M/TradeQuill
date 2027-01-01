@@ -503,6 +503,44 @@ fn a_peak_order_can_ship_off_peak_and_goes_stale_when_that_quote_disappears() {
     assert_eq!(case.refused().code, "first_batch_blocked");
 }
 
+/// 3 月 2 日下单，即使当天完工也要到 3 月 15 日才能发出。报价结束日不含当天。
+#[test]
+fn a_future_quote_must_overlap_a_possible_dispatch_day() {
+    let mut case = ready();
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    let quote = |db: &Connection, from: &str, until: &str| {
+        let sql = "UPDATE ops_params SET effective_from=?1, effective_to=?2
+                   WHERE table_name='freight_quote' AND param_key='sea/off_peak'";
+        assert_eq!(db.execute(sql, [from, until]).unwrap(), 1);
+    };
+    let missing = "缺少有效的头程报价（air、sea）";
+    quote(&case.db, "2026-03-03", "2026-03-15");
+    assert_eq!(case.detail().missing, [missing]);
+    let error = case.preview(&Options::default()).unwrap_err();
+    assert_eq!(error.code, "rate_unavailable");
+    assert_eq!(error.message, format!("还不能测算：{missing}。"));
+
+    // 只覆盖最早一天的报价也不能挡住人调整生产周期。
+    quote(&case.db, "2026-03-15", "2026-03-16");
+    assert!(case.detail().missing.is_empty());
+
+    // 下单日有效的报价即便发货前到期，仍可作为同时段的估算依据。
+    quote(&case.db, TODAY, "2026-03-03");
+    assert!(case.detail().missing.is_empty());
+    assert!(case.preview(&Options::default()).is_ok());
+
+    // 淡季报价只在旺季有效，旺季过后又会是淡季，也没有一天可以用。
+    let mut case = ready();
+    peak_from(&mut case.db, "2026-04-01");
+    peak_until(&mut case.db, "2026-06-01");
+    only_quotes(&case.db, "off_peak");
+    void(&mut case.db, "freight_quote", "air/off_peak");
+    quote(&case.db, "2026-04-01", "2026-06-01");
+    assert_eq!(case.detail().missing, [missing]);
+    quote(&case.db, "2026-04-01", "2026-06-02");
+    assert!(case.detail().missing.is_empty());
+}
+
 /// 最早发出日以后的时段一份报价都没有才算缺。能不能排上要算了才知道，排不上时写明渠道和时段。
 #[test]
 fn quotes_that_no_batch_can_use_do_not_count_and_the_reason_names_the_season() {
