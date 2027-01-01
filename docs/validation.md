@@ -6,7 +6,7 @@
 
 [Issue #68 选品报告与评审](validation/issue68.md)记录报告版本、门禁、评分、评审，以及用首批方案定款的检查，桌面验收待完成。
 
-[Issue #70 内置 Agent](validation/issue70.md)记录三次交付的自动检查和浏览器预览，以及前两次交付在 macOS 与 Windows 桌面的实测结果。第一次是模型用量与每月上限，第二次是附带资料的对话，第三次是后台运行选品任务和识别报价，桌面验收待完成。三次都只用本机假服务器，没有验证真实模型请求、厂商账单和读屏软件。
+[Issue #70 内置 Agent](validation/issue70.md)记录模型用量与每月上限、附带资料的对话、后台选品和报价识别的自动检查及 Windows、macOS 桌面复测。桌面测试使用回环服务。另用 DeepSeek 跑通了[合成选品和报价样本](validation/issue70.md#后台任务的真实模型验证)。Claude 实测、两个真实模型间的平台数字比对、厂商账单和读屏软件仍未验证。
 
 环境：macOS Apple Silicon；Node 22.22.2、pnpm 11.19.0、Rust 1.98.0。
 
