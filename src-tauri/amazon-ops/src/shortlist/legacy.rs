@@ -159,6 +159,7 @@ pub fn decide_legacy_p2(
                 },
             )?;
         }
+        crate::reports::recheck_stage(tx, actor, &task_id)?;
         Ok(updated)
     })
 }

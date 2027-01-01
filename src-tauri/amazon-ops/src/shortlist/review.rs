@@ -1,6 +1,7 @@
 //! 看板按当天的规则计数。报告、交审、补价共用同一套风险判定，已排除的候选仍保留在简化表中。
 use super::{db_error, level_of, level_text, p2_decision, review_key, snapshot, P2Decision};
 use amazon_core::{ParamKey, ParamSnapshot};
+use chrono::NaiveDate;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,12 +44,60 @@ impl ReleaseBasis {
 #[derive(Default)]
 pub(crate) struct RiskReview {
     pub pending: i64,
-    excluded: BTreeSet<String>,
+    pending_candidates: BTreeSet<String>,
+    /// 无法对应到具体产品的历史 P2，须先处理才能判断影响范围。
+    unassigned: bool,
+    /// 被排除的候选和逐条原因。
+    excluded: BTreeMap<String, BTreeSet<String>>,
+    /// 人已把 P2 判为「排除」，不能再改判。P0/P1 没有放行时之后还能放行，不在此列。
+    ruled_out: BTreeSet<String>,
 }
 
 impl RiskReview {
+    fn add_pending(&mut self, candidate: Option<String>) {
+        self.pending += 1;
+        if let Some(id) = candidate {
+            self.pending_candidates.insert(id);
+        } else {
+            self.unassigned = true;
+        }
+    }
+
+    pub(crate) fn pending_for(&self, candidate_id: &str) -> bool {
+        self.unassigned || self.pending_candidates.contains(candidate_id)
+    }
+
     pub(crate) fn allows_pricing(&self, candidate_id: &str) -> bool {
-        self.pending == 0 && !self.excluded.contains(candidate_id)
+        self.pending == 0 && !self.excludes(candidate_id)
+    }
+
+    pub(crate) fn excludes(&self, candidate_id: &str) -> bool {
+        self.excluded.contains_key(candidate_id)
+    }
+
+    /// 被排除的原因，写明是哪条风险。没有被排除时为空。
+    pub(crate) fn reasons(&self, candidate_id: &str) -> Vec<String> {
+        let reasons = self.excluded.get(candidate_id);
+        reasons.into_iter().flatten().cloned().collect()
+    }
+
+    pub(crate) fn rules_out(&self, candidate_id: &str) -> bool {
+        self.ruled_out.contains(candidate_id)
+    }
+
+    fn exclude(&mut self, candidate_id: String, reason: String) {
+        self.excluded
+            .entry(candidate_id)
+            .or_default()
+            .insert(reason);
+    }
+
+    fn rule_out(&mut self, candidate_id: String, risk: &str, reason: &str) {
+        self.ruled_out.insert(candidate_id.clone());
+        self.exclude(
+            candidate_id,
+            format!("{risk}：判为「排除」，理由：{reason}"),
+        );
     }
 }
 
@@ -68,20 +117,30 @@ pub(crate) fn risk_reviews(
     conn: &Connection,
     task_id: Option<&str>,
 ) -> Result<BTreeMap<String, RiskReview>, String> {
+    risk_reviews_on(conn, task_id, chrono::Local::now().date_naive())
+}
+
+/// 按 `today` 当天生效的风险规则判定。
+pub(crate) fn risk_reviews_on(
+    conn: &Connection,
+    task_id: Option<&str>,
+    today: NaiveDate,
+) -> Result<BTreeMap<String, RiskReview>, String> {
     let mut reviews = BTreeMap::<String, RiskReview>::new();
     for item in super::legacy::list(conn, task_id)? {
         let review = reviews.entry(item.task_id).or_default();
         match (item.decision, item.candidate_id) {
             (Some(P2Decision::Exclude), Some(id)) => {
-                review.excluded.insert(id);
+                let risk = format!("历史 P2 {}", item.label);
+                review.rule_out(id, &risk, item.reason.as_deref().unwrap_or_default());
             }
             (Some(P2Decision::ContinueWithConditions), Some(_)) => {}
-            _ => review.pending += 1,
+            (_, candidate) => review.add_pending(candidate),
         }
     }
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT c.task_id,r.code,s.final_params,c.uid,r.uid,r.version,o.released
+            "SELECT c.task_id,r.code,s.final_params,c.uid,r.uid,r.version,o.released,r.note,s.reason
          FROM ops_candidate_risks r JOIN ops_candidates c ON c.uid=r.candidate_id AND c.deleted=0
          {DECISION_JOIN}
          LEFT JOIN ops_rule_overrides o ON o.candidate_id=c.uid AND o.rule='risk' AND o.deleted=0
@@ -90,30 +149,39 @@ pub(crate) fn risk_reviews(
         .map_err(db_error)?;
     let mut rows = stmt.query(params![task_id]).map_err(db_error)?;
     let mut rules = None;
-    let mut releases: BTreeMap<(String, String), (ReleaseBasis, Value)> = BTreeMap::new();
+    let mut releases: BTreeMap<(String, String), (ReleaseBasis, Value, Vec<String>)> =
+        BTreeMap::new();
     while let Some(row) = rows.next().map_err(db_error)? {
         let task: String = row.get(0).map_err(db_error)?;
         let review = reviews.entry(task.clone()).or_default();
         let code: String = row.get(1).map_err(db_error)?;
         let params = match &rules {
             Some(params) => params,
-            None => rules.insert(snapshot(conn, chrono::Local::now().date_naive())?),
+            None => rules.insert(snapshot(conn, today)?),
         };
         let candidate: String = row.get(3).map_err(db_error)?;
         let level = level_of(params, &code).ok().map(level_text);
+        let risk = format!("{} {}", level.unwrap_or_default(), risk_label(&code));
         match level {
             Some("P0" | "P1") => {
+                let note: Option<String> = row.get(7).map_err(db_error)?;
+                let note = note
+                    .filter(|note| !note.trim().is_empty())
+                    .map(|note| format!("，备注：{note}"))
+                    .unwrap_or_default();
                 let released: Option<String> = row.get(6).map_err(db_error)?;
                 let Some(released) = released else {
-                    review.excluded.insert(candidate);
+                    review.exclude(candidate, format!("{risk}：没有放行{note}"));
                     continue;
                 };
-                let (basis, _) = releases.entry((task, candidate)).or_insert_with(|| {
+                let (basis, _, lapsed) = releases.entry((task, candidate)).or_insert_with(|| {
                     (
                         ReleaseBasis::default(),
                         serde_json::from_str(&released).unwrap_or(Value::Null),
+                        Vec::new(),
                     )
                 });
+                lapsed.push(format!("{risk}：原放行已失效，须重新核对{note}"));
                 basis.add(
                     &row.get::<_, String>(4).map_err(db_error)?,
                     level,
@@ -125,20 +193,24 @@ pub(crate) fn risk_reviews(
                 match p2_decision(decision.as_deref()) {
                     Some(P2Decision::ContinueWithConditions) => {}
                     Some(P2Decision::Exclude) => {
-                        review.excluded.insert(candidate);
+                        let reason: Option<String> = row.get(8).map_err(db_error)?;
+                        review.rule_out(candidate, &risk, reason.as_deref().unwrap_or_default());
                     }
-                    _ => review.pending += 1,
+                    _ => review.add_pending(Some(candidate)),
                 }
             }
             Some("P3") => {}
             // 不能确认风险级别时也不能静默推进。
-            _ => review.pending += 1,
+            _ => review.add_pending(Some(candidate)),
         }
     }
     if let Some(params) = rules {
-        for ((task, candidate), (basis, released)) in releases {
+        for ((task, candidate), (basis, released, lapsed)) in releases {
             if !basis.covered(&candidate, &params, &released) {
-                reviews.entry(task).or_default().excluded.insert(candidate);
+                let review = reviews.entry(task).or_default();
+                for reason in lapsed {
+                    review.exclude(candidate.clone(), reason);
+                }
             }
         }
     }
@@ -167,7 +239,7 @@ pub(crate) fn report_exclusions(
             return Err("当前候选均被风险规则排除，不能进入报告。".into());
         }
     }
-    Ok(review.excluded)
+    Ok(review.excluded.into_keys().collect())
 }
 
 // 只翻译显示名称；级别和处理规则始终取自有效参数。允许团队增加自定义代码。

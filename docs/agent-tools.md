@@ -18,7 +18,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | `quote_get`          | `channel`、`shipOn`、`season`（`offPeak` 或 `peak`）。按发货日查已确认的渠道报价及版本。新报价用详情中展示的渠道键。   |
 | `cost_estimate`      | `candidateId` 和 `shipOn`。平台从已有指标和确认的参数试算，保存结果，返回 `calculationId`。                            |
 | `replenish_simulate` | `candidateId`，可选 `options`。以当天为下单日测算[首批分批方案](first-batch-plan.md)，保存结果，返回 `calculationId`。 |
-| `replenish_plan_get` | `candidateId`。返回最近一次由人保存的首批方案，附能否定款、是否过期及原因。没有时返回 `plan_unavailable`。             |
+| `replenish_plan_get` | `candidateId`。返回最近一次由人保存的首批方案，附能否定款、是否过期、是否已结束及原因。没有时返回 `plan_unavailable`。 |
 | `data_query`         | `scope` 与 `kind`。按范围查询快照、指标、成本、证据、用量和草稿。                                                      |
 | `metrics_summary`    | `scope` 与 `metric`。平台计算计数、均值、分布和降序排名，列出出处。                                                    |
 
@@ -48,7 +48,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 
 - 只附带一个候选时，`data_query` 的 `evidence` 只给两种原文：单独查这个商品的（参数里只有它的 ASIN），和它自己的 1688 报价。类目或关键词列表、批量详情等证据里还有其他商品，只返回 `evidenceId`、`source`、`tool`、`fetchedAt` 和说明 `note`。其他查询本来就只返回这个候选的记录。报告草稿是 Agent 写的文字，平台不检查里面有没有提到别的商品。
 - 任务和候选由平台填写。模型换成别的任务或候选，或只给类目时返回 `scope_denied`。表中没有列出的工具返回 `permission_denied`，包括 `source_query`、`task_claim`、提交类工具，以及 `replenish_simulate` 和 `replenish_plan_get`。因此对话不会联网取证、消耗卖家精灵次数、领取任务、占用租约或测算首批方案。
-- 由人保存的首批方案只随 `data_query` 的成本段草稿附摘要：件数、批数、资金占用最高点和单件完整成本，逐行明细用 `costLines` 查。对话也不能定款。
+- 由人保存的首批方案只随 `data_query` 的成本段草稿附摘要：件数、批数、资金占用最高点和单件完整成本，逐行明细用 `costLines` 查。[选品报告](selection-report.md)的版本、门禁、评分、评审和结论没有对应的工具，对话读不到，也不能定款。
 - 对话一律按只读执行，与登记的权限无关。`cost_estimate` 照常保存试算记录，`cache_lookup` 命中照常记一条零消耗用量。
 - 每次调用前重新核对内置 Agent 是否启用。已停用返回 `AGENT_DISABLED`，读不到接入库返回 `AGENT_UNAVAILABLE`。
 - 交给平台的每次调用都写一条审计，记在「内置 Agent」名下，超出范围或没有权限的也记。参数和结果不写入审计或会话。
@@ -59,7 +59,7 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 2. 需要补价时进入 `pricing`，所有候选已有采购价时也可直接进入 `shortlisted`。采购页链接采用 `https://detail.1688.com/offer/123.html` 形式。`priceCny` 是起订量对应的正十进制文本，`moq` 是正整数。`tiers` 最多 20 项，每项包含 `minQuantity` 和 `priceCny`，件数从起订量以上依次递增。
 3. 在 `shortlisted` 核对指标、规则和试算，进入 `reporting`。未判定和待补资料的 P2 都会阻止进入报告。未放行的 P0/P1、P2 判为排除的候选不能写入报告。所有候选都被排除时也不能推进。原先被排除的候选在 `shortlisted` 或 `reporting` 放行后，续租返回的说明书会列出 `missingPriceCandidateIds`。仅未录过价、现已符合风险要求且在清单中的候选可由持租约者补首笔采购价，已有报价不能在这两个阶段改写。
 4. 为每个候选提交 `product`、`cost`、`competition`、`lifecycle`、`ip`、`reviews` 六段草稿。每段附 1–20 条关联证据，最多引用 20 份本候选的有效试算。成本段必须引用至少一份 `cost_estimate` 的试算，还可以引用 `replenish_simulate` 的首批方案，其他段可选。正文和理由只写分析，数值由平台根据引用提供。产品段的 `checks` 按 `rules_get` 模板填写，每项为 `{"passed":true,"reason":"…"}`。
-5. 交到 `reviewing` 前，平台重新检查每个候选本轮最新的六段和依据。重跑后旧稿保留，不能用来补齐新一轮。判断留、砍、待定和执行后续业务操作由人负责。
+5. 交到 `reviewing` 前，平台重新检查每个候选本轮最新的六段和依据。通过后在同一事务里为每个未被排除的候选保存一版[选品报告](selection-report.md)，任一份保存失败时阶段不变。重跑后旧稿和旧版报告保留，不能用来补齐新一轮，再次交审会另存一版。综合评分、评审、留砍待定、排雷和定款由人负责，没有对应的 Agent 工具。
 
 租约从领取或最近一次 `task_progress` 起算 15 分钟。暂停、改派、挂起或重跑会使旧租约失效。遇到 `lease_invalid` 停止提交，重新领取后从返回的阶段继续。不可沿用旧编号。当前租约只在本机 SQLite 仲裁，跨设备由 #71 接入。
 
@@ -123,6 +123,16 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 | 市场与集中度 | `top100MonthlyUnits`、`rank5MonthlyUnits`，以及 `listing`、`brand`、`seller` 分别加 `Top3Units` 和 `Top100Units` |
 | 自营         | `amazonRetailTop5`、`amazonBasicsInHead`、`vcInHead`                                                             |
 
+### 选品报告可读取的补充证据
+
+以下是[报告](selection-report.md#六部分)可识别的原始字段。现有数据源不一定提供，缺少时显示「缺数据」，格式或数值有误时显示「数据有误」和原因。Agent 只能引用已有证据编号，不能把这些字段作为工具参数提交。报告不另发联网请求。
+
+- 成本、需求与竞争、生命周期各自只查本段引用且已核验的美国站商品证据，按任务和 ASIN 唯一匹配。
+- `searchPagePricesUsd` 为前两页或前三页的美元售价，按页分组。各页必须非空、价格必须是正数。平台从全部价格计算区间。
+- `coreKeywordMonthlySearches` 和 `coreKeywordSearchResults` 是非负整数。`keywordConcentrationRatio` 是数据源提供的 0–1 比率。平台按百分比显示，保留原始值供核对。
+- `monthlySearchTrend` 至少包含两个月的 `{ month: "YYYY-MM", searches: 123 }`，月份不能重复，搜索量为非负整数。只采纳同一份趋势证据里的 `lifecycleType`，可为「刚需型」「季节型」「爆发型」「不稳定型」。
+- 精准类目月销量前百样本中，`bsr` 完整覆盖第 1–100 名时才统计 BSR 前百。每条样本都有布尔值 `isAmazonRetail` 且总销量大于零时，按代表变体销量计算自营份额。
+
 ## 查数与核对试算
 
 `scope` 至少给出 `taskId`、`category`、`candidateId` 之一，同时提供时取交集。`category` 匹配类目选品任务的完整输入值。`page` 从 1 开始，`pageSize` 为 1–50，通常默认 20，成本列表默认 1。`hasMore` 表示仍有下一页。
@@ -132,9 +142,10 @@ MCP 的 `tools/list` 返回当前权限可用的工具和 JSON Schema。调用�
 - `cost_estimate` 使用商品克重、三边厘米数、美元售价和人民币采购价。`shipOn` 是 `YYYY-MM-DD` 格式的计划发货日。负责人以 `US/<ASIN>` 为键在 `selection.costPlan` 中确认渠道、类目、包装、装箱、卖家和销售假设。参见[合成参数示例](../src-tauri/amazon-ops/src/tests/fixtures/agent_cost.json)，其中费率和假设仅供测试。
 - 缺原始依据、确认方案或费率时会报告原因，不能以 Agent 自填值替代。按发货日取参数快照，各渠道的淡季、旺季分别计算，单格缺费率会在对应格返回错误。所有格子都失败时，不会生成可用于报告的试算编号。成本段未附试算编号，或引用的试算没有可用结果时，提交和交审都会返回 `calculation_missing`。试算不存在、归属不符或输入证据失效时返回 `evidence_missing`。查询结果含 `calculationId`、`inputs`、`paramRefs`、计算人和时间。`breakdownCount` 指示可逐页核对的明细行数。
 
-- `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。任务已定款或已淘汰后，`replenish_plan_get` 不再判断方案是否过期，`stale` 一律为 `false`。一次全部发出仅缺头程报价时，返回的 `baseline` 为 `null`，原因在 `skipped` 中，可用分批方案仍在 `plan` 和 `alternatives` 中。返回内容不含逐行明细，`breakdownCount` 指示行数。
+- `replenish_simulate` 的 `options` 可含 `orderUnits`、`productionDays`、`minimumOrder`、`depositShare`、`adCostUsd` 和 `sales`，省略的项由平台取值，范围见[可以调整的项](first-batch-plan.md#可以调整的项)。件数、日期、渠道和金额都由平台计算，不接受 Agent 自算的结果。Agent 保存的试算只供报告引用，不会成为页面上的方案，也不能用来定款。一次全部发出仅缺头程报价时，返回的 `baseline` 为 `null`，原因在 `skipped` 中，可用分批方案仍在 `plan` 和 `alternatives` 中。返回内容不含逐行明细，`breakdownCount` 指示行数。
+- `replenish_plan_get` 和下面 `firstBatch` 里的 `closedReason` 不为空时，写明产品已定款或任务已结束。这时不能再保存方案，也不再判断过期，`finalizable` 只是保存时的结论，不要转述成还可以定款。
 - 测算失败时返回 `evidence_missing`、`cost_plan_unavailable`、`rules_unavailable`、`rate_unavailable`、`first_batch_changed`、`task_closed` 或 `invalid_arguments`。前四种需要补齐资料，请负责人处理，不要改用自填数字。
-- `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，报告里写「尚未测算首批方案」，不写零。
+- `data_query` 的 `reports` 在成本段附 `firstBatch`，内容是由人保存的首批方案的单件完整成本。没有方案时 `status` 为 `missing`，`message` 为「尚未测算首批方案」，不写零。选品报告页的「成本结构」和「定款交接」显示同一份方案。定款只能由人在报告页提交，没有对应的工具。
 
 ## 向选品简化表提供资料
 

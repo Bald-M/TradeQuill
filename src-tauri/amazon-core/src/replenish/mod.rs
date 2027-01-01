@@ -1,14 +1,16 @@
 //! 首批备货分批方案（需求-04 第 2–7 节，需求-01 F8）。
 //!
 //! 在下单日的参数快照上，把每种拆法和渠道组合排成批次，逐日模拟正常、乐观、保守三条销量线，
-//! 算出单件完整成本和资金占用曲线，再按检查项和成本选出推荐方案。
+//! 算出单件完整成本和资金占用曲线，再按检查项和成本选出推荐方案。头程报价按各批发出那天取。
 //! 只给结论，定款和下单由人确认；上架后的动态补货不在这里。
 
+mod calendar;
 mod explain;
 mod plan;
 mod rules;
 mod schedule;
 
+pub use calendar::{LatestShip, SeasonSpan, ShipCalendar};
 pub use plan::grouped;
 pub use rules::{default_replenish_rules, ramp_sales, REPLENISH_RULE_TABLE};
 pub use schedule::earliest_dispatch;
@@ -23,7 +25,9 @@ use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::cost::detail::invalid;
 use crate::cost::{Billed, CostInput, Season};
-use crate::{Breakdown, Calculation, CoreError, Currency, Money, ParamKey, ParamSnapshot};
+use crate::{
+    Breakdown, Calculation, CoreError, Currency, Money, ParamKey, ParamRecord, ParamSnapshot,
+};
 use plan::yuan;
 use schedule::{Planner, Rough, Step};
 
@@ -51,8 +55,10 @@ pub struct FirstBatchInput {
     /// 乐观线、保守线相对正常线的倍数。
     pub optimistic: Decimal,
     pub conservative: Decimal,
-    /// 从下单日起的淡旺季分段。
+    /// 淡旺季分段，第一段不晚于下单日。更早的日子按第一段算。
     pub seasons: Vec<SeasonFrom>,
+    /// 头程报价的全部记录。各批用发出日有效的那份，没有时用下单日有效的同时段报价估算。
+    pub quotes: Vec<ParamRecord>,
     /// 淡旺季参数没有覆盖到的第一天，之后沿用最后一段，比较方案时计入提醒。
     pub season_until: Option<NaiveDate>,
     /// 人指定的下单件数，留空则按 `first_order_cover_days` 天的销量。

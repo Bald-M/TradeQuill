@@ -10,7 +10,7 @@ use crate::{
     tasks::Stage,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
-use rust_decimal::Decimal;
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -81,22 +81,27 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ("vcInHead", "vc_in_head", "个"),
 ];
 
-fn value_for(name: &str, unit: &str, raw: &RawValue) -> Result<Decimal> {
+fn measurement(raw: &RawValue) -> Result<Decimal> {
     // 数据源既可返回十进制文本，也可返回 JSON 数字。直接读取原始数字，避免经 f64 丢失末位。
     let text = raw.get();
-    let value = if text.starts_with('"') {
+    if text.starts_with('"') {
         decimal(&serde_json::from_str::<String>(text).map_err(|_| evidence_missing())?)
     } else {
         decimal(text)
     }
-    .map_err(|_| ToolError::new("invalid_evidence", "请核对证据中的十进制指标。"))?;
+    .map_err(|_| ToolError::new("invalid_evidence", "请核对证据中的十进制指标。"))
+}
+
+pub(crate) fn value_for(name: &str, unit: &str, raw: &RawValue) -> Result<Decimal> {
+    let value = measurement(raw)?;
     let valid = match name {
         "rating" => value <= Decimal::from(5),
         "amazon_basics_in_head" => value == Decimal::ZERO || value == Decimal::ONE,
         "amazon_retail_top5" => value.fract().is_zero() && value <= Decimal::from(5),
         "bsr" => value > Decimal::ZERO && value.fract().is_zero(),
         "core_keyword_cpc" => true,
-        _ if matches!(unit, "件" | "个") => value.fract().is_zero(),
+        "keyword_concentration" => value <= Decimal::ONE,
+        _ if matches!(unit, "件" | "个" | "次") => value.fract().is_zero(),
         _ => value > Decimal::ZERO,
     };
     if !valid || value > Decimal::from(1_000_000_000_000_i64) {
@@ -155,8 +160,26 @@ pub(crate) fn product<'a>(row: &'a evidence::Evidence, asin: &str) -> Result<Fie
     Ok(item)
 }
 
+/// Top100 样本里的一个商品，按月销量从高到低排列。
+pub(crate) struct SampleRow {
+    pub(crate) asin: String,
+    pub(crate) title: Option<String>,
+    pub(crate) monthly_sales: u32,
+    /// 缺失和格式错误须分别显示，都不影响已核验的月销量。非美元商品没有美元报价。
+    pub(crate) price: Option<Result<Decimal>>,
+    pub(crate) bsr: Option<Result<u64>>,
+    pub(crate) retail: Option<Result<bool>>,
+}
+
 // 只从同一精准类目的完整首页计算。缺项、乱序或混用销量口径时不生成市场指标。
 fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decimal, Decimal)> {
+    let rows = market_rows(row, task_input)?;
+    let total: u64 = rows.iter().map(|item| u64::from(item.monthly_sales)).sum();
+    Some((Decimal::from(total), Decimal::from(rows[4].monthly_sales)))
+}
+
+/// 市场指标和报告的竞品样本共用同一份校验。
+pub(crate) fn market_rows(row: &evidence::Evidence, task_input: &Value) -> Option<Vec<SampleRow>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Sample {
@@ -177,6 +200,12 @@ fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decima
         monthly_sales: u32,
         monthly_sales_scope: String,
         node_id_path: String,
+        // 只用于展示，缺少或格式不对时不影响市场指标。
+        title: Option<Value>,
+        price: Option<Box<RawValue>>,
+        currency: Option<Value>,
+        bsr: Option<Box<RawValue>>,
+        is_amazon_retail: Option<Value>,
     }
     let args = &row.arguments;
     let category = args["categoryId"].as_str()?;
@@ -206,23 +235,41 @@ fn market_sample(row: &evidence::Evidence, task_input: &Value) -> Option<(Decima
         return None;
     }
     let mut seen = BTreeSet::new();
-    let mut total = 0u64;
     let mut previous = u32::MAX;
-    for item in &sample.items {
+    let mut rows = Vec::with_capacity(sample.items.len());
+    for item in sample.items {
+        let asin = asin(&item.asin).ok()?;
         if item.node_id_path != category
             || item.monthly_sales_scope != "representative_variant"
-            || !seen.insert(asin(&item.asin).ok()?)
+            || !seen.insert(asin.clone())
             || item.monthly_sales > previous
         {
             return None;
         }
         previous = item.monthly_sales;
-        total += u64::from(previous);
+        let usd = item.currency.is_none_or(|currency| currency == "USD");
+        rows.push(SampleRow {
+            asin,
+            title: item
+                .title
+                .and_then(|title| title.as_str().map(str::to_string))
+                .filter(|title| text_ok(title, 512)),
+            price: item
+                .price
+                .filter(|_| usd)
+                .map(|raw| value_for("price", "USD", &raw)),
+            monthly_sales: item.monthly_sales,
+            bsr: item.bsr.map(|raw| {
+                value_for("bsr", "名", &raw)?
+                    .to_u64()
+                    .ok_or_else(evidence_missing)
+            }),
+            retail: item
+                .is_amazon_retail
+                .map(|value| value.as_bool().ok_or_else(evidence_missing)),
+        });
     }
-    Some((
-        Decimal::from(total),
-        Decimal::from(sample.items[4].monthly_sales),
-    ))
+    Some(rows)
 }
 
 impl Input for Candidates {

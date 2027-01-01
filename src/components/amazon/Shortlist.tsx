@@ -45,20 +45,28 @@ type Tasks =
       tasks: BoardCard[];
     };
 
+/** 从选品报告打开时沿用报告的任务、发货日、渠道和日销。 */
+export interface ShortlistPreset extends ShortlistOptions {
+  taskId: string;
+  asOf: string;
+}
+
 export function Shortlist({
+  preset,
   onSelect,
   onAsk,
 }: {
+  preset?: ShortlistPreset;
   /** 当前查看的任务，供对话栏提示附带。 */
   onSelect?: (context: ChatContext) => void;
   /** 在对话栏里提供一个候选；`opener` 是关闭对话栏后取回焦点的按钮。 */
   onAsk?: (context: ChatContext, opener: HTMLElement) => void;
 }) {
   const [tasks, setTasks] = useState<Tasks>({ kind: "loading" });
-  const [taskId, setTaskId] = useState("");
-  const [asOf, setAsOf] = useState(localDateValue());
-  const [channel, setChannel] = useState("");
-  const [daily, setDaily] = useState("");
+  const [taskId, setTaskId] = useState(preset?.taskId ?? "");
+  const [asOf, setAsOf] = useState(preset?.asOf ?? localDateValue());
+  const [channel, setChannel] = useState(preset?.channel ?? "");
+  const [daily, setDaily] = useState(preset?.dailySales ?? "");
   const validDaily =
     daily === "" ||
     (/^\d{1,9}(\.\d{1,3})?$/.test(daily) && /[1-9]/.test(daily));

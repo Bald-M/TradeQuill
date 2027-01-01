@@ -243,7 +243,7 @@ fn quote_and_cost_tools_preserve_missing_cells_without_silently_using_expired_da
     reject(&mut db, "cost_estimate", args, "rate_unavailable");
 }
 
-struct LocalKey;
+pub(super) struct LocalKey;
 impl crate::rates::OwnerStore for LocalKey {
     fn register(&self, _: &str) -> Result<String, String> {
         Ok("local".into())

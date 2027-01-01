@@ -45,6 +45,12 @@ export interface FirstBatchEntry {
   latest: FirstBatchBrief | null;
 }
 
+/** 打开某个候选的方案要带的内容，读到方案之前先用它显示标题。 */
+export type FirstBatchTarget = Pick<
+  FirstBatchEntry,
+  "candidateId" | "taskId" | "asin" | "title" | "taskTitle" | "stage"
+>;
+
 export interface FirstBatchPage {
   entries: FirstBatchEntry[];
   total: number;
@@ -136,6 +142,8 @@ export interface FirstBatch {
 
 export interface FirstBatchDetail {
   entry: FirstBatchEntry;
+  /** 产品已定款或任务已结束、不能再保存方案的原因，这时只供查看。 */
+  closedReason: string | null;
   canLoadRules: boolean;
   missing: string[];
   defaults: FirstBatchOptions & { salesSource: string };

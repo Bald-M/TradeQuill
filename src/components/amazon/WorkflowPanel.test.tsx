@@ -247,6 +247,36 @@ it("shows loading, then a failure with retry, then the empty state", async () =>
   expect(invoke).toHaveBeenLastCalledWith("list_ops_flows", { page: 1 });
 });
 
+it("moves to the panel when a retry works and its button is gone", async () => {
+  const user = userEvent.setup();
+  invoke.mockRejectedValueOnce(unavailable).mockResolvedValueOnce(page([]));
+  const { container } = render(<WorkflowPanel />);
+  (await screen.findByRole("button", { name: "重试" })).focus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText(/还没有流程任务/)).toBeVisible();
+  expect(container.firstElementChild).toHaveFocus();
+});
+
+it("leaves what is being typed beside the panel alone when a retry is slow", async () => {
+  const user = userEvent.setup();
+  const reading = deferred<FlowPage>();
+  invoke
+    .mockRejectedValueOnce(unavailable)
+    .mockReturnValueOnce(reading.promise);
+  render(
+    <>
+      <WorkflowPanel />
+      <input aria-label="旁边的输入框" />
+    </>,
+  );
+  await user.click(await screen.findByRole("button", { name: "重试" }));
+  await user.type(screen.getByLabelText("旁边的输入框"), "甲");
+  await act(async () => reading.resolve(page([])));
+  expect(await screen.findByText(/还没有流程任务/)).toBeVisible();
+  await user.keyboard("乙");
+  expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
+});
+
 it("traces each event to its trigger time and the tasks it created", async () => {
   invoke.mockResolvedValue(
     page([

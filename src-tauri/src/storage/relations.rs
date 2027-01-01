@@ -115,6 +115,7 @@ const RELATIONS: &[(i64, &[Relation])] = &[
         ],
     ),
     (24, amazon_ops::CONVERSATION_RELATIONS),
+    (25, amazon_ops::REPORT_RELATIONS),
 ];
 
 pub(super) fn for_version(version: i64) -> impl Iterator<Item = Relation> {

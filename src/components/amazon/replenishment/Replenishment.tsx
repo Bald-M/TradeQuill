@@ -3,10 +3,12 @@ import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useGuardedNavigation } from "@/components/ui/unsaved-changes";
 import { errorText, stageLabels } from "@/lib/amazon-ops";
+import type { ChatContext } from "@/lib/chat";
 import {
   listFirstBatches,
   type FirstBatchEntry,
   type FirstBatchPage,
+  type FirstBatchTarget,
 } from "@/lib/first-batch";
 import { fillingOutside } from "@/lib/focus";
 import { scroller, shortTime, td, tdWrap, th } from "../shortlist/common";
@@ -14,15 +16,25 @@ import { PlanDetail } from "./PlanDetail";
 import { money, units } from "./format";
 
 /** 补货计划目前只有首批备货方案，动态补货由 #73 实现。 */
-export function Replenishment() {
+export function Replenishment({
+  initialTarget,
+  onSelect,
+}: {
+  /** 从选品报告打开时直接进入的候选。 */
+  initialTarget?: FirstBatchTarget;
+  /** 正在看的候选，供对话栏提示附带；清单里没有选定候选，为 null。 */
+  onSelect?: (context: ChatContext | null) => void;
+}) {
   const [list, setList] = useState<FirstBatchPage | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<FirstBatchEntry | null>(null);
+  const [open, setOpen] = useState<FirstBatchTarget | null>(
+    initialTarget ?? null,
+  );
   const request = useRef(0);
   const wanted = useRef(1);
   const container = useRef<HTMLElement>(null);
-  const switched = useRef(false);
+  const switched = useRef(!!initialTarget);
   const guard = useGuardedNavigation();
 
   const load = useCallback(async (page = wanted.current) => {
@@ -41,18 +53,30 @@ export function Replenishment() {
   }, []);
 
   useEffect(() => {
-    void load();
+    // 直接进入候选时先不读列表，返回列表时再读。
+    if (!initialTarget) void load();
     return () => {
       request.current++;
     };
-  }, [load]);
+  }, [initialTarget, load]);
 
   // 列表和详情互换后原按钮已不在，焦点交给当前视图。保存后离开时用户可能正在对话栏里输入，不打断。
   useEffect(() => {
     if (switched.current && !fillingOutside(container.current))
       container.current?.focus();
   }, [open]);
-  function show(entry: FirstBatchEntry | null) {
+  useEffect(() => {
+    onSelect?.(
+      open && {
+        taskId: open.taskId,
+        taskTitle: open.taskTitle,
+        candidateId: open.candidateId,
+        candidateAsin: open.asin,
+        candidateTitle: open.title,
+      },
+    );
+  }, [open, onSelect]);
+  function show(entry: FirstBatchTarget | null) {
     switched.current = true;
     setOpen(entry);
   }
@@ -68,6 +92,7 @@ export function Replenishment() {
         <PlanDetail
           key={open.candidateId}
           entry={open}
+          reportTitle={open === initialTarget ? open.title : null}
           onRetry={() => container.current?.focus()}
           onBack={() =>
             guard(() => {

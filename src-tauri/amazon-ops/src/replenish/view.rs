@@ -123,11 +123,10 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 阻止定款的原因。
-    pub(super) fn blocking(&self) -> String {
+    /// 阻止定款的原因，逐条列出。
+    pub(super) fn blocking(&self) -> Vec<String> {
         let blocking = self.issues.iter().filter(|issue| issue.blocking);
-        let reasons: Vec<_> = blocking.map(|issue| issue.message.as_str()).collect();
-        reasons.join("；")
+        blocking.map(|issue| issue.message.clone()).collect()
     }
 
     /// 走法：各批的渠道和件数。日期和金额随下单日变，不算在内。
@@ -329,7 +328,7 @@ pub struct FirstBatch {
     pub calculation_id: Option<String>,
     pub calculated_at: Option<String>,
     pub calculated_by: Option<String>,
-    /// 所用参数或证据已经不是现在这一版。任务已定款或已淘汰时不再判断，一律为 `false`。
+    /// 所用参数或证据已经不是现在这一版。产品已定款或任务已结束时不再判断，一律为 `false`。
     pub stale: bool,
     pub stale_reason: Option<String>,
     #[serde(flatten)]
@@ -379,6 +378,8 @@ pub struct Page {
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
     pub entry: Entry,
+    /// 产品已定款或任务已结束、不能再保存方案的原因，这时只供查看。
+    pub closed_reason: Option<&'static str>,
     pub can_load_rules: bool,
     /// 缺哪些证据或参数。不为空时不能测算。
     pub missing: Vec<String>,

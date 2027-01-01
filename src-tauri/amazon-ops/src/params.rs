@@ -319,6 +319,13 @@ pub(crate) fn insert_version(
         }
     }
     insert(tx, actor, &record)?;
+    // 风险分级换版后原放行失效，评审中的任务要跟着核对阶段。Agent 存的草稿不参与计算。
+    if matches!(actor, Actor::Human(_)) && record.key == ParamKey::new("screen_rule", "risk_levels")
+    {
+        for task in crate::tasks::list(tx)? {
+            crate::reports::recheck_stage(tx, actor, &task.id)?;
+        }
+    }
     Ok(ParamView::from(record))
 }
 
@@ -412,6 +419,7 @@ pub(crate) fn lines(breakdown: &amazon_core::Breakdown) -> Vec<Value> {
 }
 
 /// 保存平台计算的输入、参数版本、输出和明细。引用的参数版本必须是该参数的最新版本、已生效且覆盖计算日期。
+/// 头程报价按发货那天选，可以在计算日期之后才生效。
 pub fn record_calculation<T: Serialize>(
     conn: &mut Connection,
     actor: &Actor,
@@ -448,7 +456,8 @@ pub(crate) fn record_calculation_in<T: Serialize>(
                 // 替换的旧版本仍标为 active，不能再进入新的计算记录。
                 "SELECT EXISTS (SELECT 1 FROM ops_params p
                         WHERE uid = ?1 AND version = ?2 AND deleted = 0 AND status = 'active'
-                          AND effective_from <= ?3 AND (effective_to IS NULL OR ?3 < effective_to)
+                          AND (effective_from <= ?3 OR table_name = 'freight_quote')
+                          AND (effective_to IS NULL OR ?3 < effective_to)
                           AND version = (SELECT max(version) FROM ops_params
                                          WHERE uid = p.uid AND deleted = 0))",
                 params![param_id, version, breakdown.as_of.to_string()],
@@ -483,6 +492,38 @@ pub(crate) fn record_calculation_in<T: Serialize>(
     .map_err(db_error)?;
     audit::created(tx, actor, "ops_calculations", &id, 1)?;
     Ok(id)
+}
+
+/// 同一任务已有输入、明细和结果都相同的记录时直接引用，生成报告不重复留底。
+pub(crate) fn record_once_in<T: Serialize>(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    task_id: &str,
+    kind: &str,
+    input: &impl Serialize,
+    calculation: &Calculation<T>,
+) -> Result<String, String> {
+    let known: Option<String> = tx
+        .query_row(
+            "SELECT uid FROM ops_calculations
+             WHERE task_id = ?1 AND kind = ?2 AND as_of = ?3 AND input = ?4 AND output = ?5
+               AND breakdown = ?6 AND deleted = 0 ORDER BY id DESC LIMIT 1",
+            params![
+                task_id,
+                kind,
+                calculation.breakdown.as_of.to_string(),
+                serde_json::to_string(input).map_err(json_error)?,
+                serde_json::to_string(&calculation.result).map_err(json_error)?,
+                Value::from(lines(&calculation.breakdown)).to_string(),
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    match known {
+        Some(id) => Ok(id),
+        None => record_calculation_in(tx, actor, Some(task_id.into()), kind, input, calculation),
+    }
 }
 
 pub fn get_calculation(conn: &Connection, id: &str) -> Result<CalculationRecord, String> {

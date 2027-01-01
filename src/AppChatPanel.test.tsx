@@ -27,7 +27,9 @@ import {
   type ChatSession,
   type SendResult,
 } from "@/lib/chat";
+import { getReportOverview, type ReportOverview } from "@/lib/amazon-reports";
 import { getCommerceSnapshot } from "@/lib/commerce";
+import { getFirstBatch, listFirstBatches } from "@/lib/first-batch";
 import {
   getProduct,
   listProducts,
@@ -36,6 +38,7 @@ import {
 } from "@/lib/product-archive";
 import { listFlows } from "@/lib/workflow";
 import { getWorkspaceStatus, importDatabase } from "@/lib/workspace";
+import { chooseSelectOption } from "@/test/select";
 import App from "./App";
 
 vi.mock("@/hooks/use-daily-reminder", () => ({ useDailyReminder: () => "" }));
@@ -62,6 +65,15 @@ vi.mock("@/lib/ai", async (original) => ({
 vi.mock("@/lib/amazon-ops", async (original) => ({
   ...(await original<typeof import("@/lib/amazon-ops")>()),
   listBoard: vi.fn(),
+}));
+vi.mock("@/lib/amazon-reports", async (original) => ({
+  ...(await original<typeof import("@/lib/amazon-reports")>()),
+  getReportOverview: vi.fn(),
+}));
+vi.mock("@/lib/first-batch", async (original) => ({
+  ...(await original<typeof import("@/lib/first-batch")>()),
+  getFirstBatch: vi.fn(),
+  listFirstBatches: vi.fn(),
 }));
 vi.mock("@/lib/product-archive", async (original) => ({
   ...(await original<typeof import("@/lib/product-archive")>()),
@@ -601,6 +613,116 @@ it("offers the task asked about without attaching it, and returns to its card", 
   await user.click(nav("运营总览"));
   await user.click(screen.getByRole("button", { name: "关闭对话" }));
   expect(toggle()).toHaveFocus();
+});
+
+it("offers what the page shows, not the task asked about on another page", async () => {
+  const [asked] = await vi.mocked(listBoard)();
+  const shown = {
+    ...asked,
+    id: "t2",
+    title: "关键词：沥水垫",
+    status: "reviewing",
+    candidates: 1,
+  } as BoardCard;
+  const other = { ...shown, id: "t3", title: "关键词：刮刀" };
+  const tray = {
+    candidateId: "c2",
+    asin: "B0TEST0002",
+    title: "硅胶沥水垫",
+  };
+  const scraper = {
+    candidateId: "c3",
+    asin: "B0TEST0003",
+    title: "硅胶刮刀",
+  };
+  const overview = (task: BoardCard, candidate: typeof tray) =>
+    ({
+      task: { ...task, stage: "reviewing" },
+      access: "owner",
+      candidates: [
+        {
+          ...candidate,
+          marketplace: "US",
+          excluded: false,
+          exclusionReasons: [],
+          ruledOut: false,
+          versions: [],
+          decision: null,
+          finalized: false,
+        },
+      ],
+    }) as ReportOverview;
+  vi.mocked(listBoard).mockResolvedValue([asked, shown, other]);
+  vi.mocked(getReportOverview).mockResolvedValue(overview(shown, tray));
+  const entry = {
+    taskId: shown.id,
+    taskTitle: shown.title,
+    stage: "reviewing",
+    latest: null,
+  } as const;
+  vi.mocked(listFirstBatches).mockResolvedValue({
+    entries: [
+      { ...entry, ...tray },
+      { ...entry, ...scraper, title: null },
+    ],
+    total: 2,
+    page: 1,
+    pageSize: 30,
+  });
+  vi.mocked(getFirstBatch).mockReturnValue(new Promise(() => {}));
+  const user = await openBoard();
+  await user.click(screen.getAllByRole("button", { name: "在对话里问" })[0]);
+  const chat = within(screen.getByRole("region", { name: "对话" }));
+  const offers = () =>
+    chat
+      .queryAllByRole("button", { name: /^附带当前/ })
+      .map((button) => button.textContent);
+  await waitFor(() =>
+    expect(offers()).toEqual(["附带当前任务「类目节点：Kitchen」"]),
+  );
+  const inView = [
+    "附带当前候选 B0TEST0002「硅胶沥水垫」",
+    "附带当前任务「关键词：沥水垫」",
+  ];
+
+  await user.click(nav("选品报告"));
+  await waitFor(() => expect(offers()).toEqual(inView));
+  // 换了任务，它的报告还没有读完时，不能沿用上一个任务的候选。
+  let read!: (overview: ReportOverview) => void;
+  vi.mocked(getReportOverview).mockReturnValueOnce(
+    new Promise((resolve) => {
+      read = resolve;
+    }),
+  );
+  await chooseSelectOption("选品任务", "关键词：刮刀（待评审）");
+  expect(offers()).toEqual(["附带当前任务「关键词：刮刀」"]);
+  await act(async () => read(overview(other, scraper)));
+  expect(offers()).toEqual([
+    "附带当前候选 B0TEST0003「硅胶刮刀」",
+    "附带当前任务「关键词：刮刀」",
+  ]);
+  // 费率库不针对某个任务，清单也还没有选定候选。
+  await user.click(nav("物流费率库"));
+  expect(offers()).toEqual([]);
+  await user.click(nav("补货计划"));
+  const untitled = await screen.findByRole("button", { name: /B0TEST0003/ });
+  expect(offers()).toEqual([]);
+  // 没有标题的候选只写 ASIN，回到清单就不再提供。
+  await user.click(untitled);
+  await waitFor(() => expect(offers()[0]).toBe("附带当前候选 B0TEST0003"));
+  await user.click(screen.getByRole("button", { name: "返回列表" }));
+  await waitFor(() => expect(offers()).toEqual([]));
+  await user.click(await screen.findByRole("button", { name: /硅胶沥水垫/ }));
+  await waitFor(() => expect(offers()).toEqual(inView));
+  // 独立对话页没有当前任务。离开补货计划后不再建议附带刚才看的产品，输入仍在。
+  const box = await input();
+  await user.type(box, "核实成本");
+  await user.click(nav("AI 对话"));
+  expect(await input()).toHaveValue("核实成本");
+  expect(screen.queryAllByRole("button", { name: /^附带当前/ })).toHaveLength(
+    0,
+  );
+  expect(setChatContext).not.toHaveBeenCalled();
 });
 
 it("docks beside wide pages, covers narrow ones and stays off personal pages", async () => {

@@ -330,6 +330,24 @@ it("assigns an owner and agent, and shows a stale-version error on the card", as
   expect(screen.getByRole("button", { name: "指派" })).toHaveFocus();
 });
 
+it("opens the report of a task that reached review", async () => {
+  const user = userEvent.setup();
+  const openReport = vi.fn();
+  vi.mocked(api.listBoard).mockResolvedValue([
+    card({ id: "early", status: "reporting" }),
+    card({ id: "ready", status: "reviewing", candidates: 2 }),
+    card({ id: "done", status: "finalized" }),
+  ]);
+  render(<TaskBoard onOpenReport={openReport} />);
+  await screen.findByRole("region", { name: "任务看板" });
+  const button = (name: string) =>
+    within(column(name)).queryByRole("button", { name: "打开报告" });
+  expect(button("reporting")).toBeNull();
+  expect(button("finalized")).toBeVisible();
+  await user.click(button("reviewing")!);
+  expect(openReport).toHaveBeenCalledWith("ready");
+});
+
 it("hands a task to the chat, and opens the chats attached to it", async () => {
   vi.mocked(api.listBoard).mockResolvedValue([card()]);
   vi.mocked(listTaskConversations).mockResolvedValue({

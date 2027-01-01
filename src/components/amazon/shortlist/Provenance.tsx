@@ -25,6 +25,7 @@ import {
   statusLabels,
   p2Labels,
   count,
+  riskStatus,
   shortTime,
   type Focus,
   seasonText,
@@ -87,10 +88,12 @@ export function Provenance({
           </div>
           {children}
           {focus.kind === "evidence" && (
-            <SourceDetail evidenceId={focus.evidenceId} />
-          )}
-          {focus.kind === "calculation" && (
-            <SourceDetail calculationId={focus.calculationId} />
+            <>
+              {focus.value && (
+                <p className="font-medium tabular-nums">{focus.value}</p>
+              )}
+              <SourceDetail evidenceId={focus.evidenceId} />
+            </>
           )}
           {focus.kind === "parameter" && (
             <SourceDetail parameter={focus.parameter} />
@@ -119,6 +122,7 @@ export function Provenance({
                 {focus.risk.level ?? "未分级"} · {focus.risk.code}
                 {focus.risk.note && `；备注：${focus.risk.note}`}
               </p>
+              <p>状态：{riskStatus(focus.risk)}</p>
               {focus.risk.decidedReason && (
                 <p>
                   判定：
@@ -140,6 +144,43 @@ export function Provenance({
             <>
               <RuleDetail cell={focus.cell} />
               <InputSources inputs={focus.inputs} />
+            </>
+          )}
+          {focus.kind === "calculation" && (
+            <>
+              {focus.value && (
+                <p className="font-medium tabular-nums">{focus.value}</p>
+              )}
+              {focus.calculationId && (
+                <SourceDetail calculationId={focus.calculationId} />
+              )}
+              {focus.costCalculationId !== undefined && (
+                <p>
+                  {focus.costCalculationId
+                    ? `单件成本取自成本试算 ${focus.costCalculationId}`
+                    : "这一版没有记录单件成本取自哪次成本试算和用到的参数版本，可以看同一版「各渠道淡旺季成本与利润」里的单件完整成本。"}
+                </p>
+              )}
+              <Breakdown lines={focus.lines ?? []} />
+            </>
+          )}
+          {focus.kind === "gate" && (
+            <>
+              <p>结论：{focus.status}</p>
+              {focus.reasons.length > 0 && (
+                <ul className="list-disc pl-5">
+                  {focus.reasons.map((reason) => (
+                    <li key={reason}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+              {focus.rules.map((rule) => (
+                <section key={rule.label} className="space-y-2 border-t pt-3">
+                  <h3 className="font-medium">{rule.label}</h3>
+                  <RuleDetail cell={rule.cell} />
+                  <InputSources inputs={rule.inputs} />
+                </section>
+              ))}
             </>
           )}
           {focus.kind === "cost" && (

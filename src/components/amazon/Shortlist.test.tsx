@@ -213,6 +213,29 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it("starts from the plan of the report it was opened from", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([
+    { ...task, id: "t0" },
+    { ...task, status: "reviewing" },
+  ]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view({ asOf: "2026-12-20" }));
+  render(
+    <Shortlist
+      preset={{
+        taskId: "t1",
+        asOf: "2026-12-20",
+        channel: "示例海运",
+        dailySales: "20",
+      }}
+    />,
+  );
+  expect(await screen.findByText("B0TEST0001")).toBeInTheDocument();
+  expect(api.getShortlist).toHaveBeenLastCalledWith("t1", "2026-12-20", {
+    channel: "示例海运",
+    dailySales: "20",
+  });
+});
+
 it("explains the empty state when no task has candidates", async () => {
   vi.mocked(api.listBoard).mockResolvedValue([{ ...task, candidates: 0 }]);
   render(<Shortlist />);
@@ -989,6 +1012,49 @@ it("leaves what is being typed beside the page alone when an override is slow to
   await user.keyboard("乙");
   expect(screen.getByLabelText("旁边的输入框")).toHaveValue("甲乙");
 });
+
+it("moves into each form it opens when nothing is typed elsewhere", async () => {
+  vi.mocked(api.listBoard).mockResolvedValue([task]);
+  vi.mocked(api.getShortlist).mockResolvedValue(view());
+  const user = userEvent.setup();
+  render(<Shortlist />);
+  await user.click(await screen.findByRole("button", { name: "放行" }));
+  expect(screen.getByLabelText(/放行理由/)).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: /去判定.*液体/ }));
+  expect(screen.getAllByRole("radio")[0]).toHaveFocus();
+});
+
+it.each(["放行", "判定"])(
+  "opens the %s form without taking over what is being typed beside the page",
+  async (next) => {
+    vi.mocked(api.listBoard).mockResolvedValue([task]);
+    vi.mocked(api.getShortlist).mockResolvedValue(view());
+    let saved!: () => void;
+    const slow = new Promise<never>((resolve) => {
+      saved = () => resolve(undefined as never);
+    });
+    vi.mocked(api.overrideRule).mockReturnValue(slow);
+    vi.mocked(api.decideP2).mockReturnValue(slow);
+    const user = userEvent.setup();
+    renderGuardedPage();
+    render(<input aria-label="旁边的输入框" />);
+    const override = await screen.findByRole("button", { name: "放行" });
+    const decide = screen.getByRole("button", { name: /去判定.*液体/ });
+    await user.click(next === "放行" ? decide : override);
+    if (next === "放行") await user.click(screen.getByLabelText("有条件继续"));
+    await user.type(screen.getByLabelText(/(放行|判定)理由/), "已复核");
+    await user.click(next === "放行" ? override : decide);
+    await user.click(screen.getByRole("button", { name: "保存后离开" }));
+    const beside = screen.getByLabelText("旁边的输入框");
+    await user.type(beside, "甲");
+    await act(async () => saved());
+    expect(
+      await screen.findByLabelText(`${next}理由`, { exact: false }),
+    ).toHaveValue("");
+    await user.keyboard("乙");
+    expect(beside).toHaveValue("甲乙");
+  },
+);
 
 it("preserves the newest calculation when an older daily sales request finishes last", async () => {
   const user = userEvent.setup();

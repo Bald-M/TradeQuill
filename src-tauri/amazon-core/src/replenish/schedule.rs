@@ -7,6 +7,7 @@ use std::rc::Rc;
 use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
+use super::calendar::{Dates, SeasonSpan, ShipCalendar};
 use super::plan::grouped;
 use super::rules::{Rules, Whole, HORIZON, MAX_DAYS};
 use super::{FirstBatchInput, Issue, SalesPhase, Search, Split};
@@ -44,17 +45,10 @@ pub(super) struct Planner<'a> {
     /// 与方案无关、每个方案都要带的提醒。
     pub notices: Vec<Issue>,
     pub lacking: RefCell<BTreeSet<ParamKey>>,
+    /// 各渠道的发货日历，与渠道同序。
+    pub calendars: Vec<ShipCalendar>,
     attempts_left: Cell<usize>,
-    quotes: Vec<[Result<Terms>; 2]>,
     demand: [Vec<Decimal>; 3],
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Dates {
-    pub ship_on: NaiveDate,
-    pub arrive_on: NaiveDate,
-    pub shelf_on: NaiveDate,
-    pub transit_days: u32,
 }
 
 /// 一批货在一条销量线下的可售过程，天数从第 1 批上架日算起。
@@ -98,6 +92,8 @@ pub(super) struct Leg {
     pub cartons: u32,
     pub units: u32,
     pub earliest: NaiveDate,
+    /// 最晚哪天上架，以及由它倒推的最晚发出日。第 1 批都没有。
+    pub shelf_by: Option<NaiveDate>,
     /// 第 1 批和缺少倒推时段报价的后续批次没有最晚发出日。
     pub latest: Option<NaiveDate>,
     pub dates: Dates,
@@ -112,11 +108,16 @@ pub(super) struct Step {
     pub slow: Rc<Cost>,
 }
 
-/// 粗算过的报价和费用，按渠道、发货和上架时段、箱数记。
-pub(super) type Rough = BTreeMap<(usize, [u8; 2], u32), (Rc<Terms>, Rc<Cost>)>;
+/// 粗算过的报价和费用，按渠道、发货日在发货日历的哪一段、上架时段和箱数记。
+pub(super) type Rough = BTreeMap<(usize, usize, u8, u32), (Rc<Terms>, Rc<Cost>)>;
 
 pub(super) fn add(date: NaiveDate, days: u32) -> Result<NaiveDate> {
     date.checked_add_days(Days::new(days.into()))
+        .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))
+}
+
+pub(super) fn sub(date: NaiveDate, days: u32) -> Result<NaiveDate> {
+    date.checked_sub_days(Days::new(days.into()))
         .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))
 }
 
@@ -242,11 +243,14 @@ impl<'a> Planner<'a> {
             .collect();
         let demand = [Decimal::ONE, input.optimistic, input.conservative]
             .map(|factor| demand(&input.sales, factor));
-        let quotes = cost
-            .channels
-            .iter()
-            .map(|c| [Season::OffPeak, Season::Peak].map(|s| terms(&[carton], c, s, params)))
-            .collect();
+        let seasons = input.seasons.iter().map(|segment| SeasonSpan {
+            from: segment.from,
+            season: Ok((segment.season, None)),
+        });
+        let seasons: Vec<_> = seasons.collect();
+        let calendars = cost.channels.iter();
+        let calendars =
+            calendars.map(|channel| ShipCalendar::new(channel, &seasons, &input.quotes, params));
         let days = rules.first_order_cover_days.n as usize;
         let needed: Decimal = demand[EXPECTED][..days].iter().sum();
         let (cartons, raised) = order(input, carton.units, needed.ceil())?;
@@ -269,8 +273,8 @@ impl<'a> Planner<'a> {
             rounded,
             notices,
             lacking: RefCell::default(),
+            calendars: calendars.collect::<Result<_>>()?,
             attempts_left: Cell::new(MAX_CHANNEL_ATTEMPTS),
-            quotes,
             demand,
             rules,
         })
@@ -288,56 +292,31 @@ impl<'a> Planner<'a> {
     }
 
     pub fn season(&self, day: NaiveDate) -> Season {
-        // 早于下单日的日期只在倒推最晚发出日时出现，按第一段算。
+        // 早于第一段的日子按第一段算，与发货日历一致。
         let seasons = &self.input.seasons;
         let current = seasons.iter().rev().find(|s| s.from <= day);
         current.unwrap_or(&seasons[0]).season
     }
 
-    fn dates(&self, channel: usize, ship_on: NaiveDate) -> Result<Dates> {
-        let quote = &self.quotes[channel][self.season(ship_on) as usize];
-        let transit_days = quote.as_ref().map_err(Clone::clone)?.transit_days;
-        let arrive_on = add(ship_on, transit_days)?;
-        Ok(Dates {
-            ship_on,
-            arrive_on,
-            shelf_on: add(arrive_on, self.rules.receive_days(arrive_on).n)?,
-            transit_days,
-        })
-    }
-
-    /// 上架日不晚于 `shelf_by` 的最后一个发出日。上架天数随签收月份变、时效随发货时段变，
-    /// 所以逐日往回找，不直接相减。
+    /// 上架日不晚于 `shelf_by` 的最后一个发出日，缺少倒推时段报价时留空。
     fn latest_ship(
         &self,
         channel: usize,
         shelf_by: NaiveDate,
         search: &mut Search,
     ) -> Result<Option<NaiveDate>> {
-        let mut unquoted = None;
-        let mut day = shelf_by;
-        loop {
-            match self.dates(channel, day) {
-                Ok(dates) if dates.shelf_on <= shelf_by => {
-                    // 再晚一天就没有报价，说明这个日期是被报价限制的，要写明。
-                    if let Some(error) = unquoted {
-                        search.skip(self.channel(channel), &error);
-                    }
-                    return Ok(Some(day));
-                }
-                Ok(_) => unquoted = None,
-                Err(error) if !super::only_quote_gaps(&error) => return Err(error),
-                // 下单前不再换季。倒推缺报价时不编造期限，仍要按实际最早发出日核价。
-                Err(error) if day <= self.input.cost.ship_on => {
-                    search.skip(self.channel(channel), &error);
-                    return Ok(None);
-                }
-                Err(error) => unquoted = Some(error),
-            }
-            day = day
-                .pred_opt()
-                .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))?;
+        let (found, gaps) = self.calendars[channel].search(shelf_by)?;
+        if found.is_none() && gaps.is_empty() {
+            return Err(invalid("ship_on", "没有能按时上架的发出日"));
         }
+        for gap in &gaps {
+            let reason = &gap.reason.planned;
+            if found.is_none() && !super::only_quote_gaps(reason) {
+                return Err(reason.clone());
+            }
+            search.skip(self.channel(channel), reason);
+        }
+        Ok(found.map(|dates| dates.ship_on))
     }
 
     /// 从第 `steps.len()` 批开始逐批试各渠道，排满后交给 `search`。
@@ -408,17 +387,17 @@ impl<'a> Planner<'a> {
             self.rules
                 .dispatch(self.ready_on, &self.input.cost, ready * self.carton.units)?;
         let sold_out = steps.iter().map(|s| s.leg.sold[OPTIMISTIC].end()).max();
-        let latest = match (steps.first(), sold_out) {
+        let shelf_by = match (steps.first(), sold_out) {
             (Some(first), Some(day)) => {
-                let shelf_by = add(first.leg.dates.shelf_on, day as u32)?
-                    .checked_sub_days(Days::new(self.rules.safety_days.n.into()))
-                    .ok_or_else(|| invalid("ship_on", "排期日期超出可计算范围"))?;
-                self.latest_ship(channel, shelf_by, search)?
+                let sold_out_on = add(first.leg.dates.shelf_on, day as u32)?;
+                Some(sub(sold_out_on, self.rules.safety_days.n)?)
             }
             _ => None,
         };
+        let latest = shelf_by.map(|day| self.latest_ship(channel, day, search));
+        let latest = latest.transpose()?.flatten();
         let ship_on = latest.map_or(earliest, |day| day.max(earliest));
-        let dates = self.dates(channel, ship_on)?;
+        let dates = self.calendars[channel].dates(ship_on)?;
         if steps.last().is_some_and(|last| {
             last.leg.channel != channel && dates.transit_days < last.leg.dates.transit_days
         }) {
@@ -437,6 +416,7 @@ impl<'a> Planner<'a> {
             cartons,
             units,
             earliest,
+            shelf_by,
             latest,
             dates,
             sold: [
@@ -470,6 +450,7 @@ impl<'a> Planner<'a> {
             &[self.packed(leg.cartons)],
             self.channel(leg.channel),
             self.season(leg.dates.ship_on),
+            &self.calendars[leg.channel].quote(leg.dates.ship_on)?.params,
             self.params,
         )
     }
@@ -477,8 +458,9 @@ impl<'a> Planner<'a> {
     /// 不含仓储费和低库存费的费用，用它算出的占用只会偏低。其余费用与具体日期无关，
     /// 逐箱查找时复用相同渠道、时段和箱数的费用，缓存满了仍按原公式计算。
     fn rough(&self, leg: &Leg, known: &mut Rough) -> Result<(Rc<Terms>, Rc<Cost>)> {
-        let seasons = [leg.dates.ship_on, leg.dates.shelf_on].map(|day| self.season(day) as u8);
-        let key = (leg.channel, seasons, leg.cartons);
+        let quoted = self.calendars[leg.channel].position(leg.dates.ship_on);
+        let sale = self.season(leg.dates.shelf_on) as u8;
+        let key = (leg.channel, quoted, sale, leg.cartons);
         if let Some(found) = known.get(&key) {
             return Ok(found.clone());
         }
@@ -524,6 +506,7 @@ impl<'a> Planner<'a> {
             self.channel(leg.channel),
             self.season(leg.dates.ship_on),
             self.season(leg.dates.shelf_on),
+            &self.calendars[leg.channel].quote(leg.dates.ship_on)?.params,
             self.params,
             detail,
         )

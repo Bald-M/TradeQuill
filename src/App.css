@@ -133,6 +133,10 @@
   html {
     @apply font-sans;
   }
+  /* WebView2 的页面滚动条跟随根元素，出处弹窗也挂在报告组件之外。 */
+  html.dark:has(#selection-report) {
+    color-scheme: dark;
+  }
 }
 @layer base {
   body {

@@ -2,6 +2,7 @@ import { type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
   type Check,
+  type LineView,
   type Metric,
   type P2Decision,
   type ParamRefView,
@@ -48,6 +49,16 @@ export const p2Labels: Record<P2Decision, string> = {
   needMoreInfo: "补资料",
 };
 
+/** 风险项现在的处理结果。版本对比里由平台写的文字用同一套说法。 */
+export function riskStatus({ decision, status }: RiskView) {
+  if (decision === "release") return "已放行";
+  if (decision === "continueWithConditions") return "有条件继续";
+  if (decision === "needMoreInfo") return "待补资料";
+  if (status === "exclude") return "排除";
+  if (status === "review") return "须复核";
+  return status === "pass" ? "通过" : "待判定";
+}
+
 /** 标红的门槛：规则排除或须人工判断，且没有生效的放行。 */
 export function failing(cell: RuleCell) {
   return (
@@ -68,10 +79,10 @@ export function share(value: { ratio: string; band: string }) {
 }
 
 export function ruleFocus(
-  row: ShortlistRow,
+  row: Pick<ShortlistRow, "rules" | "metrics">,
   rule: RuleKey,
   label: string,
-): Focus {
+): Extract<Focus, { kind: "rule" }> {
   return {
     kind: "rule",
     label,
@@ -100,8 +111,7 @@ export function shortTime(value: string) {
 }
 
 export type Focus =
-  | { kind: "evidence"; label: string; evidenceId: string }
-  | { kind: "calculation"; label: string; calculationId: string }
+  | { kind: "evidence"; label: string; evidenceId: string; value?: string }
   | {
       kind: "parameter";
       label: string;
@@ -112,6 +122,24 @@ export type Focus =
   | { kind: "rule"; label: string; cell: RuleCell; inputs: Metric[] }
   | { kind: "check"; label: string; check: Check }
   | { kind: "risk"; label: string; risk: RiskView; cell: RuleCell }
+  | {
+      kind: "calculation";
+      label: string;
+      /** 只引用参数、没有计算记录时为 null。 */
+      calculationId: string | null;
+      /** 只有报告三档情景的利润才给：单件成本取自哪次成本试算，早期版本没有记录时为 null。 */
+      costCalculationId?: string | null;
+      /** 对话回复里的数字只有计算编号，没有下面两项。 */
+      value?: string;
+      lines?: LineView[];
+    }
+  | {
+      kind: "gate";
+      label: string;
+      status: string;
+      reasons: string[];
+      rules: { label: string; cell: RuleCell; inputs: Metric[] }[];
+    }
   | {
       kind: "cost";
       label: string;

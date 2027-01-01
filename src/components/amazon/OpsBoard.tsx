@@ -12,11 +12,13 @@ const sections = [
   ["workflow", "流程任务"],
 ] as const;
 
-/** 任务看板页：人建的选品任务和事件生成的流程任务分开看，只有选品任务能附带到对话。 */
+/** 任务看板页：人建的选品任务和事件生成的流程任务分开看，只有选品任务能打开报告、附带到对话。 */
 export function OpsBoard({
+  onOpenReport,
   onAsk,
   onLeaveSelection,
 }: {
+  onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
   onLeaveSelection?: () => void;
 }) {
@@ -46,7 +48,7 @@ export function OpsBoard({
         ))}
       </nav>
       {section === "selection" ? (
-        <TaskBoard onAsk={onAsk} />
+        <TaskBoard onOpenReport={onOpenReport} onAsk={onAsk} />
       ) : (
         <WorkflowPanel />
       )}

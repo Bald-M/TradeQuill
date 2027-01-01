@@ -16,6 +16,7 @@ import {
   useGuardedNavigation,
   useUnsavedChanges,
 } from "@/components/ui/unsaved-changes";
+import { REPORT_STAGES } from "@/lib/amazon-reports";
 import {
   STAGES,
   actOnTask,
@@ -100,7 +101,13 @@ function distinct(values: (string | null)[]) {
   );
 }
 
-export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
+export function TaskBoard({
+  onOpenReport,
+  onAsk,
+}: {
+  onOpenReport?: (taskId: string) => void;
+  onAsk?: OnAsk;
+}) {
   const [cards, setCards] = useState<BoardCard[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -290,6 +297,7 @@ export function TaskBoard({ onAsk }: { onAsk?: OnAsk }) {
               cards={visible}
               filtered={filtered}
               onChanged={load}
+              onOpenReport={onOpenReport}
               onAsk={onAsk}
             />
           )}
@@ -330,11 +338,13 @@ function Columns({
   cards,
   filtered,
   onChanged,
+  onOpenReport,
   onAsk,
 }: {
   cards: BoardCard[];
   filtered: boolean;
   onChanged: () => Promise<void>;
+  onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
 }) {
   const columns = COLUMNS.map((column) => ({
@@ -377,6 +387,7 @@ function Columns({
                         key={card.version}
                         card={card}
                         onChanged={onChanged}
+                        onOpenReport={onOpenReport}
                         onAsk={onAsk}
                       />
                     </li>
@@ -396,10 +407,12 @@ type Confirming = "cancel" | "rerun" | null;
 function TaskCard({
   card,
   onChanged,
+  onOpenReport,
   onAsk,
 }: {
   card: BoardCard;
   onChanged: () => Promise<void>;
+  onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
 }) {
   const [busy, setBusy] = useState(false);
@@ -545,6 +558,16 @@ function TaskCard({
             aria-label={`操作：${label}`}
             role="group"
           >
+            {onOpenReport && REPORT_STAGES.includes(card.status) && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => onOpenReport(card.id)}
+              >
+                打开报告
+              </Button>
+            )}
             <Button
               size="sm"
               variant="outline"

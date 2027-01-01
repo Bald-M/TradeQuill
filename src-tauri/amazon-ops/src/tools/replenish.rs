@@ -60,7 +60,10 @@ fn tool_error(error: replenish::Error) -> ToolError {
             "first_batch_changed",
             "测算期间证据或参数有更新，没有保存，请重试。",
         ),
-        "task_closed" => ToolError::new("task_closed", "任务已定款或已淘汰，不能再测算首批方案。"),
+        "task_closed" => ToolError::new(
+            "task_closed",
+            "该产品已定款，或任务已定款、已淘汰，不能再测算首批方案。",
+        ),
         _ => ToolError::unavailable(),
     }
 }
@@ -81,9 +84,13 @@ impl Input for Latest {
         check_id(&self.candidate_id)?;
         let today = Local::now().date_naive();
         let plan = replenish::latest(tx, &self.candidate_id, today).map_err(tool_error)?;
-        view(plan.ok_or_else(|| {
+        let mut plan = view(plan.ok_or_else(|| {
             ToolError::new("plan_unavailable", "该候选还没有由人保存的首批方案。")
-        })?)
+        })?)?;
+        // 已经结束的方案不再判断过期，要写明只供查看，免得转述成还可以定款。
+        let closed = replenish::closed_reason(tx, &self.candidate_id).map_err(tool_error)?;
+        plan["closedReason"] = json!(closed);
+        Ok(plan)
     }
 }
 
@@ -94,7 +101,10 @@ pub(super) fn report_row(tx: &Transaction<'_>, task_id: &str, candidate_id: &str
     let brief = replenish::brief(tx, task_id, candidate_id, &records, today).map_err(tool_error)?;
     let label = "首批方案单件完整成本（含预计在库仓储费）";
     Ok(match brief {
-        Some(plan) => json!({"label":label,"status":"ready","plan":plan}),
+        Some(plan) => {
+            let closed = replenish::closed_reason(tx, candidate_id).map_err(tool_error)?;
+            json!({"label":label,"status":"ready","plan":plan,"closedReason":closed})
+        }
         None => json!({"label":label,"status":"missing","message":"尚未测算首批方案"}),
     })
 }

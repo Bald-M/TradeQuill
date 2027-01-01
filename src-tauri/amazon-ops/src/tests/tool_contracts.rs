@@ -7,6 +7,7 @@ mod analysis;
 mod cache;
 mod cost;
 mod replenish;
+mod report_versions;
 mod reports;
 mod submission;
 mod work;

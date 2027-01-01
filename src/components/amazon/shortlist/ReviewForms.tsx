@@ -15,7 +15,13 @@ import {
   type ShortlistRow,
   type ShortlistOptions,
 } from "@/lib/amazon-ops";
+import { fillingOutside } from "@/lib/focus";
 import { p2Labels, productName } from "./common";
+
+/** 「保存后离开」保存较慢时，用户可能已在对话栏里输入，这时打开的表单不抢焦点。 */
+function useOpenFocus() {
+  return useState(() => !fillingOutside())[0];
+}
 
 export function OverrideForm({
   row,
@@ -33,6 +39,7 @@ export function OverrideForm({
   onSaved: () => Promise<boolean>;
 }) {
   const id = useId();
+  const autoFocus = useOpenFocus();
   const [rule, setRule] = useState<RuleKey>(rules[0]);
   const [ownerConfirmed, setOwnerConfirmed] = useState(false);
   const [accessoryConfirmed, setAccessoryConfirmed] = useState(false);
@@ -150,7 +157,7 @@ export function OverrideForm({
           disabled={busy}
           maxLength={1000}
           id={`${id}-reason`}
-          autoFocus
+          autoFocus={autoFocus}
           value={reason}
           aria-invalid={error !== "" && !reason.trim()}
           aria-describedby={error ? `${id}-error` : undefined}
@@ -198,6 +205,7 @@ export function P2Form({
   const [assigned, setAssigned] = useState("");
   const candidateId = row?.id ?? assigned;
   const id = useId();
+  const autoFocus = useOpenFocus();
   const [decision, setDecision] = useState<P2Decision | "">("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -276,7 +284,7 @@ export function P2Form({
                 type="radio"
                 name={`${id}-decision`}
                 value={value}
-                autoFocus={index === 0}
+                autoFocus={autoFocus && index === 0}
                 disabled={busy}
                 checked={decision === value}
                 className="dark:scheme-dark"

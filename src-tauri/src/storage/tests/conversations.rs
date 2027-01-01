@@ -13,40 +13,49 @@ use crate::ai::{
 use amazon_ops::{candidates, conversations, tasks, workflow, Actor};
 use serde_json::json;
 
-/// 新建一个附带候选的会话：一问一答，回复有出处和两次工具调用，再把提问附到任务。
+/// 已升级到 schema 24 的库：在含流程任务和商品档案的库上执行 #70 的迁移，再写入附带候选的对话。
+/// 返回店铺编号。
+pub(super) fn chat_workspace() -> (TempData, String) {
+    let (root, store) = archive_workspace();
+    let mut db = Connection::open(root.0.join(DATABASE)).unwrap();
+    let tx = db.transaction().unwrap();
+    context::migrate(&tx).unwrap();
+    amazon_ops::migrate_conversations(&tx).unwrap();
+    tx.pragma_update(None, "user_version", 24).unwrap();
+    tx.commit().unwrap();
+    write_chat(&root, &mut db);
+    (root, store)
+}
+
 fn converse(root: &TempData) -> (i64, String) {
-    let mut db = open(root.0.clone()).unwrap();
+    write_chat(root, &mut open(root.0.clone()).unwrap())
+}
+
+/// 新建一个附带候选的会话：一问一答，回复有出处和两次工具调用，再把提问附到任务。
+fn write_chat(root: &TempData, db: &mut Connection) -> (i64, String) {
     let human = Actor::local_human();
     let task = json!({
         "module": "selection", "title": "", "assignee": null, "agent": null,
         "input": { "source": "keyword", "value": "sample" },
     });
     let task = serde_json::from_value(task).unwrap();
-    let task = tasks::create(&mut db, &human, task).unwrap().id;
+    let task = tasks::create(db, &human, task).unwrap().id;
     let candidate = candidates::NewCandidate {
         task_id: task.clone(),
         marketplace: "US".into(),
         asin: "B0TEST0001".into(),
         title: "SAMPLE".into(),
     };
-    let candidate = candidates::create(&mut db, &human, candidate).unwrap();
+    let candidate = candidates::create(db, &human, candidate).unwrap();
     let choice = ModelChoice {
         provider: Provider::Deepseek,
         model: "sample-chat".into(),
     };
-    let id = chat::create_session(&db, choice.clone()).unwrap().id;
+    let id = chat::create_session(db, choice.clone()).unwrap().id;
     let runtime = AiRuntime::default();
-    context::set(
-        &runtime,
-        &root.0,
-        &mut db,
-        id,
-        Some(&task),
-        Some(&candidate),
-    )
-    .unwrap();
-    let question = chat::add_user_message(&mut db, id, "公开的提问", &choice).unwrap();
-    let (_, target) = chat::history(&db, id, false).unwrap();
+    context::set(&runtime, &root.0, db, id, Some(&task), Some(&candidate)).unwrap();
+    let question = chat::add_user_message(db, id, "公开的提问", &choice).unwrap();
+    let (_, target) = chat::history(db, id, false).unwrap();
     let call = |tool: &str, error: Option<&str>| ToolCall {
         tool: tool.into(),
         ok: error.is_none(),
@@ -73,8 +82,8 @@ fn converse(root: &TempData) -> (i64, String) {
         trail,
         ..chat::Outcome::default()
     };
-    chat::save_outcome(&mut db, target, outcome).unwrap();
-    context::attach(&mut db, id, &task, &[question.id], "公开的提问").unwrap();
+    chat::save_outcome(db, target, outcome).unwrap();
+    context::attach(db, id, &task, &[question.id], "公开的提问").unwrap();
     (id, task)
 }
 
@@ -144,7 +153,7 @@ fn the_released_database_upgrades_and_old_chats_read_as_carrying_nothing() {
 #[test]
 fn flows_and_the_product_archive_are_kept_when_chats_gain_context() {
     let _serial = gate_serial();
-    let target = upgrade(archive_workspace(), 23);
+    let target = upgrade(archive_workspace().0, 23);
     // 升级前没处理完的事件接着处理。
     let recovery = workflow::recover(&mut open(target.0.clone()).unwrap()).unwrap();
     assert_eq!((recovery.processed, recovery.remaining), (1, 0));
