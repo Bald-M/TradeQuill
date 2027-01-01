@@ -196,8 +196,9 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn db_error(error: rusqlite::Error) -> String {
-    format!("读写本地对话记录失败：{error}")
+/// The page shows this as it is, so the database's own words stay out.
+fn db_error(_: rusqlite::Error) -> String {
+    context::unavailable().message
 }
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
@@ -247,6 +248,17 @@ fn tool_calls(connection: &Connection, message_id: i64) -> rusqlite::Result<Vec<
 fn message_row(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let id = row.get(0)?;
     let citations: String = row.get(11)?;
+    let mut citations: Vec<serde_json::Value> =
+        serde_json::from_str(&citations).map_err(|error| {
+            let kind = rusqlite::types::Type::Text;
+            rusqlite::Error::FromSqlConversionFailure(11, kind, error.into())
+        })?;
+    // 历史核对用的私有范围不进入界面或任务副本。
+    for citation in &mut citations {
+        if let Some(fields) = citation.as_object_mut() {
+            fields.remove("scope");
+        }
+    }
     Ok(Message {
         id,
         session_id: row.get(1)?,
@@ -262,10 +274,7 @@ fn message_row(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Re
         input_tokens: row.get(8)?,
         output_tokens: row.get(9)?,
         cost_usd: None,
-        citations: serde_json::from_str(&citations).map_err(|error| {
-            let kind = rusqlite::types::Type::Text;
-            rusqlite::Error::FromSqlConversionFailure(11, kind, error.into())
-        })?,
+        citations,
         tools: tool_calls(connection, id)?,
         created_at: row.get(10)?,
     })
@@ -481,36 +490,63 @@ pub fn history(
     regenerate: bool,
 ) -> Result<(Vec<Turn>, Target), String> {
     let created_at = session(connection, session_id)?.created_at;
-    let mut all = messages(connection, session_id)?;
+    // 从最新一条向前选，连相邻同角色消息间的换行也计入。只取本次请求需要的正文
+    // 和出处，避免加载整段对话的逐条工具轨迹。
+    let mut query = connection
+        .prepare(
+            "SELECT id, role, content, citations FROM chat_messages
+                  WHERE session_id = ?1 ORDER BY id DESC",
+        )
+        .map_err(db_error)?;
+    let mut rows = query.query([session_id]).map_err(db_error)?;
     let mut replace = None;
-    if regenerate && all.last().is_some_and(|m| m.role == "assistant") {
-        replace = all.pop().map(|m| m.id);
+    let mut selected = Vec::new();
+    let mut remaining = MAX_HISTORY;
+    let mut previous = None;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let role = match row.get::<_, String>(1).map_err(db_error)?.as_str() {
+            "user" => "user",
+            _ => "assistant",
+        };
+        if previous.is_none() && role == "assistant" {
+            if regenerate && replace.is_none() {
+                replace = Some(row.get(0).map_err(db_error)?);
+                continue;
+            }
+            break;
+        }
+        let content: String = row.get(2).map_err(db_error)?;
+        if content.trim().is_empty() {
+            continue;
+        }
+        let separator = if previous == Some(role) { 2 } else { 0 };
+        let Some(left) = remaining.checked_sub(content.chars().count() + separator) else {
+            break;
+        };
+        remaining = left;
+        previous = Some(role);
+        let citations: String = row.get(3).map_err(db_error)?;
+        selected.push((role, content, citations));
     }
-    if !all.last().is_some_and(|m| m.role == "user") {
+    if selected.is_empty() {
         return Err("没有等待回复的消息。".into());
     }
     let mut turns: Vec<Turn> = Vec::new();
-    for message in all.into_iter().filter(|m| !m.content.trim().is_empty()) {
-        let role = if message.role == "user" {
-            "user"
-        } else {
-            "assistant"
-        };
+    let mut earlier = Vec::new();
+    for (role, content, citations) in selected.into_iter().rev().skip_while(|m| m.0 != "user") {
+        if role == "assistant" {
+            // 旧记录即使认不出出处，正文仍可使用。
+            if let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&citations) {
+                earlier.extend(values);
+            }
+        }
         match turns.last_mut() {
             Some(last) if last.role == role => {
                 last.content.push_str("\n\n");
-                last.content.push_str(&message.content);
+                last.content.push_str(&content);
             }
-            _ => turns.push(Turn {
-                role,
-                content: message.content,
-            }),
+            _ => turns.push(Turn { role, content }),
         }
-    }
-    // Keep the newest turns within the budget; the request must start with a user turn.
-    let mut total: usize = turns.iter().map(|t| t.content.chars().count()).sum();
-    while turns.len() > 1 && (total > MAX_HISTORY || turns[0].role != "user") {
-        total -= turns.remove(0).content.chars().count();
     }
     Ok((
         turns,
@@ -518,6 +554,7 @@ pub fn history(
             session_id,
             created_at,
             replace,
+            earlier,
         },
     ))
 }
@@ -529,6 +566,8 @@ pub struct Target {
     pub session_id: i64,
     pub created_at: String,
     pub replace: Option<i64>,
+    /// 只取实际发给模型的历史里已记录的出处，不包括正在重新生成的回复。
+    earlier: Vec<serde_json::Value>,
 }
 
 /// A reply as received, before it is stored.
@@ -555,6 +594,7 @@ pub fn save_outcome(
         session_id,
         created_at,
         replace,
+        ..
     } = target;
     let ran_tools = replace.is_none() && !outcome.trail.tools.is_empty();
     let kept = |reply: &Reply| !reply.text.is_empty() || ran_tools;
@@ -1035,7 +1075,12 @@ async fn receive(
     if !status.is_success() {
         let mut body = Vec::new();
         let complete = loop {
-            match tokio::time::timeout(IDLE_TIMEOUT, response.chunk()).await {
+            let chunk = tokio::select! {
+                biased;
+                reason = interrupt.wait() => return Some(reason.into()),
+                chunk = tokio::time::timeout(IDLE_TIMEOUT, response.chunk()) => chunk,
+            };
+            match chunk {
                 Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
                     body.extend_from_slice(&chunk);
                 }

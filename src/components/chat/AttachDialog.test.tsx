@@ -98,6 +98,32 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it("requires another preview if a selected message has since been replaced", async () => {
+  const user = userEvent.setup();
+  const dialog = (items: ChatMessage[]) => (
+    <AttachDialog
+      session={session}
+      messages={items}
+      replyId={4}
+      taskId="t1"
+      onClose={onClose}
+      onAttached={onAttached}
+      returnFocus={{ current: null }}
+    />
+  );
+  const view = render(dialog(messages));
+  await screen.findByRole("combobox");
+  view.rerender(
+    dialog(messages.map((m) => (m.id === 4 ? { ...m, id: 5 } : m))),
+  );
+  await user.click(screen.getByRole("button", { name: "附到任务" }));
+  expect(attachChat).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent("消息已变化");
+  await user.click(screen.getByRole("button", { name: "全选" }));
+  await user.click(screen.getByRole("button", { name: "附到任务" }));
+  expect(attachChat).toHaveBeenCalledWith(1, "t1", [1, 2, 3, 5], session.title);
+});
+
 it("previews exactly what will be shared, warns first and defaults to cancel", async () => {
   open();
   const dialog = screen.getByRole("dialog", { name: "附到任务" });
@@ -135,8 +161,27 @@ it("attaches the ticked messages in chat order to the chosen task", async () => 
   await user.click(boxes[0]);
   await chooseSelectOption("附到哪个任务", "关键词：baking mat");
   await user.click(screen.getByRole("button", { name: "附到任务" }));
-  expect(attachChat).toHaveBeenCalledWith(1, "t2", [2, 3, 4]);
-  expect(onAttached).toHaveBeenCalledWith("关键词：baking mat");
+  expect(attachChat).toHaveBeenCalledWith(1, "t2", [2, 3, 4], "到岸成本");
+  expect(onAttached).toHaveBeenCalledWith("关键词：baking mat", [2, 3, 4]);
+});
+
+it("distinguishes tasks with the same title before copying private messages", async () => {
+  vi.mocked(listBoard).mockResolvedValue([
+    { ...tasks[0], assignee: "小李" },
+    { ...tasks[0], id: "t2", assignee: "小王" },
+  ]);
+  const user = open();
+  const picker = await screen.findByRole("combobox", { name: "附到哪个任务" });
+  expect(picker).toHaveTextContent("小李");
+  await user.click(picker);
+  await user.click(await screen.findByRole("option", { name: /小王.*t2/ }));
+  expect(picker).toHaveTextContent("小王");
+  await user.click(screen.getByRole("button", { name: "附到任务" }));
+  expect(attachChat).toHaveBeenCalledWith(1, "t2", [3, 4], "到岸成本");
+  expect(onAttached).toHaveBeenCalledWith(
+    expect.stringMatching(/小王.*t2/),
+    [3, 4],
+  );
 });
 
 it("does nothing until a task and at least one message are chosen", async () => {

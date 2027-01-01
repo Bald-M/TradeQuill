@@ -47,14 +47,15 @@ pub(crate) fn unavailable() -> Error {
 /// 在阻塞线程里打开业务库并执行 `operation`。
 pub(crate) async fn access<T: Send + 'static>(
     dir: PathBuf,
-    operation: impl FnOnce(&Path, &mut Connection) -> Result<T> + Send + 'static,
+    operation: impl FnOnce(&Path, &mut Connection, storage::Workspace) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tauri::async_runtime::spawn_blocking(move || {
         // 正在备份、恢复或需要重启时，原因可以直接告诉用户。
         let _access =
             storage::shared_access().map_err(|reason| Error::new("CHAT_UNAVAILABLE", reason))?;
+        let (workspace, _guard) = storage::Workspace::read(&dir).map_err(|_| unavailable())?;
         let mut db = storage::open(dir.clone()).map_err(|_| unavailable())?;
-        operation(&dir, &mut db)
+        operation(&dir, &mut db, workspace)
     })
     .await
     .map_err(|_| unavailable())?
@@ -141,12 +142,35 @@ pub fn attach(
     session_id: i64,
     task_id: &str,
     message_ids: &[i64],
+    shown_title: &str,
 ) -> Result<TaskConversation> {
+    // 在取得写锁前限制 IPC 数组大小。最终副本另有 256 KiB 上限。
+    if message_ids.len() > 2048 {
+        return Err(Error::new(
+            "ATTACH_TOO_MANY",
+            "一次最多选择 2048 条消息，请减少后重试。",
+        ));
+    }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let title = found(&transaction, session_id)?.title;
+    if title != shown_title {
+        return Err(Error::new(
+            "ATTACH_TITLE_CHANGED",
+            "会话标题已变化，请刷新后重新确认要附上的内容。",
+        ));
+    }
     let ids: HashSet<i64> = message_ids.iter().copied().collect();
-    let mut chosen = messages(&transaction, session_id).map_err(|_| Error::storage())?;
-    chosen.retain(|message| ids.contains(&message.id));
+    let chosen = {
+        let mut statement = transaction.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM chat_messages
+             WHERE session_id = ?1 AND id IN (SELECT value FROM json_each(?2)) ORDER BY id"
+        ))?;
+        let selected = serde_json::to_string(message_ids).map_err(|_| Error::storage())?;
+        let rows = statement.query_map(params![session_id, selected], |row| {
+            message_row(&transaction, row)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     if chosen.len() != ids.len() {
         return Err(Error::new(
             "ATTACH_MESSAGE_NOT_FOUND",

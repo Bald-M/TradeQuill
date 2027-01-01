@@ -133,7 +133,11 @@ function Workspace() {
   const formSaving = useNavigationSaving();
   const [page, setPageNow] = useState<Page>("overview");
   const setPage = (next: Page) => {
-    if (next !== page) guard(() => setPageNow(next));
+    if (next !== page)
+      guard(() => {
+        setPageNow(next);
+        setChatSuggestion(null);
+      });
   };
   const [storage, setStorage] = useState<StorageState>({ kind: "loading" });
   const [chatOpened, setChatOpened] = useState(false);
@@ -918,7 +922,11 @@ function Workspace() {
           {page === "ops-overview" && <AmazonOpsOverview />}
 
           {page === "ops-board" && storage.kind === "ready" && (
-            <OpsBoard key={attempt} onAsk={askInChat} />
+            <OpsBoard
+              key={attempt}
+              onAsk={askInChat}
+              onLeaveSelection={() => setChatSuggestion(null)}
+            />
           )}
 
           {page === "ops-shortlist" && storage.kind === "ready" && (
@@ -1114,9 +1122,11 @@ function Workspace() {
               hidden={!chatShown}
               role={panelShown ? "region" : undefined}
               aria-labelledby={panelShown ? "chat-panel-title" : undefined}
+              // The last class is the scroll lock's: it holds the place of the page's scrollbar
+              // while a dialog or list is open.
               className={
                 panelShown
-                  ? "fixed inset-y-0 right-0 z-40 m-0 flex w-96 max-w-full flex-col gap-3 border-l bg-background p-4 shadow-lg outline-none xl:shadow-none"
+                  ? "fixed inset-y-0 right-0 z-40 m-0 flex w-96 max-w-full flex-col gap-3 border-l bg-background p-4 shadow-lg outline-none xl:shadow-none right-scroll-bar-position"
                   : "outline-none"
               }
               onKeyDown={(event) => {

@@ -207,3 +207,152 @@ it("shows which parameter version a number came from, and says so when it is gon
     await screen.findByText(/找不到这个参数版本（freight_quote\/sea-fast/),
   ).toBeVisible();
 });
+
+/** The definition that follows `term` in the open dialog. */
+const detail = (term: string) =>
+  within(screen.getByRole("dialog")).getByText(term).nextElementSibling;
+const landed = (season: string) =>
+  `B0TEST0001 · ${season} · 到岸成本 · 渠道 air`;
+
+it("lists the platform's own value and where it stands before the source", async () => {
+  const user = userEvent.setup();
+  const content = "旺季到岸成本约 1.4 美元";
+  render(
+    <CitedText
+      content={content}
+      citations={[
+        cite(content, "1.4 美元", {
+          ...fromCalculation,
+          value: "1.3571428571428571428571428571",
+          unit: "USD",
+          place: landed("淡季"),
+          others: [
+            {
+              value: "1.4428571428571428571428571429",
+              unit: "USD",
+              place: landed("旺季"),
+            },
+            {
+              value: "1.3571428571428571428571428571",
+              unit: "USD",
+              place: landed("平季"),
+            },
+          ],
+        }),
+      ]}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "1.4 美元：查看出处" }));
+  const source = await screen.findByText(/平台计算（cost.estimate/);
+  expect(detail("平台原值")).toHaveTextContent(
+    /^1\.3571428571428571428571428571 USD$/,
+  );
+  expect(detail("位置")).toHaveTextContent(landed("淡季"));
+  const others = within(detail("其他一致的位置") as HTMLElement);
+  // A place where the platform has another number says which.
+  expect(others.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+    `${landed("旺季")}：1.4428571428571428571428571429 USD`,
+    landed("平季"),
+  ]);
+  expect(
+    screen.getByText("平台原值").compareDocumentPosition(source) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
+
+it.each([
+  ["evidence", { kind: "evidence", id: "e1" }],
+  [
+    "parameter",
+    { kind: "parameter", id: "p1", version: 2, table: "t", key: "k" },
+  ],
+  ["tool", { kind: "tool" }],
+  ["percent", { kind: "tool" }],
+  ["bracket", { kind: "tool" }],
+] as const)(
+  "shows the original value for a number from a stored %s or the tool itself",
+  async (kind, source) => {
+    const written =
+      kind === "percent"
+        ? "40.1 percent"
+        : kind === "bracket"
+          ? "40.1（％）"
+          : "40.1%";
+    vi.mocked(ops.getEvidence).mockReturnValue(new Promise(() => {}));
+    vi.mocked(ops.listParams).mockReturnValue(new Promise(() => {}));
+    const user = userEvent.setup();
+    render(
+      <CitedText
+        content={`毛利率 ${written}`}
+        citations={[
+          cite(`毛利率 ${written}`, written, {
+            ...fromCalculation,
+            source,
+            value: "0.4014816095929897382681886314",
+            unit: null,
+            place: "淡季 · 毛利率",
+            others: [],
+          }),
+        ]}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: `${written}：查看出处` }),
+    );
+    expect(detail("平台原值")).toHaveTextContent(
+      "0.4014816095929897382681886314（比率）",
+    );
+    expect(detail("位置")).toHaveTextContent("淡季 · 毛利率");
+    expect(screen.queryByText("其他一致的位置")).not.toBeInTheDocument();
+  },
+);
+
+it("says when more places match than it lists", async () => {
+  const user = userEvent.setup();
+  const place = (n: number) => `B0TEST000${n} · 售价`;
+  const spot = (n: number) => ({ value: "15", unit: "USD", place: place(n) });
+  render(
+    <CitedText
+      content="$15"
+      citations={[
+        cite("$15", "$15", {
+          ...fromCalculation,
+          ...spot(0),
+          others: [1, 2, 3, 4, 5, 6, 7, 8, 9].map(spot),
+        }),
+      ]}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "$15：查看出处" }));
+  const others = detail("其他一致的位置");
+  expect(others).toHaveTextContent(place(8));
+  expect(others).not.toHaveTextContent(place(9));
+  expect(others).toHaveTextContent("另有更多位置未列出");
+});
+
+it("opens numbers of older replies, which kept no value or no place", async () => {
+  const user = userEvent.setup();
+  const content = "到岸 13.50 USD，头程 1.80 CNY";
+  render(
+    <CitedText
+      content={content}
+      citations={[
+        cite(content, "13.50 USD", fromCalculation),
+        cite(content, "1.80 CNY", {
+          ...fromCalculation,
+          value: "1.8",
+          unit: "CNY",
+        }),
+      ]}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "13.50 USD：查看出处" }));
+  expect(await screen.findByText(/平台计算（cost.estimate/)).toBeVisible();
+  expect(screen.queryByText("平台原值")).not.toBeInTheDocument();
+  expect(screen.queryByText("位置")).not.toBeInTheDocument();
+  await user.keyboard("{Escape}");
+
+  await user.click(screen.getByRole("button", { name: "1.80 CNY：查看出处" }));
+  expect(detail("平台原值")).toHaveTextContent("1.8 CNY");
+  expect(screen.queryByText("位置")).not.toBeInTheDocument();
+});

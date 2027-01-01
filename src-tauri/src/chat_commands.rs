@@ -19,7 +19,7 @@ async fn task<T: Send + 'static>(
     operation: impl FnOnce(&Path, &mut rusqlite::Connection) -> Response<T> + Send + 'static,
 ) -> Response<T> {
     let dir = app_data_dir(app).map_err(|_| context::unavailable())?;
-    context::access(dir, operation).await
+    context::access(dir, move |dir, db, _| operation(dir, db)).await
 }
 
 fn check_id(id: &str) -> Response<()> {
@@ -51,7 +51,15 @@ pub(crate) async fn set_chat_context(
     task(&app, move |dir, db| {
         let runtime = handle.state::<ChatRuntime>();
         let (task_id, candidate_id) = (task_id.as_deref(), candidate_id.as_deref());
-        context::set(&runtime.0, dir, db, session_id, task_id, candidate_id)
+        let _writing = runtime.claim()?;
+        context::set(
+            &runtime.requests,
+            dir,
+            db,
+            session_id,
+            task_id,
+            candidate_id,
+        )
     })
     .await
 }
@@ -62,11 +70,12 @@ pub(crate) async fn attach_chat(
     session_id: i64,
     task_id: String,
     message_ids: Vec<i64>,
+    session_title: String,
     confirmed: bool,
 ) -> Response<TaskConversation> {
     check_attach(&task_id, confirmed)?;
     task(&app, move |_, db| {
-        context::attach(db, session_id, &task_id, &message_ids)
+        context::attach(db, session_id, &task_id, &message_ids, &session_title)
     })
     .await
 }

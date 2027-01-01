@@ -42,11 +42,14 @@ export function Provenance({
   focus,
   closed = false,
   onClose,
+  children,
 }: {
   focus: Focus;
   /** 任务已定款或已砍，不能再测算首批方案。只有成本的出处用得到。 */
   closed?: boolean;
   onClose: () => void;
+  /** 打开的一方已经知道的内容，排在出处前面。 */
+  children?: React.ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
 
@@ -82,6 +85,7 @@ export function Provenance({
               </Button>
             </Dialog.Close>
           </div>
+          {children}
           {focus.kind === "evidence" && (
             <SourceDetail evidenceId={focus.evidenceId} />
           )}

@@ -29,7 +29,7 @@ export function AttachDialog({
   taskId: string | null;
   returnFocus: RefObject<HTMLElement | null>;
   onClose: () => void;
-  onAttached: (taskTitle: string) => void;
+  onAttached: (taskTitle: string, messageIds: number[]) => void;
 }) {
   const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
@@ -58,17 +58,32 @@ export function AttachDialog({
   }, [attempt]);
 
   const cards = tasks.kind === "ready" ? tasks.cards : [];
+  // 同一关键词可以开多个任务。重名时给出负责人和编号，避免把私有消息附到另一条。
+  const titles = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { title } of cards) {
+    if (titles.has(title)) repeated.add(title);
+    titles.add(title);
+  }
+  const label = (card: BoardCard) =>
+    repeated.has(card.title)
+      ? `${card.title} · ${card.assignee || "未指派"} · ${card.id}`
+      : card.title;
   const task = cards.find((card) => card.id === target);
-  const blocked = busy || !task || chosen.length === 0;
+  const selected = new Set(chosen);
+  const ids = messages.map((m) => m.id).filter((id) => selected.has(id));
+  // 旧回复可能已被重新生成，不能默默只复制还找得到的那几条。
+  const changed = ids.length !== selected.size;
+  const tooMany = ids.length > 2048;
+  const blocked = busy || !task || ids.length === 0 || tooMany || changed;
 
   async function attach() {
     if (blocked) return;
     setBusy(true);
     setError("");
     try {
-      const ids = messages.map((m) => m.id).filter((m) => chosen.includes(m));
-      await attachChat(session.id, task.id, ids);
-      onAttached(task.title);
+      await attachChat(session.id, task.id, ids, session.title);
+      onAttached(label(task), ids);
     } catch (failure) {
       setError(errorText(failure));
       setBusy(false);
@@ -139,17 +154,22 @@ export function AttachDialog({
                       : [{ value: "", label: "请选择任务", disabled: true }]),
                     ...cards.map((card) => ({
                       value: card.id,
-                      label: card.title,
+                      label: label(card),
                     })),
                   ]}
                   onValueChange={setTarget}
                 />
+                {task && repeated.has(task.title) && (
+                  <p className="wrap-anywhere text-xs text-muted-foreground">
+                    将附到 {label(task)}
+                  </p>
+                )}
               </div>
             ))}
 
           <div className="flex items-center justify-between gap-2">
             <p id={`${id}-preview`} className="min-w-0 font-medium">
-              将附上的内容 · 已选 {chosen.length} / {messages.length} 条
+              将附上的内容 · 已选 {ids.length} / {messages.length} 条
             </p>
             <Button
               size="xs"
@@ -161,6 +181,16 @@ export function AttachDialog({
               全选
             </Button>
           </div>
+          {changed && (
+            <p role="alert" className="text-destructive">
+              已选消息已变化，请重新勾选并核对预览。
+            </p>
+          )}
+          {tooMany && (
+            <p role="alert" className="text-destructive">
+              一次最多选择 2048 条消息，请减少后重试。
+            </p>
+          )}
           <div
             role="group"
             aria-labelledby={`${id}-preview`}
@@ -176,13 +206,13 @@ export function AttachDialog({
                   <Checkbox
                     className="mt-0.5"
                     aria-label={`附上第 ${index + 1} 条`}
-                    checked={chosen.includes(message.id)}
+                    checked={selected.has(message.id)}
                     disabled={busy}
                     onChange={(event) =>
                       setChosen(
                         event.target.checked
-                          ? [...chosen, message.id]
-                          : chosen.filter((m) => m !== message.id),
+                          ? [...ids, message.id]
+                          : ids.filter((m) => m !== message.id),
                       )
                     }
                   />
