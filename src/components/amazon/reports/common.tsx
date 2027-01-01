@@ -498,7 +498,7 @@ export function ReportForm({
         onFocus={({ target }) => {
           // 小窗口里 WebView 可能只滚到多行输入框的第一行，留出焦点框的空间。
           if (target instanceof HTMLTextAreaElement)
-            target.scrollIntoView({ block: "nearest" });
+            target.scrollIntoView?.({ block: "nearest" });
         }}
       >
         {children}
