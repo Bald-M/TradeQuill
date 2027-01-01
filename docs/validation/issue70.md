@@ -392,3 +392,15 @@ Rust 测试覆盖：
 - 切换候选、重新生成和历史超过 6 万字时，范围外的数字不能给新回复作证。本轮四舍五入匹配优先于旧的精确匹配。补测了百分比、短缩写、英尺、英寸和数字后的括号单位。
 - 以 16 个渠道各有淡旺季报价的合成参数试算，核对模型收到的计算编号和全部行与平台一致。另测了单条查询、相同错误隔轮出现、错误响应正文迟迟没有结束。
 - 同名任务显示负责人和编号。只复制勾选的消息，核对预览标题，限制编号数量。撤回期间不能同时撤回另一条或翻页，刷新失败也不会重新显示已撤回的副本。
+
+#### 对话复测的验证结果
+
+产品提交 `3ce692e` 在 macOS 15.2 arm64 通过 `pnpm format:check`、`pnpm build`、`pnpm test --maxWorkers=2 --testTimeout=15000`（49 个文件，638 项）、`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check`、`pnpm check:rust` 和 `cargo test --manifest-path src-tauri/Cargo.toml --locked`（846 项通过，3 项默认跳过）。
+
+[桌面复测 52991304112](https://github.com/Bald-M/TradeQuill/actions/runs/52991304112) 在同一产品提交上合入验收驱动（`4846ad3`），2026-12-31 UTC 在 Windows Server 2025 x64 的 WebView2 和 macOS 26.7.3 arm64 的 WKWebView 上通过。每个平台完成 248 项对话断言和 26 项升级断言，生成 171 张截图。驱动使用临时目录、合成数据和回环服务，不读取真实模型密钥。未验证读屏软件、实体键鼠、中文输入法组合输入或安装包升级。
+
+- 两个平台都检查了浅色和深色、900 × 600、键盘切换、焦点保留、停止与重试。较大窗口在 Windows 为 1280 × 820，在 macOS 为 1280 × 645。
+- 读取列表失败时连续尝试新建，重试后没有多出的会话。对话只披露选定的范围，数字可查平台原值和参数版本。合成候选的到岸成本显示为 1.36 美元，出处保留完整小数。编造的 88.88 美元标为「未核实」。
+- 用迁移脚本建立 schema 21、23 的旧库，核对升级前备份、重启、恢复、旧会话和客户记录。旧会话没有自动附带业务资料。
+
+[读取中](issue70/chat-retest-loading-windows.png) · [空会话](issue70/chat-retest-empty-macos.png) · [读取失败和重试](issue70/chat-retest-retry-windows.png) · [小窗口回复](issue70/chat-retest-reply-macos.png) · [成本原值和参数版本](issue70/chat-retest-source-windows.png)
