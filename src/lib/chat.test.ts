@@ -28,7 +28,12 @@ beforeEach(() => {
   channels.length = 0;
 });
 
-const choice = { provider: "deepseek", model: "deepseek-chat" } as const;
+const choice = {
+  provider: "deepseek",
+  model: "deepseek-chat",
+  taskId: "task-a",
+  candidateId: "candidate-a",
+} as const;
 
 it("streams text and tool events through one channel", async () => {
   const events: ChatEvent[] = [];
@@ -68,11 +73,12 @@ it("sets and clears the attached task or candidate", async () => {
 });
 
 it("attaches chosen messages with an explicit confirmation, lists and withdraws them", async () => {
-  await attachChat(1, "t1", [3, 4]);
+  await attachChat(1, "t1", [3, 4], "已确认的标题");
   expect(invoke).toHaveBeenLastCalledWith("attach_chat", {
     sessionId: 1,
     taskId: "t1",
     messageIds: [3, 4],
+    sessionTitle: "已确认的标题",
     confirmed: true,
   });
   await listTaskConversations("t1", 2);

@@ -307,8 +307,6 @@ async fn order_report(
 #[tauri::command]
 async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let data_dir = app_data_dir(&app)?;
-    // A reply in flight belongs to the database being replaced.
-    app.state::<ChatRuntime>().0.cancel();
     tauri::async_runtime::spawn_blocking(move || {
         // Parent both dialogs to the main window so it stays blocked while they are open.
         let window = app.get_webview_window("main");
@@ -339,6 +337,8 @@ async fn import_database(app: tauri::AppHandle) -> Result<Option<String>, String
         if !confirm.blocking_show() {
             return Ok(None);
         }
+        // Only a confirmed replacement interrupts the current reply.
+        app.state::<ChatRuntime>().requests.cancel();
         storage::import_database(data_dir, &path).map(Some)
     })
     .await
@@ -667,7 +667,7 @@ async fn save_ai_settings(
 ) -> Result<ai::AiSettings, String> {
     let saved = settings_blocking(&app, move |dir| ai::save_settings(&dir, input)).await?;
     runtime.cancel();
-    chat.0.cancel();
+    chat.requests.cancel();
     Ok(saved)
 }
 
@@ -684,7 +684,7 @@ async fn set_ai_credential(
     })
     .await?;
     runtime.cancel();
-    chat.0.cancel();
+    chat.requests.cancel();
     Ok(())
 }
 
@@ -700,7 +700,7 @@ async fn clear_ai_credential(
     })
     .await?;
     runtime.cancel();
-    chat.0.cancel();
+    chat.requests.cancel();
     Ok(())
 }
 
@@ -733,14 +733,31 @@ async fn list_ai_models(
 /// Chat replies use their own request slot, so a long conversation does not block
 /// tests or other generation; changing AI settings or keys stops both.
 #[derive(Default)]
-pub(crate) struct ChatRuntime(pub(crate) ai::AiRuntime);
+pub(crate) struct ChatRuntime {
+    requests: ai::AiRuntime,
+    // 取消只发出停止信号。等提问和最后一段回复都已落库才能让其他请求接手。
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl ChatRuntime {
+    fn claim(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, chat_commands::Error> {
+        self.writing.try_lock().map_err(|_| {
+            chat_commands::Error::new(
+                "CHAT_REPLY_RUNNING",
+                "正在生成或保存回复，请等待完成后再试。",
+            )
+        })
+    }
+}
 
 async fn chat_task<T: Send + 'static>(
     app: &tauri::AppHandle,
     operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let data_dir = app_data_dir(app)?;
-    storage_task(move || operation(&mut storage::open(data_dir)?))
+    // The page shows these reasons as they are, and the raw ones quote paths and SQL.
+    let unavailable = |_| ai::chat::context::unavailable().message;
+    let data_dir = app_data_dir(app).map_err(unavailable)?;
+    storage_task(move || operation(&mut storage::open(data_dir).map_err(unavailable)?))
         .await
         .map_err(|_| "本地对话记录任务未完成，请重试。".to_string())?
 }
@@ -786,7 +803,7 @@ async fn list_chat_messages(
     app: tauri::AppHandle,
     session_id: i64,
 ) -> Result<Vec<ai::chat::Message>, String> {
-    let dir = app_data_dir(&app)?;
+    let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable().message)?;
     chat_task(&app, move |db| {
         let mut messages = ai::chat::messages(db, session_id)?;
         // 账本读不出来时，对话仍可查看，只是费用未知。
@@ -805,12 +822,13 @@ async fn chat_reply(
     runtime: &ChatRuntime,
     session_id: i64,
     content: Option<String>,
-    choice: ai::chat::ModelChoice,
+    choice: ai::chat::exchange::ReplyChoice,
     on_event: tauri::ipc::Channel<ai::chat::Event>,
 ) -> Result<ai::chat::SendResult, chat_commands::Error> {
     let dir = app_data_dir(&app).map_err(|_| ai::chat::context::unavailable())?;
+    let _writing = runtime.claim()?;
     ai::chat::exchange::respond(
-        &runtime.0,
+        &runtime.requests,
         dir,
         |dir, choice| ai::chat::plan(dir, &ai::KeyringStore, choice),
         session_id,
@@ -828,7 +846,7 @@ async fn chat_reply(
 struct ChatSendInput {
     session_id: i64,
     content: String,
-    choice: ai::chat::ModelChoice,
+    choice: ai::chat::exchange::ReplyChoice,
 }
 
 #[tauri::command]
@@ -853,7 +871,7 @@ async fn send_chat_message(
 #[serde(rename_all = "camelCase")]
 struct ChatRegenerateInput {
     session_id: i64,
-    choice: ai::chat::ModelChoice,
+    choice: ai::chat::exchange::ReplyChoice,
 }
 
 #[tauri::command]
@@ -876,12 +894,12 @@ async fn regenerate_chat_reply(
 
 #[tauri::command]
 fn stop_chat_reply(runtime: tauri::State<'_, ChatRuntime>) -> bool {
-    runtime.0.cancel()
+    runtime.requests.cancel()
 }
 
 #[tauri::command]
 fn chat_reply_running(runtime: tauri::State<'_, ChatRuntime>) -> bool {
-    runtime.0.is_running()
+    runtime.writing.try_lock().is_err()
 }
 
 #[tauri::command]

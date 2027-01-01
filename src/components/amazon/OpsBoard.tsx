@@ -16,9 +16,11 @@ const sections = [
 export function OpsBoard({
   onOpenReport,
   onAsk,
+  onLeaveSelection,
 }: {
   onOpenReport?: (taskId: string) => void;
   onAsk?: OnAsk;
+  onLeaveSelection?: () => void;
 }) {
   const [section, setSection] =
     useState<(typeof sections)[number][0]>("selection");
@@ -34,7 +36,11 @@ export function OpsBoard({
             aria-current={section === id ? "page" : undefined}
             disabled={saving}
             onClick={() => {
-              if (section !== id) guard(() => setSection(id));
+              if (section !== id)
+                guard(() => {
+                  if (section === "selection") onLeaveSelection?.();
+                  setSection(id);
+                });
             }}
           >
             {label}

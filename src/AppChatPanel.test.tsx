@@ -564,6 +564,34 @@ it("stays open beside the page, whatever has the focus there", async () => {
   expect(ask).toHaveFocus();
 });
 
+it.each(["流程任务", "运营总览"])(
+  "stops offering the previous selection after navigating to %s",
+  async (next) => {
+    vi.mocked(listFlows).mockResolvedValue({
+      entries: [],
+      total: 0,
+      pendingEvents: 0,
+      page: 1,
+      pageSize: 30,
+    });
+    const user = await openBoard();
+    await user.click(screen.getByRole("button", { name: "在对话里问" }));
+    await screen.findByRole("button", { name: /附带当前任务/ });
+    const box = await input();
+    await user.type(box, "保留输入");
+    await user.click(
+      next === "流程任务"
+        ? within(
+            screen.getByRole("navigation", { name: "任务类型" }),
+          ).getByRole("button", { name: next })
+        : nav(next),
+    );
+    expect(screen.queryByRole("button", { name: /附带当前任务/ })).toBeNull();
+    expect(box).toHaveValue("保留输入");
+    expect(setChatContext).not.toHaveBeenCalled();
+  },
+);
+
 it("offers the task asked about without attaching it, and returns to its card", async () => {
   const user = await openBoard();
   const ask = screen.getByRole("button", { name: "在对话里问" });
@@ -686,13 +714,15 @@ it("offers what the page shows, not the task asked about on another page", async
   await waitFor(() => expect(offers()).toEqual([]));
   await user.click(await screen.findByRole("button", { name: /硅胶沥水垫/ }));
   await waitFor(() => expect(offers()).toEqual(inView));
-  // 「AI 对话」页没有自己的任务，仍提供刚才看的。
+  // 独立对话页没有当前任务。离开补货计划后不再建议附带刚才看的产品，输入仍在。
+  const box = await input();
+  await user.type(box, "核实成本");
   await user.click(nav("AI 对话"));
-  expect(
-    screen
-      .getAllByRole("button", { name: /^附带当前/ })
-      .map((b) => b.textContent),
-  ).toEqual(inView);
+  expect(await input()).toHaveValue("核实成本");
+  expect(screen.queryAllByRole("button", { name: /^附带当前/ })).toHaveLength(
+    0,
+  );
+  expect(setChatContext).not.toHaveBeenCalled();
 });
 
 it("docks beside wide pages, covers narrow ones and stays off personal pages", async () => {
@@ -717,6 +747,30 @@ it("docks beside wide pages, covers narrow ones and stays off personal pages", a
   expect(
     within(screen.getByRole("banner")).queryByRole("button", { name: "对话" }),
   ).toBeNull();
+});
+
+it("stays in place while a dialog takes the page's scrollbar away", async () => {
+  // jsdom has no layout, so the page gets a scrollbar 15px wide.
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(
+    window.innerWidth - 15,
+  );
+  vi.mocked(listTaskConversations).mockResolvedValue({
+    entries: [],
+    page: 1,
+    pageSize: 10,
+    total: 0,
+  });
+  const user = await openBoard();
+  await user.click(toggle());
+  await input();
+  const panel = screen.getByRole("region", { name: "对话" });
+  const right = getComputedStyle(panel).right;
+  await user.click(screen.getByRole("button", { name: "已附对话" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(getComputedStyle(panel).right).toBe("15px");
+  await user.keyboard("{Escape}");
+  expect(dialog).not.toBeInTheDocument();
+  expect(getComputedStyle(panel).right).toBe(right);
 });
 
 it("forgets the offered task once another database is loaded", async () => {

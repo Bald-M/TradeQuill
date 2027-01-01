@@ -596,6 +596,10 @@ fn a_reply_reads_the_attached_candidate_and_sends_nothing_else() {
     );
     assert_eq!(kind.unwrap(), "cost.estimate");
     assert_eq!(cited[1]["source"]["kind"], "evidence");
+    // 结果里只有候选编号，换成 ASIN 才看得出是哪个候选。
+    let place = "B0TEST0001 · 淡季 · 到岸成本 · 渠道 air";
+    assert_eq!(cited[0]["place"], place);
+    assert_eq!(cited[1]["place"], "B0TEST0001 · 售价");
 
     assert_eq!(requests.len(), 2);
     assert!(requests[1].contains("B0TEST0001") && requests[1].contains("chat-ops-1"));

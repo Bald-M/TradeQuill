@@ -61,12 +61,13 @@ enum Limit {
 
 /// 以内置 Agent 的只读身份调用平台工具，范围固定为附带的任务或候选。
 pub(crate) struct ScopedHost {
+    workspace: storage::Workspace,
     dir: Arc<PathBuf>,
     agent: String,
     allowed: Vec<(&'static str, Limit)>,
     task: String,
     /// 任务里的全部候选。
-    candidates: Vec<String>,
+    candidates: Vec<Candidate>,
     /// 只附带任务时为空。
     candidate: Option<Candidate>,
     system: String,
@@ -114,6 +115,7 @@ impl ScopedHost {
             )
         };
         let _access = storage::shared_access()?;
+        let (workspace, _guard) = storage::Workspace::read(dir)?;
         let db = storage::open(dir.to_owned())?;
         let tasks = tasks::list(&db)?;
         let task = tasks.into_iter().find(|task| task.id == task_id);
@@ -144,13 +146,14 @@ impl ScopedHost {
             })
         });
         Ok(Self {
+            workspace,
             dir: Arc::new(dir.to_owned()),
             agent,
             tools: tools.collect(),
             allowed,
             task: task.id,
             candidate: candidate.cloned(),
-            candidates: candidates.into_iter().map(|c| c.id).collect(),
+            candidates,
             system: format!("{PROMPT}\n附带资料：{context}"),
         })
     }
@@ -192,7 +195,7 @@ impl ScopedHost {
         match (&self.candidate, arguments.get("candidateId")) {
             (Some(candidate), _) => pin(arguments, "candidateId", &candidate.id),
             (None, None | Some(Value::Null)) => Ok(()),
-            (None, Some(given)) if self.candidates.iter().any(|id| given == id) => Ok(()),
+            (None, Some(given)) if self.candidates.iter().any(|c| *given == c.id) => Ok(()),
             (None, Some(_)) => Err(out_of_scope()),
         }
     }
@@ -219,6 +222,7 @@ impl ScopedHost {
             return Ok(result);
         };
         let dir = self.dir.clone();
+        let workspace = self.workspace;
         let narrowed = tokio::task::spawn_blocking(move || {
             let items = result.get_mut("items").and_then(Value::as_array_mut);
             let mut originals = items
@@ -228,6 +232,7 @@ impl ScopedHost {
                 .peekable();
             if originals.peek().is_some() {
                 let _access = storage::shared_access()?;
+                let _guard = dispatch::workspace_guard(&dir, workspace)?;
                 let db = storage::open((*dir).clone())?;
                 for item in originals {
                     let id = item["evidenceId"].as_str().unwrap_or_default();
@@ -270,6 +275,10 @@ impl ToolHost for ScopedHost {
         &self.tools
     }
 
+    fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
     async fn call(
         &self,
         name: &str,
@@ -278,7 +287,9 @@ impl ToolHost for ScopedHost {
         let started = Instant::now();
         match self.admit(name, &mut arguments).await {
             Ok(identity) => {
-                let result = dispatch::call(self.dir.clone(), &identity, name, arguments).await?;
+                let result =
+                    dispatch::call_in(self.dir.clone(), &identity, name, arguments, self.workspace)
+                        .await?;
                 self.narrow(result).await
             }
             Err(error) => {

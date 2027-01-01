@@ -179,6 +179,39 @@ it("keeps the last list when a refresh fails and blocks withdrawing from it", as
   ).not.toBeInTheDocument();
 });
 
+it("locks the other copies and page controls during a withdrawal", async () => {
+  const other = conversation({ id: "v2", title: "另一段" });
+  vi.mocked(listTaskConversations)
+    .mockResolvedValueOnce(pageOf([conversation(), other], 1, 11))
+    .mockRejectedValueOnce("读取超时。");
+  let finish!: () => void;
+  vi.mocked(detachTaskConversation).mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const user = open();
+  const item = await screen.findByRole("article", { name: "到岸成本" });
+  const second = screen.getByRole("article", { name: "另一段" });
+  await user.click(within(item).getByRole("button", { name: "撤回" }));
+  await user.click(within(second).getByRole("button", { name: "撤回" }));
+  await user.click(within(item).getByRole("button", { name: "确认撤回" }));
+  for (const control of [
+    within(second).getByRole("button", { name: "确认撤回" }),
+    screen.getByRole("button", { name: "刷新" }),
+    screen.getByRole("button", { name: "下一页" }),
+  ]) {
+    expect(control).toHaveAttribute("aria-disabled", "true");
+    await user.click(control);
+  }
+  expect(detachTaskConversation).toHaveBeenCalledOnce();
+  expect(listTaskConversations).toHaveBeenCalledOnce();
+  finish();
+  expect(await screen.findByRole("alert")).toHaveTextContent("已撤回");
+  expect(item).not.toBeInTheDocument();
+  expect(second).toBeVisible();
+});
+
 it("removes a withdrawn chat even when the list cannot be read again", async () => {
   const other = conversation({ id: "v2", title: "另一段" });
   vi.mocked(listTaskConversations).mockResolvedValueOnce(

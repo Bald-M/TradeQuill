@@ -1869,6 +1869,35 @@ fn journal_cleanup_failure_during_startup_never_reports_the_workspace_ready() {
 }
 
 #[test]
+fn opening_the_workspace_during_a_live_swap_never_rolls_it_back() {
+    let _serial = crate::storage::tests::gate_serial();
+    let source = named_data("New buyer");
+    let target = named_data("Original buyer");
+    let dir = target.path();
+    let visited = std::cell::Cell::new(false);
+    import_with(dir.into(), &source.path().join(DATABASE), &|step| {
+        if matches!(step, Step::DatabaseMovedAside) {
+            visited.set(true);
+            // 另一个进程没有本进程的 DATA_GATE，直接进入打开连接的步骤。
+            let journal = fs::read(dir.join(JOURNAL)).unwrap();
+            assert!(crate::storage::open(dir.into()).is_err());
+            assert_eq!(fs::read(dir.join(JOURNAL)).unwrap(), journal);
+            assert!(!dir.join(DATABASE).exists());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(visited.get());
+    assert_eq!(
+        crate::storage::business_snapshot(dir.into())
+            .unwrap()
+            .customers[0]
+            .name,
+        "New buyer"
+    );
+}
+
+#[test]
 fn a_source_request_in_another_instance_prevents_import_or_restore_before_backup() {
     let _serial = crate::storage::tests::gate_serial();
     let source = tempfile::tempdir().unwrap();

@@ -3,11 +3,47 @@
 
 use super::{context::access, *};
 use crate::ai::agent::{self, host::ScopedHost, provenance::Citation};
+use crate::storage::Workspace;
 use serde_json::json;
+
+/// 界面上已展示的模型和资料范围。后台不能静默使用用户没看到的另一份资料。
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReplyChoice {
+    #[serde(flatten)]
+    pub model: ModelChoice,
+    pub task_id: Option<String>,
+    pub candidate_id: Option<String>,
+}
+
+impl ReplyChoice {
+    fn check(&self, dir: &Path, db: &Connection, session_id: i64) -> Result<Session, Error> {
+        let session = context::ready(dir, db, session_id)?;
+        if self.task_id != session.task_id || self.candidate_id != session.candidate_id {
+            return Err(Error::new(
+                "CHAT_CONTEXT_CHANGED",
+                "会话附带的资料已变化，本次没有发送。请核对资料后再试。",
+            ));
+        }
+        Ok(session)
+    }
+}
+
+fn check_workspace(current: Workspace, expected: Workspace) -> Result<(), Error> {
+    if current == expected {
+        return Ok(());
+    }
+    Err(Error::new(
+        "CHAT_WORKSPACE_CHANGED",
+        "本地数据已被替换，本次请求已停止。请重新打开会话。",
+    ))
+}
 
 /// 会话附带的资料，回复由模型经平台工具取数后写成。
 pub struct Material {
     host: ScopedHost,
+    /// 只保存在本机的出处记录中，供以后核对复述的数字。
+    scope: serde_json::Value,
     /// 同一会话之前的回复里核对过的数字，被替换的那条不算。
     earlier: Vec<Citation>,
 }
@@ -33,7 +69,16 @@ impl Material {
             error: answer.error,
             requests: answer.requests,
             trail: Trail {
-                citations: citations.iter().map(|citation| json!(citation)).collect(),
+                citations: citations
+                    .iter()
+                    .map(|citation| {
+                        let mut item = json!(citation);
+                        if citation.source.is_some() {
+                            item["scope"] = self.scope.clone();
+                        }
+                        item
+                    })
+                    .collect(),
                 tools: tools.collect(),
             },
         }
@@ -48,25 +93,31 @@ pub async fn respond(
     plan: impl FnOnce(&Path, ModelChoice) -> Result<TestPlan, String> + Send + 'static,
     session_id: i64,
     content: Option<String>,
-    choice: ModelChoice,
+    choice: ReplyChoice,
     on_event: impl FnMut(Event),
 ) -> Result<SendResult, Error> {
     let data_dir = dir.clone();
     // 占用请求槽之后才执行，期间停止、改设置或替换数据都能拦下这次发送。
     let prepare = async move {
         // 资料已经不能用时，不必读取密钥。
-        access(data_dir.clone(), move |dir, db| {
-            context::ready(dir, db, session_id).map(drop)
+        let shown = choice.clone();
+        let workspace = access(data_dir.clone(), move |dir, db, workspace| {
+            shown.check(dir, db, session_id)?;
+            Ok(workspace)
         })
         .await?;
-        let (dir, planned) = (data_dir.clone(), choice.clone());
-        let plan = tauri::async_runtime::spawn_blocking(move || plan(&dir, planned))
+        let (dir, planned) = (data_dir.clone(), choice.model.clone());
+        let mut plan = tauri::async_runtime::spawn_blocking(move || plan(&dir, planned))
             .await
             .map_err(|_| failed("服务设置任务未完成，请重试。"))?
             .map_err(failed)?;
-        let (turns, material, target) = access(data_dir, move |dir, db| {
-            // 读取密钥期间资料可能被更换或删除，以保存提问时的为准。
-            let session = context::ready(dir, db, session_id)?;
+        plan.ledger.bind(workspace);
+        let (turns, material, target) = access(data_dir, move |dir, db, current| {
+            // 等待密钥期间可能已换库，或在另一个窗口改动了附带的资料。
+            check_workspace(current, workspace)?;
+            let session = choice.check(dir, db, session_id)?;
+            let choice = choice.model;
+            let scope = json!({ "taskId": session.task_id, "candidateId": session.candidate_id });
             let candidate = session.candidate_id.as_deref();
             let host = session
                 .task_id
@@ -78,32 +129,36 @@ pub async fn respond(
                 None => set_session_model(db, session_id, choice).map(drop),
             }
             .map_err(failed)?;
-            let (turns, target) = history(db, session_id, regenerate).map_err(failed)?;
-            let material = match host {
-                Some(host) => Some(Material {
-                    host,
-                    earlier: checked(db, &target).map_err(failed)?,
-                }),
-                None => None,
-            };
+            let (turns, mut target) = history(db, session_id, regenerate).map_err(failed)?;
+            let material = host.map(|host| Material {
+                host,
+                earlier: checked(std::mem::take(&mut target.earlier), &scope),
+                scope,
+            });
             Ok((turns, material, target))
         })
         .await?;
-        Ok((plan, turns, material, target))
+        Ok((plan, turns, material, (target, workspace)))
     };
-    let (outcome, target) = run(runtime, prepare, on_event).await?;
-    access(dir, move |dir, db| {
+    let (outcome, (target, workspace)) = run(runtime, prepare, on_event).await?;
+    access(dir, move |dir, db, current| {
+        check_workspace(current, workspace)?;
         save_reply(dir, db, target, outcome).map_err(failed)
     })
     .await
 }
 
-/// 会话里保存过的数字核对结果。
-fn checked(connection: &Connection, target: &Target) -> Result<Vec<Citation>, String> {
-    let mut messages = messages(connection, target.session_id)?;
-    messages.retain(|message| Some(message.id) != target.replace);
-    let citations = messages.into_iter().flat_map(|message| message.citations);
-    // 认不出的记录只是不能再作为出处。
-    let citations = citations.filter_map(|citation| serde_json::from_value(citation).ok());
-    Ok(citations.collect())
+/// 只复用仍在资料范围内的数字。附带整个任务时包含它的候选，反过来不成立。
+/// 没有范围记录的旧出处保留显示，不再拿来核对新回复。
+fn checked(earlier: Vec<serde_json::Value>, scope: &serde_json::Value) -> Vec<Citation> {
+    earlier
+        .into_iter()
+        .filter(|item| {
+            let original = &item["scope"];
+            original["taskId"] == scope["taskId"]
+                && (scope["candidateId"].is_null()
+                    || original["candidateId"] == scope["candidateId"])
+        })
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect()
 }

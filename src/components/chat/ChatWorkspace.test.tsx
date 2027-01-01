@@ -246,7 +246,12 @@ describe("ChatWorkspace", () => {
     expect(sendChatMessage).toHaveBeenCalledWith(
       1,
       "第一行\n第二行",
-      { provider: "deepseek", model: "deepseek-chat" },
+      {
+        provider: "deepseek",
+        model: "deepseek-chat",
+        taskId: null,
+        candidateId: null,
+      },
       expect.any(Function),
     );
     expect(input).toHaveValue("");
@@ -299,7 +304,12 @@ describe("ChatWorkspace", () => {
     await userEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(regenerateChatReply).toHaveBeenCalledWith(
       1,
-      { provider: "deepseek", model: "deepseek-chat" },
+      {
+        provider: "deepseek",
+        model: "deepseek-chat",
+        taskId: null,
+        candidateId: null,
+      },
       expect.any(Function),
     );
     expect(await screen.findByText("ok")).toBeVisible();
@@ -344,6 +354,77 @@ describe("ChatWorkspace", () => {
     );
   });
 
+  it("blocks sending and regenerating until the new model has been saved", async () => {
+    const saving = deferred<ChatSession>();
+    vi.mocked(setChatSessionModel).mockReturnValue(saving.promise);
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "第一条"),
+      answer(2, "答复"),
+    ]);
+    renderChat();
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    await userEvent.type(input, "第二条");
+    expect(screen.getByRole("button", { name: "重新生成" })).toBeVisible();
+    await userEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    await userEvent.click(
+      await screen.findByRole("option", { name: "deepseek-reasoner" }),
+    );
+    expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    await userEvent.type(input, "{Enter}");
+    expect(sendChatMessage).not.toHaveBeenCalled();
+    expect(input).toHaveValue("第二条");
+    await act(async () =>
+      saving.resolve({ ...session, model: "deepseek-reasoner" }),
+    );
+    expect(screen.getByRole("button", { name: "重新生成" })).toBeVisible();
+    vi.mocked(sendChatMessage).mockReturnValue(new Promise(() => undefined));
+    await userEvent.type(input, "{Enter}");
+    expect(sendChatMessage).toHaveBeenCalledWith(
+      1,
+      "第二条",
+      expect.objectContaining({ model: "deepseek-reasoner" }),
+      expect.any(Function),
+    );
+  });
+
+  it("ignores a reply's late session refresh after the attached material changes", async () => {
+    const old = deferred<ChatSession[]>();
+    vi.mocked(listChatSessions)
+      .mockResolvedValueOnce([session])
+      .mockReturnValueOnce(old.promise);
+    vi.mocked(sendChatMessage).mockResolvedValue({
+      message: answer(2, "好"),
+      error: null,
+    });
+    vi.mocked(setChatContext).mockResolvedValue({ ...session, ...candidate });
+    renderChat({ suggestion: candidate });
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    await userEvent.type(input, "你好{Enter}");
+    await waitFor(() => expect(listChatSessions).toHaveBeenCalledTimes(2));
+    await userEvent.click(screen.getByRole("button", { name: /附带当前候选/ }));
+    await screen.findByText(/已附带候选/);
+    await act(async () => old.resolve([session]));
+    expect(input).toHaveAccessibleDescription(/候选 B0TEST0001/);
+  });
+
+  it("cannot send through an old selection while a change of context is pending", async () => {
+    const saving = deferred<ChatSession>();
+    vi.mocked(setChatContext).mockReturnValue(saving.promise);
+    renderChat({ suggestion: task });
+    const input = await screen.findByRole("textbox", { name: "消息" });
+    await userEvent.type(input, "算成本");
+    await userEvent.click(screen.getByRole("button", { name: /附带当前任务/ }));
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(send);
+    await userEvent.type(input, "{Enter}");
+    expect(input).toHaveValue("算成本");
+    expect(sendChatMessage).not.toHaveBeenCalled();
+    await act(async () => saving.resolve({ ...session, ...task }));
+    expect(send).toHaveAttribute("aria-disabled", "false");
+  });
+
   it("creates, renames and deletes sessions after confirmation", async () => {
     vi.mocked(createChatSession).mockResolvedValue({
       ...session,
@@ -355,9 +436,8 @@ describe("ChatWorkspace", () => {
       title: "术语解释",
     });
     renderChat();
-    await userEvent.click(
-      await screen.findByRole("button", { name: "新建对话" }),
-    );
+    await screen.findByRole("heading", { name: "邮件改写" });
+    await userEvent.click(screen.getByRole("button", { name: "新建对话" }));
     expect(createChatSession).toHaveBeenCalledWith({
       provider: "deepseek",
       model: "deepseek-chat",
@@ -401,8 +481,65 @@ describe("ChatWorkspace", () => {
     );
   });
 
+  it("focuses the message field when the first session is created", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([]);
+    vi.mocked(createChatSession).mockResolvedValue(session);
+    renderChat();
+    await screen.findByText(/新建一个对话/);
+    await userEvent.click(screen.getByRole("button", { name: "新建对话" }));
+    expect(await screen.findByRole("textbox", { name: "消息" })).toHaveFocus();
+  });
+
+  it.each(["finished", "stopped"])(
+    "reloads the %s background reply only after it has been saved",
+    async (ending) => {
+      const stopped = ending === "stopped";
+      let saved = false;
+      vi.mocked(chatReplyRunning).mockImplementation(async () => !saved);
+      vi.mocked(listChatMessages).mockImplementation(async () =>
+        saved
+          ? [
+              user(1, "问成本"),
+              answer(2, "后台回复", {
+                status: stopped ? "interrupted" : "complete",
+              }),
+            ]
+          : [user(1, "问成本"), answer(3, "正在被替换的旧回复")],
+      );
+      renderChat();
+      const notice = await screen.findByText(/之前的一条回复仍在后台生成/);
+      expect(await screen.findByText("正在被替换的旧回复")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "附到任务" })).toBeNull();
+      const input = screen.getByRole("textbox", { name: "消息" });
+      await userEvent.type(input, "下一条{Enter}");
+      if (stopped)
+        await userEvent.click(screen.getByRole("button", { name: "停止" }));
+      expect(notice).toBeVisible();
+      expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      saved = true;
+      expect(
+        await screen.findByText("后台回复", {}, { timeout: 2500 }),
+      ).toBeVisible();
+      expect(notice).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "附到任务" })).toBeVisible();
+      expect(input).toHaveValue("下一条");
+      expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute(
+        "aria-disabled",
+        "false",
+      );
+      if (stopped) expect(screen.getByText("已中断")).toBeVisible();
+    },
+  );
+
   it("offers to stop a reply still running from before a remount", async () => {
     vi.mocked(chatReplyRunning).mockResolvedValue(true);
+    vi.mocked(stopChatReply).mockImplementation(async () => {
+      vi.mocked(chatReplyRunning).mockResolvedValue(false);
+      return true;
+    });
     renderChat();
     expect(await screen.findByText(/之前的一条回复仍在后台生成/)).toBeVisible();
     const input = screen.getByRole("textbox", { name: "消息" });
@@ -441,8 +578,10 @@ describe("ChatWorkspace", () => {
     const offer = screen.getByRole("button", {
       name: "附带当前任务「类目节点：Kitchen」",
     });
+    await waitFor(() =>
+      expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/),
+    );
     expect(setChatContext).not.toHaveBeenCalled();
-    expect(input).toHaveAccessibleDescription(/^只发送你输入的内容/);
 
     await userEvent.click(offer);
     expect(setChatContext).toHaveBeenCalledWith(1, "t1", null);
@@ -588,6 +727,12 @@ describe("ChatWorkspace", () => {
     const input = await screen.findByRole("textbox", { name: "消息" });
     await userEvent.type(input, "到岸多少？{Enter}");
     expect(await screen.findByText(reason)).toBeVisible();
+    expect(sendChatMessage).toHaveBeenCalledWith(
+      1,
+      "到岸多少？",
+      expect.objectContaining({ taskId: "t1", candidateId: null }),
+      expect.any(Function),
+    );
     expect(
       await screen.findByText("附带的资料已失效，请重新选择或移除"),
     ).toBeVisible();
@@ -982,24 +1127,91 @@ describe("ChatWorkspace", () => {
     expect(area.scrollTop).toBe(1100);
   });
 
-  it("shows loading, failure and an empty start in the panel", async () => {
+  it.each(["page", "panel"] as const)(
+    "tells loading and failure apart from an empty start in the %s",
+    async (layout) => {
+      const first = deferred<ChatSession[]>();
+      vi.mocked(listChatSessions)
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce([]);
+      renderChat({ layout });
+      const start = () => screen.queryByText(/新建一个对话，就可以/);
+      expect(await screen.findByText("正在读取会话…")).toBeVisible();
+      expect(start()).toBeNull();
+      await waitFor(() => expect(listChatSessions).toHaveBeenCalled());
+      first.reject("本地对话记录任务未完成，请重试。");
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "读取会话失败：本地对话记录任务未完成，请重试。",
+      );
+      expect(start()).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(start()).toBeVisible());
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("button", { name: "新建对话" })).toBeVisible();
+      expect(
+        screen.queryByRole("combobox", { name: "会话" }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("creates no session while the list to show it in is missing", async () => {
     const first = deferred<ChatSession[]>();
-    vi.mocked(listChatSessions)
-      .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce([]);
-    renderChat({ layout: "panel" });
-    expect(await screen.findByText("正在读取会话…")).toBeVisible();
-    await waitFor(() => expect(listChatSessions).toHaveBeenCalled());
+    vi.mocked(listChatSessions).mockReturnValueOnce(first.promise);
+    vi.mocked(createChatSession).mockResolvedValue({
+      ...session,
+      id: 2,
+      title: "新对话",
+    });
+    renderChat();
+    const create = await screen.findByRole("button", { name: "新建对话" });
+    await userEvent.click(create);
     first.reject("本地对话记录任务未完成，请重试。");
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "读取会话失败：本地对话记录任务未完成，请重试。",
-    );
+    await screen.findByRole("alert");
+    await userEvent.click(create);
+    await userEvent.click(create);
+    expect(createChatSession).not.toHaveBeenCalled();
+
     await userEvent.click(screen.getByRole("button", { name: "重试" }));
-    expect(await screen.findByText(/新建一个对话，就可以/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "新建对话" })).toBeVisible();
+    await screen.findByRole("heading", { name: "邮件改写" });
+    await userEvent.click(create);
+    expect(createChatSession).toHaveBeenCalledOnce();
     expect(
-      screen.queryByRole("combobox", { name: "会话" }),
-    ).not.toBeInTheDocument();
+      await screen.findByRole("heading", { name: "新对话" }),
+    ).toBeVisible();
+  });
+
+  it("marks only the replies actually chosen in the attachment preview", async () => {
+    vi.mocked(listChatSessions).mockResolvedValue([{ ...session, ...task }]);
+    vi.mocked(listChatMessages).mockResolvedValue([
+      user(1, "问题一"),
+      answer(2, "选中"),
+      user(3, "问题二"),
+      answer(4, "不选"),
+    ]);
+    vi.mocked(listBoard).mockResolvedValue([
+      { id: "t1", title: task.taskTitle } as BoardCard,
+    ]);
+    renderChat();
+    const replies = await screen.findAllByRole("article", { name: "模型回复" });
+    await userEvent.click(
+      within(replies[1]).getByRole("button", { name: "附到任务" }),
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    await dialog.findByRole("combobox");
+    await userEvent.click(
+      dialog.getByRole("checkbox", { name: "附上第 4 条" }),
+    );
+    await userEvent.click(
+      dialog.getByRole("checkbox", { name: "附上第 2 条" }),
+    );
+    await userEvent.click(dialog.getByRole("button", { name: "附到任务" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      within(replies[0]).getByRole("button", { name: "已附到任务" }),
+    ).toBeVisible();
+    expect(
+      within(replies[1]).getByRole("button", { name: "附到任务" }),
+    ).toBeVisible();
   });
 
   it("attaches a reply and its question to a task, then says where to find it", async () => {
@@ -1037,7 +1249,7 @@ describe("ChatWorkspace", () => {
       return open;
     };
     const open = await attachFrom(replies[1]);
-    expect(attachChat).toHaveBeenCalledWith(1, "t1", [3, 4]);
+    expect(attachChat).toHaveBeenCalledWith(1, "t1", [3, 4], session.title);
     const notice = await screen.findByText(
       "已附到任务「类目节点：Kitchen」。可在任务看板该任务的「已附对话」里查看或撤回。",
     );
@@ -1049,7 +1261,7 @@ describe("ChatWorkspace", () => {
 
     // The notice is at the end; the reply it came from may be further up, so it says so too.
     const earlier = await attachFrom(replies[0]);
-    expect(attachChat).toHaveBeenLastCalledWith(1, "t1", [1, 2]);
+    expect(attachChat).toHaveBeenLastCalledWith(1, "t1", [1, 2], session.title);
     expect(earlier).toHaveTextContent("已附到任务");
     expect(earlier).toHaveFocus();
     expect(open).toHaveTextContent(/^附到任务$/);
