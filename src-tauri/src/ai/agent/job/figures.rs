@@ -200,6 +200,10 @@ impl Figures {
                 return None;
             }
             let (second, end) = token(gap(end, ".-"))?;
+            // 月份也会用在价目表标题里。“Dec 20.50 USD/kg”不能截出日期和单价 50。
+            if decimal_tail(chars, end) || quantity(chars, end) {
+                return None;
+            }
             (month, day_number(&second)?, end)
         } else {
             let day = day_number(&first)?;
@@ -211,7 +215,16 @@ impl Figures {
             (month(&second)?, day, end)
         };
         let year_at = gap(end, ",，-");
-        let year = part(chars, year_at).filter(|(_, after)| *after - year_at == 4);
+        let year = part(chars, year_at).and_then(|(year, after)| {
+            if decimal_tail(chars, after) || quantity(chars, after) {
+                return None;
+            }
+            match after - year_at {
+                4 if (2000..2100).contains(&year) => Some((year, after)),
+                2 if chars.get(end) == Some(&'-') => Some((2000 + year, after)),
+                _ => None,
+            }
+        });
         let (year, end) = year.map_or((None, end), |(year, after)| (Some(year as i32), after));
         self.insert(year, month, day).then_some(end)
     }
@@ -337,6 +350,11 @@ fn far_end(chars: &[char], end: usize) -> usize {
     at + chars[at..].iter().take_while(|c| digit_or(c, "./")).count()
 }
 
+/// 数字还没读完，小数部分不能单独当作金额。
+fn decimal_tail(chars: &[char], end: usize) -> bool {
+    chars.get(end) == Some(&'.') && chars.get(end + 1).is_some_and(char::is_ascii_digit)
+}
+
 /// 后面跟着单位的是单价、重量或天数，区间看后一头的单位。
 fn quantity(chars: &[char], end: usize) -> bool {
     let at = skip(chars, far_end(chars, end));
@@ -408,6 +426,35 @@ mod tests {
         read(text)
             .missing(&[json!({ "effectiveFrom": value })])
             .is_empty()
+    }
+
+    #[test]
+    fn english_months_do_not_split_prices_or_swallow_quantity_units() {
+        for text in ["Dec 20.50 USD/kg", "Dec. 20.50", "December 20.50 元/kg"] {
+            assert!(number(text, "20.50"), "{text}");
+            assert!(!number(text, "50"), "{text}");
+            assert!(!day(text, "2026-12-20"), "{text}");
+        }
+        for text in ["Dec 20 USD/kg", "Dec 20 kg", "Dec 20元"] {
+            assert!(number(text, "20"), "{text}");
+            assert!(!day(text, "2026-12-20"), "{text}");
+        }
+        for text in ["valid until Dec 20, 6000 cm³/kg", "20 December 2025 kg"] {
+            assert!(day(text, "2026-12-20"), "{text}");
+            assert!(!number(text, "20"), "{text}");
+        }
+        assert!(number("valid until Dec 20, 6000 cm³/kg", "6000"));
+        assert!(number("20 December 2025 kg", "2025"));
+    }
+
+    #[test]
+    fn a_hyphenated_two_digit_year_cannot_be_reused_as_a_price() {
+        for text in ["20-Dec-25", "Dec-20-25", "20-Dec-2025"] {
+            assert!(day(text, "2025-12-20"), "{text}");
+            assert!(!day(text, "2026-12-20"), "{text}");
+            assert!(!number(text, "20"), "{text}");
+            assert!(!number(text, "25"), "{text}");
+        }
     }
 
     #[test]

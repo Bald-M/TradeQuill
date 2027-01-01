@@ -199,6 +199,8 @@ impl Drop for Slot {
 pub(crate) struct AgentJob {
     #[serde(flatten)]
     record: JobRecord,
+    /// 当前业务库中能核对到这次运行已结束并放回任务。
+    released: bool,
     /// 只在运行中有，来自内存。结束后以看板为准。
     stage: Option<Stage>,
     /// 已结算的费用。有请求没有单价或用量待核实时为空。
@@ -217,6 +219,7 @@ fn view(runtime: &JobRuntime, db: &Connection, record: JobRecord) -> Result<Agen
     let here = |active: &&Active| running && active.id == record.id;
     let stage = runtime.active().as_ref().filter(here).and_then(|a| a.stage);
     Ok(AgentJob {
+        released: false,
         stage,
         cost_usd: ledger::job_cost(db, &record.id, !running)?,
         record,
@@ -242,23 +245,23 @@ pub(crate) fn list(runtime: &JobRuntime, dir: &Path, tasks: &[String]) -> Result
     };
     // 领取时先写业务库再读账本，这里先结束账本事务，避免交叉等待。
     db.commit()?;
-    hide_missing_results(dir, &mut jobs.latest)?;
+    check_results(dir, &mut jobs.latest)?;
     Ok(jobs)
 }
 
 /// 本机运行历史不随业务库恢复。只有当前库里确实存在本次提交时，才显示成功并提供入口。
 /// 历史和收费记录照常保留，不能仅凭同一个任务编号或较早的更新时间判断。
-fn hide_missing_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
-    let successful = latest
-        .iter()
-        .filter(|job| job.record.status == JobStatus::Succeeded);
+fn check_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
     let mut claims = Vec::new();
     let mut drafts = None;
-    for job in successful {
+    for job in latest.iter() {
         let record = &job.record;
-        match record.kind {
-            JobKind::Task => claims.push((&record.task_id, &record.lease_id)),
-            JobKind::Quote => drafts = Some(&record.records),
+        match (record.kind, record.status) {
+            (JobKind::Task, JobStatus::Succeeded | JobStatus::Cancelled | JobStatus::Failed) => {
+                claims.push((&record.task_id, &record.lease_id))
+            }
+            (JobKind::Quote, JobStatus::Succeeded) => drafts = Some(&record.records),
+            _ => {}
         }
     }
     if claims.is_empty() && drafts.is_none() {
@@ -269,16 +272,26 @@ fn hide_missing_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
     let mut business = crate::storage::open(dir.into()).map_err(unavailable)?;
     let db = business.transaction()?;
     let mut completed = std::collections::HashSet::new();
+    let mut released = std::collections::HashSet::new();
     if !claims.is_empty() {
         let mut found = db.prepare(
-            "SELECT r.uid FROM json_each(?1) j
+            "SELECT r.uid, r.outcome='succeeded' FROM json_each(?1) j
              JOIN ops_task_runs r ON r.uid = json_extract(j.value, '$[1]')
                 AND r.task_id = json_extract(j.value, '$[0]')
              JOIN ops_tasks t ON t.uid = r.task_id
-             WHERE r.outcome='succeeded' AND r.deleted=0 AND t.status='reviewing' AND t.deleted=0",
+             WHERE r.deleted=0 AND t.deleted=0
+               AND ((r.outcome='succeeded' AND t.status='reviewing') OR r.outcome='failed')",
         )?;
-        for id in found.query_map([json!(claims).to_string()], |row| row.get::<_, String>(0))? {
-            completed.insert(id?);
+        let rows = found.query_map([json!(claims).to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        for row in rows {
+            let (id, succeeded) = row?;
+            if succeeded {
+                completed.insert(id);
+            } else {
+                released.insert(id);
+            }
         }
     }
     let mut has_drafts = false;
@@ -291,8 +304,13 @@ fn hide_missing_results(dir: &Path, latest: &mut Vec<AgentJob>) -> Result<()> {
             |row| row.get(0),
         )?;
     }
-    latest.retain(|job| {
+    latest.retain_mut(|job| {
         let record = &job.record;
+        // 旧备份可能保留同一条仍在运行的租约，此时不能向用户承诺可以立即重领。
+        job.released = record
+            .lease_id
+            .as_ref()
+            .is_some_and(|id| released.contains(id));
         record.status != JobStatus::Succeeded
             || match record.kind {
                 JobKind::Task => record

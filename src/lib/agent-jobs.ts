@@ -13,6 +13,8 @@ export interface AgentJob extends ModelChoice {
   /** 报价识别没有任务。 */
   taskId: string | null;
   status: AgentJobStatus;
+  /** 当前业务库能确认这次运行已放回任务。识别报价没有租约。 */
+  released: boolean;
   /** 只在选品任务运行中有值，结束后以看板为准。 */
   stage: Stage | null;
   /** 已完成的模型请求轮数。 */
@@ -123,7 +125,7 @@ export function jobResult({ kind, status, errorCode, records }: AgentJob) {
   return `${label}：${reasons[errorCode] ?? `原因代码 ${errorCode}`}`;
 }
 
-/** 平台已收尾的结束原因：选品任务已放回，报价识别没有写入草稿。其余原因不猜。 */
+/** 正常收尾时选品任务会放回，报价识别没有写入草稿。换库后还须核对 released。 */
 export const settledCodes: readonly (string | null)[] = [
   "STOPPED",
   "SETTINGS_CHANGED",

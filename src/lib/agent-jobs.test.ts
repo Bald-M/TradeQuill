@@ -77,6 +77,7 @@ const ended = (overrides: Partial<AgentJob>): AgentJob => ({
   errorCode: null,
   startedAt: "2026-12-10T08:00:00Z",
   finishedAt: "2026-12-10T08:05:00Z",
+  released: false,
   records: [],
   ...overrides,
 });

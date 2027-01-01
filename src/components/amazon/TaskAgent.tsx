@@ -67,6 +67,8 @@ function nextStep(job: AgentJob, card: BoardCard) {
   if (errorCode === "STORAGE_FAILED")
     return "请检查磁盘空间后重新开始，仍然失败时请重启应用。任务没能放回时最多锁定 15 分钟。";
   if (!settledCodes.includes(errorCode)) return "";
+  if (!job.released)
+    return "请查看当前任务状态。若仍被锁定，请等锁定到期后再试，最长 15 分钟。";
   // 进入「简化表完成」时平台会核对采购价，之后又变过的任务可能已经补上。
   if (
     errorCode === "PRICE_MISSING" &&

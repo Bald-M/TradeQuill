@@ -189,6 +189,7 @@ fn a_change_made_before_the_first_request_stops_it_from_being_sent() {
     let job = desk.latest();
     assert_eq!(job["errorCode"], "SETTINGS_CHANGED");
     assert_eq!(job["costUsd"], "0");
+    assert_eq!(job["released"], true);
     desk.assert_put_back("SETTINGS_CHANGED");
 }
 
@@ -500,6 +501,7 @@ fn finishing_a_cancelled_job_does_not_release_the_restored_lease() {
     assert_eq!(after.id, lease.id);
     assert_eq!(after.outcome, "running");
     assert_eq!(after.version, lease.version);
+    assert_eq!(desk.latest()["released"], false);
     assert!(vendor.requests.lock().unwrap().is_empty());
 }
 

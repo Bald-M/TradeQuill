@@ -90,6 +90,7 @@ function job(overrides: Partial<AgentJob> = {}): AgentJob {
     errorCode: null,
     startedAt: "2026-12-10T08:00:00Z",
     finishedAt: null,
+    released: false,
     records: [],
     ...overrides,
   };
@@ -104,6 +105,7 @@ const ended = (overrides: Partial<AgentJob> = {}) => ({
     job({
       status: "failed",
       stage: null,
+      released: true,
       finishedAt: "2026-12-10T08:05:00Z",
       ...overrides,
     }),
@@ -764,6 +766,12 @@ it.each<[string, Partial<AgentJob>, Partial<BoardCard>, RegExp]>([
     { status: "cancelled", errorCode: "SETTINGS_CHANGED" },
     { status: "screening" },
     /已停止：设置、密钥或数据库有变化。任务已放回，可重新开始。$/,
+  ],
+  [
+    "a restored database with the old lease still running",
+    { status: "cancelled", errorCode: "SETTINGS_CHANGED", released: false },
+    { status: "screening" },
+    /已停止：设置、密钥或数据库有变化。请查看当前任务状态。若仍被锁定，请等锁定到期后再试，最长 15 分钟。$/,
   ],
   [
     "a task paused elsewhere",

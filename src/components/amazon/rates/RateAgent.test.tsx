@@ -122,6 +122,7 @@ function job(overrides: Partial<AgentJob> = {}): AgentJob {
     errorCode: null,
     startedAt: "2026-12-12T03:00:00Z",
     finishedAt: null,
+    released: false,
     records: [],
     ...overrides,
   };

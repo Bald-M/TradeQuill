@@ -221,6 +221,7 @@ it("lets a chat message be typed on while a run changes stage and ends", async (
     errorCode: null,
     startedAt: "2026-12-10T08:00:00.000Z",
     finishedAt: null,
+    released: false,
     records: [],
     ...change,
   });
